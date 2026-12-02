@@ -42,15 +42,10 @@ from zstock.strategy_management.market_book import (
     REBALANCE_BAND,
     BookDecision,
     MarketBook,
-    book_enabled,
     book_result,
     holdings_frame,
     needs_book_trade,
     weight_map,
-)
-from zstock.strategy_management.strategy_section.execute import (
-    extract_market_grade,
-    run_equity_execution,
 )
 from zstock.strategy_management.strategy_section.funnel import SignalFunnelMixin
 from zstock.strategy_management.strategy_section.optimizer import PortfolioOptimizer
@@ -67,10 +62,109 @@ from zstock.strategy_management.sentiment import (
 logger = logging.getLogger(__name__)
 
 
+def _risky_sum(weights: Dict[str, float], risky) -> float:
+    return sum(weight for code, weight in weights.items() if risky(code))
+
+
 def _state_for_grade(grade: str) -> str:
     return {"green": "attack", "yellow": "neutral", "red": "defense"}.get(
         str(grade or "").lower(), "neutral"
     )
+
+
+def _theme_cap(cfg: Dict[str, Any]) -> Optional[int]:
+    raw = (cfg.get("book_regime") or {}).get("theme_name_cap")
+    if raw is None:
+        return None
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return cap if cap > 0 else None
+
+
+def _name_cap(cfg: Dict[str, Any]) -> Optional[int]:
+    theme = _theme_cap(cfg)
+    if theme is not None:
+        return theme
+    return _sector_name_cap(cfg)
+
+
+def _vol_by_code(stocks: Dict[str, float], ohlcv_by_code, window: int = 20, ret: bool = False) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    if not ohlcv_by_code:
+        return out
+    for code in stocks:
+        frame = ohlcv_by_code.get(code)
+        if frame is None or getattr(frame, "empty", True) or "close" not in getattr(frame, "columns", []):
+            continue
+        closes = pd.to_numeric(frame["close"], errors="coerce").dropna()
+        if len(closes) < window + 1:
+            continue
+        if ret:
+            prev = float(closes.iloc[-window - 1])
+            if prev > 0:
+                out[code] = float(closes.iloc[-1]) / prev - 1.0
+        else:
+            returns = closes.pct_change().dropna().tail(window)
+            if len(returns) < max(10, window // 2):
+                continue
+            vol = float(returns.std(ddof=1))
+            if vol > 0:
+                out[code] = vol
+    return out
+
+
+def _market_mom20(ohlcv_by_code, window: int = 20) -> list:
+    out: list = []
+    if not ohlcv_by_code:
+        return out
+    for code, frame in ohlcv_by_code.items():
+        if frame is None or getattr(frame, "empty", True) or "close" not in getattr(frame, "columns", []):
+            continue
+        closes = pd.to_numeric(frame["close"], errors="coerce").dropna()
+        if len(closes) < window + 1:
+            continue
+        prev = float(closes.iloc[-window - 1])
+        if prev > 0:
+            out.append(float(closes.iloc[-1]) / prev - 1.0)
+    return out
+
+
+def _sector_by_code(signals: pd.DataFrame) -> Dict[str, str]:
+    if signals is None or getattr(signals, "empty", True):
+        return {}
+    if "code" not in signals.columns or "sector_code" not in signals.columns:
+        return {}
+    out: Dict[str, str] = {}
+    for _, row in signals.iterrows():
+        code = normalize_code(str(row["code"]))
+        sector = str(row.get("sector_code") or "").strip()
+        if code and sector and code not in out:
+            out[code] = sector
+    return out
+
+
+def _sector_name_cap(cfg: Dict[str, Any]) -> Optional[int]:
+    raw = (cfg.get("book_regime") or {}).get("sector_name_cap")
+    if raw is None:
+        return None
+    try:
+        cap = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return cap if cap > 0 else None
+
+
+def _median(values) -> float:
+    series = sorted(float(v) for v in values if v == v)
+    if not series:
+        return float("nan")
+    n = len(series)
+    mid = n // 2
+    if n % 2:
+        return series[mid]
+    return (series[mid - 1] + series[mid]) / 2.0
 
 
 class StrategyPipeline(SignalFunnelMixin):
@@ -118,6 +212,7 @@ class StrategyPipeline(SignalFunnelMixin):
         self._sectors_cache_asof: Optional[str] = None
         self._style_cache: Dict[str, Dict[str, object]] = {}
         self._sentiment_cache: Dict[str, Dict[str, Any]] = {}
+        self._account_navs: List[Tuple[str, float]] = []
         self._portfolio_optimizer = portfolio_optimizer or PortfolioOptimizer()
         if risk_manager is None:
             self._risk_manager = RiskManager(build_risk_limits(self.config))
@@ -137,11 +232,7 @@ class StrategyPipeline(SignalFunnelMixin):
             )
         self._turnover_controller = turnover_controller
         self._pipeline_result: Dict[str, Any] = {}
-        book_cfg = self.runtime.get("book_regime") or {}
-        self.book = MarketBook(
-            confirm_green_days=int(book_cfg.get("confirm_green_days", 2)),
-            params=self.config,
-        )
+        self.book = MarketBook(params=self.config)
         self._dragon_field_cache: Dict[str, Dict[str, Dict[str, float]]] = {}
         logger.info("✅ StrategyPipeline 初始化完成")
 
@@ -184,6 +275,41 @@ class StrategyPipeline(SignalFunnelMixin):
 
     def _cfg_top_sectors(self) -> int:
         return int(self._cfg_from_layered_config("sector_layer", "top_sectors", 4))
+
+    def _cfg_sector_polarity(self, grade: str) -> Optional[str]:
+        """板块极性按灯覆盖。green_polarity / yellow_polarity，缺省 None 用配置里的极性。"""
+        layer = self.config.get("sector_layer") or {}
+        key = f"{str(grade or '').lower()}_polarity"
+        value = layer.get(key)
+        if value in ("positive", "negative"):
+            return value
+        return None
+
+    def _cfg_sector_polarity_by_index(self, index_mom20: Optional[float]) -> Optional[str]:
+        """指数 20 日动量为负用 negative，为正用 positive。开关在 sector_layer.polarity_by_index_mom20。
+
+        polarity_index_band 非空时，动量绝对值要超过这个带宽才切 positive，否则 negative。"""
+        if index_mom20 is None:
+            return None
+        if not (self.config.get("sector_layer") or {}).get("polarity_by_index_mom20"):
+            return None
+        band = (self.config.get("sector_layer") or {}).get("polarity_index_band")
+        if band is not None:
+            return "positive" if float(index_mom20) >= float(band) else "negative"
+        return "positive" if index_mom20 >= 0 else "negative"
+
+    def _cfg_sector_mom_quantile(self):
+        """板块动量过滤：(字段, 下限分位, 上限分位)。缺省 None 不过滤。"""
+        cfg = (self.config.get("sector_layer") or {}).get("mom_quantile")
+        if not cfg:
+            return None
+        try:
+            lo = float(cfg.get("lo", 0.0))
+            hi = float(cfg.get("hi", 1.0))
+        except (TypeError, ValueError, AttributeError):
+            return None
+        field = str(cfg.get("field", "f21_rps_20d"))
+        return (field, lo, hi)
 
     def _cfg_top_per_sector(self) -> int:
         return int(self._cfg_from_layered_config("dragon_layer", "top_per_sector", 2))
@@ -380,7 +506,6 @@ class StrategyPipeline(SignalFunnelMixin):
         grade = str(sentiment.get("market_risk_level") or "yellow").lower()
         if grade not in ("red", "yellow", "green"):
             grade = "yellow"
-        book_cfg = self.config.get("book_regime") or {}
         self.book.prepare_for_date(td)
         style = await self._detect_style(td, index_df)
         regime = str(style.get("regime") or "neutral")
@@ -391,11 +516,7 @@ class StrategyPipeline(SignalFunnelMixin):
             nav=nav,
             closes=asset_closes,
             held=held,
-            confirm_green_days=(
-                int(book_cfg.get("confirm_green_days", self.book.confirm_green_days))
-                if confirm_green_days is None
-                else int(confirm_green_days)
-            ),
+            confirm_green_days=confirm_green_days,
             params=self.config,
             style_regime=regime,
         )
@@ -784,80 +905,85 @@ class StrategyPipeline(SignalFunnelMixin):
         if hasattr(signals_df, "attrs") and signals_df.attrs.get("regime") is not None:
             style_regime = str(signals_df.attrs.get("regime"))
         results["style_regime"] = style_regime
-        if book_enabled(cfg) and index_bars and index_closes is None:
+        if index_bars and index_closes is None:
             index_closes = [float(r["close"]) for r in index_bars]
-        decision = None
-        if book_enabled(cfg):
-            book_cfg = cfg.get("book_regime") or {}
-            if book_decision is not None:
-                decision = book_decision
-            else:
-                held: List[str] = []
-                if (
-                    current_positions is not None
-                    and not current_positions.empty
-                    and "code" in current_positions.columns
-                ):
-                    held = [str(code) for code in current_positions["code"].tolist()]
-                decision = await self.note_market_day(
-                    td,
-                    index_closes=index_closes,
-                    asset_closes=asset_closes,
-                    held=held,
-                    nav=float(total_capital) if total_capital else None,
-                    confirm_green_days=int(
-                        book_cfg.get("confirm_green_days", self.book.confirm_green_days)
-                    ),
-                )
-            results["market_grade"] = str(decision.grade).lower()
-            results["book_state"] = _state_for_grade(results["market_grade"])
-            self._stamp_grade(signals_df, results["market_grade"])
-            return await self._targets_by_light(
-                td,
-                grade=results["market_grade"],
-                state=results["book_state"],
-                signals_df=signals_df,
-                current_positions=current_positions,
-                total_capital=total_capital,
-                cfg=cfg,
-                results=results,
-                ohlcv_by_code=ohlcv_by_code,
-                prev_f35_by_code=prev_f35_by_code,
-                respect_band=respect_book_rebalance_band,
-                industry_weights=industry_weights,
-                low_vol_weights=low_vol_weights,
-            )
+        ma_gap = None
+        gate_win = int((cfg.get("book_regime") or {}).get("ma_stock_gate_window", 10) or 10)
+        if index_closes and len(index_closes) >= gate_win:
+            ma = sum(float(v) for v in index_closes[-gate_win:]) / float(gate_win)
+            if ma > 0:
+                ma_gap = float(index_closes[-1]) / ma - 1.0
+        index_mom20 = None
+        if index_closes and len(index_closes) >= 21:
+            prev = float(index_closes[-21])
+            if prev > 0:
+                index_mom20 = float(index_closes[-1]) / prev - 1.0
+        if book_decision is not None:
+            decision = book_decision
         else:
-            results["market_grade"] = str(
-                extract_market_grade(signals_df) or "yellow"
-            ).lower()
-        if signals_df.empty:
-            logger.warning("⚠️ 无信号，管道终止（由回测层决定减仓/清仓）")
-            self._pipeline_result = {
-                'status': 'no_signals',
-                'trade_date': td,
-                'results': results,
-                'market_grade': results['market_grade'],
-            }
-            return self._pipeline_result
-
-        summary = run_equity_execution(
-            trade_date=td,
+            held: List[str] = []
+            if (
+                current_positions is not None
+                and not current_positions.empty
+                and "code" in current_positions.columns
+            ):
+                held = [str(code) for code in current_positions["code"].tolist()]
+            decision = await self.note_market_day(
+                td,
+                index_closes=index_closes,
+                asset_closes=asset_closes,
+                held=held,
+                nav=float(total_capital) if total_capital else None,
+            )
+        results["market_grade"] = str(decision.grade).lower()
+        results["book_state"] = _state_for_grade(results["market_grade"])
+        self._stamp_grade(signals_df, results["market_grade"])
+        self._index_mom20 = index_mom20
+        return await self._targets_by_light(
+            td,
+            grade=results["market_grade"],
+            state=results["book_state"],
             signals_df=signals_df,
             current_positions=current_positions,
             total_capital=total_capital,
             cfg=cfg,
             results=results,
-            portfolio_optimizer=self._portfolio_optimizer,
-            risk_manager=self._risk_manager,
-            turnover_controller=self._turnover_controller,
             ohlcv_by_code=ohlcv_by_code,
             prev_f35_by_code=prev_f35_by_code,
-            decision=decision,
-            asset_closes=asset_closes,
+            respect_band=respect_book_rebalance_band,
+            industry_weights=industry_weights,
+            low_vol_weights=low_vol_weights,
+            ma_gap=ma_gap,
+            index_mom20=index_mom20,
         )
-        self._pipeline_result = summary
-        return summary
+
+    def _note_drawdown_scale(self, trade_date: str, nav: float, brake: Dict[str, Any]) -> float:
+        """回撤不到起点时不动。从起点到上限，线性把已有风险仓让给低波。"""
+        from zstock.strategy_management.sleeve_combine import risk_scale_for_drawdown
+
+        if not brake or not brake.get("enabled", False):
+            return 1.0
+        try:
+            level = float(nav)
+        except (TypeError, ValueError):
+            return 1.0
+        if level <= 0:
+            return 1.0
+        history = self._account_navs
+        if history and history[-1][0] == trade_date:
+            history[-1] = (trade_date, level)
+        else:
+            history.append((trade_date, level))
+        lookback = int(brake.get("peak_lookback_days", 120) or 0)
+        window = history[-lookback:] if lookback > 0 else history
+        peak = max(value for _, value in window)
+        if peak <= 0:
+            return 1.0
+        drawdown = window[-1][1] / peak - 1.0
+        limit = float(brake.get("max_drawdown", 0.40))
+        start_raw = brake.get("start_drawdown")
+        start = float(start_raw) if start_raw is not None else limit / 2.0
+        return risk_scale_for_drawdown(drawdown, limit, start)
 
     async def _targets_by_light(
         self,
@@ -875,20 +1001,41 @@ class StrategyPipeline(SignalFunnelMixin):
         respect_band: bool,
         industry_weights: Optional[Dict[str, float]] = None,
         low_vol_weights: Optional[Dict[str, float]] = None,
+        ma_gap: Optional[float] = None,
+        index_mom20: Optional[float] = None,
     ) -> Dict[str, Any]:
         """三个策略都跑，再按灯和当前持仓合成目标仓。
 
-        股票每天按排名更新。行业 ETF 和低波也按当天行情重算。
+        股票按排名进出名单。行业 ETF 只占用股票预算没花完的部分，
+        并且不买和手里股票同一类的；入选名单不变就沿用已有权重。
+        其余给低波。
         """
         from zstock.common.book_codes import INDUSTRY_ETFS
-        from zstock.strategy_management.sleeve_combine import combine_by_light, is_stock
+        from zstock.strategy_management.sleeve_combine import (
+            apply_drawdown_brake,
+            cap_stock_budget,
+            combine_by_light,
+            fit_industry_beside_stocks,
+            inverse_vol_weights,
+            is_risky,
+            is_stock,
+            theme_key,
+        )
         from zstock.strategy_management.strategy_industry_etf import IndustryEtfStrategy
         from zstock.strategy_management.strategy_low_volatility import LowVolatilityStrategy
         from zstock.strategy_management.strategy_section.rank_hold import rank_stock_weights
 
-        # 绿灯买满配置里的前 n 只。反转风格的 top_k=3 不再把股票仓卡在 60%。
-        n = int((cfg.get("final_score") or {}).get("top_k", 5))
-        buffer = int((cfg.get("final_score") or {}).get("rank_hold_buffer", 5))
+        # 绿灯买满前 n 只。排名缓冲 2，买入 20 个交易日内不因排名换掉。黄灯仍用原缓冲。
+        fs = cfg.get("final_score") or {}
+        n = int(fs.get("top_k", 5))
+        if str(grade).lower() == "green":
+            buffer = int(fs.get("green_rank_hold_buffer", 2))
+            min_hold = int(fs.get("green_min_hold_days", 20))
+            drop_unranked = True
+        else:
+            buffer = int(fs.get("rank_hold_buffer", 5))
+            min_hold = int(fs.get("rank_min_hold_days", 0))
+            drop_unranked = False
         cap = float(
             (cfg.get("portfolio_optimization") or {}).get(
                 "max_weight_per_stock",
@@ -898,35 +1045,129 @@ class StrategyPipeline(SignalFunnelMixin):
         held_stocks = [
             code for code in weight_map(current_positions) if is_stock(code)
         ]
-        stocks = rank_stock_weights(
-            signals_df, held_stocks, n=n, buffer=buffer, cap=cap
-        )
+        if bool(getattr(self, "_sleeve_locked", False)):
+            stocks = {}
+        else:
+            held_since = {}
+            if (
+                current_positions is not None
+                and not current_positions.empty
+                and "code" in current_positions.columns
+                and "entry_date" in current_positions.columns
+            ):
+                for _, row in current_positions.iterrows():
+                    code = normalize_code(str(row["code"]))
+                    if is_stock(code):
+                        held_since[code] = row.get("entry_date")
+            rank_signals = signals_df
+            if _theme_cap(cfg) is not None and signals_df is not None and "sector_code" in signals_df.columns:
+                rank_signals = signals_df.copy()
+                rank_signals["sector_code"] = rank_signals["sector_code"].map(
+                    lambda value: theme_key(str(value or ""))
+                )
+            stocks = rank_stock_weights(
+                rank_signals,
+                held_stocks,
+                n=n,
+                buffer=buffer,
+                cap=cap,
+                drop_unranked=drop_unranked,
+                held_since=held_since,
+                trade_date=trade_date,
+                min_hold_days=min_hold,
+                max_per_sector=_name_cap(cfg),
+                hold_respects_cap=_name_cap(cfg) is not None and _theme_cap(cfg) is not None,
+            )
+            if str((cfg.get("book_regime") or {}).get("stock_weighting") or "") == "inverse_vol":
+                stocks = inverse_vol_weights(
+                    stocks,
+                    _vol_by_code(stocks, ohlcv_by_code),
+                    cap,
+                )
+            budget = (cfg.get("book_regime") or {}).get("stock_budget", 0.5)
+            gate_win = (cfg.get("book_regime") or {}).get("ma_stock_gate_window")
+            if gate_win is not None and ma_gap is not None and ma_gap < 0:
+                budget = float(budget) * 0.5
+            if (cfg.get("book_regime") or {}).get("index_mom20_gate") and index_mom20 is not None:
+                floor = (cfg.get("book_regime") or {}).get("index_mom20_floor")
+                if floor is not None and index_mom20 < float(floor):
+                    budget = 0.0
+                elif index_mom20 < 0:
+                    budget = float(budget) * 0.5
+            if bool((cfg.get("book_regime") or {}).get("stock_mom_gate")):
+                stock_moms = _vol_by_code(stocks, ohlcv_by_code, window=20, ret=True)
+                market_moms = _market_mom20(ohlcv_by_code)
+                med = _median(market_moms)
+                if stock_moms and med == med:
+                    avg = sum(stock_moms.values()) / len(stock_moms)
+                    if avg < med:
+                        budget = 0.0
+            stocks = cap_stock_budget(stocks, budget)
         qs = self._query_service
         if industry_weights is None:
-            industry_codes = {normalize_code(code) for code in INDUSTRY_ETFS}
-            held_etf = [
-                code
-                for code in (normalize_code(c) for c in weight_map(current_positions))
-                if code in industry_codes
-            ]
-            industry = await IndustryEtfStrategy(query_service=qs).select(
-                trade_date, held=held_etf
-            )
+            if qs is None:
+                industry = {}
+            else:
+                industry_codes = {normalize_code(code) for code in INDUSTRY_ETFS}
+                held_etf = [
+                    code
+                    for code in (normalize_code(c) for c in weight_map(current_positions))
+                    if code in industry_codes
+                ]
+                industry = await IndustryEtfStrategy(query_service=qs).select(
+                    trade_date, held=held_etf
+                )
         else:
             industry = dict(industry_weights)
+        if str(grade).lower() == "yellow" and bool(
+            (cfg.get("book_regime") or {}).get("yellow_no_industry")
+        ):
+            industry = {}
+        if bool(getattr(self, "_sleeve_locked", False)) and bool(
+            (cfg.get("book_regime") or {}).get("sleeve_lock_drops_industry")
+        ):
+            industry = {}
         if low_vol_weights is None:
-            low_vol = await LowVolatilityStrategy(query_service=qs).select(trade_date)
+            if qs is None:
+                low_vol = {"511260": 1.0}
+            else:
+                low_vol = await LowVolatilityStrategy(query_service=qs).select(trade_date)
         else:
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
+        book = cfg.get("book_regime") or {}
+        stock_budget = float(book.get("stock_budget", 0.5) or 0.0)
+        industry_budget = book.get("industry_budget")
+        if industry_budget is None:
+            industry_room = max(0.0, stock_budget - sum(stocks.values()))
+            refill_industry = True
+        else:
+            industry_room = float(industry_budget or 0.0)
+            refill_industry = False
+        industry = fit_industry_beside_stocks(
+            industry,
+            stocks,
+            _sector_by_code(signals_df),
+            {code: weight for code, weight in current.items() if code in {normalize_code(c) for c in INDUSTRY_ETFS}},
+            industry_room,
+            refill=refill_industry,
+        )
         target = combine_by_light(grade, current, stocks, industry, low_vol)
+        brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}
+        scale = self._note_drawdown_scale(trade_date, total_capital, brake)
+        if scale < 1.0 - 1e-12:
+            target = apply_drawdown_brake(target, low_vol, scale)
+        results["position_scale"] = scale
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}
         if respect_band and current:
             band = float(book_cfg.get("rebalance_band", REBALANCE_BAND))
             min_util = float(book_cfg.get("min_utilization", MIN_UTILIZATION))
-            if not needs_book_trade(current, target, band=band, min_utilization=min_util):
+            risky_gap = _risky_sum(current, is_risky) - _risky_sum(target, is_risky)
+            if risky_gap <= band + 1e-12 and not needs_book_trade(
+                current, target, band=band, min_utilization=min_util
+            ):
                 keep = current_positions.copy() if current_positions is not None else holdings_frame(current)
                 if "weight" not in keep.columns:
                     keep["weight"] = 0.0

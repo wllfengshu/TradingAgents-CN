@@ -29,6 +29,18 @@ class SignalFunnelMixin:
     现场用行情现算，预计算读已落库的因子，两条路径的打分规则相同。
     """
 
+    def _sector_polarity_override(self, grade: str) -> Optional[str]:
+        """板块极性覆盖：先看按指数动量，再看按灯，缺省 None。"""
+        by_index = getattr(self, "_cfg_sector_polarity_by_index", None)
+        if callable(by_index):
+            value = by_index(getattr(self, "_index_mom20", None))
+            if value is not None:
+                return value
+        by_grade = getattr(self, "_cfg_sector_polarity", None)
+        if callable(by_grade):
+            return by_grade(grade)
+        return None
+
     # ===================== 主流程（现场 / 预计算共用）=====================
     # 唯一编排：M1 红灯 → 风格 → 宇宙过滤 → M2 → M3 → M4/M5。
     # source 只决定 raw 从哪来（OHLCV 现场算 vs Mongo 预计算文档），打分/门禁/TopK 同一套。
@@ -70,11 +82,17 @@ class SignalFunnelMixin:
         style_info = await self._detect_style(td, index_df)
         regime = str(style_info.get("regime") or "neutral")
         scale = self._output_position_scale(grade, m1_scale, regime=regime)
-        factor_regime = factor_regime_for_grade(regime, grade)
-        active = self._get_active_factors(factor_regime, grade)
+        rank_grade = grade
+        if (
+            str(grade).lower() == "yellow"
+            and bool((self.config.get("book_regime") or {}).get("yellow_same_rank"))
+        ):
+            rank_grade = "green"
+        factor_regime = factor_regime_for_grade(regime, rank_grade)
+        active = self._get_active_factors(factor_regime, rank_grade)
         logger.info(
             f"🎨 {td} 市场风格: {regime} | "
-            f"autocorr={style_info.get('autocorr', 0):.3f} "
+            f"volume_gap={style_info.get('volume_gap', 0):.3f} "
             f"momentum_w={style_info.get('momentum_weight', 0.5):.2f} "
             f"reversal_w={style_info.get('reversal_weight', 0.5):.2f}"
         )
@@ -128,6 +146,15 @@ class SignalFunnelMixin:
             active_factors=active,
             top_n=sector_top_n,
             gates=self._cfg_layer_gates("sector_layer"),
+            mom_quantile=(
+                self._cfg_sector_mom_quantile()
+                if hasattr(self, "_cfg_sector_mom_quantile")
+                else None
+            ),
+            polarity_override=self._sector_polarity_override(grade),
+            require_short_mom=bool(
+                (self.config.get("sector_layer") or {}).get("require_short_mom")
+            ),
         )
         top_sectors = select_top_k(m2_scores, sector_top_n)
         logger.info(

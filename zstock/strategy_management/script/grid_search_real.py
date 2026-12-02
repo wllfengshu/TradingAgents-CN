@@ -201,11 +201,6 @@ class RealGridSearchOptimizer:
         cfg["dragon_layer"]["top_per_sector"] = int(params["top_per_sector"])
         cfg["cooperative_force"]["threshold_pct"] = float(params["coop_threshold"])
         cfg["final_score"]["top_k"] = int(params["top_k"])
-        by_regime = cfg["final_score"].setdefault("by_regime", {})
-        if isinstance(by_regime, dict):
-            for sub in by_regime.values():
-                if isinstance(sub, dict) and "top_k" in sub:
-                    sub["top_k"] = int(params["top_k"])
         cfg["final_score"]["weights"] = {
             "sector": ws,
             "dragon": wd,

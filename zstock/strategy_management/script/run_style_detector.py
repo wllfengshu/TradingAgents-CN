@@ -95,7 +95,7 @@ async def _run_detection(
             logger.info(
                 f"  [{i+1}/{len(trading_dates)}] {td}: "
                 f"regime={result['regime']}, "
-                f"autocorr={result['autocorr']:.4f}, "
+                f"volume_gap={result['volume_gap']:.4f}, "
                 f"strength={result['strength']:.2f}"
             )
 
@@ -109,7 +109,7 @@ def _save_results(results: List[dict], output_dir: Path) -> Path:
         rows.append({
             "trade_date": r["trade_date"],
             "regime": r["regime"],
-            "autocorr": round(r["autocorr"], 6) if np.isfinite(r["autocorr"]) else "",
+            "volume_gap": round(r["volume_gap"], 6) if np.isfinite(r["volume_gap"]) else "",
             "strength": round(r["strength"], 4),
             "momentum_weight": round(r["momentum_weight"], 4),
             "reversal_weight": round(r["reversal_weight"], 4),
@@ -137,19 +137,19 @@ def _save_results(results: List[dict], output_dir: Path) -> Path:
 def _plot_results(results: List[dict], output_dir: Path) -> None:
     """绘制风格检测可视化"""
     dates = [r["trade_date"] for r in results]
-    autocorrs = [r["autocorr"] for r in results]
+    gaps = [r["volume_gap"] for r in results]
     regimes = [r["regime"] for r in results]
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(16, 10), sharex=True)
 
     # 上图：自相关系数走势
     colors = [_REGIME_COLORS.get(r, "#95a5a6") for r in regimes]
-    ax1.bar(range(len(dates)), autocorrs, color=colors, width=1.0, alpha=0.8)
-    ax1.axhline(y=0.05, color="#e74c3c", linestyle="--", alpha=0.5, label="momentum (+0.05)")
-    ax1.axhline(y=-0.05, color="#2ecc71", linestyle="--", alpha=0.5, label="reversal (-0.05)")
+    ax1.bar(range(len(dates)), gaps, color=colors, width=1.0, alpha=0.8)
+    ax1.axhline(y=0.20, color="#e74c3c", linestyle="--", alpha=0.5, label="momentum (+0.20)")
+    ax1.axhline(y=-0.20, color="#2ecc71", linestyle="--", alpha=0.5, label="reversal (-0.20)")
     ax1.axhline(y=0, color="black", linestyle="-", alpha=0.3)
-    ax1.set_ylabel("Rank Autocorrelation")
-    ax1.set_title("Market Style Detection: Rank Autocorrelation (20-day rolling)")
+    ax1.set_ylabel("Volume gap")
+    ax1.set_title("Market style: recent amount versus the rest of 20 days")
     ax1.legend(loc="upper right")
     ax1.grid(alpha=0.3)
 

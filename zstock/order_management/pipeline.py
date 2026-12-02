@@ -78,6 +78,8 @@ class OrderManagementPipeline:
         self._xtquant_executor = xtquant_executor
         self._trade_settlement = trade_settlement
         self._execution_strategy = execution_strategy
+        self._intraday = None
+        self._intraday_seq = 0
         self._pipeline_result: Dict = {}
 
         logger.info("OrderManagementPipeline 初始化完成")
@@ -352,3 +354,160 @@ class OrderManagementPipeline:
         except Exception as e:
             logger.error(f"❌ 管道执行失败: {e}", exc_info=True)
             return {"status": "failed", "error": str(e)}
+
+    async def run_session(
+        self,
+        target_positions: pd.DataFrame,
+        current_positions: Optional[pd.DataFrame] = None,
+        trade_date: Optional[str] = None,
+        price_map: Optional[Dict[str, float]] = None,
+        total_capital: Optional[float] = None,
+        strategy: Optional[str] = None,
+        clocks: Optional[List] = None,
+        prices_at=None,
+        sleeper=None,
+    ) -> Dict:
+        """09:30 提交目标仓，之后每个给定时刻跑日内风控。
+
+        clocks 为空时按上海时间从现在走到 15:00，每 5 分钟一拍。
+        测试传入 clocks，就不睡真实时间。
+        """
+        from datetime import time as time_obj
+
+        from zstock.order_management.intraday import IntradayBook
+
+        if self._intraday is None:
+            self._intraday = IntradayBook()
+        times = list(clocks) if clocks else await self._live_clocks(sleeper)
+        if not times:
+            return {"status": "failed", "error": "没有可执行的时刻"}
+        opened = await self.execute_full_pipeline(
+            target_positions,
+            current_positions=current_positions,
+            trade_date=trade_date,
+            price_map=price_map,
+            total_capital=total_capital,
+            strategy=strategy,
+        )
+        if opened.get("status") == "failed" and "Mock" in str(opened.get("error") or ""):
+            return opened
+        day = str(trade_date or times[0].strftime("%Y-%m-%d"))[:10]
+        self._arm_intraday(target_positions, price_map or {}, day)
+        applied: List[dict] = []
+        for now in times[1:]:
+            if now.time() >= time_obj(15, 0):
+                break
+            prices = dict(price_map or {})
+            if prices_at is not None:
+                prices.update(prices_at(now) or {})
+            actions = self._intraday.tick(now, prices, await self._open_order_rows())
+            applied.extend(await self._dispatch_intraday(actions, day))
+            if sleeper is not None:
+                await sleeper(0)
+        return {"status": opened.get("status"), "open": opened, "intraday": applied}
+
+    async def _live_clocks(self, sleeper) -> List:
+        import asyncio
+        from datetime import datetime, time as time_obj
+
+        wait = sleeper or asyncio.sleep
+        now = self._execution_strategy._now_shanghai() or datetime.now()
+        clocks = [now]
+        close_at = time_obj(15, 0)
+        stop_after = time_obj(14, 50)
+        while True:
+            now = self._execution_strategy._now_shanghai() or datetime.now()
+            if now.time() >= close_at:
+                break
+            nxt = self._next_five(now)
+            if nxt.time() > stop_after and now.time() >= stop_after:
+                break
+            delay = max(0.0, (nxt - now).total_seconds())
+            await wait(delay)
+            clocks.append(nxt)
+            if nxt.time() >= stop_after:
+                break
+        return clocks
+
+    @staticmethod
+    def _next_five(now):
+        from datetime import timedelta
+
+        slot = (now.minute // 5) * 5
+        base = now.replace(minute=slot, second=0, microsecond=0)
+        if base <= now:
+            base = base + timedelta(minutes=5)
+        return base
+
+    def _arm_intraday(self, target_positions: pd.DataFrame, prices: Dict[str, float], day: str) -> None:
+        from zstock.common.utils.common_utils import normalize_code
+
+        codes = []
+        if target_positions is not None and not target_positions.empty and "code" in target_positions.columns:
+            for _, row in target_positions.iterrows():
+                weight = float(row.get("weight") or 0.0)
+                if weight > 1e-8:
+                    codes.append(str(row["code"]))
+        self._intraday.note_targets(codes)
+        positions = self._xtquant_executor.get_positions() or []
+        for pos in positions:
+            code = normalize_code(str(pos.get("code") or ""))
+            cost = float(pos.get("cost_price") or prices.get(code) or 0.0)
+            self._intraday.sync(
+                code,
+                int(pos.get("volume") or 0),
+                int(pos.get("can_use_volume") or 0),
+                cost,
+            )
+        self._intraday.on_open(prices, day)
+
+    async def _open_order_rows(self) -> List[dict]:
+        try:
+            docs = await self._xtquant_executor.query_all_orders()
+        except Exception:
+            return []
+        rows = []
+        for doc in docs or []:
+            status = str(doc.get("status") or "")
+            if status in {"filled", "cancelled", "rejected"}:
+                continue
+            rows.append(
+                {
+                    "code": doc.get("code") or doc.get("stock_code"),
+                    "order_id": doc.get("order_id"),
+                    "side": doc.get("side") or doc.get("direction"),
+                    "volume": doc.get("volume") or 0,
+                }
+            )
+        return rows
+
+    async def _dispatch_intraday(self, actions: List[dict], day: str) -> List[dict]:
+        from zstock.common.entity.order_entity import Order
+
+        done = []
+        for action in actions:
+            kind = str(action.get("action") or "")
+            if kind == "cancel":
+                order_id = str(action.get("order_id") or "")
+                if order_id:
+                    await self._xtquant_executor.cancel_order(order_id)
+                done.append(action)
+                continue
+            side = str(action.get("side") or ("sell" if kind == "sell" else "buy"))
+            volume = int(action.get("volume") or 0)
+            price = float(action.get("price") or 0.0)
+            if volume <= 0 or price <= 0:
+                continue
+            self._intraday_seq += 1
+            order = Order(
+                order_id=f"INTRA-{day}-{self._intraday_seq}",
+                stock_code=str(action.get("code") or ""),
+                direction=side,
+                volume=volume,
+                price_type="limit",
+                price=price,
+            )
+            await self._xtquant_executor.submit_order(order)
+            done.append(action)
+        return done
+

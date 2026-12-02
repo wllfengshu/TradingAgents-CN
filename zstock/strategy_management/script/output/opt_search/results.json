@@ -1,0 +1,582 @@
+{
+  "objective": {
+    "sample": "2020-01-02 ~ 2026-11-13，一条连续净值，不是每年单独从头跑",
+    "pass": "年化收益 >= 10%，且最大回撤不深于 -20%",
+    "why": "当前 120 日刹车的连续样本大约年化 10.5%、最大回撤 -35%。把峰值改成历史最高后，回撤接近 20%，年化掉到 0 附近。2025/2026 的盈亏都在绿灯股票仓：大跌当天止损卖不掉刚买的票，收盘又按排名补进下一批。这次只切断这种补票。",
+    "not_tuned": [
+      "trend_band",
+      "green_min_hold_days",
+      "green_rank_hold_buffer",
+      "drawdown 10%到20%的阈值"
+    ]
+  },
+  "target_ann": 0.1,
+  "target_mdd": -0.2,
+  "runs": [
+    {
+      "id": "lock",
+      "override": {
+        "id": "lock",
+        "book_regime": {
+          "stock_sleeve_lock": true
+        }
+      },
+      "started_at": "2026-11-23T22:41:22",
+      "status": "ok",
+      "finished_at": "2026-11-23T23:26:19",
+      "annualized_return": -0.007927597294425937,
+      "total_return": -0.05116875709255286,
+      "max_drawdown": -0.3860011063421974,
+      "sharpe": 0.06627767707266768,
+      "total_cost": 0.4581544678877999,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.17268437630874112,
+          "annualized_return": -0.1784726770016385,
+          "max_drawdown": -0.22501990961191753
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.20656038598115833,
+          "annualized_return": -0.2133307552699787,
+          "max_drawdown": -0.21019072860398869
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.14270956817206026,
+          "annualized_return": 0.14902613718186175,
+          "max_drawdown": -0.09533673405462306
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.10484144079188096,
+          "annualized_return": 0.10940267804958492,
+          "max_drawdown": -0.14321392414597123
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.135497642618164,
+          "annualized_return": -0.14068337477346549,
+          "max_drawdown": -0.26087855672045823
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": -0.08557140832867538,
+          "annualized_return": -0.08859606278135168,
+          "max_drawdown": -0.19131448109937288
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.448278464526793,
+          "annualized_return": 0.5663127131119694,
+          "max_drawdown": -0.17872302612264257
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock_flat",
+      "override": {
+        "id": "lock_flat",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "sleeve_lock_drops_industry": true
+        }
+      },
+      "started_at": "2026-11-23T23:26:22",
+      "status": "ok",
+      "finished_at": "2026-11-24T00:13:04",
+      "annualized_return": 0.0009281603114286163,
+      "total_return": 0.006141060095512518,
+      "max_drawdown": -0.3489153077745025,
+      "sharpe": 0.10918441766681317,
+      "total_cost": 0.46315729186807064,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.17268437630874112,
+          "annualized_return": -0.1784726770016385,
+          "max_drawdown": -0.22501990961191753
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.15863629034339954,
+          "annualized_return": -0.16400169464061976,
+          "max_drawdown": -0.1624859072298056
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.14270956817206182,
+          "annualized_return": 0.1490261371818633,
+          "max_drawdown": -0.09533673405462295
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.1048414407918814,
+          "annualized_return": 0.10940267804958537,
+          "max_drawdown": -0.14321392414597112
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.13549764261816566,
+          "annualized_return": -0.14068337477346726,
+          "max_drawdown": -0.26087855672045945
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": -0.08557140832867516,
+          "annualized_return": -0.08859606278135146,
+          "max_drawdown": -0.191314481099373
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.4482784645267994,
+          "annualized_return": 0.5663127131119778,
+          "max_drawdown": -0.17872302612264235
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock_sector",
+      "override": {
+        "id": "lock_sector",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "sector_name_cap": 2
+        }
+      },
+      "started_at": "2026-11-24T00:13:08",
+      "status": "ok",
+      "finished_at": "2026-11-24T01:00:53",
+      "annualized_return": -0.007927597294425937,
+      "total_return": -0.05116875709255286,
+      "max_drawdown": -0.3860011063421974,
+      "sharpe": 0.06627767707266768,
+      "total_cost": 0.4581544678877999,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.17268437630874112,
+          "annualized_return": -0.1784726770016385,
+          "max_drawdown": -0.22501990961191753
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.20656038598115833,
+          "annualized_return": -0.2133307552699787,
+          "max_drawdown": -0.21019072860398869
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.14270956817206026,
+          "annualized_return": 0.14902613718186175,
+          "max_drawdown": -0.09533673405462306
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.10484144079188096,
+          "annualized_return": 0.10940267804958492,
+          "max_drawdown": -0.14321392414597123
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.135497642618164,
+          "annualized_return": -0.14068337477346549,
+          "max_drawdown": -0.26087855672045823
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": -0.08557140832867538,
+          "annualized_return": -0.08859606278135168,
+          "max_drawdown": -0.19131448109937288
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.448278464526793,
+          "annualized_return": 0.5663127131119694,
+          "max_drawdown": -0.17872302612264257
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock_yellow",
+      "override": {
+        "id": "lock_yellow",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "yellow_same_rank": true
+        }
+      },
+      "started_at": "2026-11-24T01:00:57",
+      "status": "ok",
+      "finished_at": "2026-11-24T01:48:30",
+      "annualized_return": -0.007927597294425937,
+      "total_return": -0.05116875709255286,
+      "max_drawdown": -0.3860011063421974,
+      "sharpe": 0.06627767707266768,
+      "total_cost": 0.4581544678877999,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.17268437630874112,
+          "annualized_return": -0.1784726770016385,
+          "max_drawdown": -0.22501990961191753
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.20656038598115833,
+          "annualized_return": -0.2133307552699787,
+          "max_drawdown": -0.21019072860398869
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.14270956817206026,
+          "annualized_return": 0.14902613718186175,
+          "max_drawdown": -0.09533673405462306
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.10484144079188096,
+          "annualized_return": 0.10940267804958492,
+          "max_drawdown": -0.14321392414597123
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.135497642618164,
+          "annualized_return": -0.14068337477346549,
+          "max_drawdown": -0.26087855672045823
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": -0.08557140832867538,
+          "annualized_return": -0.08859606278135168,
+          "max_drawdown": -0.19131448109937288
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.448278464526793,
+          "annualized_return": 0.5663127131119694,
+          "max_drawdown": -0.17872302612264257
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock_all",
+      "override": {
+        "id": "lock_all",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "sector_name_cap": 2,
+          "yellow_same_rank": true
+        }
+      },
+      "started_at": "2026-11-24T01:48:34",
+      "status": "ok",
+      "finished_at": "2026-11-24T02:35:32",
+      "annualized_return": -0.007927597294425937,
+      "total_return": -0.05116875709255286,
+      "max_drawdown": -0.3860011063421974,
+      "sharpe": 0.06627767707266768,
+      "total_cost": 0.4581544678877999,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.17268437630874112,
+          "annualized_return": -0.1784726770016385,
+          "max_drawdown": -0.22501990961191753
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.20656038598115833,
+          "annualized_return": -0.2133307552699787,
+          "max_drawdown": -0.21019072860398869
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.14270956817206026,
+          "annualized_return": 0.14902613718186175,
+          "max_drawdown": -0.09533673405462306
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.10484144079188096,
+          "annualized_return": 0.10940267804958492,
+          "max_drawdown": -0.14321392414597123
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.135497642618164,
+          "annualized_return": -0.14068337477346549,
+          "max_drawdown": -0.26087855672045823
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": -0.08557140832867538,
+          "annualized_return": -0.08859606278135168,
+          "max_drawdown": -0.19131448109937288
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.448278464526793,
+          "annualized_return": 0.5663127131119694,
+          "max_drawdown": -0.17872302612264257
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock5",
+      "override": {
+        "id": "lock5",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "stock_sleeve_lock_pct": -0.05
+        }
+      },
+      "started_at": "2026-11-24T02:35:36",
+      "status": "ok",
+      "finished_at": "2026-11-24T03:23:37",
+      "annualized_return": 0.014663508215668974,
+      "total_return": 0.10083050677731653,
+      "max_drawdown": -0.37367537828291597,
+      "sharpe": 0.17276248599474975,
+      "total_cost": 0.4206544272775201,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.17493917486588562,
+          "annualized_return": -0.18079450937615882,
+          "max_drawdown": -0.22593308801554723
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.19211111462865693,
+          "annualized_return": -0.19846920570262827,
+          "max_drawdown": -0.19836337861399855
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.1427095681720607,
+          "annualized_return": 0.1490261371818622,
+          "max_drawdown": -0.09533673405462317
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.09944260579402076,
+          "annualized_return": 0.10375811191364281,
+          "max_drawdown": -0.14598710528172165
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.13963815034465332,
+          "annualized_return": -0.14496868988558043,
+          "max_drawdown": -0.24630173191734972
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": 0.057600467424349544,
+          "annualized_return": 0.05979638880580973,
+          "max_drawdown": -0.16440264713051744
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.44467996852588043,
+          "annualized_return": 0.5615989211962309,
+          "max_drawdown": -0.172294566792762
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock_nobrake",
+      "override": {
+        "id": "lock_nobrake",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "drawdown_brake": {
+            "enabled": false
+          }
+        }
+      },
+      "started_at": "2026-11-24T03:23:41",
+      "status": "ok",
+      "finished_at": "2026-11-24T04:11:12",
+      "annualized_return": 0.016827829948795392,
+      "total_return": 0.11641907197043011,
+      "max_drawdown": -0.49192560743415037,
+      "sharpe": 0.19906535659161353,
+      "total_cost": 0.7172623114843115,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.357127818611478,
+          "annualized_return": -0.3675617356308247,
+          "max_drawdown": -0.40279155345969775
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.08764016156268406,
+          "annualized_return": -0.0907342506063199,
+          "max_drawdown": -0.1967828830151731
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.1427095681720607,
+          "annualized_return": 0.1490261371818622,
+          "max_drawdown": -0.09533673405462295
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.08720891331272695,
+          "annualized_return": 0.09097184203501163,
+          "max_drawdown": -0.15774007498598408
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.032831471552567826,
+          "annualized_return": -0.034164705574949106,
+          "max_drawdown": -0.21954524597129932
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": 0.004268856548320432,
+          "annualized_return": 0.00442731183207723,
+          "max_drawdown": -0.2688622993213369
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.5773767490826798,
+          "annualized_return": 0.737026292997297,
+          "max_drawdown": -0.28712508936318193
+        }
+      ],
+      "hit": false
+    },
+    {
+      "id": "lock_flat_nobrake",
+      "override": {
+        "id": "lock_flat_nobrake",
+        "book_regime": {
+          "stock_sleeve_lock": true,
+          "sleeve_lock_drops_industry": true,
+          "drawdown_brake": {
+            "enabled": false
+          }
+        }
+      },
+      "started_at": "2026-11-24T04:11:16",
+      "status": "ok",
+      "finished_at": "2026-11-24T04:59:09",
+      "annualized_return": 0.03603532802234688,
+      "total_return": 0.2631645399410636,
+      "max_drawdown": -0.4293169167791875,
+      "sharpe": 0.26576529530080295,
+      "total_cost": 0.6815965244268655,
+      "yearly": [
+        {
+          "year": 2020,
+          "days": 243,
+          "total_return": -0.33257373214501407,
+          "annualized_return": -0.3424940102821161,
+          "max_drawdown": -0.3667716914655348
+        },
+        {
+          "year": 2021,
+          "days": 243,
+          "total_return": -0.0056937343054872525,
+          "annualized_return": -0.005903989633188167,
+          "max_drawdown": -0.09914738622905506
+        },
+        {
+          "year": 2022,
+          "days": 242,
+          "total_return": 0.1427095681720607,
+          "annualized_return": 0.1490261371818622,
+          "max_drawdown": -0.09533673405462317
+        },
+        {
+          "year": 2023,
+          "days": 242,
+          "total_return": 0.08720891331272651,
+          "annualized_return": 0.09097184203501119,
+          "max_drawdown": -0.1577400749859833
+        },
+        {
+          "year": 2024,
+          "days": 242,
+          "total_return": -0.032831471552568936,
+          "annualized_return": -0.03416470557495033,
+          "max_drawdown": -0.21954524597129876
+        },
+        {
+          "year": 2025,
+          "days": 243,
+          "total_return": 0.004268856548323763,
+          "annualized_return": 0.0044273118320807825,
+          "max_drawdown": -0.268862299321337
+        },
+        {
+          "year": 2026,
+          "days": 208,
+          "total_return": 0.5773767490826782,
+          "annualized_return": 0.737026292997295,
+          "max_drawdown": -0.2871250893631825
+        }
+      ],
+      "hit": false
+    }
+  ]
+}

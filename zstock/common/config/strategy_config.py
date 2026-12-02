@@ -93,10 +93,11 @@ def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
     src = params if params is not None else load_strategy_params()
     cfg = (src or {}).get("style_detector") or {}
     out = {
-        "momentum_threshold": float(cfg.get("momentum_threshold", 0.05)),
-        "reversal_threshold": float(cfg.get("reversal_threshold", -0.05)),
+        "momentum_threshold": float(cfg.get("momentum_threshold", 0.20)),
+        "reversal_threshold": float(cfg.get("reversal_threshold", -0.20)),
         "min_observations": int(cfg.get("min_observations", 15)),
         "lookback": int(cfg.get("lookback", 20)),
+        "recent": int(cfg.get("recent", 5)),
     }
     if params is None:
         _style_detector_cfg_cache = out
@@ -105,17 +106,13 @@ def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
 
 def get_neutral_style(
     *,
-    autocorr: float = float("nan"),
+    volume_gap: float = float("nan"),
     strength: float = 0.0,
 ) -> Dict[str, object]:
-    """中性风格：动量/反转权重对半。
-
-    这是「无风格观点」的定义（与 style_detector 区间内分类一致），
-    不是可调交易参数，因此不进 strategy_params.json。
-    """
+    """中性风格：动量/反转权重对半。"""
     return {
         "regime": "neutral",
-        "autocorr": autocorr,
+        "volume_gap": volume_gap,
         "strength": strength,
         "momentum_weight": 0.5,
         "reversal_weight": 0.5,
@@ -137,7 +134,6 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
     ]
     return {
         "enabled": bool(br.get("enabled", False)),
-        "confirm_green_days": int(br.get("confirm_green_days", 2)),
         "min_utilization": float(br.get("min_utilization", 0.90)),
         "rebalance_band": float(br.get("rebalance_band", 0.03)),
         "bond_code": str(br.get("bond_code") or "511260"),
@@ -148,41 +144,19 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "policy_code": str(br.get("policy_code") or "511520"),
         "index_code": str(br.get("index_code") or "399300"),
         "industry_etfs": tuple(str(x) for x in industry),
-        "defense_policy_weight": float(br.get("defense_policy_weight", 0.40)),
-        "defense_bank_weight": float(br.get("defense_bank_weight", 0.30)),
-        "defense_gold_weight": float(br.get("defense_gold_weight", 0.30)),
         "mom_window": int(br.get("mom_window", 20)),
         "vol_window": int(br.get("vol_window", 20)),
         "top_n": int(br.get("top_n", 3)),
         "rank_buffer": int(br.get("rank_buffer", 2)),
         "max_weight": float(br.get("max_weight", 0.40)),
         "vol_target": float(br.get("vol_target", 0.25)),
-        "regime_ma": int(br.get("regime_ma", 120)),
-        "regime_confirm": int(br.get("regime_confirm", 5)),
-        "dd_stop": float(br.get("dd_stop", 0.10)),
-        "dd_min_days": int(br.get("dd_min_days", 15)),
-        "repair_ma": int(br.get("repair_ma", 60)),
-        "repair_lookback": int(br.get("repair_lookback", 20)),
         "min_history": int(br.get("min_history", 60)),
-        # E4 默认：进攻 leave-skip + 行业闸
-        "attack_skip_neutral_on_green": bool(br.get("attack_skip_neutral_on_green", True)),
-        "industry_stop_loss_pct": float(br.get("industry_stop_loss_pct", -0.06)),
         "industry_rel_index_gate": float(br.get("industry_rel_index_gate", 0.0)),
         "industry_min_positive_mom": int(br.get("industry_min_positive_mom", 2)),
         "industry_narrow_max_weight": float(br.get("industry_narrow_max_weight", 0.30)),
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
-        "gold_ma_confirm_days": int(br.get("gold_ma_confirm_days", 2) or 0),
-        "gold_exit_confirm_days": int(br.get("gold_exit_confirm_days", 0) or 0),
-        "gold_sleeve_stop_pct": float(br.get("gold_sleeve_stop_pct", -0.06)),
-        "gold_stop_cooldown_days": int(br.get("gold_stop_cooldown_days", 5) or 0),
         "gold_ma_short": int(br.get("gold_ma_short", 20) or 20),
         "gold_ma_trend": int(br.get("gold_ma_trend", 60) or 60),
-        # defense：指数在 MA120 下方仍防守。neutral：黄/绿灯改停在行业 ETF。
-        "ma_below": str(br.get("ma_below") or "defense"),
-        # industry：进攻日剩余权重按行业 ETF 分配。bond：整段买国债。
-        "attack_idle": str(br.get("attack_idle") or "industry"),
-        # target：进攻日用 target_equity。full：绿灯进攻日仓位缩放置 1。
-        "attack_scale": str(br.get("attack_scale") or "target"),
     }
 
 
@@ -338,20 +312,15 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
         },
         "exit_rules": {
             "hard_stop_loss_pct": float(exit_rules.get("hard_stop_loss_pct", -0.08)),
-            "rank_percentile_threshold": float(exit_rules.get("rank_percentile_threshold", 0.85)),
-            "consecutive_days_out_of_candidates": int(exit_rules.get("consecutive_days_out_of_candidates", 3)),
+            "hard_stop_enabled": bool(exit_rules.get("hard_stop_enabled", True)),
             "flat_after_bad_days": int(exit_rules.get("flat_after_bad_days", 5)),
             "no_signal_action": str(exit_rules.get("no_signal_action", "hold")),
             "no_signal_reduce_scale": float(exit_rules.get("no_signal_reduce_scale", 0.5)),
-            "trend_exit": dict(exit_rules.get("trend_exit", {})),
         },
         "final_score": _copy_section(params, "final_score"),
         "portfolio": _copy_section(params, "portfolio"),
         "market_selection": _copy_section(params, "market_selection"),
-        "target_equity": _copy_section(params, "target_equity"),
-        "market_overlay": _copy_section(params, "market_overlay"),
         "market_factors": _copy_section(params, "market_factors"),
-        "weak_regime_protection": _copy_section(params, "weak_regime_protection"),
         "adaptive_rebalance": _copy_section(params, "adaptive_rebalance"),
         "book_regime": _copy_section(params, "book_regime"),
         "intraday_risk": _copy_section(params, "intraday_risk"),

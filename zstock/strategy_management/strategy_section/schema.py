@@ -132,6 +132,19 @@ def empty_signals_df(
     return df
 
 
+def extract_market_grade(signals_df: Optional[pd.DataFrame]) -> str:
+    if signals_df is None:
+        return "unknown"
+    grade = signals_df.attrs.get("market_grade")
+    if grade:
+        return str(grade)
+    if not signals_df.empty and "market_grade" in signals_df.columns:
+        val = signals_df["market_grade"].iloc[0]
+        if val is not None and str(val) != "nan":
+            return str(val)
+    return "unknown"
+
+
 def result_to_signals_df(
     result: Dict[str, Any],
     *,

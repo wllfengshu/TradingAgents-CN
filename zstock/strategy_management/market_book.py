@@ -322,16 +322,20 @@ def needs_book_trade(
         min_utilization = float(cfg["min_utilization"])
     park_bonds = frozenset({str(cfg["bond_code"]), str(cfg["bond_fallback"])})
     codes = (set(current) | set(target)) - park_bonds
-    if any(abs(current.get(code, 0.0) - target.get(code, 0.0)) > band for code in codes):
-        return True
+    for code in codes:
+        now = current.get(code, 0.0)
+        want = target.get(code, 0.0)
+        if (now <= 1e-12) != (want <= 1e-12):
+            return True
+        if abs(now - want) > band:
+            return True
     return sum(current.values()) < min_utilization - 1e-9
 
 
 class MarketBook:
-    """跨日状态：绿灯确认、均线防守、净值回撤锁。
+    """记下最近一个交易日，避免同一天重复算灯。
 
-    实例不可跨无关请求共享：回测按日顺序复用同一 book；
-    API 单日路径应 reset / restore(snapshot) 或每次新建。
+    目标仓不看这里的状态。绿、黄、红由灯决定，仓位在 pipeline 里合成。
     """
 
     BOND = BOND
@@ -343,76 +347,26 @@ class MarketBook:
     INDUSTRY_ETFS = INDUSTRY_ETFS
     BOOK_OHLCV_CODES = BOOK_OHLCV_CODES
 
-    def __init__(
-        self,
-        confirm_green_days: Optional[int] = None,
-        params: Optional[dict] = None,
-    ):
-        cfg = _cfg(params)
+    def __init__(self, params: Optional[dict] = None):
         self._params = params
-        self.confirm_green_days = int(
-            cfg["confirm_green_days"]
-            if confirm_green_days is None
-            else confirm_green_days
-        )
         self.reset()
 
     def reset(self) -> None:
-        """清空跨日状态（保留 confirm_green_days）。"""
-        self.state = "neutral"
-        self.green_streak = 0
-        self.regime_off = False
-        self.above_streak = 0
-        self.peak = 0.0
-        self.dd_lock = False
-        self.lock_age = 0
-        self._gold_active: str = "policy"  # gold | policy
-        self._gold_wish: str = "policy"
-        self._gold_wish_streak: int = 0
-        self._gold_peak: float = 0.0  # 持金期间收盘峰值
-        self._gold_cooldown: int = 0  # 硬止损后禁止再开金的剩余交易日
+        """清空跨日状态。"""
         self._last_date: Optional[str] = None
         self._last: Optional[BookDecision] = None
 
     def snapshot(self) -> Dict[str, object]:
         """可序列化状态，供实盘跨进程恢复。"""
-        return {
-            "confirm_green_days": int(self.confirm_green_days),
-            "state": str(self.state),
-            "green_streak": int(self.green_streak),
-            "regime_off": bool(self.regime_off),
-            "above_streak": int(self.above_streak),
-            "peak": float(self.peak),
-            "dd_lock": bool(self.dd_lock),
-            "lock_age": int(self.lock_age),
-            "last_date": self._last_date,
-            "gold_active": str(self._gold_active),
-            "gold_wish": str(self._gold_wish),
-            "gold_wish_streak": int(self._gold_wish_streak),
-            "gold_peak": float(self._gold_peak),
-            "gold_cooldown": int(self._gold_cooldown),
-        }
+        return {"last_date": self._last_date}
 
     def restore(self, snap: Optional[Dict[str, object]]) -> None:
         """从 snapshot 恢复；snap 为空则 reset。"""
         if not snap:
             self.reset()
             return
-        self.confirm_green_days = int(snap.get("confirm_green_days", self.confirm_green_days) or 2)
-        self.state = str(snap.get("state") or "neutral")
-        self.green_streak = int(snap.get("green_streak") or 0)
-        self.regime_off = bool(snap.get("regime_off"))
-        self.above_streak = int(snap.get("above_streak") or 0)
-        self.peak = float(snap.get("peak") or 0.0)
-        self.dd_lock = bool(snap.get("dd_lock"))
-        self.lock_age = int(snap.get("lock_age") or 0)
         last = snap.get("last_date")
         self._last_date = str(last) if last else None
-        self._gold_active = str(snap.get("gold_active") or "policy")
-        self._gold_wish = str(snap.get("gold_wish") or self._gold_active)
-        self._gold_wish_streak = int(snap.get("gold_wish_streak") or 0)
-        self._gold_peak = float(snap.get("gold_peak") or 0.0)
-        self._gold_cooldown = int(snap.get("gold_cooldown") or 0)
         self._last = None
 
     def prepare_for_date(self, trade_date: str) -> None:
@@ -429,105 +383,6 @@ class MarketBook:
             )
             self.reset()
 
-    def _defensive_targets(
-        self,
-        closes: Dict[str, Sequence[float]],
-        params: Optional[dict] = None,
-    ) -> Dict[str, float]:
-        """防守：政金债 40%；银行、黄金各 30%，不达标的那一档改买国债。"""
-        cfg = _cfg(params)
-        policy_w = float(cfg.get("defense_policy_weight", 0.40))
-        bank_w = float(cfg.get("defense_bank_weight", 0.30))
-        gold_w = float(cfg.get("defense_gold_weight", 0.30))
-        treasury = str(cfg["bond_code"])
-        if not closes or not any(closes.values()):
-            return {treasury: 1.0}
-        from zstock.strategy_management.strategy_industry_etf import bond_code
-
-        treasury = bond_code(closes, _end_i(closes, treasury), params=params)
-        policy = str(cfg["policy_code"])
-        bank = str(cfg.get("bank_code") or "512800")
-        gold = str(cfg["gold_code"])
-        out: Dict[str, float] = {}
-
-        def add(code: str, weight: float) -> None:
-            if weight > 1e-8:
-                out[code] = out.get(code, 0.0) + weight
-
-        add(policy if _ready(closes, policy, _end_i(closes, policy), params=params) else treasury, policy_w)
-        add(bank if _defense_trend_ok(closes, bank, params=params) else treasury, bank_w)
-        add(gold if _defense_trend_ok(closes, gold, params=params) else treasury, gold_w)
-        return {code: weight for code, weight in out.items() if weight > 1e-8}
-
-
-    def _regime_step(
-        self,
-        bench: Sequence[float],
-        i: int,
-        regime_off: bool,
-        above_streak: int,
-        params: Optional[dict] = None,
-    ) -> tuple[bool, int]:
-        cfg = _cfg(params)
-        regime_ma = int(cfg["regime_ma"])
-        regime_confirm = int(cfg["regime_confirm"])
-        ma = _sma(bench, i, regime_ma)
-        close = bench[i] if 0 <= i < len(bench) else None
-        if ma is None or close is None:
-            return regime_off, above_streak
-        if not regime_off:
-            if close < ma:
-                return True, 0
-            return False, 0
-        if close > ma:
-            above_streak += 1
-            if above_streak >= regime_confirm:
-                return False, 0
-            return True, above_streak
-        return True, 0
-
-
-    def _drawdown_step(
-        self,
-        bench: Sequence[float],
-        i: int,
-        nav: float,
-        peak: float,
-        dd_lock: bool,
-        lock_age: int,
-        params: Optional[dict] = None,
-    ) -> tuple[bool, int, float]:
-        cfg = _cfg(params)
-        dd_stop = float(cfg["dd_stop"])
-        dd_min_days = int(cfg["dd_min_days"])
-        repair_ma = int(cfg["repair_ma"])
-        repair_lookback = int(cfg["repair_lookback"])
-        if peak <= 0:
-            peak = nav
-        if not dd_lock:
-            peak = max(peak, nav)
-            if peak > 0 and nav / peak - 1.0 <= -dd_stop:
-                dd_lock = True
-                lock_age = 0
-        else:
-            lock_age += 1
-            ma = _sma(bench, i, repair_ma) if bench else None
-            ret = _trailing_return(bench, i, repair_lookback) if bench else None
-            close = bench[i] if bench and 0 <= i < len(bench) else None
-            if (
-                lock_age >= dd_min_days
-                and ma is not None
-                and close is not None
-                and close > ma
-                and ret is not None
-                and ret > 0
-            ):
-                dd_lock = False
-                lock_age = 0
-                peak = nav
-        return dd_lock, lock_age, peak
-
-
     def step(
         self,
         trade_date: str,
@@ -540,11 +395,13 @@ class MarketBook:
         params: Optional[dict] = None,
         style_regime: Optional[str] = None,
     ) -> BookDecision:
-        step_params = params if params is not None else self._params
+        """灯直接对应账户状态。这里不再另算均线锁、回撤锁或一份权重。"""
+        del index_closes, nav, closes, held, confirm_green_days, params
         grade = str(grade or "yellow").lower()
         if grade not in ("green", "yellow", "red"):
             grade = "yellow"
         regime = str(style_regime or "neutral").lower()
+        state = {"green": "attack", "yellow": "neutral", "red": "defense"}[grade]
         if (
             trade_date == self._last_date
             and self._last is not None
@@ -552,76 +409,11 @@ class MarketBook:
             and regime == str((self._last.detail or {}).get("style_regime") or "")
         ):
             return self._last
-        confirm = self.confirm_green_days if confirm_green_days is None else int(confirm_green_days)
-        bench = list(index_closes or [])
-        if bench:
-            i = len(bench) - 1
-            self.regime_off, self.above_streak = self._regime_step(
-                bench, i, self.regime_off, self.above_streak, params=step_params
-            )
-            if nav is not None and nav > 0:
-                self.dd_lock, self.lock_age, self.peak = self._drawdown_step(
-                    bench,
-                    i,
-                    float(nav),
-                    self.peak,
-                    self.dd_lock,
-                    self.lock_age,
-                    params=step_params,
-                )
-        if grade == "green":
-            self.green_streak += 1
-        else:
-            self.green_streak = 0
-
-        cfg = _cfg(step_params)
-        skip_neutral = bool(cfg.get("attack_skip_neutral_on_green", False))
-        ma_below = str(cfg.get("ma_below") or "defense")
-        # 红灯和回撤锁一定防守。均线下方默认也防守；ma_below=neutral 时改停在行业 ETF。
-        forced = self.dd_lock or grade == "red" or (self.regime_off and ma_below != "neutral")
-        below_ma_neutral = self.regime_off and ma_below == "neutral" and not (self.dd_lock or grade == "red")
-        leaving_defense = self.state == "defense" and not forced and not below_ma_neutral
-        # 只有动量绿灯才开股票。中性、反转绿灯留在行业 ETF。
-        can_attack = grade == "green" and regime == "momentum" and self.green_streak >= confirm
-        if forced:
-            state = "defense"
-        elif below_ma_neutral:
-            state = "neutral"
-        elif leaving_defense:
-            if skip_neutral and can_attack:
-                state = "attack"
-            else:
-                state = "neutral"
-        elif can_attack:
-            state = "attack"
-        else:
-            state = "neutral"
-        self.state = state
-
-        book_closes = closes or {}
-        weights: Optional[Dict[str, float]]
-        if state == "defense":
-            weights = self._defensive_targets(book_closes, params=step_params)
-        elif state == "neutral":
-            from zstock.strategy_management.strategy_industry_etf import industry_targets
-
-            weights = industry_targets(book_closes, held, params=step_params)
-        else:
-            weights = None
         decision = BookDecision(
             state=state,
-            weights=weights,
+            weights=None,
             grade=grade,
-            detail={
-                "green_streak": self.green_streak,
-                "regime_off": self.regime_off,
-                "dd_lock": self.dd_lock,
-                "leaving_defense": leaving_defense,
-                "style_regime": regime,
-                "gold_sleeve": self._gold_active,
-                "gold_cooldown": int(self._gold_cooldown),
-                "gold_peak": float(self._gold_peak),
-            },
+            detail={"style_regime": regime},
         )
         self._last_date = trade_date
         self._last = decision
@@ -799,44 +591,6 @@ def positions_to_weights_frame(
     return pd.DataFrame(rows)
 
 
-def park_attack_idle(holdings, cfg, asset_closes, params):
-    """进攻日剩下的权重：行业 ETF，否则国债。"""
-    from zstock.strategy_management.strategy_industry_etf import industry_targets
-
-    book = (cfg.get("book_regime") or {}) if isinstance(cfg, dict) else {}
-    mode = str(book.get("attack_idle") or "industry")
-    bond = str(book.get("bond_code") or BOND)
-    if mode != "industry" or not asset_closes:
-        return park_treasury(holdings, bond)
-    sleeve = industry_targets(asset_closes, params=params)
-    if not sleeve:
-        return park_treasury(holdings, bond)
-    if holdings is None or holdings.empty:
-        return _scale_sleeve(sleeve, 1.0)
-    frame = holdings.copy()
-    frame["code"] = frame["code"].map(lambda c: str(c))
-    used = float(frame["weight"].astype(float).sum())
-    residual = max(0.0, 1.0 - used)
-    if residual <= 1e-8:
-        return frame
-    extra = _scale_sleeve(sleeve, residual)
-    out = pd.concat([frame, extra], ignore_index=True)
-    out = out.groupby("code", as_index=False).agg(
-        {col: "sum" if col == "weight" else "first" for col in out.columns if col != "code"}
-    )
-    return out.reset_index(drop=True)
-
-
-def _scale_sleeve(sleeve, scale: float) -> pd.DataFrame:
-    total = sum(float(w) for w in sleeve.values()) or 1.0
-    rows = [
-        {"code": str(code), "weight": scale * float(weight) / total, "score": 0.0}
-        for code, weight in sleeve.items()
-        if float(weight) > 1e-8
-    ]
-    return pd.DataFrame(rows)
-
-
 def book_enabled(cfg: Dict[str, Any]) -> bool:
     book = (cfg or {}).get("book_regime") or {}
     return bool(book.get("enabled", False))
@@ -862,7 +616,7 @@ def book_result(
         "fee_rate": 0.0,
     }
     results["trading_costs"] = costs
-    results["position_scale"] = 1.0
+    results["position_scale"] = float(results.get("position_scale", 1.0) or 1.0)
     results["force_exit_codes"] = []
     style = str(results.get("style_regime") or "neutral")
     return {
@@ -888,9 +642,9 @@ def book_result(
             "turnover": float(costs.get("turnover", 0.0) or 0.0),
             "cost_pct": float(costs.get("cost_pct", 0.0) or 0.0),
             "total_capital": total_capital,
-            "position_scale": 1.0,
+            "position_scale": float(results.get("position_scale", 1.0) or 1.0),
         },
         "results": results,
-        "position_scale": 1.0,
+        "position_scale": float(results.get("position_scale", 1.0) or 1.0),
     }
 

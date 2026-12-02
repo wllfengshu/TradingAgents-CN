@@ -63,9 +63,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from zstock.strategy_management.strategy_section import exit as exit_policy
-from zstock.strategy_management.strategy_section.execute import extract_market_grade
+from zstock.strategy_management.strategy_section.schema import extract_market_grade
 from zstock.strategy_management.pipeline import StrategyPipeline, _state_for_grade
+from zstock.strategy_management.sleeve_combine import is_stock
 from zstock.common.config.strategy_config import (
     load_strategy_params,
     resolve_runtime_config,
@@ -492,6 +492,7 @@ class Backtester:
             help="再平衡频率（天）；默认读 strategy_params.json backtest.rebalance_freq",
         )
         parser.add_argument("--precomputed", action="store_true", help="使用预计算因子（极速回测）")
+        parser.add_argument("--params", default=None, help="策略参数 JSON，缺省用生产配置")
         parser.add_argument("--output", default="output", help="输出目录（相对 script/）")
         return parser
 
@@ -700,6 +701,7 @@ class Backtester:
 
         try:
             bt = cls(
+                strategy_pipeline=StrategyPipeline(config_path=args.params) if args.params else None,
                 fee_rate=args.fee,
                 initial_capital=args.capital,
             )
@@ -824,18 +826,9 @@ class Backtester:
         flat_after_bad_days = int(exit_cfg.get("flat_after_bad_days", 5))
         no_signal_action = str(exit_cfg.get("no_signal_action", "hold"))
         no_signal_reduce_scale = float(exit_cfg.get("no_signal_reduce_scale", 0.5))
-        out_of_cand_days = int(
-            exit_cfg.get(
-                "consecutive_days_out_of_candidates",
-                exit_cfg.get("consecutive_days_out_of_top3", 3),
-            )
-        )
-        max_holdings = int(
-            (cfg_runtime.get("portfolio_optimization") or {}).get("max_holdings", 5)
-        )
+        hard_stops_enabled = bool(exit_cfg.get("hard_stop_enabled", True))
 
-        bad_streak = 0  # 连续红灯 / 无信号天数
-        out_of_list_days: Dict[str, int] = {}  # 持仓跌出买入名单的连续天数
+        bad_streak = 0  # 连续无信号天数
 
         adaptive_cfg = cfg_runtime.get("adaptive_rebalance") or {}
         use_adaptive = bool(adaptive_cfg.get("enabled"))
@@ -859,6 +852,8 @@ class Backtester:
         index_rows: List[dict] = []
         asset_hist: Dict[str, List[float]] = {}
         prev_book_state: Optional[str] = None
+        sleeve_lock_grade: Optional[str] = None
+        self.strategy._sleeve_locked = False
 
         self._warmup_book_history(index_rows, asset_hist, trade_dates[0])
 
@@ -873,6 +868,10 @@ class Backtester:
             day_turnover = 0.0
             name_rets: Dict[str, float] = {}
             equity_at_open = equity
+            start_weights: Dict[str, float] = {}
+            if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
+                for _, row in last_holdings.iterrows():
+                    start_weights[normalize_code(str(row["code"]))] = float(row.get("weight") or 0.0)
             if last_holdings is not None and not last_holdings.empty:
                 last_holdings, name_rets, bases, last_prices, stocks_priced = (
                     self._mark_to_market_and_fill_entries(
@@ -893,9 +892,9 @@ class Backtester:
                     day_ohlcv,
                     td,
                     hard_stop_pct,
-                    industry_stop_pct=industry_stop_pct,
+                    industry_stop_pct=0.0 if book_on else industry_stop_pct,
                     industry_codes=industry_codes,
-                    enabled=not book_on,
+                    enabled=hard_stops_enabled,
                 )
                 if stop_cost > 0:
                     day_cost += stop_cost
@@ -906,23 +905,6 @@ class Backtester:
                 equity *= 1.0 - day_cost
 
             prev_td = trade_dates[i - 1] if i > 0 else None
-            if (
-                not book_on
-                and last_holdings is not None
-                and not last_holdings.empty
-            ):
-                last_holdings, tr_t, tr_c = self._apply_trend_exits(
-                    last_holdings,
-                    td,
-                    prev_td,
-                    exit_cfg,
-                    regime=last_regime,
-                )
-                if tr_c > 0:
-                    equity *= (1.0 - tr_c)
-                    day_cost += tr_c
-                    day_turnover += tr_t
-
             if last_holdings is not None and not last_holdings.empty:
                 last_holdings = self._drift_weights(last_holdings, name_rets, day_return)
 
@@ -958,9 +940,21 @@ class Backtester:
                 light_state = _state_for_grade(decision.grade)
                 state_changed = light_state != prev_book_state
                 prev_book_state = light_state
+                grade_now = str(decision.grade or "yellow").lower()
+                if sleeve_lock_grade and grade_now != sleeve_lock_grade:
+                    sleeve_lock_grade = None
+                if bool(book_cfg.get("stock_sleeve_lock")):
+                    stock_day = _stock_sleeve_return(start_weights, name_rets)
+                    lock_pct = float(book_cfg.get("stock_sleeve_lock_pct", -0.08))
+                    if stock_day <= lock_pct + 1e-12:
+                        sleeve_lock_grade = grade_now
+                self.strategy._sleeve_locked = bool(sleeve_lock_grade)
                 # 截面、行业 ETF、低波都按当天信号重算。
                 refresh_satellites = True
                 do_rebalance = True
+                every = int(book_cfg.get("rebalance_every_days") or 0)
+                if every > 0:
+                    do_rebalance = i % every == 0
 
             if do_rebalance:
                 precomputed_signals = None
@@ -1071,26 +1065,7 @@ class Backtester:
                 elif book_on:
                     days_since_rebalance += 1
 
-                # ── 更新「跌出买入名单」连续天数 ──
-                # 仅在有真实买入名单的成功日累计；无信号/缺因子日不计入
-                # （无信号清仓由 bad_streak + flat_after_bad_days 负责）
-                force_out: set = set()
-                if rebalance_status == "success":
-                    signals_for_exit = None
-                    if summary.get("results"):
-                        signals_for_exit = summary["results"].get("signals")
-                    if signals_for_exit is None:
-                        signals_for_exit = precomputed_signals
-                    buy_codes = self._buy_code_set(signals_for_exit, max_holdings)
-                    out_of_list_days = self._update_out_of_list_days(
-                        out_of_list_days, last_holdings, buy_codes
-                    )
-                    force_out = {
-                        c for c, d in out_of_list_days.items() if d >= out_of_cand_days
-                    }
-                    force_out -= _unsellable_codes(last_holdings, td)
-
-                # ── 无信号 / 坏环境：减仓或清仓（不再傻持）──
+                # ── 无信号：减仓或继续持有 ──
                 if rebalance_status == "no_signals":
                     bad_streak += 1
                     new_holdings, exit_reason = self._handle_no_signal_exit(
@@ -1157,49 +1132,6 @@ class Backtester:
                 elif rebalance_status == 'success':
                     bad_streak = 0 if market_grade != "red" else bad_streak + 1
                     new_holdings = summary['results']['final_holdings'].copy() if 'final_holdings' in summary['results'] else pd.DataFrame()
-                    # 灯开着时目标仓已经是三策略合成结果，不再按股票候选名单改仓。
-                    dropped = self._drop_out_of_candidates(
-                        new_holdings, force_out, book_on=book_on
-                    )
-                    if dropped is not new_holdings and len(dropped) < len(new_holdings):
-                        logger.info(
-                            f"🚪 {td} 连续{out_of_cand_days}日跌出候选，剔除 "
-                            f"{sorted(force_out)}"
-                        )
-                        new_holdings = dropped
-                        if not new_holdings.empty:
-                            new_holdings = self._clip_weights(new_holdings)
-                    # 若仍处于坏环境连击且达到清仓阈值（防御：成功但红灯）
-                    if (
-                        not book_on
-                        and bad_streak >= flat_after_bad_days
-                        and market_grade == "red"
-                    ):
-                        new_holdings = pd.DataFrame(columns=["code", "weight", "score"])
-                        logger.info(
-                            f"🛑 {td} 连续{bad_streak}日坏环境，强制清仓"
-                        )
-
-                    if not book_on:
-                        wrp = cfg_runtime.get("weak_regime_protection")
-                        eq_path = equity_records + [equity]
-                        dd_scale = self._compute_drawdown_scale(eq_path, wrp)
-                        vol_scale = self._compute_vol_scale(eq_path, wrp)
-                        risk_scale = dd_scale * vol_scale
-                        if (
-                            abs(risk_scale - 1.0) > 1e-9
-                            and new_holdings is not None
-                            and not new_holdings.empty
-                        ):
-                            new_holdings = new_holdings.copy()
-                            new_holdings["weight"] = (
-                                new_holdings["weight"].astype(float) * risk_scale
-                            )
-                            logger.info(
-                                f"📉 {td} 风险缩放 dd={dd_scale:.2f} vol={vol_scale:.2f} "
-                                f"敞口={new_holdings['weight'].sum():.2%}"
-                            )
-
                     new_holdings = self._enforce_t1(last_holdings, new_holdings, td)
                     costs = summary['results'].get('trading_costs', {})
                     # 若因 force_out / 清仓 / T+1 锁仓改变了目标，重算成本
@@ -1749,7 +1681,8 @@ class Backtester:
 
         返回 (新持仓, day_return, 止损换手, 止损成本占比, last_prices)。
         跳空低开则按开盘价成交，否则按止损价。
-        三策略账户关闭这条止损，当日收益仍按收盘计价。
+        股票按 exit_rules.hard_stop_loss_pct。三策略账户不把行业 ETF 的 -6% 套进来。
+        止损在 exit_rules.hard_stop_enabled 为假时不触发。
         """
         def _held_day_return(frame: Optional[pd.DataFrame]) -> float:
             if frame is None or frame.empty:
@@ -1885,81 +1818,6 @@ class Backtester:
             )
         out = pd.DataFrame(keep_rows).reset_index(drop=True)
         return out, day_return, stop_turnover, stop_cost, prices
-
-    def _apply_trend_exits(
-        self,
-        last_holdings: pd.DataFrame,
-        trade_date: str,
-        prev_trade_date: Optional[str],
-        exit_cfg: Dict[str, Any],
-        regime: Optional[str] = None,
-    ) -> tuple:
-        empty = last_holdings.iloc[0:0]
-        if not exit_policy.trend_exit_enabled(exit_cfg, regime=regime) or last_holdings is None or last_holdings.empty:
-            return last_holdings, 0.0, 0.0
-
-        held = set(last_holdings["code"].astype(str))
-        f35_map: Dict[str, float] = {}
-        prev_f35: Dict[str, float] = {}
-        fp = self.signal_pipeline
-        field_fn = getattr(fp, "dragon_field_by_code", None) if fp else None
-        if field_fn is not None:
-            if trade_date:
-                f35_map.update(field_fn(trade_date, "f35_bollinger_trend", held))
-            if prev_trade_date:
-                prev_f35.update(field_fn(prev_trade_date, "f35_bollinger_trend", held))
-
-        full = getattr(self, "_ohlcv_full", None) or {}
-        ohlcv_by = {c: full[c] for c in held if c in full}
-        # 漏斗缓存缺失时用日线补 f35 / 昨 f35，避免非再平衡日趋势退出空转
-        if ohlcv_by:
-            missing = {
-                c
-                for c in held
-                if not np.isfinite(float(f35_map.get(c, float("nan"))))
-            }
-            if missing and trade_date:
-                f35_map.update(
-                    exit_policy.f35_map_from_ohlcv(ohlcv_by, trade_date, missing)
-                )
-            if prev_trade_date:
-                miss_prev = {
-                    c
-                    for c in held
-                    if not np.isfinite(float(prev_f35.get(c, float("nan"))))
-                }
-                if miss_prev:
-                    prev_f35.update(
-                        exit_policy.f35_map_from_ohlcv(
-                            ohlcv_by, prev_trade_date, miss_prev
-                        )
-                    )
-        force = exit_policy.trend_force_exit_codes(
-            held,
-            trade_date,
-            exit_cfg,
-            ohlcv_by_code=ohlcv_by,
-            f35_by_code=f35_map,
-            prev_f35_by_code=prev_f35,
-            regime=regime,
-        )
-        if not force:
-            return last_holdings, 0.0, 0.0
-        blocked = _unsellable_codes(last_holdings, trade_date)
-        force = {c for c in force if normalize_code(str(c)) not in blocked}
-        if not force:
-            return last_holdings, 0.0, 0.0
-
-        df = last_holdings[~last_holdings["code"].astype(str).isin(force)].copy()
-        if not df.empty:
-            df = self._clip_weights(df)
-        costs = self.strategy._turnover_controller.estimate_trading_costs(
-            current_holdings=last_holdings,
-            new_holdings=df,
-            total_capital=1.0,
-        )
-        logger.info(f"🚪 {trade_date} 趋势退出: {sorted(force)}")
-        return df, float(costs.get("turnover", 0.0)), float(costs.get("cost_pct", 0.0))
 
     def _pipeline_market_kwargs(
         self,
@@ -2166,6 +2024,16 @@ class Backtester:
 
 # ============================== 便捷数据 provider ==============================
 
+def _stock_sleeve_return(weights: Dict[str, float], name_rets: Dict[str, float]) -> float:
+    """开盘前股票权重乘以当天各股收益。行业 ETF 和低波不算在内。"""
+    total = 0.0
+    for code, weight in (weights or {}).items():
+        if not is_stock(code):
+            continue
+        total += float(weight) * float(name_rets.get(code, 0.0))
+    return total
+
+
 def _positive(value: Any) -> Optional[float]:
     try:
         number = float(value)
@@ -2311,8 +2179,24 @@ def make_ohlcv_provider_from_dict(
             continue
         values = df[cols].to_numpy(copy=False)
         code_s = normalize_code(str(code))
-        for i, td in enumerate(dates):
+        order = sorted(range(len(dates)), key=lambda i: str(dates[i]))
+        prev_px = None
+        for i in order:
+            td = dates[i]
             rec = {cols[j]: values[i, j] for j in range(len(cols))}
+            pre = rec.get("pre_close")
+            try:
+                pre_ok = float(pre) > 0
+            except (TypeError, ValueError):
+                pre_ok = False
+            if not pre_ok and prev_px is not None:
+                rec["pre_close"] = prev_px
+            try:
+                close_px = float(rec.get("close"))
+            except (TypeError, ValueError):
+                close_px = 0.0
+            if close_px > 0:
+                prev_px = close_px
             by_date.setdefault(str(td), {})[code_s] = rec
 
     def _provider(td: str) -> Dict[str, pd.DataFrame]:

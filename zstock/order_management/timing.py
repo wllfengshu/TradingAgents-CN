@@ -51,6 +51,7 @@ class ExecutionStrategy:
     MARKET_OPEN = time_obj(9, 30)                 # 连续竞价开始
     LUNCH_START = time_obj(11, 30)
     LUNCH_END = time_obj(13, 0)
+    TWAP_END = time_obj(14, 50)            # 14:50 起交给日内风控撤单，不再拆新的 TWAP
     MARKET_CLOSE_AUCTION_START = time_obj(14, 57)  # 收盘集合竞价：严格 14:57 开始
     MARKET_CLOSE_AUCTION_END = time_obj(15, 0)
     MARKET_CLOSE = time_obj(15, 0)
@@ -96,7 +97,8 @@ class ExecutionStrategy:
         Returns:
             str: 策略名称
                 'auction_sell': 开盘集合竞价卖出（09:15-09:25，仅限价）
-                'twap_buy':     连续竞价 TWAP（09:30-11:30 / 13:00-14:57）
+                'twap_buy':     连续竞价 TWAP（09:30-11:30 / 13:00-14:50）
+                'limit':        14:50-14:57 只挂整笔限价，不再拆批
                 'final':        收盘集合竞价（14:57-15:00，仅限价）
                 'closed':       非交易时段（含 09:25-09:30 静默期与午休）
         """
@@ -120,9 +122,11 @@ class ExecutionStrategy:
             return 'closed'
         if self.LUNCH_START <= now < self.LUNCH_END:
             return 'closed'
-        # 连续竞价：09:30-11:30 与 13:00-14:57
-        if self.MARKET_OPEN <= now < self.MARKET_CLOSE_AUCTION_START:
+        # 连续竞价：09:30-11:30 与 13:00-14:50。14:50 之后不再拆 TWAP。
+        if self.MARKET_OPEN <= now < self.TWAP_END:
             return 'twap_buy'
+        if self.TWAP_END <= now < self.MARKET_CLOSE_AUCTION_START:
+            return 'limit'
         # 收盘集合竞价：14:57 至 15:00 之前。15:00:00 已过申报截止。
         if self.MARKET_CLOSE_AUCTION_START <= now < self.MARKET_CLOSE:
             return 'final'
@@ -149,6 +153,8 @@ class ExecutionStrategy:
             return await self._execute_auction_sell(orders, executor)
         if strategy == 'twap_buy':
             return await self._execute_twap_buy(orders, executor)
+        if strategy == 'limit':
+            return await self._execute_final_orders(orders, executor)
         if strategy == 'final':
             return await self._execute_final_orders(orders, executor)
         if strategy == 'closed':

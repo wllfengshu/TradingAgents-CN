@@ -4,9 +4,15 @@
 高于带宽才亮绿灯，低于负带宽才亮红灯。
 绿灯要等收盘回到均线才灭，红灯同样，避免贴着带宽来回跳。
 中间是黄灯。
-detect_style 仍是动量 / 反转 / 中性，供截面权重选配置档，不参与灯色。
+detect_style 用指数成交额判断动量 / 反转 / 中性，供截面选因子档，不参与灯色。
 
 带宽与仓位缩放经 get_market_factors_config(params)。
+
+旧灯曾用五个因子加权，不再参与打灯：20 日均线斜率 30%、布林位置 25%、
+量能 20%、5 日动量 15%、波动 10%，70 分以上绿、40 分以上黄、否则红。
+它跟的是已经走完的大约 20 日，红灯常常亮在跌完之后。
+2025–2026 旧灯与现在这盏灯的对照图：
+zstock/strategy_management/script/output/hs300_lights_compare.png
 """
 
 from __future__ import annotations
@@ -224,36 +230,54 @@ def score_market_sentiment(
 
 
 def _classify_regime(
-    autocorr: float,
+    volume_gap: float,
     *,
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, object]:
-    if not np.isfinite(autocorr):
-        return get_neutral_style(autocorr=float("nan"), strength=0.0)
+    if not np.isfinite(volume_gap):
+        return get_neutral_style(volume_gap=float("nan"), strength=0.0)
 
     cfg = get_style_detector_config(params)
     mom_th = cfg["momentum_threshold"]
     rev_th = cfg["reversal_threshold"]
-    strength = min(abs(autocorr) / max(abs(mom_th), 0.01), 1.0)
+    strength = min(abs(volume_gap) / max(abs(mom_th), 0.01), 1.0)
 
-    if autocorr > mom_th:
+    if volume_gap > mom_th:
         regime = "momentum"
         momentum_weight = min(0.5 + strength * 0.5, 1.0)
         reversal_weight = 1.0 - momentum_weight
-    elif autocorr < rev_th:
+    elif volume_gap < rev_th:
         regime = "reversal"
         reversal_weight = min(0.5 + strength * 0.5, 1.0)
         momentum_weight = 1.0 - reversal_weight
     else:
-        return get_neutral_style(autocorr=float(autocorr), strength=float(strength))
+        return get_neutral_style(volume_gap=float(volume_gap), strength=float(strength))
 
     return {
         "regime": regime,
-        "autocorr": float(autocorr),
+        "volume_gap": float(volume_gap),
         "strength": float(strength),
         "momentum_weight": float(momentum_weight),
         "reversal_weight": float(reversal_weight),
     }
+
+
+def _volume_gap(frame: pd.DataFrame, lookback: int, recent: int) -> float:
+    """近端成交额 / 其余成交额 − 1。优先用成交额，没有则用成交量。"""
+    column = "amount" if "amount" in frame.columns else ("volume" if "volume" in frame.columns else "")
+    if not column:
+        return float("nan")
+    series = pd.to_numeric(frame[column], errors="coerce").dropna()
+    series = series[series > 0]
+    if len(series) < max(int(lookback), 2):
+        return float("nan")
+    tail = series.iloc[-int(lookback) :]
+    recent_n = max(1, min(int(recent), len(tail) - 1))
+    recent_mean = float(tail.iloc[-recent_n:].mean())
+    base_mean = float(tail.iloc[:-recent_n].mean())
+    if not np.isfinite(recent_mean) or not np.isfinite(base_mean) or base_mean <= 0:
+        return float("nan")
+    return recent_mean / base_mean - 1.0
 
 
 def detect_style(
@@ -262,21 +286,17 @@ def detect_style(
     *,
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, object]:
-    """检测当前市场风格（动量 / 反转 / 中性），用于选 active_factors 档位。"""
-    from zstock.factor_management.factors_market import MarketFactors
-
+    """用指数成交额判断动量 / 反转 / 中性。灯仍只看价格。"""
     if index_ohlcv is None or index_ohlcv.empty:
         logger.warning("detect_style: 无指数数据")
         return _classify_regime(float("nan"), params=params)
 
     df = index_ohlcv.copy()
-    if "close" not in df.columns:
-        logger.warning("detect_style: 缺少 close 列")
-        return _classify_regime(float("nan"), params=params)
-
     if trade_date and "trade_date" in df.columns:
         df["trade_date"] = df["trade_date"].astype(str)
         df = df.loc[df["trade_date"] <= trade_date]
-
-    autocorr = MarketFactors.rank_autocorr(df["close"].astype(float))
-    return _classify_regime(autocorr, params=params)
+    cfg = get_style_detector_config(params)
+    return _classify_regime(
+        _volume_gap(df, int(cfg["lookback"]), int(cfg["recent"])),
+        params=params,
+    )

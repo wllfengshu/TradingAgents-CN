@@ -33,13 +33,21 @@ def select_top_sectors(
     sector_scores: Dict[str, float],
     tiebreaker: Optional[Dict[str, float]] = None,
     top_n: int = 3,
+    allowed: Optional[Set[str]] = None,
 ) -> Dict[str, float]:
     """按分数取 Top N；并列时用 tiebreaker 降序。"""
     if not sector_scores:
         return {}
     tb = tiebreaker or {}
+    pool = (
+        {k: v for k, v in sector_scores.items() if k in allowed}
+        if allowed is not None
+        else sector_scores
+    )
+    if not pool:
+        return {}
     sorted_sectors = sorted(
-        sector_scores.items(),
+        pool.items(),
         key=lambda x: (-x[1], -tb.get(x[0], 0.0)),
     )
     return {code: score for code, score in sorted_sectors[:top_n]}
@@ -51,6 +59,9 @@ def score_sectors_from_raw(
     active_factors: dict = None,
     top_n: int = 3,
     gates: Optional[list] = None,
+    mom_quantile: Optional[tuple] = None,
+    polarity_override: Optional[str] = None,
+    require_short_mom: bool = False,
 ) -> Dict[str, float]:
     """板块 raw → Top N 板块分。"""
     if not raw:
@@ -99,6 +110,10 @@ def score_sectors_from_raw(
     factor_configs = sector_cfg.get(regime, sector_cfg.get("momentum", []))
     if not factor_configs:
         return {}
+    if polarity_override is not None:
+        factor_configs = [
+            {**fc, "polarity": polarity_override} for fc in factor_configs
+        ]
 
     values_by_field: Dict[str, Dict[str, float]] = {}
     for fc in factor_configs:
@@ -123,7 +138,28 @@ def score_sectors_from_raw(
         logger.warning("板块合成：无法生成评分")
         return {}
 
-    return select_top_sectors(scores, tiebreak, top_n=top_n)
+    allowed: Optional[Set[str]] = None
+    if mom_quantile is not None:
+        mom_field, lo, hi = mom_quantile
+        moms = {k: v for k, v in (raw.get(mom_field) or {}).items() if isinstance(v, (int, float)) and v == v}
+        if moms:
+            series = sorted(moms.values())
+            n = len(series)
+            lo_v = series[int(lo * (n - 1))]
+            hi_v = series[int(hi * (n - 1))]
+            allowed = {k for k, v in moms.items() if lo_v - 1e-12 <= v <= hi_v + 1e-12}
+    if require_short_mom:
+        short = raw.get("f21_rps_10d") or {}
+        long = raw.get("f21_rps_60d") or {}
+        stable = {
+            k for k, v in short.items()
+            if isinstance(v, (int, float)) and v == v
+            and isinstance(long.get(k), (int, float)) and long.get(k) == long.get(k)
+            and float(v) >= float(long.get(k))
+        }
+        allowed = stable if allowed is None else (allowed & stable)
+
+    return select_top_sectors(scores, tiebreak, top_n=top_n, allowed=allowed)
 
 
 # ----- 龙头 -----

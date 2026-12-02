@@ -37,6 +37,7 @@
     "defense_policy_weight": 0.4,
     "defense_bank_weight": 0.3,
     "defense_gold_weight": 0.3,
+    "stock_budget": 0.5,
     "mom_window": 20,
     "vol_window": 20,
     "top_n": 3,
@@ -97,7 +98,12 @@
   },
   "sector_layer": {
     "top_sectors": 4,
-    "gates": []
+    "gates": [],
+    "mom_quantile": {
+      "field": "f21_rps_20d",
+      "lo": 0.25,
+      "hi": 1.0
+    }
   },
   "dragon_layer": {
     "top_per_sector": 2,
@@ -131,6 +137,7 @@
     },
     "top_k": 5,
     "rank_hold_buffer": 5,
+    "green_min_hold_days": 5,
     "by_regime": {
       "reversal": {
         "top_k": 3
@@ -149,6 +156,7 @@
   },
   "exit_rules": {
     "hard_stop_loss_pct": -0.08,
+    "hard_stop_enabled": false,
     "rank_percentile_threshold": 0.85,
     "consecutive_days_out_of_candidates": 3,
     "flat_after_bad_days": 5,
@@ -188,10 +196,11 @@
     "scale_red": 0.0
   },
   "style_detector": {
-    "momentum_threshold": 0.05,
-    "reversal_threshold": -0.05,
+    "momentum_threshold": 0.20,
+    "reversal_threshold": -0.20,
     "min_observations": 15,
-    "lookback": 20
+    "lookback": 20,
+    "recent": 5
   },
   "weak_regime_protection": {
     "enabled": true,

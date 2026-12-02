@@ -25,7 +25,7 @@ from zstock.common.utils.db_utils import close_zstock_database, init_zstock_data
 from zstock.common.utils.stockdb_utils import StockDbClient
 from zstock.data_management.query_service import get_data_query_service
 from zstock.order_management.intraday import IntradayBook, RiskTable
-from zstock.order_management.intraday_sim import SharePos, simulate_day
+from zstock.order_management.script.intraday_sim import SharePos, simulate_day
 from zstock.strategy_management.market_book import (
     holdings_frame,
     needs_book_trade,

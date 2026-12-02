@@ -1,0 +1,102 @@
+[
+  {
+    "mode": "raw",
+    "total_return": -0.18170684214593924,
+    "annualized_return": -0.18776196169137604,
+    "max_drawdown": -0.40045734472089833,
+    "total_cost": 0.20990022571182354,
+    "days": 243,
+    "end_equity": 0.8182931578540608,
+    "year": "2025"
+  },
+  {
+    "mode": "linear_10_20",
+    "total_return": -0.19985229006176675,
+    "annualized_return": -0.20643249416454634,
+    "max_drawdown": -0.19993353610920284,
+    "total_cost": 0.014772850870997754,
+    "days": 243,
+    "end_equity": 0.8001477099382333,
+    "year": "2025"
+  },
+  {
+    "mode": "step_10_5",
+    "total_return": -0.024986901911203785,
+    "annualized_return": -0.0259002551890275,
+    "max_drawdown": -0.15146139794816527,
+    "total_cost": 0.16869550152768933,
+    "days": 243,
+    "end_equity": 0.9750130980887962,
+    "year": "2025"
+  },
+  {
+    "mode": "room_20",
+    "total_return": -0.17875323991245928,
+    "annualized_return": -0.18472142902315225,
+    "max_drawdown": -0.1873870828829397,
+    "total_cost": 0.037723854952997925,
+    "days": 243,
+    "end_equity": 0.8212467600875407,
+    "year": "2025"
+  },
+  {
+    "mode": "lock8",
+    "total_return": -0.1465586032989723,
+    "annualized_return": -0.15155326508012767,
+    "max_drawdown": -0.3488239455850676,
+    "total_cost": 0.19969417357981276,
+    "days": 243,
+    "end_equity": 0.8534413967010277,
+    "year": "2025"
+  },
+  {
+    "mode": "raw",
+    "total_return": -0.11917734010129943,
+    "annualized_return": -0.14250761439603843,
+    "max_drawdown": -0.4831806165846345,
+    "total_cost": 0.18210305959464043,
+    "days": 208,
+    "end_equity": 0.8808226598987006,
+    "year": "2026"
+  },
+  {
+    "mode": "linear_10_20",
+    "total_return": 0.10768627696412003,
+    "annualized_return": 0.13191191526628154,
+    "max_drawdown": -0.1999309031753984,
+    "total_cost": 0.08237584276827588,
+    "days": 208,
+    "end_equity": 1.10768627696412,
+    "year": "2026"
+  },
+  {
+    "mode": "step_10_5",
+    "total_return": -0.004916072624531753,
+    "annualized_return": -0.00595291011170207,
+    "max_drawdown": -0.12875578156164225,
+    "total_cost": 0.1257064229101768,
+    "days": 208,
+    "end_equity": 0.9950839273754682,
+    "year": "2026"
+  },
+  {
+    "mode": "room_20",
+    "total_return": 0.09746113078093632,
+    "annualized_return": 0.11926521234812437,
+    "max_drawdown": -0.19394915665708856,
+    "total_cost": 0.0724837213469507,
+    "days": 208,
+    "end_equity": 1.0974611307809363,
+    "year": "2026"
+  },
+  {
+    "mode": "lock8",
+    "total_return": -0.11917734010129943,
+    "annualized_return": -0.14250761439603843,
+    "max_drawdown": -0.4831806165846345,
+    "total_cost": 0.18210305959464043,
+    "days": 208,
+    "end_equity": 0.8808226598987006,
+    "year": "2026"
+  }
+]
