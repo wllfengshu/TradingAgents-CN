@@ -74,7 +74,9 @@ def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
     out = {
         "ma_window": int(cfg.get("ma_window", 120)),
         "trend_band": float(cfg.get("trend_band", 0.03)),
+        "trend_band_green": float(cfg.get("trend_band_green", cfg.get("trend_band", 0.03))),
         "trend_release": float(cfg.get("trend_release", 0.0)),
+        "confirm_days": int(cfg.get("confirm_days", 5)),
         "scale_green": float(cfg.get("scale_green", 1.0)),
         "scale_yellow": float(cfg.get("scale_yellow", 0.4)),
         "scale_red": float(cfg.get("scale_red", 0.0)),
@@ -93,11 +95,15 @@ def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
     src = params if params is not None else load_strategy_params()
     cfg = (src or {}).get("style_detector") or {}
     out = {
-        "momentum_threshold": float(cfg.get("momentum_threshold", 0.20)),
-        "reversal_threshold": float(cfg.get("reversal_threshold", -0.20)),
+        "momentum_threshold": float(cfg.get("momentum_threshold", 0.10)),
+        "reversal_threshold": float(cfg.get("reversal_threshold", -0.10)),
+        "release": float(cfg.get("release", 0.0)),
         "min_observations": int(cfg.get("min_observations", 15)),
-        "lookback": int(cfg.get("lookback", 20)),
-        "recent": int(cfg.get("recent", 5)),
+        "short_window": int(cfg.get("short_window", 20)),
+        "base_window": int(cfg.get("base_window", 120)),
+        "price_window": int(cfg.get("price_window", 20)),
+        "price_band": float(cfg.get("price_band", 0.02)),
+        "confirm_days": int(cfg.get("confirm_days", 5)),
     }
     if params is None:
         _style_detector_cfg_cache = out
@@ -108,12 +114,14 @@ def get_neutral_style(
     *,
     volume_gap: float = float("nan"),
     strength: float = 0.0,
+    price_return: float = float("nan"),
 ) -> Dict[str, object]:
     """中性风格：动量/反转权重对半。"""
     return {
         "regime": "neutral",
         "volume_gap": volume_gap,
         "strength": strength,
+        "price_return": price_return,
         "momentum_weight": 0.5,
         "reversal_weight": 0.5,
     }
@@ -157,13 +165,15 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
         "gold_ma_short": int(br.get("gold_ma_short", 20) or 20),
         "gold_ma_trend": int(br.get("gold_ma_trend", 60) or 60),
+        "gold_sleeve_stop_pct": float(br.get("gold_sleeve_stop_pct", -0.06) or -0.06),
+        "gold_stop_cooldown_days": int(br.get("gold_stop_cooldown_days", 5) or 0),
+        "gold_exit_confirm_days": int(br.get("gold_exit_confirm_days", 0) or 0),
+        "rebalance_every_days": int(br.get("rebalance_every_days", 0) or 0),
     }
 
 
 def factor_regime_for_grade(regime: str, grade: Optional[str] = None) -> str:
-    """绿灯的股票打分固定用动量因子，不随风格切到反转。"""
-    if str(grade or "").lower() == "green":
-        return "momentum"
+    """打分用当天测出的风格。绿灯不另换成动量因子。"""
     return str(regime or "neutral")
 
 

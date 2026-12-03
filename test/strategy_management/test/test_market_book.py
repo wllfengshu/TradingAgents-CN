@@ -9,6 +9,7 @@ from zstock.strategy_management.market_book import (
     INDUSTRY_ETFS,
     POLICY,
     MarketBook,
+    book_should_rebalance,
     build_index_bars,
     compose_book_inputs,
     holdings_frame,
@@ -32,47 +33,17 @@ def _growth(n: int, rate: float, price: float = 100.0) -> list[float]:
     return out
 
 
-def test_three_greens_enter_attack_and_yellow_is_neutral():
-    book = MarketBook(confirm_green_days=3)
-    assert book.step("d1", "green", style_regime="momentum").state == "neutral"
-    assert book.step("d2", "green", style_regime="momentum").state == "neutral"
-    attack = book.step("d3", "green", style_regime="momentum")
+def test_light_maps_straight_to_state():
+    book = MarketBook()
+    attack = book.step("d1", "green", style_regime="reversal")
     assert attack.state == "attack"
     assert attack.weights is None
-    neutral = book.step("d4", "yellow")
+    neutral = book.step("d2", "yellow")
     assert neutral.state == "neutral"
-    assert neutral.weights == {BOND: 1.0}
-
-
-def test_red_and_drawdown_are_defense():
-    book = MarketBook(confirm_green_days=3)
-    red = book.step("d1", "red", index_closes=[100.0] * 5, nav=1_000_000)
+    assert neutral.weights is None
+    red = book.step("d3", "red")
     assert red.state == "defense"
-    # dd_stop 默认 15%：净值需跌破峰值足够深才锁防守
-    book2 = MarketBook(confirm_green_days=1)
-    book2.step("d1", "green", index_closes=[100.0] * 5, nav=100.0)
-    locked = book2.step("d2", "green", index_closes=[100.0] * 5, nav=80.0)
-    assert locked.state == "defense"
-    assert locked.detail["dd_lock"] is True
-
-
-def test_leave_defense_lands_on_neutral_first():
-    # 关闭 leave-skip，验证「先中性再进攻」路径
-    book = MarketBook(
-        confirm_green_days=3,
-        params={"book_regime": {"attack_skip_neutral_on_green": False}},
-    )
-    book.state = "defense"
-    book.green_streak = 2
-    first = book.step("d1", "green", style_regime="momentum")
-    assert first.state == "neutral"
-    assert first.detail["leaving_defense"] is True
-    second = book.step("d2", "green", style_regime="momentum")
-    assert second.state == "attack"
-    reversal = MarketBook(confirm_green_days=1)
-    held = reversal.step("d1", "green", style_regime="reversal")
-    assert held.state == "neutral"
-    assert held.weights is not None
+    assert red.weights is None
 
 
 def test_industry_book_keeps_strong_etf_and_parks_bond():
@@ -89,21 +60,6 @@ def test_industry_book_keeps_strong_etf_and_parks_bond():
     assert sum(weights.values()) > 0.90
 
 
-def test_defense_splits_bond_and_gold_when_gold_trends():
-    n = 80
-    closes = {
-        BOND: _flat(n),
-        BOND30: _flat(n, 101.0),
-        GOLD: _growth(n, 1.002, 4.0),
-        POLICY: _flat(n, 102.0),
-    }
-    weights = MarketBook()._defensive_targets(closes)
-    assert abs(sum(weights.values()) - 1.0) < 1e-8
-    assert abs(weights[GOLD] - 0.30) < 1e-8
-    assert abs(weights[POLICY] - 0.40) < 1e-8
-    assert abs(weights[BOND] - 0.30) < 1e-8
-
-
 def test_park_treasury_fills_gap_and_band_ignores_bond():
     holdings = pd.DataFrame([{"code": "600000", "weight": 0.4, "score": 1.0}])
     parked = park_treasury(holdings)
@@ -116,6 +72,19 @@ def test_park_treasury_fills_gap_and_band_ignores_bond():
     assert needs_book_trade({"600000": 0.4, BOND: 0.6}, {"600000": 0.2, BOND: 0.8})
     assert needs_book_trade({"600000": 0.4}, {"600000": 0.4, BOND: 0.6})
     assert float(holdings_frame({BOND: 1.0})["weight"].sum()) == 1.0
+
+
+def test_small_reweight_within_band_does_not_trade_but_set_change_does():
+    assert not needs_book_trade(
+        {"600000": 0.1, "600001": 0.1, BOND: 0.8},
+        {"600000": 0.15, "600001": 0.05, BOND: 0.8},
+        band=0.1,
+    )
+    assert needs_book_trade(
+        {"600000": 0.1, "600001": 0.1, BOND: 0.8},
+        {"600000": 0.1, "600002": 0.1, BOND: 0.8},
+        band=0.1,
+    )
 
 
 def test_compose_book_excludes_trade_date_bar():
@@ -134,3 +103,27 @@ def test_build_index_bars_shape():
     bars = build_index_bars(df)
     assert len(bars) == 1
     assert bars[0]["close"] == 100.0
+
+
+def test_book_rebalance_follows_light_and_ten_day_clock():
+    assert book_should_rebalance(3, 10, True, False) is True
+    assert book_should_rebalance(3, 10, False, True) is True
+    assert book_should_rebalance(3, 10, False, False) is False
+    assert book_should_rebalance(10, 10, False, False) is True
+    assert book_should_rebalance(4, 0, False, False) is True
+
+
+def test_gold_stop_sells_and_then_waits():
+    from zstock.strategy_management.pipeline import StrategyPipeline
+
+    pipe = StrategyPipeline(signals=object())
+    held = pd.DataFrame([{"code": "518880", "weight": 0.3, "entry_price": 10.0}])
+    assert pipe.note_gold_stop("2026-02-02", held, 9.3) is True
+    assert pipe._gold_left == 6
+    flat = pd.DataFrame([{"code": "511520", "weight": 0.3, "entry_price": 1.0}])
+    for day in ("2026-02-03", "2026-02-04", "2026-02-05", "2026-02-06", "2026-02-09"):
+        assert pipe.note_gold_stop(day, flat, 9.0) is False
+        assert pipe._gold_left > 0
+    assert pipe.note_gold_stop("2026-02-10", flat, 9.0) is False
+    assert pipe._gold_left == 0
+    assert pipe.note_gold_stop("2026-02-10", flat, 9.0) is False

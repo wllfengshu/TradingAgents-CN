@@ -32,6 +32,12 @@ def test_bank_takes_the_sleeve_when_gold_fails():
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
+def test_gold_stop_skips_gold_even_when_it_trends():
+    weights = low_volatility_targets({BANK: _up(), GOLD: _up()}, allow_gold=False)
+    assert weights[BANK] == WEIGHT_SLEEVE
+    assert GOLD not in weights
+
+
 def test_policy_when_neither_trends():
     weights = low_volatility_targets({BANK: [1.0] * 5, GOLD: [1.0] * 5})
     assert weights[POLICY] == WEIGHT_SLEEVE

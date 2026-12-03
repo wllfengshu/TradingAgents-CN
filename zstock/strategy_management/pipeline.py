@@ -167,6 +167,24 @@ def _median(values) -> float:
     return (series[mid - 1] + series[mid]) / 2.0
 
 
+def _gold_entry_price(holdings: Optional[pd.DataFrame], gold: str) -> Optional[float]:
+    """手里黄金的买入价。没持有或还没成交价时返回 None。"""
+    if holdings is None or getattr(holdings, "empty", True) or "code" not in holdings.columns:
+        return None
+    for _, row in holdings.iterrows():
+        if normalize_code(str(row["code"])) != gold:
+            continue
+        try:
+            weight = float(row.get("weight") or 0.0)
+            entry = float(row.get("entry_price"))
+        except (TypeError, ValueError):
+            return None
+        if weight <= 1e-8 or entry != entry or entry <= 0:
+            return None
+        return entry
+    return None
+
+
 class StrategyPipeline(SignalFunnelMixin):
     """
     编排：情绪+选股 → Book(红黄绿账户) → 组合 → 风控 → 换手。
@@ -234,6 +252,10 @@ class StrategyPipeline(SignalFunnelMixin):
         self._pipeline_result: Dict[str, Any] = {}
         self.book = MarketBook(params=self.config)
         self._dragon_field_cache: Dict[str, Dict[str, Dict[str, float]]] = {}
+        self._gold_left = 0
+        self._gold_breach = 0
+        self._gold_stop_date: Optional[str] = None
+        self._gold_stop_exit = False
         logger.info("✅ StrategyPipeline 初始化完成")
 
     # ----- 配置读取（编排旋钮，不下沉）-----
@@ -521,6 +543,51 @@ class StrategyPipeline(SignalFunnelMixin):
             style_regime=regime,
         )
 
+    def note_gold_stop(
+        self,
+        trade_date: str,
+        holdings: Optional[pd.DataFrame],
+        gold_close: Optional[float],
+    ) -> bool:
+        """黄金相对买入价跌破止损时，当天卖出，随后若干交易日不再买回。
+
+        同一交易日重复调用不重复扣冷却。返回今天是否仍持有黄金且必须卖出。
+        """
+        from zstock.common.book_codes import GOLD
+        from zstock.common.config.strategy_config import get_book_regime_config
+
+        td = normalize_date(trade_date)
+        if self._gold_stop_date == td:
+            return bool(self._gold_stop_exit)
+        self._gold_stop_date = td
+        cfg = get_book_regime_config(self.config)
+        stop = float(cfg.get("gold_sleeve_stop_pct") or 0.0)
+        cool = max(0, int(cfg.get("gold_stop_cooldown_days") or 0))
+        confirm = max(0, int(cfg.get("gold_exit_confirm_days") or 0))
+        gold = normalize_code(str(cfg.get("gold_code") or GOLD))
+        if self._gold_left > 0:
+            self._gold_left -= 1
+        entry = _gold_entry_price(holdings, gold)
+        just_stopped = False
+        if stop < 0 and entry is not None and gold_close is not None:
+            try:
+                px = float(gold_close)
+            except (TypeError, ValueError):
+                px = float("nan")
+            if px == px and px > 0:
+                if px / entry - 1.0 <= stop + 1e-12:
+                    self._gold_breach += 1
+                else:
+                    self._gold_breach = 0
+                if self._gold_breach >= max(1, confirm):
+                    just_stopped = True
+                    self._gold_breach = 0
+                    # 今天先卖。冷却从下一个交易日算，所以多留 1 次。
+                    self._gold_left = max(self._gold_left, cool + 1)
+        holding = entry is not None
+        self._gold_stop_exit = bool(holding and (just_stopped or self._gold_left > 0))
+        return self._gold_stop_exit
+
     async def _load_factor_docs(self, method: str, trade_date: str, **kwargs):
         """按日从 query_service 读取已落库因子（生产在 factor_management 预计算脚本）。"""
         return await getattr(self._query_service, method)(trade_date, **kwargs)
@@ -539,7 +606,7 @@ class StrategyPipeline(SignalFunnelMixin):
             df = index_ohlcv
             if df is None:
                 end_dt = datetime.strptime(trade_date, "%Y-%m-%d")
-                start_date = (end_dt - timedelta(days=120)).strftime("%Y-%m-%d")
+                start_date = (end_dt - timedelta(days=400)).strftime("%Y-%m-%d")
                 df, _ = await self._query_service.get_ohlcv(
                     "399300", start_date, trade_date, period="daily"
                 )
@@ -1025,13 +1092,14 @@ class StrategyPipeline(SignalFunnelMixin):
         from zstock.strategy_management.strategy_low_volatility import LowVolatilityStrategy
         from zstock.strategy_management.strategy_section.rank_hold import rank_stock_weights
 
-        # 绿灯买满前 n 只。排名缓冲 2，买入 20 个交易日内不因排名换掉。黄灯仍用原缓冲。
+        # 绿灯买满前 n 只。排名缓冲和最短持有读 final_score。黄灯仍用原缓冲。
         fs = cfg.get("final_score") or {}
         n = int(fs.get("top_k", 5))
         if str(grade).lower() == "green":
             buffer = int(fs.get("green_rank_hold_buffer", 2))
             min_hold = int(fs.get("green_min_hold_days", 20))
-            drop_unranked = True
+            # 不在当天短名单里先留着。只在重新入选且名次差于缓冲时卖，避免满 5 天就换一轮。
+            drop_unranked = False
         else:
             buffer = int(fs.get("rank_hold_buffer", 5))
             min_hold = int(fs.get("rank_min_hold_days", 0))
@@ -1131,11 +1199,19 @@ class StrategyPipeline(SignalFunnelMixin):
             if qs is None:
                 low_vol = {"511260": 1.0}
             else:
-                low_vol = await LowVolatilityStrategy(query_service=qs).select(trade_date)
+                low_vol = await LowVolatilityStrategy(query_service=qs).select(
+                    trade_date,
+                    allow_gold=int(getattr(self, "_gold_left", 0) or 0) <= 0,
+                )
         else:
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
+        light = str(grade).lower()
+        if light == "yellow":
+            stocks = {}
+        if light == "red":
+            industry = {}
         stock_budget = float(book.get("stock_budget", 0.5) or 0.0)
         industry_budget = book.get("industry_budget")
         if industry_budget is None:
@@ -1161,7 +1237,10 @@ class StrategyPipeline(SignalFunnelMixin):
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}
-        if respect_band and current:
+        must_sell_stocks = str(grade).lower() in ("yellow", "red") and any(
+            is_stock(code) and weight > 1e-8 for code, weight in current.items()
+        )
+        if respect_band and current and not must_sell_stocks:
             band = float(book_cfg.get("rebalance_band", REBALANCE_BAND))
             min_util = float(book_cfg.get("min_utilization", MIN_UTILIZATION))
             risky_gap = _risky_sum(current, is_risky) - _risky_sum(target, is_risky)

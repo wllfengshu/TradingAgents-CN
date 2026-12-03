@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "v1.36.0 债基/黄金 ETF 回测零手续费；黄金袖套趋势闸+快出+硬止损",
-  "version": "1.36.0",
+  "description": "v1.37.0 股票预算 30%，行业 ETF 单独 20%，其余低波",
+  "version": "1.37.0",
   "book_regime": {
     "enabled": true,
     "confirm_green_days": 2,
@@ -18,6 +18,7 @@
     "industry_narrow_max_weight": 0.3,
     "min_utilization": 0.9,
     "rebalance_band": 0.10,
+    "rebalance_every_days": 0,
     "bond_code": "511260",
     "bond_fallback": "511010",
     "bond30_code": "511090",
@@ -37,7 +38,8 @@
     "defense_policy_weight": 0.4,
     "defense_bank_weight": 0.3,
     "defense_gold_weight": 0.3,
-    "stock_budget": 0.5,
+    "stock_budget": 0.3,
+    "industry_budget": 0.2,
     "mom_window": 20,
     "vol_window": 20,
     "top_n": 3,
@@ -87,23 +89,12 @@
     }
   },
   "factor_decay": {
-    "enabled": true,
-    "by_regime": {
-      "reversal": {
-        "field_overrides": {
-          "f33_consecutive_boards": 0.35
-        }
-      }
-    }
+    "enabled": false,
+    "by_regime": {}
   },
   "sector_layer": {
     "top_sectors": 4,
-    "gates": [],
-    "mom_quantile": {
-      "field": "f21_rps_20d",
-      "lo": 0.25,
-      "hi": 1.0
-    }
+    "gates": []
   },
   "dragon_layer": {
     "top_per_sector": 2,
@@ -190,17 +181,23 @@
   "market_factors": {
     "ma_window": 120,
     "trend_band": 0.03,
+    "trend_band_green": 0.0,
     "trend_release": 0.0,
+    "confirm_days": 5,
     "scale_green": 1.0,
     "scale_yellow": 0.4,
     "scale_red": 0.0
   },
   "style_detector": {
-    "momentum_threshold": 0.20,
-    "reversal_threshold": -0.20,
+    "momentum_threshold": 0.10,
+    "reversal_threshold": -0.10,
+    "release": 0.0,
     "min_observations": 15,
-    "lookback": 20,
-    "recent": 5
+    "short_window": 20,
+    "base_window": 120,
+    "price_window": 20,
+    "price_band": 0.02,
+    "confirm_days": 5
   },
   "weak_regime_protection": {
     "enabled": true,
@@ -224,102 +221,62 @@
     "sector": {
       "momentum": [
         {
-          "field": "f28_consistency",
-          "weight": 0.35,
-          "polarity": "negative"
+          "field": "f21_rps_20d",
+          "weight": 0.45,
+          "polarity": "positive"
         },
         {
-          "field": "f21_rps_20d",
-          "weight": 0.3,
-          "polarity": "negative"
+          "field": "f28_consistency",
+          "weight": 0.35,
+          "polarity": "positive"
         },
         {
           "field": "f30_sector_concentration",
-          "weight": 0.35,
-          "polarity": "negative"
+          "weight": 0.2,
+          "polarity": "positive"
         }
       ],
       "reversal": [
         {
-          "field": "f28_consistency",
-          "weight": 0.35,
-          "polarity": "negative"
+          "field": "f21_rps_20d",
+          "weight": 0.45,
+          "polarity": "positive"
         },
         {
-          "field": "f21_rps_20d",
-          "weight": 0.3,
-          "polarity": "negative"
+          "field": "f28_consistency",
+          "weight": 0.35,
+          "polarity": "positive"
         },
         {
           "field": "f30_sector_concentration",
-          "weight": 0.35,
-          "polarity": "negative"
+          "weight": 0.2,
+          "polarity": "positive"
         }
       ]
     },
     "dragon": {
       "momentum": [
         {
-          "field": "f33_consecutive_boards",
-          "weight": 0.1667,
-          "polarity": "negative"
+          "field": "f31b_rps_percentile",
+          "weight": 0.55,
+          "polarity": "positive"
         },
         {
-          "field": "f34_resonance_pct_5d",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f36_identity_premium",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f38_turnover_anomaly",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f39_pb",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f40_holder_change",
-          "weight": 0.1667,
-          "polarity": "negative"
+          "field": "f35_bollinger_trend",
+          "weight": 0.45,
+          "polarity": "positive"
         }
       ],
       "reversal": [
         {
-          "field": "f33_consecutive_boards",
-          "weight": 0.1667,
-          "polarity": "negative"
+          "field": "f31b_rps_percentile",
+          "weight": 0.55,
+          "polarity": "positive"
         },
         {
-          "field": "f34_resonance_pct_5d",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f36_identity_premium",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f38_turnover_anomaly",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f39_pb",
-          "weight": 0.1667,
-          "polarity": "negative"
-        },
-        {
-          "field": "f40_holder_change",
-          "weight": 0.1667,
-          "polarity": "negative"
+          "field": "f35_bollinger_trend",
+          "weight": 0.45,
+          "polarity": "positive"
         }
       ]
     },
@@ -353,49 +310,31 @@
       ],
       "reversal": [
         {
-          "field": "fcoop4_turnover_quality",
-          "weight": 0.55,
-          "polarity": "negative"
+          "field": "fcoop8_main_flow_trend_5d",
+          "weight": 0.276,
+          "polarity": "positive"
         },
         {
-          "field": "f_mean_reversion_signal",
-          "weight": 0.45,
-          "polarity": "negative"
+          "field": "fcoop7_super_large_net_ratio",
+          "weight": 0.23,
+          "polarity": "positive"
+        },
+        {
+          "field": "fcoop1_main_net_ratio",
+          "weight": 0.23,
+          "polarity": "positive"
+        },
+        {
+          "field": "fcoop6_main_force_aggression",
+          "weight": 0.184,
+          "polarity": "positive"
+        },
+        {
+          "field": "fcoop5_main_flow_acceleration",
+          "weight": 0.08,
+          "polarity": "positive"
         }
       ]
-    },
-    "profiles": {
-      "momentum_green": {
-        "dragon": {
-          "momentum": [
-            {
-              "field": "f31b_rps_percentile",
-              "weight": 0.3,
-              "polarity": "positive"
-            },
-            {
-              "field": "f35_bollinger_trend",
-              "weight": 0.25,
-              "polarity": "positive"
-            },
-            {
-              "field": "f33_consecutive_boards",
-              "weight": 0.15,
-              "polarity": "negative"
-            },
-            {
-              "field": "f39_pb",
-              "weight": 0.15,
-              "polarity": "negative"
-            },
-            {
-              "field": "f38_turnover_anomaly",
-              "weight": 0.15,
-              "polarity": "negative"
-            }
-          ]
-        }
-      }
     }
   },
   "portfolio_optimization": {

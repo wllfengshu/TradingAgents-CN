@@ -1,10 +1,11 @@
 """市场情绪：红 / 黄 / 绿。
 
 灯只看沪深300收盘相对 120 日均线的距离（trend_gap）：
-高于带宽才亮绿灯，低于负带宽才亮红灯。
-绿灯要等收盘回到均线才灭，红灯同样，避免贴着带宽来回跳。
-中间是黄灯。
-detect_style 用指数成交额判断动量 / 反转 / 中性，供截面选因子档，不参与灯色。
+收盘高于均线就亮绿灯，低于均线 3% 才亮红灯。
+绿灯要等收盘回到均线才灭，红灯要等重新站上均线才灭。
+均线下方、但还没低到 3% 的是黄灯。
+离开当前灯色的条件连续 5 个交易日成立才换；这几天的目标颜色可以不同，第 5 天落到当天的颜色。
+detect_style 用成交额相对 120 日水平、再加近 20 日涨跌判断顺势或抛售。离开当前风格同样连续 5 天才换。没有成交额时用成交量。
 
 带宽与仓位缩放经 get_market_factors_config(params)。
 
@@ -32,37 +33,54 @@ from zstock.common.config.strategy_config import (
 logger = logging.getLogger(__name__)
 
 
-def _band(params: Optional[Dict[str, Any]]) -> tuple[float, float]:
+def _band(params: Optional[Dict[str, Any]]) -> tuple[float, float, float]:
+    """返回 (绿灯进入线, 红灯进入线, 灭灯线)。绿灯进入线可以比红灯更靠近均线。"""
     mc = get_market_factors_config(params)
-    band = float(mc["trend_band"])
-    if band <= 0:
-        band = 0.03
-    return band, float(mc["trend_release"])
+    red = float(mc["trend_band"])
+    if red <= 0:
+        red = 0.03
+    green = mc.get("trend_band_green")
+    green = red if green is None else float(green)
+    if green < 0:
+        green = 0.0
+    return green, red, float(mc["trend_release"])
 
 
-def _instant_grade(gap: float, band: float) -> str:
-    if gap >= band:
+def _instant_grade(gap: float, green_band: float, red_band: float) -> str:
+    if gap > green_band:
         return "green"
-    if gap <= -band:
+    if gap <= -red_band:
         return "red"
     return "yellow"
 
 
-def _hold_light(previous: str, gap: float, band: float, release: float) -> str:
-    """已亮的灯保持到收盘穿过均线；未亮的灯仍要越过带宽才亮。"""
+def _apply_confirm(state: str, desired: str, count: int, confirm: int) -> tuple[str, int]:
+    """离开当前状态连续 confirm 天才换。目标中途换成另一种，天数继续累加，第 confirm 天落到当天目标。"""
+    if desired == state or confirm <= 1:
+        return desired, 0
+    count += 1
+    if count >= confirm:
+        return desired, 0
+    return state, count
+
+
+def _hold_light(
+    previous: str, gap: float, green_band: float, red_band: float, release: float
+) -> str:
+    """绿灯保持到跌回灭灯线。红灯保持到涨过绿灯进入线。黄灯按当天距离判定。"""
     if previous == "green":
-        if gap <= -band:
+        if gap <= -red_band:
             return "red"
         if gap > release:
             return "green"
         return "yellow"
     if previous == "red":
-        if gap >= band:
+        if gap > green_band:
             return "green"
         if gap < -release:
             return "red"
         return "yellow"
-    return _instant_grade(gap, band)
+    return _instant_grade(gap, green_band, red_band)
 
 
 def _light_result(
@@ -73,13 +91,13 @@ def _light_result(
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     mc = get_market_factors_config(params)
-    band, _release = _band(params)
+    green_band, red_band, _release = _band(params)
     scale = {
         "green": mc["scale_green"],
         "yellow": mc["scale_yellow"],
         "red": mc["scale_red"],
     }[grade]
-    score = float(np.clip(50.0 + 50.0 * (gap / band), 0.0, 100.0))
+    score = float(np.clip(50.0 + 50.0 * (gap / red_band if red_band else 0.0), 0.0, 100.0))
     return {
         "market_composite_score": score,
         "market_risk_level": grade,
@@ -118,15 +136,16 @@ def score_market_from_gap(
     gap = float(trend_gap)
     if gap != gap:
         return _neutral_market_result("沪深300", reason="trend_gap_nan", params=params)
-    band, _release = _band(params)
+    green_band, red_band, _release = _band(params)
     mc = get_market_factors_config(params)
     return _light_result(
         gap,
-        _instant_grade(gap, band),
+        _instant_grade(gap, green_band, red_band),
         {
             "trend_gap": gap,
             "ma_window": int(mc["ma_window"]),
-            "trend_band": band,
+            "trend_band": red_band,
+            "trend_band_green": green_band,
         },
         params=params,
     )
@@ -152,15 +171,18 @@ def score_market_from_closes(
         return _neutral_market_result(
             "沪深300", reason="data_insufficient", params=params
         )
-    band, release = _band(params)
+    green_band, red_band, release = _band(params)
+    confirm = max(1, int(mc.get("confirm_days", 5)))
     grade = "yellow"
+    count = 0
     gap = float("nan")
     for end in range(window, len(series) + 1):
         ma = sum(series[end - window : end]) / window
         if ma <= 0:
             continue
         gap = series[end - 1] / ma - 1.0
-        grade = _hold_light(grade, gap, band, release)
+        desired = _hold_light(grade, gap, green_band, red_band, release)
+        grade, count = _apply_confirm(grade, desired, count, confirm)
     if gap != gap:
         return _neutral_market_result("沪深300", reason="trend_gap_nan", params=params)
     mc = get_market_factors_config(params)
@@ -170,7 +192,8 @@ def score_market_from_closes(
         {
             "trend_gap": gap,
             "ma_window": int(mc["ma_window"]),
-            "trend_band": band,
+            "trend_band": red_band,
+            "trend_band_green": green_band,
             "trend_release": release,
         },
         params=params,
@@ -229,55 +252,126 @@ def score_market_sentiment(
     return out
 
 
-def _classify_regime(
-    volume_gap: float,
-    *,
-    params: Optional[Dict[str, Any]] = None,
-) -> Dict[str, object]:
-    if not np.isfinite(volume_gap):
-        return get_neutral_style(volume_gap=float("nan"), strength=0.0)
+def _amount_series(frame: pd.DataFrame) -> pd.Series:
+    column = "amount" if "amount" in frame.columns else ("volume" if "volume" in frame.columns else "")
+    if not column:
+        return pd.Series(dtype=float)
+    series = pd.to_numeric(frame[column], errors="coerce")
+    return series.where(series > 0)
 
+
+def _style_gap(frame: pd.DataFrame, short_window: int, base_window: int) -> float:
+    """近端成交额平均 / 长期成交额平均 − 1。长期平均含近端，走得慢。"""
+    series = _amount_series(frame).dropna()
+    if len(series) < max(int(base_window), 2):
+        return float("nan")
+    tail = series.iloc[-int(base_window) :]
+    base = float(tail.mean())
+    short_n = max(1, min(int(short_window), len(tail)))
+    short = float(tail.iloc[-short_n:].mean())
+    if not np.isfinite(base) or base <= 0 or not np.isfinite(short):
+        return float("nan")
+    return short / base - 1.0
+
+
+def _price_return(frame: pd.DataFrame, price_window: int) -> float:
+    """收盘相对 price_window 天前收盘的涨跌。"""
+    if frame is None or "close" not in frame.columns:
+        return float("nan")
+    close = pd.to_numeric(frame["close"], errors="coerce").dropna()
+    close = close[close > 0]
+    step = max(1, int(price_window))
+    if len(close) <= step:
+        return float("nan")
+    prev = float(close.iloc[-1 - step])
+    last = float(close.iloc[-1])
+    if prev <= 0:
+        return float("nan")
+    return last / prev - 1.0
+
+
+def _hold_style(
+    previous: str,
+    gap: float,
+    price_ret: float,
+    hi: float,
+    lo: float,
+    release: float,
+    price_band: float,
+) -> str:
+    """缩量上涨是中性。只有价格往下，才是要吐回去。这里只算当天该是哪种，连续天数在外面数。"""
+    if not np.isfinite(gap):
+        return previous or "neutral"
+    up = np.isfinite(price_ret) and price_ret > price_band
+    down = np.isfinite(price_ret) and price_ret < -price_band
+    above = np.isfinite(price_ret) and price_ret > release
+    if previous == "momentum":
+        if down or (gap > hi and not above):
+            return "reversal"
+        if gap > release and above:
+            return "momentum"
+        return "neutral"
+    if previous == "reversal":
+        if gap > hi and up:
+            return "momentum"
+        if above:
+            return "neutral"
+        return "reversal"
+    if gap > hi and up:
+        return "momentum"
+    if down:
+        return "reversal"
+    return "neutral"
+
+
+def _style_on_frame(frame: pd.DataFrame, params: Optional[Dict[str, Any]]) -> Dict[str, object]:
     cfg = get_style_detector_config(params)
-    mom_th = cfg["momentum_threshold"]
-    rev_th = cfg["reversal_threshold"]
-    strength = min(abs(volume_gap) / max(abs(mom_th), 0.01), 1.0)
-
-    if volume_gap > mom_th:
-        regime = "momentum"
+    hi = float(cfg["momentum_threshold"])
+    lo = float(cfg["reversal_threshold"])
+    release = float(cfg["release"])
+    price_band = float(cfg["price_band"])
+    confirm = max(1, int(cfg["confirm_days"]))
+    short_n = int(cfg["short_window"])
+    base_n = int(cfg["base_window"])
+    price_n = int(cfg["price_window"])
+    if frame is None or len(frame) == 0:
+        return get_neutral_style()
+    state = "neutral"
+    count = 0
+    last_gap = float("nan")
+    last_price = float("nan")
+    strength = 0.0
+    for i in range(len(frame)):
+        sub = frame.iloc[: i + 1]
+        gap = _style_gap(sub, short_n, base_n)
+        price_ret = _price_return(sub, price_n)
+        if np.isfinite(price_ret):
+            last_price = price_ret
+        desired = _hold_style(state, gap, price_ret, hi, lo, release, price_band)
+        state, count = _apply_confirm(state, desired, count, confirm)
+        if np.isfinite(gap):
+            last_gap = gap
+            strength = min(abs(gap) / max(abs(hi), 0.01), 1.0)
+    if state == "momentum":
         momentum_weight = min(0.5 + strength * 0.5, 1.0)
         reversal_weight = 1.0 - momentum_weight
-    elif volume_gap < rev_th:
-        regime = "reversal"
+    elif state == "reversal":
         reversal_weight = min(0.5 + strength * 0.5, 1.0)
         momentum_weight = 1.0 - reversal_weight
     else:
-        return get_neutral_style(volume_gap=float(volume_gap), strength=float(strength))
-
+        return get_neutral_style(
+            volume_gap=last_gap,
+            strength=float(strength),
+            price_return=float(last_price),
+        )
     return {
-        "regime": regime,
-        "volume_gap": float(volume_gap),
+        "regime": state,
+        "volume_gap": float(last_gap),
         "strength": float(strength),
+        "price_return": float(last_price),
         "momentum_weight": float(momentum_weight),
         "reversal_weight": float(reversal_weight),
     }
-
-
-def _volume_gap(frame: pd.DataFrame, lookback: int, recent: int) -> float:
-    """近端成交额 / 其余成交额 − 1。优先用成交额，没有则用成交量。"""
-    column = "amount" if "amount" in frame.columns else ("volume" if "volume" in frame.columns else "")
-    if not column:
-        return float("nan")
-    series = pd.to_numeric(frame[column], errors="coerce").dropna()
-    series = series[series > 0]
-    if len(series) < max(int(lookback), 2):
-        return float("nan")
-    tail = series.iloc[-int(lookback) :]
-    recent_n = max(1, min(int(recent), len(tail) - 1))
-    recent_mean = float(tail.iloc[-recent_n:].mean())
-    base_mean = float(tail.iloc[:-recent_n].mean())
-    if not np.isfinite(recent_mean) or not np.isfinite(base_mean) or base_mean <= 0:
-        return float("nan")
-    return recent_mean / base_mean - 1.0
 
 
 def detect_style(
@@ -286,17 +380,15 @@ def detect_style(
     *,
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, object]:
-    """用指数成交额判断动量 / 反转 / 中性。灯仍只看价格。"""
-    if index_ohlcv is None or index_ohlcv.empty:
+    """成交额相对长期水平，进出用两条线。放量且价格上涨才追。没有成交额时用成交量。"""
+    if index_ohlcv is None or getattr(index_ohlcv, "empty", True):
         logger.warning("detect_style: 无指数数据")
-        return _classify_regime(float("nan"), params=params)
+        return get_neutral_style()
 
     df = index_ohlcv.copy()
     if trade_date and "trade_date" in df.columns:
         df["trade_date"] = df["trade_date"].astype(str)
         df = df.loc[df["trade_date"] <= trade_date]
-    cfg = get_style_detector_config(params)
-    return _classify_regime(
-        _volume_gap(df, int(cfg["lookback"]), int(cfg["recent"])),
-        params=params,
-    )
+        if "trade_date" in df.columns:
+            df = df.sort_values("trade_date")
+    return _style_on_frame(df, params)

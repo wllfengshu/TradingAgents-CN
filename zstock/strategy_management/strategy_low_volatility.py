@@ -23,6 +23,8 @@ WEIGHT_SLEEVE = 0.30
 def low_volatility_targets(
     closes: Dict[str, Sequence[float]],
     params: Optional[dict] = None,
+    *,
+    allow_gold: bool = True,
 ) -> Dict[str, float]:
     from zstock.strategy_management.market_book import _defense_trend_ok
 
@@ -34,7 +36,7 @@ def low_volatility_targets(
 
     add(BOND30, WEIGHT_30Y)
     add(BOND, WEIGHT_10Y)
-    if _defense_trend_ok(closes, GOLD, params=params):
+    if allow_gold and _defense_trend_ok(closes, GOLD, params=params):
         add(GOLD, WEIGHT_SLEEVE)
     elif _defense_trend_ok(closes, BANK, params=params):
         add(BANK, WEIGHT_SLEEVE)
@@ -49,11 +51,16 @@ class LowVolatilityStrategy:
     def __init__(self, query_service=None):
         self._query_service = query_service
 
-    async def select(self, trade_date: Optional[str] = None) -> Dict[str, float]:
+    async def select(
+        self,
+        trade_date: Optional[str] = None,
+        *,
+        allow_gold: bool = True,
+    ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
         closes = await _load_closes(qs, [BOND30, BOND, BANK, GOLD, POLICY], td)
-        return low_volatility_targets(closes)
+        return low_volatility_targets(closes, allow_gold=allow_gold)
 
 
 def _trade_day(trade_date: Optional[str]) -> str:

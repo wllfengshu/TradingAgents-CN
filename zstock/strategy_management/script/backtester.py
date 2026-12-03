@@ -49,6 +49,7 @@ from zstock.common.utils.common_utils import (
 )
 from zstock.common.book_codes import BOOK_OHLCV_CODES, INDEX_CODE, is_t0
 from zstock.strategy_management.market_book import (
+    book_should_rebalance,
     holdings_frame,
     needs_book_trade,
     park_treasury,
@@ -949,12 +950,20 @@ class Backtester:
                     if stock_day <= lock_pct + 1e-12:
                         sleeve_lock_grade = grade_now
                 self.strategy._sleeve_locked = bool(sleeve_lock_grade)
-                # 截面、行业 ETF、低波都按当天信号重算。
-                refresh_satellites = True
-                do_rebalance = True
+                gold_code = normalize_code(str(book_cfg.get("gold_code") or "518880"))
+                gold_bar = _day_bar_frame(day_ohlcv, gold_code)
+                gold_px = None
+                if gold_bar is not None and not getattr(gold_bar, "empty", True):
+                    try:
+                        gold_px = float(gold_bar.iloc[-1].get("close"))
+                    except (TypeError, ValueError):
+                        gold_px = None
+                gold_exit = self.strategy.note_gold_stop(td, last_holdings, gold_px)
                 every = int(book_cfg.get("rebalance_every_days") or 0)
-                if every > 0:
-                    do_rebalance = i % every == 0
+                do_rebalance = book_should_rebalance(
+                    i, every, state_changed, gold_exit
+                )
+                refresh_satellites = True
 
             if do_rebalance:
                 precomputed_signals = None
@@ -1186,8 +1195,41 @@ class Backtester:
                         logger.info(f"  ⚠️ {td} 跳过再平衡 (status={rebalance_status})")
                 elif verbose:
                     logger.info(f"  ⚠️ {td} 再平衡未产出信号 (status={rebalance_status})")
-            elif use_adaptive:
-                days_since_rebalance += 1
+            else:
+                if use_adaptive:
+                    days_since_rebalance += 1
+                if book_on:
+                    top_code = None
+                    top_w = 0.0
+                    held_rows: List[Dict[str, Any]] = []
+                    if last_holdings is not None and not last_holdings.empty:
+                        held_rows = last_holdings.to_dict(orient="records")
+                        best = max(held_rows, key=lambda row: float(row.get("weight") or 0.0))
+                        top_code = best.get("code")
+                        top_w = float(best.get("weight") or 0.0)
+                    grade_txt = str(decision.grade) if decision is not None else last_market_grade
+                    trades.append({
+                        "trade_date": td,
+                        "turnover": day_turnover,
+                        "cost_pct": day_cost,
+                        "cost_amount": 0.0,
+                        "n_holdings": n_holdings_today,
+                        "top_holding": top_code,
+                        "top_weight": top_w,
+                        "risk_status": "hold",
+                        "risk_issues": "",
+                        "position_scale": 1.0,
+                        "book_state": decision.state if decision is not None else "",
+                        "market_grade": grade_txt,
+                        "regime": last_regime,
+                    })
+                    holdings_log.append({
+                        "trade_date": td,
+                        "n_holdings": n_holdings_today,
+                        "turnover": day_turnover,
+                        "cost_pct": day_cost,
+                        "holdings": held_rows,
+                    })
 
             _append_book_bars(index_rows, asset_hist, day_ohlcv)
             # 空仓也 park：主动清仓后补国债，避免现金闲置
