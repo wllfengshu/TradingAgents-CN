@@ -92,7 +92,7 @@ async def test_closed_and_unknown_mark_all_failed():
 
 def test_get_current_strategy_is_one_of_known():
     name = ExecutionStrategy().get_current_strategy()
-    assert name in {"auction_sell", "twap_buy", "final", "closed"}
+    assert name in {"auction_sell", "twap_buy", "limit", "final", "closed"}
 
 
 def test_stats_reset():

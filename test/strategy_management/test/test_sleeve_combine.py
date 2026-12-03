@@ -1,6 +1,11 @@
 """灯色合成：股票、行业 ETF、低波和当前持仓。"""
 
-from zstock.strategy_management.sleeve_combine import combine_by_light
+from zstock.strategy_management.sleeve_combine import (
+    cap_stock_budget,
+    combine_by_light,
+    fit_industry_beside_stocks,
+    inverse_vol_weights,
+)
 
 
 def test_green_buys_stocks_then_industry_then_low_vol():
@@ -19,7 +24,7 @@ def test_green_buys_stocks_then_industry_then_low_vol():
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
-def test_yellow_keeps_wanted_stocks_and_buys_industry_etf():
+def test_yellow_sells_stocks_and_buys_industry_etf():
     weights = combine_by_light(
         "yellow",
         current={"600000": 0.20, "600001": 0.10, "512880": 0.70},
@@ -27,14 +32,14 @@ def test_yellow_keeps_wanted_stocks_and_buys_industry_etf():
         industry={"512010": 0.50, "511260": 0.50},
         low_vol={"511090": 0.35, "511260": 0.35, "518880": 0.30},
     )
-    assert abs(weights["600000"] - 0.20) < 1e-8
+    assert "600000" not in weights
     assert "600001" not in weights
     assert "600002" not in weights
     assert "512880" not in weights
     assert abs(weights["512010"] - 0.50) < 1e-8
-    assert abs(weights["511090"] - 0.105) < 1e-8
-    assert abs(weights["511260"] - 0.105) < 1e-8
-    assert abs(weights["518880"] - 0.09) < 1e-8
+    assert abs(weights["511090"] - 0.175) < 1e-8
+    assert abs(weights["511260"] - 0.175) < 1e-8
+    assert abs(weights["518880"] - 0.15) < 1e-8
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
@@ -49,7 +54,98 @@ def test_red_drops_stocks_keeps_wanted_industry_and_buys_low_vol():
     assert "600000" not in weights
     assert "512480" not in weights
     assert "512010" not in weights
-    assert abs(weights["512880"] - 0.30) < 1e-8
-    assert abs(weights["511090"] - 0.245) < 1e-8
-    assert abs(weights["511520"] - 0.21) < 1e-8
+    assert "512880" not in weights
+    assert abs(weights["511090"] - 0.35) < 1e-8
+    assert abs(weights["511260"] - 0.35) < 1e-8
+    assert abs(weights["511520"] - 0.30) < 1e-8
     assert abs(sum(weights.values()) - 1.0) < 1e-8
+
+
+def test_stock_budget_scales_down_and_does_not_scale_up():
+    capped = cap_stock_budget(
+        {"600000": 0.2, "600001": 0.2, "600002": 0.2, "600003": 0.2, "600004": 0.2},
+        0.5,
+    )
+    assert abs(sum(capped.values()) - 0.5) < 1e-8
+    assert abs(capped["600000"] - 0.1) < 1e-8
+    small = cap_stock_budget({"600000": 0.2, "600001": 0.2}, 0.5)
+    assert abs(sum(small.values()) - 0.4) < 1e-8
+
+
+def test_reserved_industry_budget_stays_when_stocks_fill_thirty_percent():
+    stocks = cap_stock_budget(
+        {f"60000{i}": 0.2 for i in range(5)},
+        0.3,
+    )
+    industry = fit_industry_beside_stocks(
+        {"512880": 0.4, "512660": 0.3, "512010": 0.3},
+        stocks,
+        {},
+        {},
+        0.2,
+        refill=False,
+    )
+    weights = combine_by_light(
+        "green",
+        current={},
+        stocks=stocks,
+        industry=industry,
+        low_vol={"511090": 0.35, "511260": 0.35, "518880": 0.30},
+    )
+    assert abs(sum(stocks.values()) - 0.3) < 1e-8
+    assert abs(sum(industry.values()) - 0.2) < 1e-8
+    assert abs(sum(weights[c] for c in stocks) - 0.3) < 1e-8
+    assert abs(sum(weights[c] for c in industry) - 0.2) < 1e-8
+    assert abs(weights["511090"] + weights["511260"] + weights["518880"] - 0.5) < 1e-8
+    assert abs(sum(weights.values()) - 1.0) < 1e-8
+
+
+def test_full_stock_budget_leaves_no_industry():
+    fitted = fit_industry_beside_stocks(
+        {"512480": 0.4, "512400": 0.3, "511260": 0.3},
+        {"600000": 0.5},
+        {"600000": "SW2半导体"},
+        {},
+        0.0,
+    )
+    assert fitted == {}
+
+
+def test_industry_skips_same_theme_and_keeps_weights_when_names_stay():
+    industry = {"512880": 0.5, "512480": 0.5}
+    sectors = {"603186": "SW2元件"}
+    fresh = fit_industry_beside_stocks(industry, {"603186": 0.2}, sectors, {}, 0.3)
+    assert "512480" not in fresh
+    assert abs(fresh["512880"] - 0.3) < 1e-8
+    held = fit_industry_beside_stocks(
+        {"512880": 0.9},
+        {"603186": 0.2},
+        sectors,
+        {"512880": 0.2},
+        0.3,
+    )
+    assert abs(held["512880"] - 0.3) < 1e-8
+
+
+def test_blocked_theme_is_not_refilled_into_other_etfs():
+    fitted = fit_industry_beside_stocks(
+        {"512880": 0.5, "512480": 0.5},
+        {"603186": 0.5},
+        {"603186": "SW2元件"},
+        {},
+        0.5,
+        refill=False,
+    )
+    assert "512480" not in fitted
+    assert abs(fitted["512880"] - 0.25) < 1e-8
+
+
+def test_inverse_vol_keeps_the_total_and_cuts_the_wilder_name():
+    weights = inverse_vol_weights(
+        {"600000": 0.25, "600001": 0.25},
+        {"600000": 0.02, "600001": 0.04},
+        0.5,
+    )
+    assert abs(sum(weights.values()) - 0.5) < 1e-8
+    assert abs(weights["600000"] - (1.0 / 3.0)) < 1e-8
+    assert abs(weights["600001"] - (1.0 / 6.0)) < 1e-8

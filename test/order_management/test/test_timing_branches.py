@@ -28,6 +28,7 @@ class StubExec:
         ((9, 27), "closed"),
         ((10, 0), "twap_buy"),
         ((12, 0), "closed"),
+        ((14, 52), "limit"),
         ((14, 58), "final"),
         ((15, 5), "closed"),
     ],

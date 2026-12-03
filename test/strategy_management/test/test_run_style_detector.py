@@ -43,7 +43,7 @@ async def test_run_detection_mocks_query_and_style(monkeypatch):
     def _detect(ohlcv, td):
         return {
             "regime": "neutral",
-            "autocorr": 0.01,
+            "volume_gap": 0.01,
             "strength": 0.2,
             "momentum_weight": 0.5,
             "reversal_weight": 0.5,
@@ -70,7 +70,7 @@ def test_save_and_plot_results(tmp_path):
         {
             "trade_date": "2024-01-02",
             "regime": "momentum",
-            "autocorr": 0.12,
+            "volume_gap": 0.12,
             "strength": 0.8,
             "momentum_weight": 0.7,
             "reversal_weight": 0.3,
@@ -78,7 +78,7 @@ def test_save_and_plot_results(tmp_path):
         {
             "trade_date": "2024-01-03",
             "regime": "reversal",
-            "autocorr": float("nan"),
+            "volume_gap": float("nan"),
             "strength": 0.4,
             "momentum_weight": 0.3,
             "reversal_weight": 0.7,
@@ -86,7 +86,7 @@ def test_save_and_plot_results(tmp_path):
         {
             "trade_date": "2024-01-04",
             "regime": "neutral",
-            "autocorr": 0.0,
+            "volume_gap": 0.0,
             "strength": 0.1,
             "momentum_weight": 0.5,
             "reversal_weight": 0.5,
@@ -157,7 +157,7 @@ async def test_main_db_fail_empty_and_success(tmp_path, monkeypatch):
         {
             "trade_date": "2024-01-02",
             "regime": "neutral",
-            "autocorr": 0.0,
+            "volume_gap": 0.0,
             "strength": 0.1,
             "momentum_weight": 0.5,
             "reversal_weight": 0.5,

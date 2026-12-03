@@ -1,7 +1,7 @@
 """行业 ETF 策略。自己向 query_service 要日线，输出要买的代码和权重。
 
-规则与原来的中性行业仓相同：七只行业 ETF 里动量为正、且不弱于指数过多的，
-按波动倒数加权，单只有上限；正动量只数不够时压低行业仓。空出来的权重买国债。
+七只行业 ETF 里，近 20 日收益为正、且不低于指数的，按收益高低排序。
+两天回调不会把仍在上涨的品种打成 0 分。入选后按波动倒数加权。空出来的权重买国债。
 """
 
 from __future__ import annotations
@@ -39,7 +39,6 @@ def industry_targets(
         _cap_weights,
         _cfg,
         _end_i,
-        _momentum_score,
         _pick_codes,
         _portfolio_vol,
         _ready,
@@ -78,16 +77,14 @@ def industry_targets(
             continue
         if not _ready(closes, code, i, params=params):
             continue
-        prices = _window(series, i, mom_window)
-        score = _momentum_score(prices) if prices is not None else 0.0
+        etf_ret = _trailing_ret(series, i, mom_window)
+        score = float(etf_ret) if etf_ret is not None and etf_ret > 0 else 0.0
         if score > 0:
             positive_n += 1
         if score <= 0:
             continue
-        if index_ret is not None:
-            etf_ret = _trailing_ret(series, i, mom_window)
-            if etf_ret is not None and etf_ret < index_ret + rel_gate:
-                continue
+        if index_ret is not None and etf_ret < index_ret + rel_gate:
+            continue
         if exit_ma20:
             ma = _sma(series, i, 20)
             px = series[i] if 0 <= i < len(series) else None

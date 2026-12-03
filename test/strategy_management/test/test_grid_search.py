@@ -32,7 +32,6 @@ def test_build_factor_config_writes_top_k(strategy_params, tmp_path):
     params = RealGridSearchOptimizer.baseline_params()
     cfg = opt._build_factor_config(params)
     assert cfg["final_score"]["top_k"] == params["top_k"]
-    assert cfg["final_score"]["by_regime"]["reversal"]["top_k"] == params["top_k"]
     assert abs(
         cfg["final_score"]["weights"]["sector"]
         + cfg["final_score"]["weights"]["dragon"]

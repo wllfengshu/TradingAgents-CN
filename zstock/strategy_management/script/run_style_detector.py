@@ -145,11 +145,11 @@ def _plot_results(results: List[dict], output_dir: Path) -> None:
     # 上图：自相关系数走势
     colors = [_REGIME_COLORS.get(r, "#95a5a6") for r in regimes]
     ax1.bar(range(len(dates)), gaps, color=colors, width=1.0, alpha=0.8)
-    ax1.axhline(y=0.20, color="#e74c3c", linestyle="--", alpha=0.5, label="momentum (+0.20)")
-    ax1.axhline(y=-0.20, color="#2ecc71", linestyle="--", alpha=0.5, label="reversal (-0.20)")
+    ax1.axhline(y=0.10, color="#e74c3c", linestyle="--", alpha=0.5, label="momentum (+0.10)")
+    ax1.axhline(y=-0.10, color="#2ecc71", linestyle="--", alpha=0.5, label="reversal (-0.10)")
     ax1.axhline(y=0, color="black", linestyle="-", alpha=0.3)
     ax1.set_ylabel("Volume gap")
-    ax1.set_title("Market style: recent amount versus the rest of 20 days")
+    ax1.set_title("Market style: 20-day amount versus 120-day amount")
     ax1.legend(loc="upper right")
     ax1.grid(alpha=0.3)
 

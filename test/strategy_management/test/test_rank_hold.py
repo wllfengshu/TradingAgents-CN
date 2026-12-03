@@ -45,6 +45,60 @@ def test_missing_from_short_list_is_kept():
     assert len(weights) == 3
 
 
+def test_green_drops_name_missing_from_list():
+    weights = rank_stock_weights(
+        _signals(),
+        ["600009", "600002"],
+        n=3,
+        buffer=0,
+        cap=0.2,
+        drop_unranked=True,
+    )
+    assert "600009" not in weights
+    assert "600002" in weights
+    assert "600001" in weights
+    assert len(weights) == 3
+
+
+def test_young_holding_is_not_sold_for_rank():
+    weights = rank_stock_weights(
+        _signals(),
+        ["600009"],
+        n=3,
+        buffer=0,
+        cap=0.2,
+        drop_unranked=True,
+        held_since={"600009": "2025-08-01"},
+        trade_date="2025-08-04",
+        min_hold_days=5,
+    )
+    assert "600009" in weights
+
+
+def test_young_holding_ranked_inside_buffer_is_kept():
+    weights = rank_stock_weights(
+        _signals(),
+        ["600002"],
+        n=3,
+        buffer=0,
+        cap=0.2,
+        drop_unranked=True,
+        held_since={"600002": "2025-08-01"},
+        trade_date="2025-08-04",
+        min_hold_days=5,
+    )
+    assert "600002" in weights
+
+
+def test_sector_cap_skips_a_third_name_from_the_same_sector():
+    signals = _signals()
+    signals["sector_code"] = ["A", "A", "A", "B", "B", "B"]
+    weights = rank_stock_weights(
+        signals, [], n=3, buffer=0, cap=0.2, max_per_sector=2
+    )
+    assert list(weights) == ["600001", "600002", "600004"]
+
+
 def test_sells_when_rank_leaves_buffer():
     weights = rank_stock_weights(
         _signals(),
@@ -57,3 +111,22 @@ def test_sells_when_rank_leaves_buffer():
     assert "600002" in weights
     assert "600001" in weights
     assert len(weights) == 3
+
+
+def test_theme_cap_also_limits_young_holdings():
+    signals = _signals()
+    signals["sector_code"] = ["A"] * 6
+    weights = rank_stock_weights(
+        signals,
+        ["600001", "600002", "600003"],
+        n=3,
+        buffer=0,
+        cap=0.2,
+        drop_unranked=True,
+        held_since={code: "2025-08-01" for code in ("600001", "600002", "600003")},
+        trade_date="2025-08-04",
+        min_hold_days=20,
+        max_per_sector=2,
+        hold_respects_cap=True,
+    )
+    assert len(weights) == 2

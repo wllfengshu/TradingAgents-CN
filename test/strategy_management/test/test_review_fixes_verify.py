@@ -10,7 +10,6 @@ import pytest
 
 from zstock.common.config.strategy_config import build_runtime_config
 from zstock.strategy_management import market_book as mb
-from zstock.strategy_management.strategy_section.exit import f35_map_from_ohlcv
 from zstock.strategy_management.market_book import (
     BOND,
     BOND30,
@@ -44,18 +43,6 @@ def test_industry_alignment_with_longer_index():
     w = industry_targets(closes, held=[INDUSTRY_ETFS[0]])
     assert INDUSTRY_ETFS[0] in w
     assert abs(sum(w.values()) - 1.0) < 1e-6
-
-
-def test_defensive_with_uneven_lengths():
-    dw = MarketBook()._defensive_targets(
-        {
-            BOND: [100.0] * 80,
-            BOND30: [100.0] * 80,
-            GOLD: [100.0 + i * 0.5 for i in range(80)],
-            POLICY: [100.0] * 40,
-        }
-    )
-    assert abs(sum(dw.values()) - 1.0) < 1e-6
 
 
 def test_entry_price_fill_open_and_hard_stop_on_low():
@@ -165,22 +152,12 @@ def test_stamp_tax_buy_sell_asymmetry():
     assert c_sell["cost_pct"] == pytest.approx(0.0020)
 
 
-def test_market_book_gold_snapshot_roundtrip():
-    book = MarketBook(confirm_green_days=2)
-    book._gold_active = "gold"
-    book._gold_wish = "gold"
-    book._gold_wish_streak = 3
-    book._gold_peak = 9.5
-    book._gold_cooldown = 4
-    book.state = "defense"
+def test_market_book_snapshot_roundtrip():
+    book = MarketBook()
     book._last_date = "2024-06-01"
     other = MarketBook()
     other.restore(book.snapshot())
-    assert other._gold_active == "gold"
-    assert other._gold_wish_streak == 3
-    assert other._gold_peak == pytest.approx(9.5)
-    assert other._gold_cooldown == 4
-    assert other.state == "defense"
+    assert other._last_date == "2024-06-01"
 
 
 def test_book_result_costs_and_deep_merge_and_init_override():
@@ -244,10 +221,6 @@ def test_f35_from_ohlcv_and_runtime_stamp():
             }
         )
     }
-    td = dates[-1].strftime("%Y-%m-%d")
-    f35 = f35_map_from_ohlcv(ohlcv, td, {"600000"})
-    assert "600000" in f35 and np.isfinite(f35["600000"])
-
     rt = build_runtime_config()
     assert float(rt["turnover_control"]["stamp_tax"]) == pytest.approx(0.0005)
 

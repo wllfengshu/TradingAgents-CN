@@ -104,6 +104,46 @@ async def test_no_orders_when_already_aligned(target_holdings, real_price_map, f
 
 
 @pytest.mark.asyncio
+async def test_session_sells_on_intraday_drawdown(target_holdings, real_price_map, fake_db, initial_capital):
+    from datetime import datetime
+
+    row = target_holdings.iloc[0]
+    code = str(row["code"])
+    lots = OrderGenerator().lots_from_positions(
+        pd.DataFrame([{"code": code, "weight": float(row["weight"])}]),
+        real_price_map,
+        initial_capital,
+    )
+    vol = int(lots.iloc[0]["volume"])
+    px = real_price_map[code]
+    pipe = _pipe(
+        real_price_map,
+        fake_db,
+        positions=[make_position(code, vol, px)],
+        capital=initial_capital,
+    )
+    target = pd.DataFrame([{"code": code, "weight": float(row["weight"])}])
+
+    async def _noop(_seconds):
+        return None
+
+    out = await pipe.run_session(
+        target,
+        current_positions=pd.DataFrame([{"stock_code": code, "volume": vol}]),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+        clocks=[datetime(2024, 1, 2, 9, 30), datetime(2024, 1, 2, 10, 0)],
+        prices_at=lambda now: {code: px * 0.8},
+        sleeper=_noop,
+    )
+    sells = [a for a in out["intraday"] if a.get("action") == "sell" and a.get("code") == code]
+    assert sells
+    assert out["open"]["status"] == "no_orders"
+
+
+@pytest.mark.asyncio
 async def test_auction_partial_when_buys_deferred(target_holdings, real_price_map, fake_db, initial_capital):
     pipe = _pipe(real_price_map, fake_db, capital=initial_capital)
     out = await pipe.execute_full_pipeline(

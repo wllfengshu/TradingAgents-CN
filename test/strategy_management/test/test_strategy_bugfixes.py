@@ -5,7 +5,6 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from zstock.strategy_management.strategy_section.exit import rank_force_exit_codes
 from zstock.strategy_management.strategy_section.selection import score_and_compose_final
 from zstock.strategy_management.strategy_section.universe import normalize_universe_mode
 
@@ -58,16 +57,6 @@ def test_missing_force_doc_inflow_keeps_missing_skips_gate():
     assert "600000" in codes
     assert "600001" in codes  # 缺文档保留
     assert "600002" not in codes
-
-
-def test_rank_exit_forces_names_absent_from_signals():
-    held = pd.DataFrame({"code": ["A", "GONE"], "weight": [0.5, 0.5]})
-    sig = pd.DataFrame({"code": ["A", "B"], "rank": [1, 2]})
-    force = rank_force_exit_codes(
-        held, sig, {"rank_percentile_threshold": 0.99}
-    )
-    assert "GONE" in force
-    assert "A" not in force  # 仍在池且排名好
 
 
 def test_universe_mode_api():

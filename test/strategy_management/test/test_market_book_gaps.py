@@ -21,46 +21,13 @@ from zstock.strategy_management.market_book import (
 from zstock.strategy_management.strategy_industry_etf import industry_targets
 
 
-def test_regime_step_off_and_confirm():
-    n = mb.REGIME_MA + 10
-    # 长期 100，末尾腰斩 → 低于 MA
-    series = [100.0] * n
-    series[-1] = 10.0
-    off, streak = MarketBook()._regime_step(series, n - 1, False, 0)
-    assert isinstance(off, bool) and streak == 0
-    # already off, price still below → streak 清零
-    off2, streak2 = MarketBook()._regime_step(series, n - 1, True, 3)
-    assert off2 is True and streak2 == 0
-    # recovering above MA accumulates streak / 可能解锁
-    up = [50.0] * mb.REGIME_MA + [200.0] * (mb.REGIME_CONFIRM + 2)
-    off3, streak3 = MarketBook()._regime_step(up, len(up) - 1, True, mb.REGIME_CONFIRM - 1)
-    assert isinstance(off3, bool) and streak3 >= 0
-
-
-def test_drawdown_lock_and_unlock():
-    bench = [100.0 + i * 0.1 for i in range(80)]
-    # trigger lock
-    locked, age, peak = MarketBook()._drawdown_step(bench, 70, nav=80.0, peak=100.0, dd_lock=False, lock_age=0)
-    assert locked is True
-    # unlock path: enough days + above repair MA + positive trailing return
-    for age_i in range(1, mb.DD_MIN_DAYS + 5):
-        locked, age, peak = MarketBook()._drawdown_step(
-            bench, 70, nav=110.0, peak=peak, dd_lock=True, lock_age=age_i
-        )
-    assert isinstance(locked, bool)
-
-
 def test_market_book_snapshot_restore():
-    book = MarketBook(confirm_green_days=2)
-    book.state = "defense"
-    book.green_streak = 1
-    book.dd_lock = True
+    book = MarketBook()
+    book._last_date = "2024-01-10"
     snap = book.snapshot()
     book2 = MarketBook()
     book2.restore(snap)
-    assert book2.state == "defense"
-    assert book2.dd_lock is True
-    assert book2.confirm_green_days == 2
+    assert book2._last_date == "2024-01-10"
 
 
 def test_industry_targets_short_and_cap():

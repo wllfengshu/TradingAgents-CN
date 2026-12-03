@@ -93,6 +93,7 @@ class SignalFunnelMixin:
         logger.info(
             f"🎨 {td} 市场风格: {regime} | "
             f"volume_gap={style_info.get('volume_gap', 0):.3f} "
+            f"price_20d={style_info.get('price_return', float('nan'))} "
             f"momentum_w={style_info.get('momentum_weight', 0.5):.2f} "
             f"reversal_w={style_info.get('reversal_weight', 0.5):.2f}"
         )

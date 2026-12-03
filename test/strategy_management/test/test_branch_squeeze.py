@@ -7,9 +7,8 @@ from unittest.mock import AsyncMock
 import pandas as pd
 import pytest
 
-from zstock.strategy_management.strategy_section import execute as ex
-from zstock.strategy_management.strategy_section import exit as exit_policy
 from zstock.strategy_management.strategy_section.risk import RiskManager
+from zstock.strategy_management.strategy_section.schema import extract_market_grade
 from zstock.strategy_management.script import overnight_backtest as ob
 from zstock.strategy_management.strategy_section.selection import (
     _normalize_sector_ranks,
@@ -20,33 +19,14 @@ from zstock.strategy_management.strategy_section.selection import (
 
 def test_extract_grade_from_column():
     df = pd.DataFrame({"market_grade": ["green", "green"]})
-    assert ex.extract_market_grade(df) == "green"
+    assert extract_market_grade(df) == "green"
     df2 = pd.DataFrame({"market_grade": [None]})
-    assert ex.extract_market_grade(df2) == "unknown"
+    assert extract_market_grade(df2) == "unknown"
 
 
-def test_normalize_ranks_and_trend_empty():
+def test_normalize_ranks():
     assert _normalize_sector_ranks([]) == {}
     assert _normalize_sector_ranks([("S1", 1.0)]) == {"S1": 100.0}
-    # target_equity enabled but key 未命中 → 落到 overlay
-    assert (
-        ex.resolve_market_position_scale(
-            "yellow",
-            {"target_equity": {"enabled": True, "by_context": {}}, "market_overlay": {"position_scale_yellow": 0.44}},
-            regime="momentum",
-        )
-        == 0.44
-    )
-    assert (
-        exit_policy.trend_force_exit_codes(
-            set(),
-            "2024-01-02",
-            {"trend_exit": {"enabled": True}},
-            ohlcv_by_code={},
-            f35_by_code={},
-        )
-        == set()
-    )
 
 
 def test_resolve_gate_by_regime_partial_keys():

@@ -71,8 +71,8 @@ def test_decline_is_red():
 
 
 def test_gap_band_edges():
-    assert score_market_from_gap(0.03)["market_risk_level"] == "green"
-    assert score_market_from_gap(0.029)["market_risk_level"] == "yellow"
+    assert score_market_from_gap(0.01)["market_risk_level"] == "green"
+    assert score_market_from_gap(0.0)["market_risk_level"] == "yellow"
     assert score_market_from_gap(-0.03)["market_risk_level"] == "red"
     assert score_market_from_gap(-0.029)["market_risk_level"] == "yellow"
     nan = score_market_from_gap(float("nan"))
@@ -108,27 +108,68 @@ def test_replay_from_detail_matches_live():
     assert replay["market_composite_score"] == pytest.approx(live["market_composite_score"])
 
 
+FAST = {
+    "market_factors": {
+        "ma_window": 120,
+        "trend_band": 0.03,
+        "trend_band_green": 0.0,
+        "trend_release": 0.0,
+        "confirm_days": 1,
+        "scale_green": 1.0,
+        "scale_yellow": 0.4,
+        "scale_red": 0.0,
+    }
+}
+
+
 def test_light_holds_until_price_returns_to_average():
-    # 刚越过 3% 亮绿灯。下一天仍在均线上方、但不到 3%，灯保持。
-    up = [100.0] * 119 + [104.0]
-    assert score_market_from_closes(up)["market_risk_level"] == "green"
-    held = score_market_from_closes(up + [101.5])
+    # 站上均线就亮绿灯。下一天仍在均线上方，灯保持。
+    up = [100.0] * 119 + [101.0]
+    assert score_market_from_closes(up, params=FAST)["market_risk_level"] == "green"
+    held = score_market_from_closes(up + [101.5], params=FAST)
     assert held["trend_gap"] < 0.03
     assert held["market_risk_level"] == "green"
     # 回到均线下方，绿灯灭，还没到 -3%，是黄灯。
-    back = score_market_from_closes(up + [101.5, 99.0])
+    back = score_market_from_closes(up + [101.5, 99.0], params=FAST)
     assert back["trend_gap"] < 0
     assert back["market_risk_level"] == "yellow"
 
     down = [100.0] * 119 + [96.0]
-    assert score_market_from_closes(down)["market_risk_level"] == "red"
-    held_red = score_market_from_closes(down + [99.0])
+    assert score_market_from_closes(down, params=FAST)["market_risk_level"] == "red"
+    held_red = score_market_from_closes(down + [99.0], params=FAST)
     assert held_red["trend_gap"] < 0
     assert held_red["trend_gap"] > -0.03
     assert held_red["market_risk_level"] == "red"
-    released = score_market_from_closes(down + [99.0, 102.0])
+    released = score_market_from_closes(down + [99.0, 102.0], params=FAST)
     assert released["trend_gap"] > 0
-    assert released["market_risk_level"] == "yellow"
+    assert released["market_risk_level"] == "green"
+
+
+def test_light_waits_five_days_before_changing():
+    one = [100.0] * 119 + [101.0]
+    assert score_market_from_closes(one)["market_risk_level"] == "yellow"
+    five = [100.0] * 119 + [101.0] * 5
+    assert score_market_from_closes(five)["market_risk_level"] == "green"
+
+
+def test_days_below_the_average_add_up_across_yellow_and_red():
+    # 先站上均线并确认成绿灯，再连续收在均线下方。黄灯档和红灯档交替，天数仍累加。
+    green = [100.0] * 119 + [101.0] * 5
+    assert score_market_from_closes(green)["market_risk_level"] == "green"
+    four = score_market_from_closes(green + [99.0, 99.0, 96.0, 96.0])
+    assert four["market_risk_level"] == "green"
+    # 第 5 天只低于均线、还没到 −3%，落成黄灯。
+    fifth_yellow = score_market_from_closes(green + [99.0, 99.0, 96.0, 96.0, 99.0])
+    assert fifth_yellow["trend_gap"] < 0
+    assert fifth_yellow["trend_gap"] > -0.03
+    assert fifth_yellow["market_risk_level"] == "yellow"
+    # 第 5 天已经低于 −3%，落成红灯。
+    fifth_red = score_market_from_closes(green + [99.0, 99.0, 96.0, 96.0, 96.0])
+    assert fifth_red["trend_gap"] <= -0.03
+    assert fifth_red["market_risk_level"] == "red"
+    # 中间站回均线上方，天数清零，之后不满 5 天仍是绿灯。
+    reset = score_market_from_closes(green + [99.0, 99.0, 101.0, 99.0, 99.0, 99.0, 99.0])
+    assert reset["market_risk_level"] == "green"
 
 
 def test_detect_style_empty_and_missing_close_are_neutral():
@@ -140,16 +181,63 @@ def test_detect_style_empty_and_missing_close_are_neutral():
     assert no_close["regime"] == "neutral"
 
 
-def test_detect_style_trending_vs_alternating():
-    n = 40
-    r = 0.001 * np.arange(1, n)
-    trend_close = 100.0 * np.cumprod(np.concatenate([[1.0], 1.0 + r]))
-    mom = detect_style(make_ohlcv(len(trend_close), close=trend_close))
-    assert mom["regime"] == "momentum"
-    alt_close = np.where(np.arange(n) % 2 == 0, 100.0, 90.0)
-    rev = detect_style(make_ohlcv(n, close=alt_close))
-    assert rev["regime"] == "reversal"
-    assert abs(mom["momentum_weight"] + mom["reversal_weight"] - 1.0) < 1e-9
+RAW = {
+    "style_detector": {
+        "momentum_threshold": 0.1,
+        "reversal_threshold": -0.1,
+        "release": 0.0,
+        "short_window": 20,
+        "base_window": 120,
+        "price_window": 20,
+        "price_band": 0.02,
+    }
+}
+
+
+def _style_frame(n, close, amount):
+    return make_ohlcv(n, close=close, amount=amount)
+
+
+def test_heavy_volume_and_rising_price_is_momentum():
+    n = 140
+    close = np.linspace(100.0, 120.0, n)
+    amount = np.full(n, 1_000_000.0)
+    amount[-20:] = 1_400_000.0
+    out = detect_style(_style_frame(n, close, amount), params=RAW)
+    assert out["regime"] == "momentum"
+
+
+def test_heavy_volume_and_falling_price_is_reversal():
+    n = 140
+    close = np.linspace(120.0, 100.0, n)
+    amount = np.full(n, 1_000_000.0)
+    amount[-20:] = 1_400_000.0
+    out = detect_style(_style_frame(n, close, amount), params=RAW)
+    assert out["regime"] == "reversal"
+
+
+def test_quiet_rise_is_neutral_not_reversal():
+    n = 140
+    close = np.linspace(100.0, 120.0, n)
+    amount = np.full(n, 1_000_000.0)
+    amount[-20:] = 700_000.0
+    out = detect_style(_style_frame(n, close, amount), params=RAW)
+    assert out["regime"] == "neutral"
+
+
+def test_two_day_spike_does_not_change_style():
+    n = 140
+    close = np.linspace(100.0, 110.0, n)
+    amount = np.full(n, 1_000_000.0)
+    amount[-2:] = 3_000_000.0
+    out = detect_style(_style_frame(n, close, amount), params=RAW)
+    assert out["regime"] == "neutral"
+    from zstock.strategy_management.sentiment import _hold_style
+
+    assert _hold_style("momentum", 0.05, 0.03, 0.1, -0.1, 0.0, 0.02) == "momentum"
+    assert _hold_style("momentum", -0.01, 0.03, 0.1, -0.1, 0.0, 0.02) == "neutral"
+    assert _hold_style("neutral", 0.15, -0.03, 0.1, -0.1, 0.0, 0.02) == "reversal"
+    assert _hold_style("reversal", -0.2, 0.03, 0.1, -0.1, 0.0, 0.02) == "neutral"
 
 
 def test_calculate_market_sentiment_on_hs300(hs300_ohlcv):

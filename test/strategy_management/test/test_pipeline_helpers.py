@@ -147,19 +147,16 @@ async def test_execute_full_pipeline_no_signals_and_generate(monkeypatch):
     out = await pipe.execute_full_pipeline(
         trade_date="2024-01-02",
         precomputed_signals=empty,
-        config={"book_regime": {"enabled": False}},
     )
-    assert out["status"] == "no_signals"
+    assert out["status"] == "success"
+    assert float(out["results"]["final_holdings"]["weight"].sum()) == pytest.approx(1.0)
 
     async def _gen(**kwargs):
         return signal_schema.empty_signals_df("2024-01-02", "red", 0.0)
 
     monkeypatch.setattr(pipe, "_generate_signals", _gen)
-    out2 = await pipe.execute_full_pipeline(
-        trade_date="2024-01-02",
-        config={"book_regime": {"enabled": False}},
-    )
-    assert out2["status"] in ("no_signals", "success")
+    out2 = await pipe.execute_full_pipeline(trade_date="2024-01-02")
+    assert out2["status"] == "success"
 
 
 @pytest.mark.asyncio

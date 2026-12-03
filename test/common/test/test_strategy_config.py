@@ -59,7 +59,7 @@ def test_market_and_style_configs(strategy_params):
     )
     assert sc.get_style_detector_config() is style
 
-    neutral = sc.get_neutral_style(autocorr=0.1, strength=0.2)
+    neutral = sc.get_neutral_style(volume_gap=0.1, strength=0.2)
     assert neutral["regime"] == "neutral"
     assert neutral["momentum_weight"] == 0.5
     assert neutral["reversal_weight"] == 0.5
@@ -72,7 +72,6 @@ def test_build_runtime_and_risk_limits(strategy_params):
     expected_max = int(portfolio.get("max_holdings", top_k))
     assert runtime["portfolio_optimization"]["max_holdings"] == expected_max
     assert runtime["final_score"]["top_k"] == top_k
-    assert "weak_regime_protection" in runtime
     assert "adaptive_rebalance" in runtime
     assert "book_regime" in runtime
     assert runtime["turnover_control"]["min_hold_days"] == int(

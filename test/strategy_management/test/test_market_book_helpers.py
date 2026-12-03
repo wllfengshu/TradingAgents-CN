@@ -66,49 +66,29 @@ def test_cap_pick_ready_bond_gold():
     down = [200.0 - i * 0.8 for i in range(70)]
     bounce = down + [down[-1] * 1.02, down[-1] * 1.03, down[-1] * 1.04]
     assert mb._gold_sleeve_ok(bounce, len(bounce) - 1) is False
-    # defensive：上升选金；下跌反弹落政金债
+
+
+def test_industry_keeps_a_winner_whose_regression_slope_turned_down():
+    """20 日收益仍高、路径在最后两天回调时，不能因为回归斜率转负就被淘汰。"""
     n = 80
-    up_closes = {
-        BOND: [100.0] * n,
-        BOND30: [100.0] * n,
-        GOLD: [100.0 + i * 0.4 for i in range(n)],
-        mb.POLICY: [100.0] * n,
-    }
-    assert GOLD in MarketBook()._defensive_targets(up_closes)
-    bear_closes = {
-        BOND: [100.0] * n,
-        BOND30: [100.0] * n,
-        GOLD: bounce[-n:] if len(bounce) >= n else bounce,
-        mb.POLICY: [100.0] * n,
-    }
-    # pad bear gold to n if needed
-    g = list(bear_closes[GOLD])
-    if len(g) < n:
-        g = [g[0]] * (n - len(g)) + g
-    bear_closes[GOLD] = g[-n:]
-    dw_bear = MarketBook()._defensive_targets(bear_closes)
-    assert GOLD not in dw_bear
-    assert abs(dw_bear[mb.POLICY] - 0.40) < 1e-8
-    assert abs(dw_bear[BOND] - 0.60) < 1e-8
-    bank_up = {
-        BOND: [100.0] * n,
-        BOND30: [100.0] * n,
-        GOLD: list(bear_closes[GOLD]),
-        "512800": [100.0 + i * 0.4 for i in range(n)],
-        mb.POLICY: [100.0] * n,
-    }
-    dw_bank = MarketBook()._defensive_targets(bank_up)
-    assert abs(dw_bank["512800"] - 0.30) < 1e-8
-    assert abs(dw_bank[mb.POLICY] - 0.40) < 1e-8
-    assert abs(dw_bank[BOND] - 0.30) < 1e-8
-    assert GOLD not in dw_bank
-    both = dict(bank_up)
-    both[GOLD] = [100.0 + i * 0.4 for i in range(n)]
-    dw_both = MarketBook()._defensive_targets(both)
-    assert abs(dw_both[GOLD] - 0.30) < 1e-8
-    assert abs(dw_both["512800"] - 0.30) < 1e-8
-    assert abs(dw_both[mb.POLICY] - 0.40) < 1e-8
-    assert BOND not in dw_both
+    flat = [100.0] * n
+    closes = {code: list(flat) for code in INDUSTRY_ETFS}
+    for code in (BOND, BOND30, GOLD, mb.POLICY, mb.INDEX_CODE):
+        closes[code] = list(flat)
+    jagged = [100.0] * n
+    for i, px in enumerate(
+        [100, 112, 118, 124, 130, 128, 126, 124, 122, 120, 118, 122, 126, 124, 120, 116, 112, 108, 106, 110],
+        start=n - 20,
+    ):
+        jagged[i] = float(px)
+    smooth = [100.0] * n
+    for i in range(n - 21, n):
+        smooth[i] = 100.0 + (i - (n - 21)) * 0.15
+    closes["512480"] = jagged
+    closes["512800"] = smooth
+    weights = industry_targets(closes, held=[])
+    assert "512480" in weights
+    assert weights["512480"] > 0
 
 
 def test_industry_and_defense_edge(tmp_path):
@@ -131,35 +111,8 @@ def test_industry_and_defense_edge(tmp_path):
     assert INDUSTRY_ETFS[0] in w2
     assert abs(sum(w2.values()) - 1.0) < 1e-6
 
-    # short history → empty-ish defensive
-    short = {BOND: [100.0] * 5, GOLD: [100.0] * 5}
-    dw = MarketBook()._defensive_targets(short)
-    assert isinstance(dw, dict)
 
-
-def test_regime_drawdown_grade_holdings():
-    off, streak = MarketBook()._regime_step([100.0] * 5, 4, False, 0)
-    assert isinstance(off, bool)
-    # rising market
-    up = [100.0 + i for i in range(60)]
-    off2, streak2 = MarketBook()._regime_step(up, 50, False, 2)
-    assert isinstance(streak2, int)
-
-    # 从峰值回撤 ≥ DD_STOP → 上锁
-    locked, lock_age, peak = MarketBook()._drawdown_step(
-        bench=[100.0] * 40, i=30, nav=85.0, peak=100.0, dd_lock=False, lock_age=0
-    )
-    assert locked is True
-    locked2, lock_age2, peak2 = MarketBook()._drawdown_step(
-        bench=[100.0 + i * 0.5 for i in range(80)],
-        i=70,
-        nav=100.0,
-        peak=100.0,
-        dd_lock=True,
-        lock_age=20,
-    )
-    assert isinstance(locked2, bool) and peak2 > 0
-
+def test_holdings_and_trade_band():
     hf = holdings_frame({})
     assert BOND in set(hf["code"])
     hf2 = holdings_frame({"600000": 0.4, "600001": 0.6})
@@ -210,7 +163,7 @@ def test_build_bars_closes_compose_positions():
 
 
 def test_market_book_prepare_and_step_branches():
-    book = MarketBook(confirm_green_days=2)
+    book = MarketBook()
     book.prepare_for_date("2024-01-02")
     d1 = book.step("2024-01-02", "green", index_closes=[100.0] * 40, nav=1e6)
     assert d1.state in ("neutral", "attack", "defense")
