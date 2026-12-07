@@ -323,6 +323,8 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
         "exit_rules": {
             "hard_stop_loss_pct": float(exit_rules.get("hard_stop_loss_pct", -0.08)),
             "hard_stop_enabled": bool(exit_rules.get("hard_stop_enabled", True)),
+            "min_stock_price": float(exit_rules.get("min_stock_price", 5)),
+            "trend_trail_pct": float(exit_rules.get("trend_trail_pct", -0.05)),
             "flat_after_bad_days": int(exit_rules.get("flat_after_bad_days", 5)),
             "no_signal_action": str(exit_rules.get("no_signal_action", "hold")),
             "no_signal_reduce_scale": float(exit_rules.get("no_signal_reduce_scale", 0.5)),

@@ -256,7 +256,6 @@ class RealGridSearchOptimizer:
         fee: float,
     ) -> Dict[str, Any]:
         from zstock.strategy_management.pipeline import StrategyPipeline
-        from zstock.strategy_management.strategy_section.risk import RiskManager
         from zstock.strategy_management.script.backtester import Backtester
         from zstock.strategy_management.turnover_controller import TurnoverController
 
@@ -284,19 +283,13 @@ class RealGridSearchOptimizer:
             sc_mod._STRATEGY_PARAMS_PATH = Path(tmp_path)
             _clear_strategy_caches()
 
-            top_k = int(params["top_k"])
-            risk = RiskManager(
-                risk_limits={
-                    "top_k": top_k,
-                    "min_holdings": max(1, top_k - 2),
-                    "max_holdings": top_k * 2,
-                    "max_weight_per_stock": float(params["max_weight_per_stock"]),
-                    "max_sector_exposure": float(params["max_sector_exposure"]),
-                    "max_top5_concentration": 1.0,
-                    "weight_sum_tolerance": 1e-3,
-                    "allow_cash": True,
-                }
-            )
+            # top_k/max_weight_per_stock/max_sector_exposure 这几项真正生效的路径
+            # 是 _build_factor_config 写进 factor_cfg["portfolio"]/["final_score"]
+            # 再落到 tmp_path 配置文件（StrategyPipeline(config_path=tmp_path) 会读取）。
+            # 之前这里还单独构造了一个 RiskManager(risk_limits=...) 传给
+            # StrategyPipeline(risk_manager=risk)，但 RiskManager 从未被
+            # pipeline.py 实际消费，是完全重复且无效的死代码，已删除
+            # （StrategyPipeline 构造函数现在也不再接受 risk_manager 参数）。
             tov = TurnoverController(
                 buffer_threshold=float(params["buffer_threshold"]),
                 fee_rate=fee,
@@ -304,7 +297,6 @@ class RealGridSearchOptimizer:
             )
             strategy = StrategyPipeline(
                 config_path=tmp_path,
-                risk_manager=risk,
                 turnover_controller=tov,
             )
             bt = Backtester(

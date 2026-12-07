@@ -6,6 +6,7 @@ import pytest
 
 from zstock.strategy_management.strategy_section.selection import (
     _passes_m4_gate,
+    pick_one_force_per_sector,
     score_and_compose_final,
 )
 
@@ -78,3 +79,14 @@ def test_compose_final_force_raw_and_missing_active():
     # threshold 0.0: -0.01 < 0 fails inflow
     assert ranked[0]["code"] == "600000"
     assert ranked[0]["force_composite_score"] == pytest.approx(50.0)
+
+
+def test_one_force_name_per_sector_skips_a_sector_that_failed_the_gate():
+    rows = [
+        {"code": "600001", "sector_code": "A", "force_passed": True, "force_composite_score": 80},
+        {"code": "600002", "sector_code": "A", "force_passed": True, "force_composite_score": 60},
+        {"code": "600003", "sector_code": "B", "force_passed": False, "force_composite_score": 90},
+        {"code": "600004", "sector_code": "C", "force_passed": True, "force_composite_score": 70},
+    ]
+    picked = pick_one_force_per_sector(rows, ["A", "B", "C"])
+    assert [row["code"] for row in picked] == ["600001", "600004"]

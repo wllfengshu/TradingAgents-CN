@@ -1,7 +1,6 @@
 """按灯把截面、行业 ETF、低波三份结果和当前持仓合成一个目标仓。
 
-绿灯先买股票，再买行业 ETF，最后用低波补满。
-黄灯卖掉股票。行业 ETF 按自己的预算买，其余用低波补上。
+绿灯和黄灯先放股票，再放行业 ETF，最后用低波补满。股票合计由灯和风格放缩。
 红灯卖掉股票和行业 ETF，全部换成低波。
 """
 
@@ -142,6 +141,45 @@ def inverse_vol_weights(
     return {code: weight for code, weight in assigned.items() if weight > 1e-12}
 
 
+_LIGHT_SCALE = {"green": 1.0, "yellow": 0.5, "red": 0.0}
+_STYLE_SCALE = {"momentum": 1.0, "neutral": 0.7, "reversal": 0.4}
+
+
+def equity_budget(
+    grade: str,
+    regime: str,
+    table: Mapping[str, Mapping[str, float]] | None = None,
+) -> float:
+    """灯和风格一起决定股票最多占多少。红灯为 0。不超过截面自己算出的权重。
+
+    table 可选 "cap" 键：灯×风格算出的预算再叠加一个总硬顶（不改 light/style 两张表本身，
+    只在它们算出的结果上再封顶，比如 cap=0.4 时 green+momentum 从 100% 压到 40%，
+    原本就低于硬顶的组合不受影响）。
+    """
+    lights = dict(_LIGHT_SCALE)
+    styles = dict(_STYLE_SCALE)
+    cap = None
+    if table:
+        lights.update({str(k).lower(): float(v) for k, v in (table.get("light") or {}).items()})
+        styles.update({str(k).lower(): float(v) for k, v in (table.get("style") or {}).items()})
+        if table.get("cap") is not None:
+            cap = float(table["cap"])
+    light = str(grade or "yellow").lower()
+    style = str(regime or "neutral").lower()
+    if light not in lights:
+        light = "yellow"
+    if style not in styles:
+        style = "neutral"
+    room = float(lights[light]) * float(styles[style])
+    if room < 0:
+        room = 0.0
+    elif room > 1:
+        room = 1.0
+    if cap is not None:
+        room = min(room, max(0.0, cap))
+    return room
+
+
 def cap_stock_budget(stocks: Mapping[str, float], budget: float) -> Dict[str, float]:
     """股票权重合计不超过 budget。不超过时不放大。"""
     cleaned = {code: weight for code, weight in _clean(stocks).items() if is_stock(code)}
@@ -207,6 +245,35 @@ def apply_drawdown_brake(
     return _clean(out)
 
 
+def lock_same_day_buys(
+    target: Mapping[str, float],
+    floors: Mapping[str, float],
+) -> Dict[str, float]:
+    """当天买入的股票权重不能低于 floors。合计超过 1 时，只缩小不受这个下限保护的部分。"""
+    out = _clean(target)
+    locked = _clean(floors)
+    if not locked:
+        return out
+    for code, floor in locked.items():
+        out[code] = max(out.get(code, 0.0), floor)
+    total = sum(out.values())
+    if total <= 1.0 + 1e-8:
+        return _clean(out)
+    flexible = {code: max(0.0, weight - locked.get(code, 0.0)) for code, weight in out.items()}
+    flex_sum = sum(flexible.values())
+    excess = total - 1.0
+    if flex_sum <= 1e-8:
+        scale = 1.0 / total
+        return _clean({code: weight * scale for code, weight in out.items()})
+    ratio = max(0.0, (flex_sum - excess) / flex_sum)
+    result: Dict[str, float] = {}
+    for code, weight in out.items():
+        floor = locked.get(code, 0.0)
+        extra = max(0.0, weight - floor)
+        result[code] = floor + extra * ratio
+    return _clean(result)
+
+
 def combine_by_light(
     grade: str,
     current: Mapping[str, float],
@@ -220,19 +287,10 @@ def combine_by_light(
     stock_w = {c: w for c, w in _clean(stocks).items() if is_stock(c)}
     industry_w = _clean(industry)
     low_w = _clean(low_vol)
-    if grade == "green":
-        out = _fit(stock_w, 1.0)
-        residual = 1.0 - sum(out.values())
-        etf = {c: w for c, w in industry_w.items() if c in _INDUSTRY}
-        taken = _fit(etf, residual)
-        _add(out, taken)
-        residual = 1.0 - sum(out.values())
-        _add(out, _fill(low_w, residual))
-        return _clean(out)
     if grade == "red":
         return _clean(_fill(low_w, 1.0))
-    out: Dict[str, float] = {}
-    residual = 1.0
+    out = _fit(stock_w, 1.0)
+    residual = 1.0 - sum(out.values())
     etf = {c: w for c, w in industry_w.items() if c in _INDUSTRY}
     taken = _fit(etf, residual)
     _add(out, taken)

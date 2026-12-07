@@ -859,6 +859,7 @@ class Backtester:
         self._warmup_book_history(index_rows, asset_hist, trade_dates[0])
 
         for i, td in enumerate(trade_dates):
+            self.strategy._hard_stop_block = set()
             day_ohlcv = ohlcv_provider(td) or {}
             nav_for_book = equity
 
@@ -896,6 +897,16 @@ class Backtester:
                     industry_stop_pct=0.0 if book_on else industry_stop_pct,
                     industry_codes=industry_codes,
                     enabled=hard_stops_enabled,
+                )
+                before_codes = set(start_weights)
+                after_codes = set()
+                if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
+                    after_codes = {
+                        normalize_code(str(code))
+                        for code in last_holdings["code"].tolist()
+                    }
+                self.strategy.note_hard_stop_sells(
+                    code for code in before_codes - after_codes if is_stock(code)
                 )
                 if stop_cost > 0:
                     day_cost += stop_cost
@@ -1435,12 +1446,7 @@ class Backtester:
             if is_t0(code) or weight <= 1e-8:
                 continue
             entry = str(row.get("entry_date") or "")[:10]
-            locked = float(row.get("locked_weight") or 0.0)
-            floor = 0.0
-            if entry == td:
-                floor = weight
-            elif locked > 1e-8:
-                floor = min(locked, weight)
+            floor = weight if entry == td else 0.0
             if floor > 1e-8:
                 floors[code] = floor
         if not floors:
@@ -1632,16 +1638,44 @@ class Backtester:
                 continue
             close_today = float(today_row.get("close", np.nan))
             open_today = float(today_row.get("open", close_today))
-            if np.isnan(close_today) or close_today <= 0:
-                name_rets[code] = 0.0
-                basis_w = _positive(row.get("basis_weight"))
-                _keep_unfilled(
-                    basis_w if basis_w is not None else float(row["weight"]),
-                    basis_w if basis_w is not None else float(row["weight"]),
-                    row.get("entry_date"),
-                    ep_f,
-                )
-                continue
+            raw_entry = row.get("entry_date")
+            entry_text = "" if raw_entry is None else str(raw_entry)[:10]
+            already_bought = (
+                entry_text not in ("", "nan", "NaT", "None")
+                and ep_f == ep_f
+                and ep_f > 0
+            )
+            quote_bad = (
+                np.isnan(close_today)
+                or close_today <= 0
+                or (is_stock(code) and open_today == open_today and open_today < 0)
+            )
+            below_min = (
+                is_stock(code)
+                and not already_bought
+                and close_today == close_today
+                and close_today < self._min_stock_price()
+            )
+            if quote_bad or below_min:
+                if already_bought and not quote_bad:
+                    pass
+                else:
+                    name_rets[code] = 0.0
+                    basis_w = _positive(row.get("basis_weight"))
+                    if already_bought:
+                        _keep_unfilled(
+                            basis_w if basis_w is not None else float(row["weight"]),
+                            basis_w if basis_w is not None else float(row["weight"]),
+                            row.get("entry_date"),
+                            ep_f,
+                        )
+                    else:
+                        entry_prices.append(ep_f)
+                        weights_out.append(0.0)
+                        basis_out.append(0.0)
+                        locked_out.append(0.0)
+                        entry_dates_out.append(row.get("entry_date"))
+                    continue
             prev_close = prices.get(code)
             pre_close = _positive(today_row.get("pre_close")) or (
                 float(prev_close) if prev_close and prev_close > 0 else None
@@ -1802,7 +1836,6 @@ class Backtester:
                             stop_ret = fill / base - 1.0
                             triggered = True
 
-            locked = _positive(row.get("locked_weight")) or 0.0
             same_day = str(row.get("entry_date") or "") == str(trade_date)
             sealed_down = False
             if today_row is not None:
@@ -1810,28 +1843,12 @@ class Backtester:
                 close_px = _positive(today_row.get("close"))
                 if pre and close_px and is_limit_down(code, pre, close_px, trade_date):
                     sealed_down = True
-            if same_day or sealed_down or locked >= weight - 1e-8:
+            if same_day or sealed_down:
                 triggered = False
             free = bool(tc is not None and tc.is_fee_free(code))
             sell_rate = 0.0 if free else (
                 self.fee_rate if is_equity_etf(code) else self.fee_rate + stamp
             )
-
-            if triggered and locked > 1e-8:
-                sell_w = max(0.0, weight - locked)
-                day_return += sell_w * stop_ret + locked * close_ret
-                sold_w += sell_w
-                stop_cost += sell_w * sell_rate
-                kept = row.copy()
-                kept["weight"] = locked
-                kept["basis_weight"] = locked
-                kept["locked_weight"] = locked
-                keep_rows.append(kept)
-                logger.info(
-                    f"🛑 {trade_date} 硬止损 {code}: 当日买入 {locked:.2%} 不可卖，"
-                    f"卖出 {sell_w:.2%}"
-                )
-                continue
 
             if triggered:
                 sold_w += weight
@@ -1861,6 +1878,13 @@ class Backtester:
         out = pd.DataFrame(keep_rows).reset_index(drop=True)
         return out, day_return, stop_turnover, stop_cost, prices
 
+    def _min_stock_price(self) -> float:
+        cfg = getattr(self.strategy, "config", None) or {}
+        try:
+            return float((cfg.get("exit_rules") or {}).get("min_stock_price") or 5)
+        except (TypeError, ValueError):
+            return 5.0
+
     def _pipeline_market_kwargs(
         self,
         trade_date: str,
@@ -1872,7 +1896,8 @@ class Backtester:
         if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
             held = set(last_holdings["code"].astype(str))
         full = getattr(self, "_ohlcv_full", None) or {}
-        ohlcv_by = {c: full[c] for c in held if c in full}
+        # 整段日线交给同一套均线判断。函数会切到当天，不会用到之后的收盘。
+        ohlcv_by = dict(full) if full else {c: full[c] for c in held if c in full}
         prev_f35: Dict[str, float] = {}
         fp = self.signal_pipeline
         field_fn = getattr(fp, "dragon_field_by_code", None) if fp else None

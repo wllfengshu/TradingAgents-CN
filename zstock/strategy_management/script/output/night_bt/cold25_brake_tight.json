@@ -1,0 +1,33 @@
+{
+  "id": "cold25_brake_tight",
+  "start": "2025-01-01",
+  "end": "2026-11-13",
+  "book_regime": {
+    "drawdown_brake": {
+      "enabled": true,
+      "start_drawdown": 0.15,
+      "max_drawdown": 0.2
+    }
+  },
+  "exit_rules": {},
+  "status": "ok",
+  "started_at": "2026-12-06T10:14:33",
+  "elapsed_sec": 1001.0,
+  "total_return": -0.10111473924804626,
+  "annualized_return": -0.05782436309699002,
+  "max_drawdown": -0.20386164128535078,
+  "sharpe": -0.16029805682216675,
+  "rebalance_count": 451,
+  "total_cost": 0.15454593240680636,
+  "output_dir": "output/night_bt/cold25_brake_tight",
+  "2025_ret": -0.10254575617796502,
+  "2025_ann": -0.10613479727858266,
+  "2025_sharpe": -0.4148437117429968,
+  "2025_mdd": -0.203861641285351,
+  "2025_days": 243.0,
+  "2026_ret": 0.0015945291247654314,
+  "2026_ann": 0.0019321590340459771,
+  "2026_sharpe": 0.1217614134358494,
+  "2026_mdd": -0.1763531325883786,
+  "2026_days": 208.0
+}

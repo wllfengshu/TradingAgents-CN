@@ -33,7 +33,7 @@ OBJECTIVE = {
         "2025/2026 的盈亏都在绿灯股票仓：大跌当天止损卖不掉刚买的票，"
         "收盘又按排名补进下一批。这次只切断这种补票。"
     ),
-    "not_tuned": ["trend_band", "green_min_hold_days", "green_rank_hold_buffer", "drawdown 10%到20%的阈值"],
+    "not_tuned": ["trend_band", "entry_confirm_days", "drawdown 10%到20%的阈值"],
 }
 
 SCHEMES = [

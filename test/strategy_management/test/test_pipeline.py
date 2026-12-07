@@ -25,6 +25,12 @@ def test_default_config_matches_ssot(strategy_params):
     assert cfg["exit_rules"]["hard_stop_loss_pct"] == float(
         strategy_params["exit_rules"]["hard_stop_loss_pct"]
     )
+    assert cfg["exit_rules"]["trend_trail_pct"] == float(
+        strategy_params["exit_rules"]["trend_trail_pct"]
+    )
+    assert cfg["exit_rules"]["min_stock_price"] == float(
+        strategy_params["exit_rules"]["min_stock_price"]
+    )
     assert cfg["exit_rules"]["no_signal_action"] == "hold"
     for key in (
         "adaptive_rebalance",

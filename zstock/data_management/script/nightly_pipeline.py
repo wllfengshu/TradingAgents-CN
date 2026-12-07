@@ -5,6 +5,7 @@
   1. sync_ohlcv          （stockdb → zstock_ohlcv）
   2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
   3. precompute_factors  （写入 zstock_factor_*）
+  4. shadow              （最新交易日的目标仓，不下单）
 
 默认增量窗口：最近 15 个自然日同步数据；因子预计算最近 5 个自然日
 （加载 lookback 天历史做滚动计算）。
@@ -91,7 +92,12 @@ async def _run_precompute(start: str, end: str, lookback: int) -> Dict[str, Any]
     except Exception as e:
         logger.warning("索引创建失败（非致命）: %s", e)
 
-    service = FactorPrecomputeService()
+    service = FactorPrecomputeService(
+        compute_workers=1,
+        load_workers=2,
+        query_workers=2,
+        resource_fraction=0.25,
+    )
     return await service.precompute_date_range(start, end, lookback_days=lookback)
 
 
@@ -114,6 +120,32 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+async def _run_shadow() -> Dict[str, Any]:
+    """同步和因子都成功后，按库里最新的沪深300交易日写影子账。"""
+    from zstock.common.utils.db_utils import init_zstock_database
+    from zstock.data_management.query_service import get_data_query_service
+    from zstock.strategy_management.live_target import write_shadow_snapshot
+
+    await init_zstock_database()
+    db = get_data_query_service().db
+    doc = await db["zstock_ohlcv"].find_one(
+        {"code": "399300", "period": "D"},
+        sort=[("trade_date", -1)],
+    )
+    if not doc or not doc.get("trade_date"):
+        raise RuntimeError("没有沪深300日线，不能写影子账")
+    day = str(doc["trade_date"])[:10]
+    logger.info("影子账交易日 %s source=%s", day, doc.get("source") or "行情")
+    payload = await write_shadow_snapshot(day)
+    logger.info(
+        "影子账已写入 %s grade=%s holdings=%s",
+        day,
+        payload.get("market_grade"),
+        len(payload.get("holdings") or []),
+    )
+    return payload
+
+
 async def run_nightly(args: argparse.Namespace) -> int:
     end = args.end or _today()
     sync_start = args.start or _days_ago(int(args.sync_days))
@@ -132,7 +164,7 @@ async def run_nightly(args: argparse.Namespace) -> int:
     errors: List[str] = []
 
     if not args.skip_sync and not args.skip_ohlcv:
-        logger.info("[1/3] sync_ohlcv (stockdb)")
+        logger.info("[1/4] sync_ohlcv (stockdb)")
         try:
             await _run_ohlcv_sync(sync_start, end)
             summary["steps"]["ohlcv"] = "ok"
@@ -142,10 +174,10 @@ async def run_nightly(args: argparse.Namespace) -> int:
             logger.error("ohlcv 同步失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["ohlcv"] = "skipped"
-        logger.info("[1/3] sync_ohlcv 跳过")
+        logger.info("[1/4] sync_ohlcv 跳过")
 
     if not args.skip_sync and not args.skip_flow:
-        logger.info("[2/3] sync_capital_flow (stockdb)")
+        logger.info("[2/4] sync_capital_flow (stockdb)")
         try:
             n = await _run_capital_flow_sync(sync_start, end)
             summary["steps"]["capital_flow"] = {"ok": True, "written": n}
@@ -155,10 +187,10 @@ async def run_nightly(args: argparse.Namespace) -> int:
             logger.error("资金流同步失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["capital_flow"] = "skipped"
-        logger.info("[2/3] sync_capital_flow 跳过")
+        logger.info("[2/4] sync_capital_flow 跳过")
 
     if not args.skip_factors:
-        logger.info("[3/3] precompute_factors -> MongoDB")
+        logger.info("[3/4] precompute_factors -> MongoDB")
         try:
             result = await _run_precompute(factor_start, end, int(args.lookback))
             summary["steps"]["factors"] = result
@@ -168,7 +200,19 @@ async def run_nightly(args: argparse.Namespace) -> int:
             logger.error("因子预计算失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["factors"] = "skipped"
-        logger.info("[3/3] precompute_factors 跳过")
+        logger.info("[3/4] precompute_factors 跳过")
+
+    if not errors:
+        logger.info("[4/4] 影子账")
+        try:
+            summary["steps"]["shadow"] = await _run_shadow()
+        except Exception as e:
+            errors.append(f"shadow: {e}")
+            summary["steps"]["shadow"] = f"fail: {e}"
+            logger.error("影子账失败: %s\n%s", e, traceback.format_exc())
+    else:
+        summary["steps"]["shadow"] = "skipped"
+        logger.info("[4/4] 影子账跳过：前置步骤失败")
 
     elapsed = (datetime.now() - t0).total_seconds()
     summary["elapsed_sec"] = round(elapsed, 1)

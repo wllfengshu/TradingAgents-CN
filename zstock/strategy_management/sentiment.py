@@ -205,7 +205,13 @@ def score_market_from_doc(
     *,
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """预计算 M1 文档 → 情绪结果。"""
+    """单份预计算 M1 文档 → 情绪结果。
+
+    只按当天 trend_gap 现算瞬时颜色，不做连续 N 天确认（没有历史可回放）。
+    实盘/预计算路径要和回测的 score_market_from_closes 用同一套确认规则，
+    应该用 score_market_from_doc_series 传入最近若干天的文档序列，而不是
+    只调这个函数。保留这个函数供单文档场景（如灯色监控面板现算展示值）用。
+    """
     try:
         gap = float(doc.get("trend_gap"))
     except (TypeError, ValueError):
@@ -218,6 +224,62 @@ def score_market_from_doc(
             data_missing=True,
         )
     return score_market_from_gap(gap, params=params)
+
+
+def score_market_from_doc_series(
+    docs: Sequence[Dict[str, Any]],
+    *,
+    params: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """预计算 M1 文档序列（按 trade_date 升序，最后一份是判定日）→ 情绪结果。
+
+    docs 只需要已经落库的 trend_gap 字段，不要求重新算均线：每天的 trend_gap
+    本身就是当天「收盘/MA-1」的现成结果。这里只重放 score_market_from_closes
+    同一套 _hold_light + _apply_confirm 状态机，确保实盘/预计算路径和回测
+    路径（现场算 MA 的 score_market_from_closes）对连续 N 天确认的处理完全
+    一致——之前 score_market_from_doc 只看判定日单日 trend_gap 现算瞬时颜色，
+    相当于 confirm=1，和回测路径的 confirm_days=5（默认）不是一套规则，
+    同一天可能因为走哪条路径算出不同的灯色。
+    不改变 M1 文档本身的落库格式，只是把查询回来的历史序列在内存里重放。
+    """
+    gaps: list[tuple[str, float]] = []
+    for doc in docs or []:
+        try:
+            gap = float(doc.get("trend_gap"))
+        except (TypeError, ValueError):
+            continue
+        if gap == gap:  # 过滤 NaN
+            gaps.append((str(doc.get("trade_date") or ""), gap))
+    if not gaps:
+        return _neutral_market_result(
+            "沪深300",
+            reason="no_trend_gap",
+            params=params,
+            data_missing=True,
+        )
+    green_band, red_band, release = _band(params)
+    mc = get_market_factors_config(params)
+    confirm = max(1, int(mc.get("confirm_days", 5)))
+    grade = "yellow"
+    count = 0
+    for _trade_date, gap in gaps:
+        desired = _hold_light(grade, gap, green_band, red_band, release)
+        grade, count = _apply_confirm(grade, desired, count, confirm)
+    final_gap = gaps[-1][1]
+    return _light_result(
+        final_gap,
+        grade,
+        {
+            "trend_gap": final_gap,
+            "ma_window": int(mc["ma_window"]),
+            "trend_band": red_band,
+            "trend_band_green": green_band,
+            "trend_release": release,
+            "confirm_days": confirm,
+            "confirm_window_days": len(gaps),
+        },
+        params=params,
+    )
 
 
 def score_market_sentiment(

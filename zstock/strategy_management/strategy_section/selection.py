@@ -340,6 +340,63 @@ def _force_factor_entries(
     return []
 
 
+def apply_force_sweet_spot_filter(
+    rows: List[Dict[str, Any]],
+    *,
+    top_exclude_pct: float = 0.10,
+    bottom_exclude_pct: float = 0.20,
+    divergence_return_field: str = "stock_return_5d",
+) -> List[Dict[str, Any]]:
+    """合力层甜蜜区过滤：不排序，只做三条布尔否决。
+
+    1. 剔除当天 fcoop1_main_net_ratio 排名前 top_exclude_pct（高位对倒/派发区，
+       净流入最高的那一档往往是大资金已经大规模介入、股价已涨，买在高位）。
+    2. 剔除排名后 bottom_exclude_pct（资金系统性回避，净流入最低的也别碰）。
+    3. 量价背离：fcoop1 为正（有资金流入）但 stock_return_5d 为负（股价没涨）→
+       隐性抛压，直接踢（这条不分组，逐只独立判断）。
+
+    触发任一条的候选在 force_sweet_spot_passed 标记为 False，调用方据此把
+    它们从 passed 移到 failed（不是直接删除，仍可能在 min_keep 补位里出现，
+    只是优先级和其它没过门槛的候选一样）。
+
+    样本太少（<5只）时分组排名没有统计意义，直接放行，只保留第 3 条量价背离。
+    """
+    valid: List[Tuple[Dict[str, Any], float]] = []
+    for row in rows:
+        try:
+            fcoop1 = float(row.get("fcoop1_main_net_ratio"))
+        except (TypeError, ValueError):
+            fcoop1 = float("nan")
+        if np.isfinite(fcoop1):
+            valid.append((row, fcoop1))
+        row["force_sweet_spot_passed"] = True
+
+    n = len(valid)
+    if n >= 5:
+        ordered = sorted(valid, key=lambda item: item[1])
+        top_cut = max(1, int(round(n * top_exclude_pct)))
+        bottom_cut = max(1, int(round(n * bottom_exclude_pct)))
+        bottom_set = {id(item[0]) for item in ordered[:bottom_cut]}
+        top_set = {id(item[0]) for item in ordered[-top_cut:]}
+        for row, _ in valid:
+            if id(row) in top_set or id(row) in bottom_set:
+                row["force_sweet_spot_passed"] = False
+
+    for row in rows:
+        try:
+            fcoop1 = float(row.get("fcoop1_main_net_ratio"))
+        except (TypeError, ValueError):
+            fcoop1 = float("nan")
+        try:
+            ret5 = float(row.get(divergence_return_field))
+        except (TypeError, ValueError):
+            ret5 = float("nan")
+        if np.isfinite(fcoop1) and np.isfinite(ret5) and fcoop1 > 0 and ret5 < 0:
+            row["force_sweet_spot_passed"] = False
+
+    return rows
+
+
 def _normalize_sector_ranks(top_sectors: List[Tuple[str, float]]) -> Dict[str, float]:
     n = len(top_sectors)
     if n <= 1:
@@ -361,12 +418,21 @@ def score_and_compose_final(
     m4_threshold: float = 0.03,
     gate_mode: str = "inflow",
     min_sustained_days: int = 1,
+    min_keep: int = 0,
+    sweet_spot_filter: Optional[Dict[str, Any]] = None,
 ) -> List[Dict]:
-    """合力门禁过滤 + 最终合成，按 final_score 降序。"""
+    """合力门禁过滤 + 最终合成，按 final_score 降序。
+
+    过门槛的排在前面。不足 min_keep 时，用没过门槛但分数次高的补满。
+
+    sweet_spot_filter: {"enabled": bool, "top_exclude_pct": float, "bottom_exclude_pct": float}；
+    None 或 enabled=False 时不做这层过滤（保持原有行为）。
+    """
     if force_docs_map is None and force_raw:
         force_docs_map = {r["code"]: r for r in force_raw if r.get("code")}
 
-    filtered: List[Dict] = []
+    passed: List[Dict] = []
+    failed: List[Dict] = []
     missing_force = 0
     for c in candidates:
         code = c.get("code")
@@ -376,19 +442,21 @@ def score_and_compose_final(
         if force_docs_map is not None:
             if code not in force_docs_map:
                 missing_force += 1
-                filtered.append(dict(c))
+                passed.append(dict(c))
                 continue
             fd = force_docs_map[code]
         else:
             fd = c
-        if not _passes_m4_gate(
+        row = {**c, **fd} if fd is not c else dict(c)
+        if _passes_m4_gate(
             fd,
             m4_threshold,
             gate_mode,
             min_sustained_days=min_sustained_days,
         ):
-            continue
-        filtered.append({**c, **fd} if fd is not c else dict(c))
+            passed.append(row)
+        else:
+            failed.append(row)
     if missing_force:
         logger.warning(
             "M4 预计算缺文档 %d/%d 只候选（已保留并跳过门禁；请补齐 force 预计算）",
@@ -396,15 +464,31 @@ def score_and_compose_final(
             len(candidates),
         )
 
-    if not filtered:
+    if not passed and not failed:
         return []
+
+    if sweet_spot_filter and sweet_spot_filter.get("enabled"):
+        passed_ids = {id(row) for row in passed}
+        all_rows = [*passed, *failed]
+        apply_force_sweet_spot_filter(
+            all_rows,
+            top_exclude_pct=float(sweet_spot_filter.get("top_exclude_pct", 0.10)),
+            bottom_exclude_pct=float(sweet_spot_filter.get("bottom_exclude_pct", 0.20)),
+        )
+        new_passed, new_failed = [], []
+        for row in all_rows:
+            if id(row) in passed_ids and row.get("force_sweet_spot_passed", True):
+                new_passed.append(row)
+            else:
+                new_failed.append(row)
+        passed, failed = new_passed, new_failed
 
     factor_entries = _force_factor_entries(style_info, active_factors=active_factors)
     values_by_field: Dict[str, Dict[str, float]] = {}
     for fc in factor_entries:
         field = fc["field"]
         raw_vals: Dict[str, float] = {}
-        for c in filtered:
+        for c in [*passed, *failed]:
             if field not in c or c[field] is None:
                 continue
             try:
@@ -424,7 +508,7 @@ def score_and_compose_final(
     total_w = max(w_sector + w_dragon + w_coop, 1e-8)
     sector_rank_map = _normalize_sector_ranks(top_sectors)
 
-    for c in filtered:
+    for c in [*passed, *failed]:
         coop_score = composite_scores.get(c["code"], 50.0)
         lhb_bonus = float(c.get("longhu_board_bonus", 0.0) or 0.0)
         coop_score = min(coop_score + lhb_bonus, 100.0)
@@ -436,4 +520,33 @@ def score_and_compose_final(
             + w_coop * coop_score
         ) / total_w
 
-    return sorted(filtered, key=lambda x: x.get("final_score", 0), reverse=True)
+    for row in passed:
+        row["force_passed"] = True
+    for row in failed:
+        row["force_passed"] = False
+
+    ranked = sorted(passed, key=lambda x: x.get("final_score", 0), reverse=True)
+    if min_keep and len(ranked) < int(min_keep) and failed:
+        fillers = sorted(failed, key=lambda x: x.get("final_score", 0), reverse=True)
+        ranked.extend(fillers[: int(min_keep) - len(ranked)])
+    return ranked
+
+
+def pick_one_force_per_sector(
+    ranked: List[Dict],
+    sector_order: List[str],
+) -> List[Dict]:
+    """每个板块只留过了合力门槛、合力分最高的一只。没过门槛的板块当天不选。"""
+    best: Dict[str, Dict] = {}
+    for row in ranked:
+        if not row.get("force_passed"):
+            continue
+        sector = str(row.get("sector_code") or "")
+        if not sector:
+            continue
+        score = float(row.get("force_composite_score", 0.0) or 0.0)
+        prev = best.get(sector)
+        prev_score = float(prev.get("force_composite_score", 0.0) or 0.0) if prev else -1.0
+        if prev is None or score > prev_score:
+            best[sector] = row
+    return [best[sector] for sector in sector_order if sector in best]

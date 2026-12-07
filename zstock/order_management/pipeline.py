@@ -5,7 +5,8 @@
 
 典型串联（无需额外桥接服务）::
 
-    strategy_summary = await StrategyPipeline().execute_full_pipeline(...)
+    from zstock.strategy_management.live_target import run_daily_target
+    strategy_summary = await run_daily_target(trade_date)
     target = strategy_summary['results']['final_holdings']  # code + weight
     exec_summary = await OrderManagementPipeline().execute_full_pipeline(
         target_positions=target,

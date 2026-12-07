@@ -5,6 +5,9 @@
 - f31_excess_return / f31b_rps_percentile / f32_amount / f33_consecutive_boards
 - f34_resonance_pct / f35_bollinger_trend / f36_identity_premium
 - f37_relative_strength / f38_turnover_anomaly / f39_pb / f40_holder_change
+- f42_drawdown_resilience（回撤期抗跌力）
+- lottery_upl / imax_20d / breakout_rate（行为金融类，仅计算存库未接入打分）
+- peer_avg_dev（同伴效应：板块内 f42 均值 / 个股相对偏离，仅计算存库未接入打分）
 - calculate_all_dragon_factors_in_sector_raw / calculate_all_dragon_factors_raw
 - raw_from_doc / apply_fundamental_factors
 
@@ -82,6 +85,7 @@ class DragonFactors:
         assume_sorted: bool = False,
         trade_date: Optional[str] = None,
         fund_provider: Optional[Any] = None,
+        sector_ohlcv_map: Optional[Dict[str, pd.DataFrame]] = None,
     ) -> Dict[str, Dict[str, Dict[str, Any]]]:
         """多板块原始因子：个股特征只算一次，再按板块组装。
 
@@ -89,6 +93,9 @@ class DragonFactors:
             sector_jobs: [(sector_code, [code, ...]), ...]
             stock_ohlcv: {code: DataFrame}
             fund_provider: get_fundamental_asof 的结果；None 则 f39/f40 为 NaN
+            sector_ohlcv_map: {sector_code: 板块聚合OHLCV DataFrame}；
+                供 f42 回撤期抗跌力用板块历史序列判定回撤日；
+                None 时 f42 全部为 NaN（没有板块历史就不编造结论）
 
         Returns:
             {sector_code: {code: raw_dict}}
@@ -115,6 +122,8 @@ class DragonFactors:
                 features,
                 trade_date=trade_date,
                 fund_provider=fund_provider,
+                stock_ohlcv=stock_ohlcv,
+                sector_ohlcv=(sector_ohlcv_map or {}).get(sector_code),
             )
             if raw:
                 out[sector_code] = raw
@@ -142,6 +151,12 @@ class DragonFactors:
             "f38_turnover_anomaly": d.get("f38_turnover_anomaly", nan),
             "f39_pb": d.get("f39_pb", nan),
             "f40_holder_change": d.get("f40_holder_change", nan),
+            "f42_drawdown_resilience": d.get("f42_drawdown_resilience", nan),
+            "lottery_upl": d.get("lottery_upl", nan),
+            "imax_20d": d.get("imax_20d", nan),
+            "breakout_rate": d.get("breakout_rate", nan),
+            "peer_avg_f42": d.get("peer_avg_f42", nan),
+            "peer_dev_f42": d.get("peer_dev_f42", nan),
         }
 
     @staticmethod
@@ -212,6 +227,10 @@ class DragonFactors:
             "returns_by_window": returns_by_window,
             "resonance_by_window": resonance_by_window,
             "last_close": last_close,
+            # 行为金融类（P4 新增，仅计算存库，暂不接入打分权重）
+            "lottery_upl": DragonFactors.lottery_upl(stock_ohlcv, codes),
+            "imax_20d": DragonFactors.imax_20d(stock_ohlcv, codes),
+            "breakout_rate": DragonFactors.breakout_rate(stock_ohlcv, codes),
         }
 
     @staticmethod
@@ -220,8 +239,14 @@ class DragonFactors:
             features: Dict[str, Any],
             trade_date: Optional[str] = None,
             fund_provider: Optional[Any] = None,
+            stock_ohlcv: Optional[Dict[str, pd.DataFrame]] = None,
+            sector_ohlcv: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Dict[str, Any]]:
-        """用预计算个股特征组装单板块 M3 raw（仅做板块相对超额收益）。"""
+        """用预计算个股特征组装单板块 M3 raw（仅做板块相对超额收益）。
+
+        stock_ohlcv/sector_ohlcv 仅供 f42 回撤期抗跌力使用（需要历史序列，
+        不能从已经压扁成单一截面值的 features 里反推），两者任一缺失则 f42 为 NaN。
+        """
         volumes: Dict[str, float] = features["volumes"]
         turnover_rates: Dict[str, float] = features.get("turnover_rates", {})
         turnover_anomaly: Dict[str, float] = features.get("turnover_anomaly", {})
@@ -232,6 +257,9 @@ class DragonFactors:
         resonance_by_window: Dict[int, Dict[str, float]] = features[
             "resonance_by_window"
         ]
+        lottery_upl: Dict[str, float] = features.get("lottery_upl", {})
+        imax_20d: Dict[str, float] = features.get("imax_20d", {})
+        breakout_rate: Dict[str, float] = features.get("breakout_rate", {})
 
         sector_set = set(sector_stocks)
         f32_raw = {
@@ -255,6 +283,7 @@ class DragonFactors:
 
         f31b_rps_pct: Dict[str, float] = {}
         f37_rel_strength: Dict[str, float] = {}
+        sector_rets: Dict[str, float] = {}
         if _DEFAULT_RETURN_WINDOW in returns_by_window:
             window_returns = returns_by_window[_DEFAULT_RETURN_WINDOW]
             sector_rets = {
@@ -273,6 +302,18 @@ class DragonFactors:
             sector_turnover, amounts=sector_amounts
         )
 
+        if stock_ohlcv is not None and sector_ohlcv is not None:
+            f42_resilience = DragonFactors.f42_drawdown_resilience(
+                stock_ohlcv, sector_ohlcv, sector_stocks
+            )
+        else:
+            f42_resilience = {}
+
+        # 同伴效应：板块内 f42 的均值与个股相对偏离（P4 新增，仅计算存库，暂不接入打分）
+        peer_avg_f42, peer_dev_f42 = DragonFactors.peer_avg_dev(
+            f42_resilience, sector_stocks
+        )
+
         all_codes: set = set(f32_raw) | set(f33_raw) | set(f35_raw) | set(f35_pass)
         for d in f31_by_window.values():
             all_codes |= set(d)
@@ -282,6 +323,10 @@ class DragonFactors:
         all_codes |= set(f36_identity)
         all_codes |= set(f37_rel_strength)
         all_codes |= set(turnover_anomaly)
+        all_codes |= set(f42_resilience)
+        all_codes |= set(lottery_upl)
+        all_codes |= set(imax_20d)
+        all_codes |= set(breakout_rate)
         all_codes &= sector_set
 
         last_close = features.get("last_close", {})
@@ -301,6 +346,13 @@ class DragonFactors:
                 "f38_turnover_anomaly": turnover_anomaly.get(code, float("nan")),
                 "f39_pb": float("nan"),
                 "f40_holder_change": float("nan"),
+                "f42_drawdown_resilience": f42_resilience.get(code, float("nan")),
+                "stock_return_5d": sector_rets.get(code, float("nan")),
+                "lottery_upl": lottery_upl.get(code, float("nan")),
+                "imax_20d": imax_20d.get(code, float("nan")),
+                "breakout_rate": breakout_rate.get(code, float("nan")),
+                "peer_avg_f42": peer_avg_f42.get(code, float("nan")),
+                "peer_dev_f42": peer_dev_f42.get(code, float("nan")),
             }
             for w, mp in f31_by_window.items():
                 row[f"f31_excess_return_{w}d"] = mp.get(code, float("nan"))
@@ -499,6 +551,267 @@ class DragonFactors:
         except (TypeError, ValueError):
             return float("nan")
         return val if np.isfinite(val) else float("nan")
+
+    @staticmethod
+    @factor(
+        FactorSpec(
+            field="f42_drawdown_resilience",
+            name_en="drawdown_resilience",
+            name_cn="回撤期抗跌力",
+            definition="板块单日跌幅<-3%的那些交易日里，个股相对板块的平均超额收益；"
+            "正向因子，数值越高代表分歧期越抗跌，真龙头在普涨时看不出来，只有板块下跌时才分得出真假。",
+            inputs=("stock_ohlcv", "sector_ohlcv", "codes"),
+            outputs=("Dict[code, float]",),
+            layer="dragon",
+            default_polarity="positive",
+            regimes=("momentum", "reversal"),
+        )
+    )
+    def f42_drawdown_resilience(
+        stock_ohlcv: Dict[str, pd.DataFrame],
+        sector_ohlcv: Optional[pd.DataFrame],
+        codes: List[str],
+        drawdown_threshold: float = -0.03,
+        lookback: int = 60,
+        min_drawdown_days: int = 3,
+    ) -> Dict[str, float]:
+        """F3.11：板块回撤期个股相对收益。
+
+        板块回撤日 = 板块聚合指数单日收益 < drawdown_threshold（默认 -3%）的那些交易日，
+        在最近 lookback 个交易日窗口内找。回撤日样本不足 min_drawdown_days 的板块，
+        这一次没有"分歧期"可以观察，全部返回 NaN（不编造结论）。
+
+        每个回撤日：个股超额收益 = 个股当日收益 - 板块当日收益。
+        返回 {code: 这些回撤日超额收益的平均值}；越高越抗跌。
+        """
+        if sector_ohlcv is None or sector_ohlcv.empty or "close" not in sector_ohlcv.columns:
+            return {}
+        sdf = sector_ohlcv.copy()
+        if "trade_date" in sdf.columns:
+            sdf = sdf.sort_values("trade_date")
+        sdf = sdf.tail(lookback + 1)
+        sector_close = sdf["close"].to_numpy(dtype=float, copy=False)
+        if len(sector_close) < 2:
+            return {}
+        sector_ret = sector_close[1:] / sector_close[:-1] - 1.0
+        sector_dates = (
+            sdf["trade_date"].to_numpy()[1:]
+            if "trade_date" in sdf.columns
+            else np.arange(1, len(sector_close))
+        )
+        drawdown_mask = sector_ret < drawdown_threshold
+        n_drawdown_days = int(drawdown_mask.sum())
+        if n_drawdown_days < min_drawdown_days:
+            return {c: float("nan") for c in codes}
+
+        drawdown_dates = sector_dates[drawdown_mask]
+        drawdown_sector_ret = sector_ret[drawdown_mask]
+        date_to_sector_ret = dict(zip(map(str, drawdown_dates), drawdown_sector_ret))
+
+        result: Dict[str, float] = {}
+        for code in codes:
+            df = stock_ohlcv.get(code)
+            if df is None or df.empty or "close" not in df.columns:
+                result[code] = float("nan")
+                continue
+            d = df.copy()
+            if "trade_date" in d.columns:
+                d = d.sort_values("trade_date")
+            d = d.tail(lookback + 1)
+            if len(d) < 2:
+                result[code] = float("nan")
+                continue
+            closes = d["close"].to_numpy(dtype=float, copy=False)
+            rets = closes[1:] / closes[:-1] - 1.0
+            dates = (
+                d["trade_date"].to_numpy()[1:]
+                if "trade_date" in d.columns
+                else np.arange(1, len(closes))
+            )
+            excess_list = []
+            for dt, r in zip(map(str, dates), rets):
+                sret = date_to_sector_ret.get(dt)
+                if sret is not None and np.isfinite(r):
+                    excess_list.append(float(r) - float(sret))
+            if len(excess_list) < min_drawdown_days:
+                result[code] = float("nan")
+                continue
+            result[code] = float(np.mean(excess_list))
+        return result
+
+    @staticmethod
+    @factor(
+        FactorSpec(
+            field="lottery_upl",
+            name_en="lottery_upl",
+            name_cn="涨停天数占比",
+            definition="过去 window 个交易日中出现涨停的天数占比，捕捉彩票偏好/暴富追逐，"
+            "涨停越密集后续收益统计上越差",
+            inputs=("stock_ohlcv", "codes"),
+            outputs=("Dict[code, float]",),
+            layer="dragon",
+            default_polarity="negative",
+            regimes=("momentum", "reversal"),
+        )
+    )
+    def lottery_upl(
+        stock_ohlcv: Dict[str, pd.DataFrame],
+        codes: List[str],
+        window: int = 90,
+    ) -> Dict[str, float]:
+        """涨停天数占比：is_limit_up 复用现有板块/ST区分阈值（common_utils.limit_ratio），
+        窗口不足时整段都算（不强行要求凑够 window，样本小只是统计意义弱，不编造 NaN）。
+        """
+        result: Dict[str, float] = {}
+        for code in codes:
+            df = stock_ohlcv.get(code)
+            if df is None or len(df) < 2 or "close" not in df.columns:
+                continue
+            d = df.tail(window + 1)
+            closes = d["close"].to_numpy(dtype=float, copy=False)
+            dates = (
+                d["trade_date"].astype(str).tolist()
+                if "trade_date" in d.columns
+                else [None] * len(closes)
+            )
+            n_up = 0
+            n_total = 0
+            for i in range(1, len(closes)):
+                prev = closes[i - 1]
+                if not (prev > 0) or not np.isfinite(closes[i]):
+                    continue
+                n_total += 1
+                if is_limit_up(code, prev, closes[i], dates[i]):
+                    n_up += 1
+            if n_total > 0:
+                result[code] = n_up / n_total
+        return result
+
+    @staticmethod
+    @factor(
+        FactorSpec(
+            field="imax_20d",
+            name_en="imax_20d",
+            name_cn="过去20日单日最大涨幅",
+            definition="过去 window 个交易日里单日收益率的最大值，捕捉极端正收益尾部",
+            inputs=("stock_ohlcv", "codes"),
+            outputs=("Dict[code, float]",),
+            layer="dragon",
+            default_polarity="negative",
+            regimes=("momentum", "reversal"),
+        )
+    )
+    def imax_20d(
+        stock_ohlcv: Dict[str, pd.DataFrame],
+        codes: List[str],
+        window: int = 20,
+    ) -> Dict[str, float]:
+        """过去 window 日单日最大涨幅（简单收盘价收益，不是复权收益；窗口不足时按实际长度算）。"""
+        result: Dict[str, float] = {}
+        for code in codes:
+            df = stock_ohlcv.get(code)
+            if df is None or len(df) < 2 or "close" not in df.columns:
+                continue
+            d = df.tail(window + 1)
+            closes = d["close"].to_numpy(dtype=float, copy=False)
+            if len(closes) < 2:
+                continue
+            base = closes[:-1]
+            valid = np.isfinite(base) & (base > 0) & np.isfinite(closes[1:])
+            if not valid.any():
+                continue
+            rets = np.full(len(base), np.nan)
+            rets[valid] = closes[1:][valid] / base[valid] - 1.0
+            finite = rets[np.isfinite(rets)]
+            if len(finite) > 0:
+                result[code] = float(np.max(finite))
+        return result
+
+    @staticmethod
+    @factor(
+        FactorSpec(
+            field="breakout_rate",
+            name_en="breakout_rate",
+            name_cn="炸板率",
+            definition="过去 window 个交易日中，盘中触及涨停但收盘未封住的天数占比，"
+            "反映假突破/资金博弈激烈程度",
+            inputs=("stock_ohlcv", "codes"),
+            outputs=("Dict[code, float]",),
+            layer="dragon",
+            default_polarity="negative",
+            regimes=("momentum", "reversal"),
+        )
+    )
+    def breakout_rate(
+        stock_ohlcv: Dict[str, pd.DataFrame],
+        codes: List[str],
+        window: int = 60,
+        seal_tolerance: float = 0.995,
+    ) -> Dict[str, float]:
+        """炸板率：当日 high 摸到涨停价，但 close 没封在涨停价（跌破涨停价 seal_tolerance 以下）。
+
+        需要 high 列；没有 high 列的数据源直接跳过该股（不拿 close 近似 high，避免制造假炸板）。
+        """
+        result: Dict[str, float] = {}
+        for code in codes:
+            df = stock_ohlcv.get(code)
+            if (
+                df is None
+                or len(df) < 2
+                or "close" not in df.columns
+                or "high" not in df.columns
+            ):
+                continue
+            d = df.tail(window + 1)
+            closes = d["close"].to_numpy(dtype=float, copy=False)
+            highs = d["high"].to_numpy(dtype=float, copy=False)
+            dates = (
+                d["trade_date"].astype(str).tolist()
+                if "trade_date" in d.columns
+                else [None] * len(closes)
+            )
+            from zstock.common.utils.common_utils import limit_price, limit_ratio
+
+            n_break = 0
+            n_total = 0
+            for i in range(1, len(closes)):
+                prev = closes[i - 1]
+                if not (prev > 0) or not np.isfinite(highs[i]) or not np.isfinite(closes[i]):
+                    continue
+                n_total += 1
+                lim = limit_price(prev, limit_ratio(code, dates[i]), up=True)
+                if not np.isfinite(lim) or lim <= 0:
+                    continue
+                touched = highs[i] + 1e-6 >= lim
+                sealed = closes[i] + 1e-6 >= lim
+                if touched and not sealed and closes[i] < lim * seal_tolerance:
+                    n_break += 1
+            if n_total > 0:
+                result[code] = n_break / n_total
+        return result
+
+    @staticmethod
+    def peer_avg_dev(
+        values: Dict[str, float],
+        sector_stocks: List[str],
+        min_sector_size: int = 5,
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """同伴效应：板块内某因子（本项目用 f42_drawdown_resilience）的均值 peer_avg，
+        和个股相对板块均值的偏离 peer_dev = raw - peer_avg。
+
+        板块内有效样本 < min_sector_size 时不可靠，整板块返回 NaN（不编造结论）。
+        两者是独立因子，不合成一个，调用方分别用。
+        """
+        finite = {c: float(values[c]) for c in sector_stocks if c in values and np.isfinite(float(values[c]))}
+        if len(finite) < min_sector_size:
+            nan_map = {c: float("nan") for c in sector_stocks}
+            return dict(nan_map), dict(nan_map)
+        avg = float(np.mean(list(finite.values())))
+        peer_avg = {c: avg for c in sector_stocks}
+        peer_dev = {
+            c: (finite[c] - avg) if c in finite else float("nan") for c in sector_stocks
+        }
+        return peer_avg, peer_dev
 
     @staticmethod
     def nd_returns(

@@ -70,18 +70,21 @@ async def test_score_signals_precomputed_paths(monkeypatch):
     }
 
     async def _load(method, td, **kwargs):
-        if method == "get_factor_market":
-            return {
-                "market_risk_level": "red",
-                "trade_date": td,
-                "score": 0.0,
-            }
+        if method == "get_factor_market_range":
+            return [
+                {
+                    "market_risk_level": "red",
+                    "trade_date": kwargs.get("end_date", td),
+                    "trend_gap": -0.05,
+                    "score": 0.0,
+                }
+            ]
         return None
 
     monkeypatch.setattr(pipe, "_load_factor_docs", _load)
     monkeypatch.setattr(
-        "zstock.strategy_management.pipeline.score_market_from_doc",
-        lambda doc, **kwargs: {
+        "zstock.strategy_management.pipeline.score_market_from_doc_series",
+        lambda docs, **kwargs: {
             "market_risk_level": "red",
             "position_scale_factor": 0.0,
             "market_composite_score": 5.0,
@@ -107,12 +110,12 @@ async def test_score_signals_precomputed_paths(monkeypatch):
 
     # non-red path with stocks cache
     async def _load_green(method, td, **kwargs):
-        return {"trend_gap": 0.05, "trade_date": td}
+        return [{"trend_gap": 0.05, "trade_date": kwargs.get("end_date", td)}]
 
     monkeypatch.setattr(pipe, "_load_factor_docs", _load_green)
     monkeypatch.setattr(
-        "zstock.strategy_management.pipeline.score_market_from_doc",
-        lambda doc, **kwargs: {
+        "zstock.strategy_management.pipeline.score_market_from_doc_series",
+        lambda docs, **kwargs: {
             "market_risk_level": "green",
             "position_scale_factor": 1.0,
             "market_composite_score": 80.0,

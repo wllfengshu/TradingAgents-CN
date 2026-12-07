@@ -1,13 +1,32 @@
-"""截面持仓：每天按排名买前 n 只，掉出缓冲带才卖。"""
+"""截面持仓：连续出现在要买的名单里才买。卖掉只看这只股票自己的走势。"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Dict, Iterable, Mapping, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
 import pandas as pd
 
-from zstock.common.utils.common_utils import normalize_code
+from zstock.common.utils.common_utils import normalize_code, normalize_date
+
+
+def intended_buys(
+    signals: Optional[pd.DataFrame],
+    n: int,
+    max_per_sector: Optional[int] = None,
+) -> List[str]:
+    """当天想买的 n 只。同一板块超限就跳过，继续往下补，直到满 n 或名单用完。"""
+    count = max(int(n), 0)
+    if count <= 0:
+        return []
+    ranks = _ranks(signals)
+    sectors = _sectors(signals, None)
+    kept: List[str] = []
+    for code, _rank in sorted(ranks.items(), key=lambda item: item[1]):
+        if len(kept) >= count:
+            break
+        if _sector_room(code, kept, sectors, max_per_sector):
+            kept.append(code)
+    return kept
 
 
 def rank_stock_weights(
@@ -15,94 +34,122 @@ def rank_stock_weights(
     held: Iterable[str],
     *,
     n: int,
-    buffer: int,
     cap: float,
-    drop_unranked: bool = False,
-    held_since: Optional[Mapping[str, object]] = None,
-    trade_date: Optional[str] = None,
-    min_hold_days: int = 0,
+    exit_codes: Optional[Iterable[str]] = None,
+    confirmed: Optional[Iterable[str]] = None,
     max_per_sector: Optional[int] = None,
-    hold_respects_cap: bool = False,
+    remembered_sectors: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, float]:
-    """买排名 1..n 的股票。已持有且排名仍在 n+buffer 内的继续留着。
+    """已经拿着的留下，哪怕不在当天候选里。exit_codes 里的卖掉。
 
-    名额满了不再换入。排名已经差于 n+buffer 的卖掉。
-    排名差于 n+buffer 的卖掉。drop_unranked 为假时，不在当日短名单里的先留着。
-    买入不满 min_hold_days 个交易日（按周一到周五计）的，不因排名差于 n+buffer 被卖，
-    当天排在前 n 里的也先留着。
+    新买必须在 confirmed 里。confirmed 为 None 时，当天名单里的都可以买。
+    名额不满 n 时按名次往下补，同一板块超限就跳过。
     每只权重不超过 cap。凑不满 1 的部分留给后面的行业 ETF。
-    max_per_sector 限制同一板块的只数。hold_respects_cap 为真时，
-    因最短持有而留下的股票也受这个只数限制。
     """
     count = max(int(n), 0)
-    hold_limit = count + max(int(buffer), 0)
     single = float(cap)
     if count <= 0 or single <= 0:
         return {}
     ranks = _ranks(signals)
-    sectors = _sectors(signals)
-    since = held_since or {}
-    kept: list[str] = []
+    sectors = _sectors(signals, remembered_sectors)
+    leaving = {normalize_code(str(code)) for code in (exit_codes or []) if normalize_code(str(code))}
+    allowed = None if confirmed is None else {
+        normalize_code(str(code)) for code in confirmed if normalize_code(str(code))
+    }
+    kept: List[str] = []
 
-    def _admit(code: str, *, force: bool) -> None:
-        if code in kept:
+    def _admit(code: str, *, new: bool) -> None:
+        if code in kept or code in leaving:
             return
-        if (hold_respects_cap or not force) and not _sector_room(
-            code, kept, sectors, max_per_sector
-        ):
+        if new and allowed is not None and code not in allowed:
+            return
+        if new and not _sector_room(code, kept, sectors, max_per_sector):
             return
         kept.append(code)
 
     for raw in held:
         code = normalize_code(str(raw))
-        if not code or code in kept:
-            continue
-        rank = ranks.get(code)
-        young = _within_min_hold(since.get(code), trade_date, min_hold_days)
-        if rank is None:
-            if drop_unranked:
-                if young:
-                    _admit(code, force=True)
-            else:
-                _admit(code, force=False)
-            continue
-        if rank <= hold_limit:
-            _admit(code, force=False)
-        elif young:
-            _admit(code, force=True)
-    for code, rank in sorted(ranks.items(), key=lambda item: item[1]):
+        if code:
+            _admit(code, new=False)
+    for code, _rank in sorted(ranks.items(), key=lambda item: item[1]):
         if len(kept) >= count:
             break
-        if max_per_sector and rank > count and code not in kept:
-            if not _sector_room(code, kept, sectors, max_per_sector):
-                continue
-            _admit(code, force=False)
-            continue
-        if rank > count:
-            break
-        if code not in kept:
-            _admit(code, force=False)
+        _admit(code, new=True)
     if not kept:
         return {}
     weight = min(single, 1.0 / len(kept))
     return {code: weight for code in kept}
 
 
-def _within_min_hold(entry, trade_date: Optional[str], min_hold_days: int) -> bool:
-    if int(min_hold_days) <= 0 or entry is None or not trade_date:
+def trail_from_high_broken(closes: Sequence[float], trail: float = -0.08) -> bool:
+    """收盘离买入以来最高收盘达到 trail（负数）就卖。
+
+    只有一根收盘时，最高点就是它自己，不卖。
+    涨过之后，卖出价跟着最高收盘上移，可以在仍有盈利时卖出。
+    """
+    if trail >= 0:
         return False
-    try:
-        start = datetime.strptime(str(entry)[:10], "%Y-%m-%d")
-        today = datetime.strptime(str(trade_date)[:10], "%Y-%m-%d")
-    except ValueError:
+    bars = [float(value) for value in closes if value == value and float(value) > 0]
+    if len(bars) < 2:
         return False
-    held = 0
-    day = start
-    while day < today:
-        if day.weekday() < 5:
-            held += 1
-        day += timedelta(days=1)
-    return held < int(min_hold_days)
+    peak = max(bars)
+    return bars[-1] <= peak * (1.0 + float(trail)) + 1e-12
+
+
+def _bars_through(
+    frame: Optional[pd.DataFrame],
+    trade_date: str,
+    start: Optional[str] = None,
+) -> pd.DataFrame:
+    """按日期排序后，留到 trade_date 为止的行情。start 含当天。"""
+    if frame is None or getattr(frame, "empty", True):
+        return pd.DataFrame()
+    if "trade_date" not in frame.columns:
+        return frame
+    days = frame["trade_date"].map(lambda value: normalize_date(str(value)[:10]))
+    end = normalize_date(str(trade_date)[:10])
+    mask = days <= end
+    if start:
+        mask = mask & (days >= normalize_date(str(start)[:10]))
+    view = frame.loc[mask].copy()
+    if view.empty:
+        return view
+    view["_asof"] = days.loc[mask].to_numpy()
+    return view.sort_values("_asof")
+
+
+def last_bar_asof(
+    frame: Optional[pd.DataFrame],
+    trade_date: str,
+) -> Optional[pd.Series]:
+    """trade_date 当天及之前的最后一根。日期乱序时也不拿未来的 bar。"""
+    view = _bars_through(frame, trade_date)
+    if view is None or view.empty:
+        return None
+    return view.iloc[-1]
+
+
+def closes_asof(
+    frame: Optional[pd.DataFrame],
+    trade_date: str,
+    start: Optional[str] = None,
+) -> List[float]:
+    """用到当天为止的收盘。给出 start 时从那天起算，不把更早的高点算进移动止盈。"""
+    if frame is None or getattr(frame, "empty", True) or "close" not in frame.columns:
+        return []
+    view = _bars_through(frame, trade_date, start)
+    if view is None or view.empty:
+        return []
+    values = pd.to_numeric(view["close"], errors="coerce").dropna()
+    out: List[float] = []
+    for value in values.tolist():
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            continue
+        if price > 0:
+            out.append(price)
+    return out
 
 
 def _sector_room(
@@ -116,20 +163,28 @@ def _sector_room(
     sector = sectors.get(code) or ""
     if not sector:
         return True
-    used = sum(1 for held in kept if sectors.get(held) == sector)
+    used = sum(1 for name in kept if sectors.get(name) == sector)
     return used < int(max_per_sector)
 
 
-def _sectors(signals: Optional[pd.DataFrame]) -> Dict[str, str]:
-    if signals is None or getattr(signals, "empty", True):
-        return {}
-    if "code" not in signals.columns or "sector_code" not in signals.columns:
-        return {}
+def _sectors(
+    signals: Optional[pd.DataFrame],
+    remembered: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
     out: Dict[str, str] = {}
+    for code, sector in (remembered or {}).items():
+        code_s = normalize_code(str(code))
+        sector_s = str(sector or "").strip()
+        if code_s and sector_s:
+            out[code_s] = sector_s
+    if signals is None or getattr(signals, "empty", True):
+        return out
+    if "code" not in signals.columns or "sector_code" not in signals.columns:
+        return out
     for _, row in signals.iterrows():
         code = normalize_code(str(row["code"]))
         sector = str(row.get("sector_code") or "").strip()
-        if code and sector and code not in out:
+        if code and sector:
             out[code] = sector
     return out
 

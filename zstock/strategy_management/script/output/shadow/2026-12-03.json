@@ -1,0 +1,20 @@
+{
+  "trade_date": "2026-12-03",
+  "market_grade": "red",
+  "book_state": "defense",
+  "regime": "reversal",
+  "holdings": [
+    {
+      "code": "511090",
+      "weight": 0.35
+    },
+    {
+      "code": "511260",
+      "weight": 0.35
+    },
+    {
+      "code": "511520",
+      "weight": 0.3
+    }
+  ]
+}

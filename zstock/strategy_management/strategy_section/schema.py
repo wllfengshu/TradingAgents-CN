@@ -158,32 +158,34 @@ def result_to_signals_df(
     regime = str(result.get("regime", "neutral"))
     scale = float(result.get("position_scale_factor", 0.0))
     funnel = dict(result.get("funnel") or {})
-    if result.get("early_exit"):
-        return empty_signals_df(
+    if result.get("early_exit") or not (result.get("ranked_all") or []):
+        df = empty_signals_df(
             td, market_grade=grade, position_scale=scale, funnel=funnel
         )
-    ranked_all = result.get("ranked_all") or []
-    if not ranked_all:
-        return empty_signals_df(
-            td, market_grade=grade, position_scale=scale, funnel=funnel
+    else:
+        signals = (result.get("ranked_all") or [])[: int(exit_universe_n)]
+        df = ranked_to_signals_df(
+            signals,
+            td,
+            grade,
+            scale,
+            top_k=top_k,
+            regime=regime,
+            allow_new_open=allow_new_open,
         )
-    signals = ranked_all[: int(exit_universe_n)]
-    df = ranked_to_signals_df(
-        signals,
-        td,
-        grade,
-        scale,
-        top_k=top_k,
-        regime=regime,
-        allow_new_open=allow_new_open,
-    )
-    n_buy = (
-        int((df["signal_type"] == "buy").sum())
-        if not df.empty and "signal_type" in df.columns
-        else 0
-    )
-    df.attrs["funnel_n_m3"] = int(funnel.get("n_m3", 0))
-    df.attrs["funnel_n_m4"] = int(funnel.get("n_m4", 0))
-    df.attrs["funnel_n_buy"] = n_buy
-    df.attrs["funnel_stop"] = str(funnel.get("stop", "ok"))
+        n_buy = (
+            int((df["signal_type"] == "buy").sum())
+            if not df.empty and "signal_type" in df.columns
+            else 0
+        )
+        df.attrs["funnel_n_m3"] = int(funnel.get("n_m3", 0))
+        df.attrs["funnel_n_m4"] = int(funnel.get("n_m4", 0))
+        df.attrs["funnel_n_buy"] = n_buy
+        df.attrs["funnel_stop"] = str(funnel.get("stop", "ok"))
+    if "mainline_sectors" in result:
+        df.attrs["mainline_sectors"] = [
+            str(code).strip()
+            for code in (result.get("mainline_sectors") or [])
+            if str(code).strip()
+        ]
     return df

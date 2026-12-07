@@ -52,6 +52,8 @@ _BAR_FIELDS = {
     "pre_close": "pre_close",
     "pct_chg": "pct_chg",
     "amplitude": "amplitude",
+    "turnover": "turnover",
+    "float_share": "float_share",
 }
 
 

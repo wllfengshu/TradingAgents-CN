@@ -100,6 +100,10 @@ def test_industry_and_defense_edge(tmp_path):
     closes[INDUSTRY_ETFS[0]] = [
         100.0 * (1.002 ** i) * (1.0 + 0.008 * ((i % 5) - 2)) for i in range(n)
     ]
+    # 指数数据缺失时门槛整体不通过、全部转国债（strategy_industry_etf.py 的
+    # 修复：无法验证"不输大盘"不能静默放行）。这里给一份持平的指数，让测试
+    # 验证的是"ETF 真的跑赢大盘才入选"，不是依赖指数数据缺失的旧漏洞。
+    closes[mb.INDEX_CODE] = [100.0] * n
     w = industry_targets(closes, held=[INDUSTRY_ETFS[0]])
     assert abs(sum(w.values()) - 1.0) < 1e-6
     assert INDUSTRY_ETFS[0] in w

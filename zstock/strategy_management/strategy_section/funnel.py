@@ -14,6 +14,7 @@ from zstock.factor_management.factors_force import ForceFactors
 from zstock.factor_management.factors_sector import SectorFactors
 from zstock.strategy_management.strategy_section import schema as signal_schema
 from zstock.strategy_management.strategy_section.selection import (
+    pick_one_force_per_sector,
     score_and_compose_final,
     score_dragons_from_raw,
     score_sectors_from_raw,
@@ -195,12 +196,18 @@ class SignalFunnelMixin:
                     f35_f = float(f35)
                 except (TypeError, ValueError):
                     f35_f = float("nan")
+                ret5 = raw.get("stock_return_5d", float("nan"))
+                try:
+                    ret5_f = float(ret5)
+                except (TypeError, ValueError):
+                    ret5_f = float("nan")
                 all_candidates.append(
                     signal_schema.make_candidate(
                         code,
                         sector_code,
                         m3_score,
                         f35_bollinger_trend=f35_f,
+                        stock_return_5d=ret5_f,
                     )
                 )
         all_candidates = signal_schema.dedupe_candidates_by_code(all_candidates)
@@ -232,6 +239,7 @@ class SignalFunnelMixin:
                 "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
                 "ranked_all": [],
                 "m3_codes": set(),
+                "mainline_sectors": [code for code, _ in top_sectors],
                 "funnel": {"n_m3": 0, "n_m4": 0, "n_buy": 0, "stop": "no_m3", "regime": regime},
             }
 
@@ -257,6 +265,11 @@ class SignalFunnelMixin:
             m4_threshold=m4_threshold,
             gate_mode=gate_mode,
             min_sustained_days=min_sustained,
+            min_keep=0,
+            sweet_spot_filter=coop_cfg.get("sweet_spot_filter"),
+        )
+        ranked = pick_one_force_per_sector(
+            ranked, [code for code, _ in top_sectors]
         )
         logger.info(f"✅ M4+M5 合力后: {len(ranked)}")
 
@@ -272,6 +285,7 @@ class SignalFunnelMixin:
                 "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
                 "ranked_all": [],
                 "m3_codes": m3_codes,
+                "mainline_sectors": [code for code, _ in top_sectors],
                 "funnel": {
                     "n_m3": len(all_candidates),
                     "n_m4": 0,
@@ -291,6 +305,7 @@ class SignalFunnelMixin:
             "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
             "ranked_all": ranked,
             "m3_codes": m3_codes,
+            "mainline_sectors": [code for code, _ in top_sectors],
             "funnel": {
                 "n_m3": len(all_candidates),
                 "n_m4": len(ranked),

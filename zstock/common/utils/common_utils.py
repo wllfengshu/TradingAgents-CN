@@ -465,7 +465,7 @@ def to_float_or_none(val) -> Optional[float]:
 
 
 def passes_gate_value(val, gate: dict) -> bool:
-    """通用配置驱动门禁条件判定：支持 finite / gt / gte / eq 操作符。"""
+    """通用配置驱动门禁条件判定：支持 finite / gt / gte / lt / lte / eq 操作符。"""
     op = str(gate.get("op", "gt")).strip().lower()
     if op == "finite":
         return to_float_or_none(val) is not None
@@ -477,6 +477,14 @@ def passes_gate_value(val, gate: dict) -> bool:
         f = to_float_or_none(val)
         ref = to_float_or_none(gate.get("value", 0))
         return f is not None and ref is not None and f >= ref
+    if op in ("lt", "<"):
+        f = to_float_or_none(val)
+        ref = to_float_or_none(gate.get("value", 0))
+        return f is not None and ref is not None and f < ref
+    if op in ("lte", "<="):
+        f = to_float_or_none(val)
+        ref = to_float_or_none(gate.get("value", 0))
+        return f is not None and ref is not None and f <= ref
     if op in ("eq", "=="):
         f = to_float_or_none(val)
         ref = to_float_or_none(gate.get("value"))

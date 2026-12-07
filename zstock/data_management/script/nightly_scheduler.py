@@ -42,9 +42,12 @@ def _parse_hhmm(value: str) -> Tuple[int, int]:
 
 
 def _next_run_at(hour: int, minute: int, after: Optional[datetime] = None) -> datetime:
+    """下一个交易日的定点。周六、周日没有收盘，顺延到周一。"""
     base = after or _now()
     candidate = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if candidate <= base:
+        candidate = candidate + timedelta(days=1)
+    while candidate.weekday() >= 5:
         candidate = candidate + timedelta(days=1)
     return candidate
 
@@ -101,7 +104,15 @@ class NightlyScheduler:
         if not self.enabled:
             self.next_run = None
             return
-        self.next_run = _next_run_at(self.hour, self.minute).isoformat(sep=" ")
+        nxt = _next_run_at(self.hour, self.minute)
+        if self.next_run:
+            try:
+                saved = datetime.strptime(self.next_run, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                saved = None
+            if saved and saved > _now() and saved >= nxt:
+                return
+        self.next_run = nxt.isoformat(sep=" ")
 
     def status(self) -> Dict[str, Any]:
         if self.running:

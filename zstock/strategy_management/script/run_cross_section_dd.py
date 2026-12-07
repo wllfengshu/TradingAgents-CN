@@ -140,22 +140,14 @@ def _scale(mode: str, equity: float, peak: float, state: dict) -> float:
 
 def _targets(signals: pd.DataFrame, held: pd.DataFrame | None, day: str, scale: float) -> pd.DataFrame:
     held_codes = []
-    held_since = {}
     if held is not None and not held.empty and "code" in held.columns:
         for _, row in held.iterrows():
-            code = normalize_code(str(row["code"]))
-            held_codes.append(code)
-            held_since[code] = row.get("entry_date")
+            held_codes.append(normalize_code(str(row["code"])))
     weights = rank_stock_weights(
         signals,
         held_codes,
         n=5,
-        buffer=2,
         cap=0.2,
-        drop_unranked=True,
-        held_since=held_since,
-        trade_date=day,
-        min_hold_days=5,
     )
     rows = [{"code": code, "weight": weight * scale, "score": 0.0} for code, weight in weights.items() if weight * scale > 1e-8]
     if not rows:

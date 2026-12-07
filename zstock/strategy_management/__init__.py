@@ -11,14 +11,11 @@ zstock 策略管理
 """
 
 from .pipeline import StrategyPipeline
-from .strategy_section import PortfolioOptimizer, RiskManager
 from .turnover_controller import TurnoverController
 from .strategy_section.universe import build_universe_by_date, normalize_universe_mode
 
 __all__ = [
     "StrategyPipeline",
-    "PortfolioOptimizer",
-    "RiskManager",
     "TurnoverController",
     "build_universe_by_date",
     "normalize_universe_mode",

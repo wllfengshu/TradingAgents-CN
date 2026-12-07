@@ -52,6 +52,11 @@ def test_industry_book_keeps_strong_etf_and_parks_bond():
     closes["512480"] = _growth(n, 1.003)
     for code in (BOND, BOND30, GOLD, POLICY):
         closes[code] = _flat(n)
+    # 指数（399300）数据缺失时，门槛整体不通过、全部转国债（见
+    # strategy_industry_etf.py 的修复：无法验证"不输大盘"就不能静默放行）。
+    # 这里显式给一份明显弱于 512480 的指数走势，让测试验证的是
+    # "ETF 真的跑赢大盘才入选"这个设计意图，而不是依赖指数数据缺失的旧漏洞。
+    closes["399300"] = _flat(n)
     weights = industry_targets(closes, held=[])
     assert abs(sum(weights.values()) - 1.0) < 1e-8
     assert "512480" in weights

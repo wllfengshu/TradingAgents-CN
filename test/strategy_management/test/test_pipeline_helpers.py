@@ -38,7 +38,7 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
     assert pipe._cfg_top_per_sector() == 1
     assert pipe._cfg_top_k("reversal") == 2
     assert pipe._cfg_top_k("momentum") == 7
-    assert pipe._exit_universe_n("reversal") >= 20
+    assert pipe._exit_universe_n("reversal") == 10
     w = pipe._cfg_final_weights()
     assert w["sector"] == 0.5
     assert "dragon" in w

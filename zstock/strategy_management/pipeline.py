@@ -24,7 +24,6 @@ import pandas as pd
 from zstock.common.prefilters import PreFilters
 from zstock.common.config.strategy_config import (
     _deep_merge_dicts,
-    build_risk_limits,
     build_runtime_config,
     get_neutral_style,
     load_strategy_params,
@@ -48,18 +47,21 @@ from zstock.strategy_management.market_book import (
     weight_map,
 )
 from zstock.strategy_management.strategy_section.funnel import SignalFunnelMixin
-from zstock.strategy_management.strategy_section.optimizer import PortfolioOptimizer
 from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
 from zstock.strategy_management.strategy_section import schema as signal_schema
-from zstock.strategy_management.strategy_section.risk import RiskManager
 from .turnover_controller import TurnoverController
 from zstock.strategy_management.sentiment import (
     detect_style,
     score_market_from_doc,
+    score_market_from_doc_series,
     score_market_sentiment,
 )
 
 logger = logging.getLogger(__name__)
+
+# 个股窗口与预计算一致。指数单独拉长：60 个日历日只有大约 40 根 K 线，120 日均线会判成数据不足。
+FACTOR_LOOKBACK_DAYS = 120
+INDEX_LOOKBACK_DAYS = 400
 
 
 def _risky_sum(weights: Dict[str, float], risky) -> float:
@@ -131,6 +133,29 @@ def _market_mom20(ohlcv_by_code, window: int = 20) -> list:
     return out
 
 
+def _same_day_buy_floors(positions: Optional[pd.DataFrame], trade_date: str) -> Dict[str, float]:
+    """买入当天的股票份额。A 股 T+1，这些份额当天不能卖。"""
+    from zstock.strategy_management.sleeve_combine import is_stock
+
+    if positions is None or getattr(positions, "empty", True) or "code" not in positions.columns:
+        return {}
+    today = str(trade_date)[:10]
+    floors: Dict[str, float] = {}
+    for _, row in positions.iterrows():
+        code = normalize_code(str(row.get("code")))
+        if not is_stock(code):
+            continue
+        if str(row.get("entry_date") or "")[:10] != today:
+            continue
+        try:
+            weight = float(row.get("weight") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if weight > 1e-8:
+            floors[code] = weight
+    return floors
+
+
 def _sector_by_code(signals: pd.DataFrame) -> Dict[str, str]:
     if signals is None or getattr(signals, "empty", True):
         return {}
@@ -146,6 +171,12 @@ def _sector_by_code(signals: pd.DataFrame) -> Dict[str, str]:
 
 
 def _sector_name_cap(cfg: Dict[str, Any]) -> Optional[int]:
+    # 之前这里有一条到 cfg["dragon_layer"]["top_per_sector"] 的回退，但
+    # build_runtime_config() 派生出的执行态 cfg 里根本不含 dragon_layer 这个键
+    # （只有 sector_layer/dragon_layer/active_factors 等信号层键留在原始 JSON，
+    # 不会进 runtime），这条分支在标准调用路径下永远不会触发，是死代码，已删除。
+    # book_regime.sector_name_cap 缺失时直接返回 None（不限制），不要悄悄回退到
+    # 一个取不到值的键上。
     raw = (cfg.get("book_regime") or {}).get("sector_name_cap")
     if raw is None:
         return None
@@ -196,8 +227,6 @@ class StrategyPipeline(SignalFunnelMixin):
         self,
         config_path: str = None,
         config_override: Optional[Dict] = None,
-        portfolio_optimizer: Optional[PortfolioOptimizer] = None,
-        risk_manager: Optional[RiskManager] = None,
         turnover_controller: Optional[TurnoverController] = None,
         signals: Optional[Any] = None,
     ):
@@ -205,7 +234,14 @@ class StrategyPipeline(SignalFunnelMixin):
         Args:
             config_path: 备用策略参数文件；None 则用 strategy_config 生产 SSOT
             config_override: 覆盖配置（改权重/门槛/topK，供网格搜索）
-            portfolio_optimizer / risk_manager / turnover_controller: 组合层组件
+            turnover_controller: 换手控制组件（全账户换手缓冲+成本估算，真正被
+                pipeline 主流程消费）。
+                之前这里还有 portfolio_optimizer/risk_manager 两个参数，但
+                PortfolioOptimizer/RiskManager 从未被 pipeline.py 或
+                strategy_section 下任何模块实际读取/消费——真正的仓位分配、
+                单票/板块上限是 sleeve_combine.py 的纯函数直接读 cfg["portfolio"]
+                做的，和这两个对象无关。已删除，避免误导读者以为改它们的参数
+                能影响最终持仓。
             signals: 测试用 duck-typed 对象（仅需 score_signals/compute_signals）；
                 若设置，_generate_signals 委托给它，否则用 self.compute_signals
         """
@@ -231,13 +267,6 @@ class StrategyPipeline(SignalFunnelMixin):
         self._style_cache: Dict[str, Dict[str, object]] = {}
         self._sentiment_cache: Dict[str, Dict[str, Any]] = {}
         self._account_navs: List[Tuple[str, float]] = []
-        self._portfolio_optimizer = portfolio_optimizer or PortfolioOptimizer()
-        if risk_manager is None:
-            self._risk_manager = RiskManager(build_risk_limits(self.config))
-            self._risk_manager_from_config = True
-        else:
-            self._risk_manager = risk_manager
-            self._risk_manager_from_config = False
         if turnover_controller is None:
             tov = self.runtime.get("turnover_control", {})
             turnover_controller = TurnoverController(
@@ -253,9 +282,17 @@ class StrategyPipeline(SignalFunnelMixin):
         self.book = MarketBook(params=self.config)
         self._dragon_field_cache: Dict[str, Dict[str, Dict[str, float]]] = {}
         self._gold_left = 0
+        self._entry_streak: Dict[str, int] = {}
+        self._sector_of: Dict[str, str] = {}
+        self._stock_scores: Dict[str, float] = {}
+        self._runtime_state_path: Optional[str] = None
+        self._runtime_state_loaded = False
         self._gold_breach = 0
         self._gold_stop_date: Optional[str] = None
         self._gold_stop_exit = False
+        self._hard_stop_block: Set[str] = set()
+        self._exit_latch: Set[str] = set()
+        self._last_pipeline_date: Optional[str] = None
         logger.info("✅ StrategyPipeline 初始化完成")
 
     # ----- 配置读取（编排旋钮，不下沉）-----
@@ -270,11 +307,6 @@ class StrategyPipeline(SignalFunnelMixin):
         """网格搜索用：与 resolve_runtime_config 一致的深合并。"""
         self.config = _deep_merge_dicts(self.config or {}, override)
         self._sync_runtime()
-        # __init__ 里 config_override 早于组件创建，需防御性判断
-        if getattr(self, "_risk_manager_from_config", False) and hasattr(
-            self, "_risk_manager"
-        ):
-            self._risk_manager.risk_limits = dict(build_risk_limits(self.config))
         tc = getattr(self, "_turnover_controller", None)
         if tc is not None:
             tov = self.runtime.get("turnover_control") or {}
@@ -353,8 +385,12 @@ class StrategyPipeline(SignalFunnelMixin):
         return int(fs.get("top_k", 5))
 
     def _exit_universe_n(self, regime: str = "neutral") -> int:
-        """排名退出用的观察池大小；组合层仍按 top_k 买入。"""
-        return max(self._cfg_top_k(regime) * 4, 20)
+        """每天的候选名单长度。买入仍是 top_k。"""
+        fs = self.config.get("final_score") or {}
+        raw = fs.get("candidate_n")
+        if raw is None:
+            return max(self._cfg_top_k(regime) * 2, 10)
+        return max(int(raw), self._cfg_top_k(regime))
 
     def _cfg_final_weights(self) -> Dict[str, float]:
         default = {"sector": 0.4, "dragon": 0.35, "cooperative": 0.25}
@@ -490,12 +526,31 @@ class StrategyPipeline(SignalFunnelMixin):
             if (sentiment.get("detail") or {}).get("reason") == "data_insufficient":
                 sentiment = None
         if sentiment is None:
-            market_doc = None
+            # 实盘/预计算路径没有现成的指数收盘序列，只能从已落库的 M1 文档
+            # 回读历史：用 score_market_from_doc_series 在内存里重放连续
+            # confirm_days 天确认的状态机，和 score_market_from_closes（有
+            # 完整收盘序列时走的现算路径）用同一套规则，灯色不会因为走哪条
+            # 路径而不同。按日历天取 confirm_days*4 天的窗口兜住节假日，
+            # 实际参与状态机重放的只是其中真正落过库的交易日文档。
+            from zstock.common.config.strategy_config import get_market_factors_config
+
+            confirm_days = int(get_market_factors_config(self.config).get("confirm_days", 5))
+            lookback_days = max(10, confirm_days * 4)
+            start = (
+                datetime.strptime(td, "%Y-%m-%d") - timedelta(days=lookback_days)
+            ).strftime("%Y-%m-%d")
+            market_docs: List[Dict[str, Any]] = []
             try:
-                market_doc = await self._load_factor_docs("get_factor_market", td)
+                market_docs = await self._load_factor_docs(
+                    "get_factor_market_range", start, end_date=td
+                )
             except Exception as exc:
-                logger.warning("M1 文档读取失败 %s: %s", td, exc)
-            if not market_doc:
+                logger.warning("M1 文档区间读取失败 %s: %s", td, exc)
+            market_docs = [
+                doc for doc in (market_docs or []) if str(doc.get("trade_date") or "") <= td
+            ]
+            market_docs.sort(key=lambda d: str(d.get("trade_date") or ""))
+            if not market_docs:
                 from zstock.strategy_management.sentiment import _neutral_market_result
 
                 sentiment = _neutral_market_result(
@@ -505,7 +560,7 @@ class StrategyPipeline(SignalFunnelMixin):
                     data_missing=True,
                 )
             else:
-                sentiment = score_market_from_doc(market_doc, params=self.config)
+                sentiment = score_market_from_doc_series(market_docs, params=self.config)
         self._sentiment_cache[td] = sentiment
         return sentiment
 
@@ -588,6 +643,329 @@ class StrategyPipeline(SignalFunnelMixin):
         self._gold_stop_exit = bool(holding and (just_stopped or self._gold_left > 0))
         return self._gold_stop_exit
 
+    def export_runtime_state(self) -> Dict[str, Any]:
+        """跨日要留的状态：买入确认天数、板块、黄金冷却、分数。"""
+        return {
+            "entry_streak": {str(k): int(v) for k, v in self._entry_streak.items()},
+            "sector_of": {str(k): str(v) for k, v in self._sector_of.items()},
+            "stock_scores": {str(k): float(v) for k, v in self._stock_scores.items()},
+            "gold_left": int(self._gold_left),
+            "gold_breach": int(self._gold_breach),
+            "gold_stop_date": self._gold_stop_date,
+            "exit_latch": sorted(self._exit_latch),
+        }
+
+    def load_runtime_state(self, state: Optional[Dict[str, Any]]) -> None:
+        """用上一交易日留下的状态覆盖内存。空字典则保持初始值。"""
+        if not state:
+            return
+        streak = state.get("entry_streak") or {}
+        cleaned_streak: Dict[str, int] = {}
+        for code, value in streak.items():
+            name = normalize_code(str(code))
+            if not name:
+                continue
+            try:
+                cleaned_streak[name] = int(value)
+            except (TypeError, ValueError):
+                continue
+        self._entry_streak = cleaned_streak
+        sectors = state.get("sector_of") or {}
+        self._sector_of = {str(k): str(v) for k, v in sectors.items() if v}
+        scores = state.get("stock_scores") or {}
+        cleaned: Dict[str, float] = {}
+        for code, value in scores.items():
+            try:
+                cleaned[str(code)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        self._stock_scores = cleaned
+        try:
+            self._gold_left = int(state.get("gold_left") or 0)
+        except (TypeError, ValueError):
+            self._gold_left = 0
+        try:
+            self._gold_breach = int(state.get("gold_breach") or 0)
+        except (TypeError, ValueError):
+            self._gold_breach = 0
+        raw_date = state.get("gold_stop_date")
+        self._gold_stop_date = str(raw_date) if raw_date else None
+        latch = state.get("exit_latch") or []
+        self._exit_latch = {
+            normalize_code(str(code)) for code in latch if normalize_code(str(code))
+        }
+
+    def bind_runtime_state(self, path: str) -> None:
+        """实盘进程每天新建管道时，从这份文件读昨天的状态，收盘再写回。"""
+        self._runtime_state_path = path
+
+    def _load_runtime_file(self) -> None:
+        path = self._runtime_state_path
+        if not path:
+            return
+        import json
+        from pathlib import Path
+
+        file = Path(path)
+        if not file.exists():
+            return
+        try:
+            self.load_runtime_state(json.loads(file.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            logger.warning("运行状态读取失败 %s: %s", path, exc)
+
+    def _save_runtime_file(self) -> None:
+        path = self._runtime_state_path
+        if not path:
+            return
+        import json
+        from pathlib import Path
+
+        file = Path(path)
+        try:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(
+                json.dumps(self.export_runtime_state(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning("运行状态写入失败 %s: %s", path, exc)
+
+    def _min_stock_price(self) -> float:
+        try:
+            return float((self.config.get("exit_rules") or {}).get("min_stock_price") or 5)
+        except (TypeError, ValueError):
+            return 5.0
+
+    def _hard_stop_pct(self) -> Optional[float]:
+        rules = self.config.get("exit_rules") or {}
+        if not bool(rules.get("hard_stop_enabled", False)):
+            return None
+        try:
+            stop = float(rules.get("hard_stop_loss_pct"))
+        except (TypeError, ValueError):
+            return None
+        return stop if stop < 0 else None
+
+    def note_hard_stop_sells(self, codes) -> None:
+        """当天已经因止损卖掉的股票，这次选股不能再买回。"""
+        blocked = set(getattr(self, "_hard_stop_block", set()) or set())
+        for code in codes or []:
+            norm = normalize_code(str(code))
+            if norm:
+                blocked.add(norm)
+        self._hard_stop_block = blocked
+
+    def _stops_from_positions(
+        self,
+        positions: Optional[pd.DataFrame],
+        ohlcv_by_code,
+        trade_date: str,
+    ) -> Set[str]:
+        """手里的股票，当天最低价触及买入价的止损线，就列入当天禁买。"""
+        from zstock.strategy_management.sleeve_combine import is_stock
+        from zstock.strategy_management.strategy_section.rank_hold import last_bar_asof
+
+        stop = self._hard_stop_pct()
+        if stop is None or positions is None or getattr(positions, "empty", True):
+            return set()
+        if "code" not in positions.columns or "entry_price" not in positions.columns:
+            return set()
+        blocked: Set[str] = set()
+        for _, row in positions.iterrows():
+            code = normalize_code(str(row.get("code")))
+            if not is_stock(code):
+                continue
+            try:
+                entry = float(row.get("entry_price"))
+            except (TypeError, ValueError):
+                continue
+            if not (entry > 0):
+                continue
+            frame = (ohlcv_by_code or {}).get(code)
+            if frame is None or getattr(frame, "empty", True):
+                continue
+            bar = last_bar_asof(frame, trade_date)
+            if bar is None:
+                continue
+            try:
+                low = float(bar.get("low")) if "low" in getattr(bar, "index", []) else float("nan")
+            except (TypeError, ValueError):
+                low = float("nan")
+            if not (low == low and low > 0):
+                try:
+                    low = float(bar.get("close"))
+                except (TypeError, ValueError):
+                    continue
+            if str(row.get("entry_date") or "")[:10] == trade_date[:10]:
+                continue
+            if low == low and low > 0 and low <= entry * (1.0 + stop) + 1e-12:
+                blocked.add(code)
+        return blocked
+
+    def _entry_confirm_days(self, cfg: Dict[str, Any]) -> int:
+        try:
+            days = int((cfg.get("final_score") or {}).get("entry_confirm_days") or 2)
+        except (TypeError, ValueError):
+            days = 2
+        return max(days, 1)
+
+    def _trail_pct(self, cfg: Dict[str, Any]) -> float:
+        # 之前这里有一条到 self.config（实例自己的原始配置，不是传入的 cfg）的
+        # 隐藏回退，和 _entry_confirm_days 只读 cfg 的写法不一致。正常调用路径下
+        # cfg 经过 resolve_runtime_config/build_runtime_config 派生，
+        # exit_rules.trend_trail_pct 一定会被填上默认值 -0.05，这条回退从未触发，
+        # 是死代码；但它是个陷阱：一旦有代码绕过派生直接手写 cfg["exit_rules"]
+        # （比如单测），会悄悄读到和 cfg 场景不一致的 self.config，造成参数来源
+        # 串台。已删除，统一只读 cfg，和 _entry_confirm_days 保持一致。
+        rules = (cfg or {}).get("exit_rules") or {}
+        try:
+            trail = float(rules.get("trend_trail_pct"))
+        except (TypeError, ValueError):
+            trail = -0.05
+        return trail if trail < 0 else -0.05
+
+    async def _trail_break_codes(
+        self,
+        positions: Optional[pd.DataFrame],
+        ohlcv_by_code,
+        trade_date: str,
+        trail: float,
+    ) -> Set[str]:
+        """收盘离买入以来最高收盘达到 trail 就卖。没有买入日的先留着。"""
+        from zstock.strategy_management.sleeve_combine import is_stock
+        from zstock.strategy_management.strategy_section.rank_hold import (
+            closes_asof,
+            last_bar_asof,
+            trail_from_high_broken,
+        )
+
+        if positions is None or getattr(positions, "empty", True):
+            return set()
+        if "code" not in positions.columns:
+            return set()
+        entry_of: Dict[str, str] = {}
+        for _, row in positions.iterrows():
+            code = normalize_code(str(row.get("code")))
+            if not is_stock(code):
+                continue
+            raw_entry = row.get("entry_date")
+            if raw_entry is None or str(raw_entry) in ("", "nan", "NaT", "None"):
+                continue
+            entry = str(raw_entry)[:10]
+            if entry == trade_date[:10]:
+                continue
+            entry_of[code] = entry
+        if not entry_of:
+            return set()
+        frames: Dict[str, pd.DataFrame] = {}
+        for code in entry_of:
+            frame = (ohlcv_by_code or {}).get(code)
+            if frame is not None and not getattr(frame, "empty", True):
+                frames[code] = frame
+        missing = [code for code in entry_of if code not in frames]
+        if missing and self._query_service is not None:
+            start = min(entry_of[code] for code in missing)
+            try:
+                batch = await self._query_service.get_ohlcv_batch(
+                    missing, start, trade_date[:10]
+                )
+            except Exception as exc:
+                logger.warning("移动止盈行情读取失败: %s", exc)
+                batch = {}
+            for code, frame in (batch or {}).items():
+                frames[normalize_code(str(code))] = frame
+        broken: Set[str] = set()
+        for code, entry in entry_of.items():
+            if trail_from_high_broken(closes_asof(frames.get(code), trade_date, entry), trail):
+                broken.add(code)
+        return broken
+
+    def _remember_sectors(self, signals: Optional[pd.DataFrame]) -> None:
+        if signals is None or getattr(signals, "empty", True):
+            return
+        if "code" not in signals.columns or "sector_code" not in signals.columns:
+            return
+        for _, row in signals.iterrows():
+            code = normalize_code(str(row["code"]))
+            sector = str(row.get("sector_code") or "").strip()
+            if code and sector:
+                self._sector_of[code] = sector
+
+    async def _drop_untradable_stocks(
+        self, signals: Optional[pd.DataFrame], trade_date: str
+    ) -> Optional[pd.DataFrame]:
+        """股价低于 5 元、或报价不是正数时，不新买。已持有的不在这里卖。"""
+        from zstock.strategy_management.sleeve_combine import is_stock
+        from zstock.strategy_management.strategy_section.rank_hold import last_bar_asof
+
+        if signals is None or getattr(signals, "empty", True) or "code" not in signals.columns:
+            return signals
+        if self._query_service is None:
+            return signals
+        codes = []
+        for raw in signals["code"].tolist():
+            code = normalize_code(str(raw))
+            if is_stock(code):
+                codes.append(code)
+        if not codes:
+            return signals
+        start = (datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+        try:
+            batch = await self._query_service.get_ohlcv_batch(codes, start, trade_date[:10])
+        except Exception as exc:
+            logger.warning("报价检查失败，保留原信号: %s", exc)
+            return signals
+        bad = set()
+        for code, frame in (batch or {}).items():
+            if frame is None or getattr(frame, "empty", True) or "close" not in frame.columns:
+                continue
+            bar = last_bar_asof(frame, trade_date)
+            if bar is None:
+                continue
+            try:
+                close = float(bar.get("close"))
+            except (TypeError, ValueError):
+                continue
+            opened = close
+            try:
+                opened = float(bar.get("open"))
+            except (TypeError, ValueError):
+                opened = close
+            floor = self._min_stock_price()
+            if close != close or close < floor or (opened == opened and opened < 0):
+                bad.add(normalize_code(str(code)))
+        if not bad:
+            return signals
+        logger.info("报价异常，不买入: %s", ",".join(sorted(bad)))
+        keep = signals["code"].map(lambda value: normalize_code(str(value)) not in bad)
+        kept = signals.loc[keep].copy()
+        kept.attrs = dict(getattr(signals, "attrs", {}))
+        return kept
+
+    async def _refresh_gold_stop(self, trade_date: str, holdings: Optional[pd.DataFrame]) -> None:
+        """用黄金收盘更新止损冷却。同一交易日重复调用不会再扣一次。"""
+        from zstock.common.book_codes import GOLD
+
+        if self._query_service is None:
+            self.note_gold_stop(trade_date, holdings, None)
+            return
+        start = (datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+        close = None
+        try:
+            frame, _ = await self._query_service.get_ohlcv(GOLD, start, trade_date[:10], period="daily")
+            if frame is not None and not getattr(frame, "empty", True) and "close" in frame.columns:
+                view = frame
+                if "trade_date" in frame.columns:
+                    days = frame["trade_date"].map(lambda value: str(value)[:10])
+                    view = frame.loc[days <= trade_date[:10]]
+                if view is not None and not getattr(view, "empty", True):
+                    close = float(view["close"].iloc[-1])
+        except Exception as exc:
+            logger.warning("黄金收盘读取失败: %s", exc)
+            close = None
+        self.note_gold_stop(trade_date, holdings, close)
+
     async def _load_factor_docs(self, method: str, trade_date: str, **kwargs):
         """按日从 query_service 读取已落库因子（生产在 factor_management 预计算脚本）。"""
         return await getattr(self._query_service, method)(trade_date, **kwargs)
@@ -658,7 +1036,7 @@ class StrategyPipeline(SignalFunnelMixin):
     async def load_real_data(
         self,
         trade_date: Optional[str] = None,
-        lookback_days: int = 60,
+        lookback_days: int = FACTOR_LOOKBACK_DAYS,
         sectors: Optional[List[str]] = None,
         max_stocks: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -669,7 +1047,7 @@ class StrategyPipeline(SignalFunnelMixin):
 
         Args:
             trade_date: 交易日期（YYYY-MM-DD 格式），默认今天
-            lookback_days: 回溯天数，用于计算技术指标（默认 60 天）
+            lookback_days: 个股回溯日历天数（默认 120，与预计算一致）。指数至少再取 400 天。
             sectors: 指定板块列表，None 表示全量板块
             max_stocks: 限制处理的股票数量，None 表示全量
 
@@ -690,7 +1068,13 @@ class StrategyPipeline(SignalFunnelMixin):
         # 1. 确定交易日期
         td = trade_date or datetime.now().strftime('%Y-%m-%d')
         start_date = (datetime.strptime(td, '%Y-%m-%d') - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
-        logger.info(f"📥 [real-data] 开始加载数据: trade_date={td}, lookback={lookback_days}天 ({start_date} ~ {td})")
+        index_start = (
+            datetime.strptime(td, '%Y-%m-%d') - timedelta(days=max(lookback_days, INDEX_LOOKBACK_DAYS))
+        ).strftime('%Y-%m-%d')
+        logger.info(
+            f"📥 [real-data] 开始加载数据: trade_date={td}, "
+            f"lookback={lookback_days}天 ({start_date} ~ {td}), 指数自 {index_start}"
+        )
 
         # 2. 并发加载基础元数据（互不依赖）；股票池按 as_of 做 PIT
         all_stock_result, sector_result = await asyncio.gather(
@@ -735,7 +1119,7 @@ class StrategyPipeline(SignalFunnelMixin):
         stock_ohlcv, stock_flow_recent, index_ohlcv = await asyncio.gather(
             qs.get_ohlcv_batch(all_stocks, start_date, td),
             qs.get_capital_flow_recent_days(all_stocks, end_date=td, days=flow_days),
-            qs.get_ohlcv_batch(['399300'], start_date, td),
+            qs.get_ohlcv_batch(['399300'], index_start, td),
         )
 
         logger.info(f"✅ [real-data] OHLCV 数据加载完成: {len(stock_ohlcv)} 只股票")
@@ -789,7 +1173,7 @@ class StrategyPipeline(SignalFunnelMixin):
     async def compute_signals(
         self,
         trade_date: Optional[str] = None,
-        lookback_days: int = 60,
+        lookback_days: int = FACTOR_LOOKBACK_DAYS,
         sectors: Optional[List[str]] = None,
         max_stocks: Optional[int] = None,
         prebuilt_data: Optional[Dict[str, Any]] = None,
@@ -815,7 +1199,7 @@ class StrategyPipeline(SignalFunnelMixin):
     async def score_signals_live(
         self,
         trade_date: str,
-        lookback_days: int = 60,
+        lookback_days: int = FACTOR_LOOKBACK_DAYS,
         sectors: Optional[List[str]] = None,
         max_stocks: Optional[int] = None,
         prebuilt_data: Optional[Dict[str, Any]] = None,
@@ -881,7 +1265,7 @@ class StrategyPipeline(SignalFunnelMixin):
     async def _generate_signals(
         self,
         trade_date: Optional[str] = None,
-        lookback_days: int = 60,
+        lookback_days: int = FACTOR_LOOKBACK_DAYS,
         sectors: Optional[list] = None,
         max_stocks: Optional[int] = None,
         prebuilt_data: Optional[Dict] = None,
@@ -911,7 +1295,7 @@ class StrategyPipeline(SignalFunnelMixin):
     async def execute_full_pipeline(
         self,
         trade_date: Optional[str] = None,
-        lookback_days: int = 60,
+        lookback_days: int = FACTOR_LOOKBACK_DAYS,
         sectors: Optional[List[str]] = None,
         max_stocks: Optional[int] = None,
         current_positions: Optional[pd.DataFrame] = None,
@@ -946,14 +1330,54 @@ class StrategyPipeline(SignalFunnelMixin):
             respect_book_rebalance_band: 中性/防守日在偏离带内时保留当前持仓。
             book_decision: 回测层已 step 过的 Book 决策；传入则不再二次 step。
         """
-        cfg = self._resolve_exec_config(config)
+        # config 覆盖必须先同步进 self.config，再派生 cfg：信号层(M1-M5，
+        # _cfg_top_sectors/_cfg_sector_polarity/resolve_active_factors/
+        # detect_style/score_market_from_doc 等，见 _generate_signals 调用链)
+        # 全部直接读 self.config/self.runtime 实例状态，从不接收这里的
+        # config 参数；如果只用 _resolve_exec_config 派生出 cfg 给执行层
+        # (_targets_by_light) 用，signal 和 execution 会读到两份不同配置
+        # （signal 读旧的 self.config，execution 读这次传入的 config）。
+        # 目前 backtester.py 会在调用前手动 _apply_config_override 规避，
+        # 但这条路径本身不应该依赖调用方记得这么做——这里让
+        # execute_full_pipeline 自己保证同源，_apply_config_override 对
+        # 同样内容重复调用是幂等的，不会有副作用。
+        if config:
+            self._apply_config_override(config)
+        cfg = self._resolve_exec_config(None)
         td = trade_date or datetime.now().strftime('%Y-%m-%d')
+        if self._runtime_state_path and not self._runtime_state_loaded:
+            self._load_runtime_file()
+            self._runtime_state_loaded = True
+
+        # _hard_stop_block 记录的是"当天"因硬止损卖出、当天禁止买回的股票，
+        # 跨日必须清空。它不像 _exit_latch 那样每次调用都会和 held_now 取交集
+        # 自我清理——note_hard_stop_sells/_stops_from_positions 只会往里加，
+        # 从不基于日期移除，如果调用方（如 backtester.py）某天忘了在换日时
+        # 显式清空，这个集合就会把前一天的禁买名单一直带到后面的交易日。
+        # 这里让 pipeline 自己认日期：trade_date 变化（含回测逐日前进、或
+        # 日期回退重跑）就重置，不依赖调用方记得清空。
+        if self._last_pipeline_date is not None and self._last_pipeline_date != td:
+            self._hard_stop_block = set()
+        self._last_pipeline_date = td
 
         logger.info("=" * 60)
         logger.info(f"🚀 策略层管道启动 trade_date={td}")
         logger.info("=" * 60)
 
         results: Dict[str, Any] = {}
+
+        # index_mom20 要在信号生成之前就算好并写回 self._index_mom20：M2 板块极性判定
+        # （funnel.py::_sector_polarity_override，当 sector_layer.polarity_by_index_mom20
+        # 打开时）会在信号生成过程中读 self._index_mom20，必须是当天的值，不能是
+        # 上一次调用遗留的旧值（之前这段计算在信号生成之后才做，M2 读到的永远是前一天）。
+        if index_bars and index_closes is None:
+            index_closes = [float(r["close"]) for r in index_bars]
+        index_mom20 = None
+        if index_closes and len(index_closes) >= 21:
+            prev = float(index_closes[-21])
+            if prev > 0:
+                index_mom20 = float(index_closes[-1]) / prev - 1.0
+        self._index_mom20 = index_mom20
 
         # 1. 信号
         if precomputed_signals is not None:
@@ -972,19 +1396,12 @@ class StrategyPipeline(SignalFunnelMixin):
         if hasattr(signals_df, "attrs") and signals_df.attrs.get("regime") is not None:
             style_regime = str(signals_df.attrs.get("regime"))
         results["style_regime"] = style_regime
-        if index_bars and index_closes is None:
-            index_closes = [float(r["close"]) for r in index_bars]
         ma_gap = None
         gate_win = int((cfg.get("book_regime") or {}).get("ma_stock_gate_window", 10) or 10)
         if index_closes and len(index_closes) >= gate_win:
             ma = sum(float(v) for v in index_closes[-gate_win:]) / float(gate_win)
             if ma > 0:
                 ma_gap = float(index_closes[-1]) / ma - 1.0
-        index_mom20 = None
-        if index_closes and len(index_closes) >= 21:
-            prev = float(index_closes[-21])
-            if prev > 0:
-                index_mom20 = float(index_closes[-1]) / prev - 1.0
         if book_decision is not None:
             decision = book_decision
         else:
@@ -1005,24 +1422,28 @@ class StrategyPipeline(SignalFunnelMixin):
         results["market_grade"] = str(decision.grade).lower()
         results["book_state"] = _state_for_grade(results["market_grade"])
         self._stamp_grade(signals_df, results["market_grade"])
-        self._index_mom20 = index_mom20
-        return await self._targets_by_light(
-            td,
-            grade=results["market_grade"],
-            state=results["book_state"],
-            signals_df=signals_df,
-            current_positions=current_positions,
-            total_capital=total_capital,
-            cfg=cfg,
-            results=results,
-            ohlcv_by_code=ohlcv_by_code,
-            prev_f35_by_code=prev_f35_by_code,
-            respect_band=respect_book_rebalance_band,
-            industry_weights=industry_weights,
-            low_vol_weights=low_vol_weights,
-            ma_gap=ma_gap,
-            index_mom20=index_mom20,
-        )
+        # self._index_mom20 已经在信号生成之前设置过了（见上方注释），这里不用再赋值一次。
+        await self._refresh_gold_stop(td, current_positions)
+        try:
+            return await self._targets_by_light(
+                td,
+                grade=results["market_grade"],
+                state=results["book_state"],
+                signals_df=signals_df,
+                current_positions=current_positions,
+                total_capital=total_capital,
+                cfg=cfg,
+                results=results,
+                ohlcv_by_code=ohlcv_by_code,
+                prev_f35_by_code=prev_f35_by_code,
+                respect_band=respect_book_rebalance_band,
+                industry_weights=industry_weights,
+                low_vol_weights=low_vol_weights,
+                ma_gap=ma_gap,
+                index_mom20=index_mom20,
+            )
+        finally:
+            self._save_runtime_file()
 
     def _note_drawdown_scale(self, trade_date: str, nav: float, brake: Dict[str, Any]) -> float:
         """回撤不到起点时不动。从起点到上限，线性把已有风险仓让给低波。"""
@@ -1037,11 +1458,32 @@ class StrategyPipeline(SignalFunnelMixin):
         if level <= 0:
             return 1.0
         history = self._account_navs
-        if history and history[-1][0] == trade_date:
+        lookback = int(brake.get("peak_lookback_days", 120) or 0)
+        if history and trade_date < history[-1][0]:
+            # 日期比已记录的最后一条还早（回测意外重跑了同一段区间、或调用方
+            # 传参出错）：之前这里只检查"是不是等于今天"，日期乱序时会把一条
+            # "过去"的净值接到"未来"净值后面，用 max()/切片算出的峰值和回撤
+            # 完全错乱且没有任何提示。现在直接丢弃这条过期输入，不往 history
+            # 里追加，也不往前修改已有记录——宁可这一天的刹车系数保持上一次的
+            # 结果（1.0 的话就是不生效），不要用乱序数据算出一个更危险的错误值。
+            logger.warning(
+                "回撤刹车收到乱序日期 %s（最后记录 %s），忽略本次净值更新",
+                trade_date,
+                history[-1][0],
+            )
+        elif history and history[-1][0] == trade_date:
             history[-1] = (trade_date, level)
         else:
             history.append((trade_date, level))
-        lookback = int(brake.get("peak_lookback_days", 120) or 0)
+            # 滑动裁剪：只保留滚动窗口会用到的长度，避免 history 随运行天数
+            # 无限增长。多留一倍余量，防止 peak_lookback_days 配置被调大时
+            # 历史已经被裁过头。lookback<=0（看全部历史）时不裁剪。
+            if lookback > 0:
+                keep = max(lookback * 2, lookback + 30)
+                if len(history) > keep:
+                    del history[: len(history) - keep]
+        if not history:
+            return 1.0
         window = history[-lookback:] if lookback > 0 else history
         peak = max(value for _, value in window)
         if peak <= 0:
@@ -1073,7 +1515,7 @@ class StrategyPipeline(SignalFunnelMixin):
     ) -> Dict[str, Any]:
         """三个策略都跑，再按灯和当前持仓合成目标仓。
 
-        股票按排名进出名单。行业 ETF 只占用股票预算没花完的部分，
+        股票要连续出现才买。卖掉看个股走势。行业 ETF 只占用股票预算没花完的部分，
         并且不买和手里股票同一类的；入选名单不变就沿用已有权重。
         其余给低波。
         """
@@ -1081,7 +1523,9 @@ class StrategyPipeline(SignalFunnelMixin):
         from zstock.strategy_management.sleeve_combine import (
             apply_drawdown_brake,
             cap_stock_budget,
+            equity_budget,
             combine_by_light,
+            lock_same_day_buys,
             fit_industry_beside_stocks,
             inverse_vol_weights,
             is_risky,
@@ -1090,20 +1534,20 @@ class StrategyPipeline(SignalFunnelMixin):
         )
         from zstock.strategy_management.strategy_industry_etf import IndustryEtfStrategy
         from zstock.strategy_management.strategy_low_volatility import LowVolatilityStrategy
-        from zstock.strategy_management.strategy_section.rank_hold import rank_stock_weights
+        from zstock.strategy_management.strategy_section.rank_hold import (
+            intended_buys,
+            rank_stock_weights,
+        )
 
-        # 绿灯买满前 n 只。排名缓冲和最短持有读 final_score。黄灯仍用原缓冲。
+        # 灯和风格只放缩仓位。连续出现才买。卖掉看买入后的最高收盘回撤。
         fs = cfg.get("final_score") or {}
         n = int(fs.get("top_k", 5))
-        if str(grade).lower() == "green":
-            buffer = int(fs.get("green_rank_hold_buffer", 2))
-            min_hold = int(fs.get("green_min_hold_days", 20))
-            # 不在当天短名单里先留着。只在重新入选且名次差于缓冲时卖，避免满 5 天就换一轮。
-            drop_unranked = False
-        else:
-            buffer = int(fs.get("rank_hold_buffer", 5))
-            min_hold = int(fs.get("rank_min_hold_days", 0))
-            drop_unranked = False
+        light_now = str(grade).lower()
+        stock_room = equity_budget(
+            light_now,
+            str(results.get("style_regime") or "neutral"),
+            (cfg.get("book_regime") or {}).get("equity_scale"),
+        )
         cap = float(
             (cfg.get("portfolio_optimization") or {}).get(
                 "max_weight_per_stock",
@@ -1113,38 +1557,58 @@ class StrategyPipeline(SignalFunnelMixin):
         held_stocks = [
             code for code in weight_map(current_positions) if is_stock(code)
         ]
+        blocked = set()
+        trailed = set()
         if bool(getattr(self, "_sleeve_locked", False)):
             stocks = {}
         else:
-            held_since = {}
-            if (
-                current_positions is not None
-                and not current_positions.empty
-                and "code" in current_positions.columns
-                and "entry_date" in current_positions.columns
-            ):
-                for _, row in current_positions.iterrows():
-                    code = normalize_code(str(row["code"]))
-                    if is_stock(code):
-                        held_since[code] = row.get("entry_date")
+            signals_df = await self._drop_untradable_stocks(signals_df, trade_date)
+            blocked = set(getattr(self, "_hard_stop_block", set()) or set())
+            blocked |= self._stops_from_positions(
+                current_positions, ohlcv_by_code, trade_date
+            )
+            self._hard_stop_block = blocked
+            if blocked and signals_df is not None and not signals_df.empty and "code" in signals_df.columns:
+                attrs = dict(getattr(signals_df, "attrs", {}))
+                keep = signals_df["code"].map(lambda value: normalize_code(str(value)) not in blocked)
+                signals_df = signals_df.loc[keep].copy()
+                signals_df.attrs = attrs
+            held_stocks = [code for code in held_stocks if code not in blocked]
             rank_signals = signals_df
             if _theme_cap(cfg) is not None and signals_df is not None and "sector_code" in signals_df.columns:
                 rank_signals = signals_df.copy()
                 rank_signals["sector_code"] = rank_signals["sector_code"].map(
                     lambda value: theme_key(str(value or ""))
                 )
+            self._remember_sectors(rank_signals)
+            name_cap = _name_cap(cfg)
+            eligible = intended_buys(rank_signals, n, name_cap)
+            streak = self._entry_streak
+            eligible_set = set(eligible)
+            for code in list(streak):
+                if code not in eligible_set:
+                    streak.pop(code, None)
+            for code in eligible:
+                streak[code] = int(streak.get(code, 0)) + 1
+            need = self._entry_confirm_days(cfg)
+            confirmed = {code for code, days in streak.items() if days >= need}
+            trailed = await self._trail_break_codes(
+                current_positions,
+                ohlcv_by_code,
+                trade_date,
+                self._trail_pct(cfg),
+            )
+            if trailed:
+                logger.info("%s 最高收盘回撤卖出: %s", trade_date, ",".join(sorted(trailed)))
             stocks = rank_stock_weights(
                 rank_signals,
                 held_stocks,
                 n=n,
-                buffer=buffer,
                 cap=cap,
-                drop_unranked=drop_unranked,
-                held_since=held_since,
-                trade_date=trade_date,
-                min_hold_days=min_hold,
-                max_per_sector=_name_cap(cfg),
-                hold_respects_cap=_name_cap(cfg) is not None and _theme_cap(cfg) is not None,
+                exit_codes=blocked | trailed,
+                confirmed=confirmed,
+                max_per_sector=name_cap,
+                remembered_sectors=self._sector_of,
             )
             if str((cfg.get("book_regime") or {}).get("stock_weighting") or "") == "inverse_vol":
                 stocks = inverse_vol_weights(
@@ -1152,7 +1616,7 @@ class StrategyPipeline(SignalFunnelMixin):
                     _vol_by_code(stocks, ohlcv_by_code),
                     cap,
                 )
-            budget = (cfg.get("book_regime") or {}).get("stock_budget", 0.5)
+            budget = stock_room
             gate_win = (cfg.get("book_regime") or {}).get("ma_stock_gate_window")
             if gate_win is not None and ma_gap is not None and ma_gap < 0:
                 budget = float(budget) * 0.5
@@ -1171,6 +1635,31 @@ class StrategyPipeline(SignalFunnelMixin):
                     if avg < med:
                         budget = 0.0
             stocks = cap_stock_budget(stocks, budget)
+            stocks = self._apply_turnover_buffer(
+                stocks, current_positions, signals_df, trade_date
+            )
+            stocks = cap_stock_budget(stocks, budget)
+        fresh_exit = {
+            normalize_code(str(code))
+            for code in (blocked | trailed)
+            if normalize_code(str(code))
+        }
+        same_day = set(_same_day_buy_floors(current_positions, trade_date))
+        held_now = {
+            normalize_code(code)
+            for code, weight in weight_map(current_positions).items()
+            if weight > 1e-8 and is_stock(code)
+        }
+        self._exit_latch &= held_now
+        self._exit_latch -= same_day
+        self._exit_latch |= fresh_exit - same_day
+        must_exit = set(self._exit_latch)
+        if must_exit:
+            stocks = {
+                code: weight
+                for code, weight in stocks.items()
+                if normalize_code(code) not in must_exit
+            }
         qs = self._query_service
         if industry_weights is None:
             if qs is None:
@@ -1208,14 +1697,21 @@ class StrategyPipeline(SignalFunnelMixin):
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
         light = str(grade).lower()
-        if light == "yellow":
-            stocks = {}
         if light == "red":
+            stocks = {}
             industry = {}
-        stock_budget = float(book.get("stock_budget", 0.5) or 0.0)
+        # light/style_regime/equity_scale 在这个方法里从上面算出 stock_room 之后
+        # 都没有变过，这里不用再调一次 equity_budget 算一遍完全相同的结果
+        # （light_now 和 light、cfg 对应的 equity_scale 都是同一份），直接复用。
+        stock_budget = stock_room
         industry_budget = book.get("industry_budget")
         if industry_budget is None:
+            # 动态：ETF 轮动吃股票仓没用完的剩余空间，但不超过 industry_budget_cap
+            # （未配置时不封顶，维持历史行为）。
+            room_cap = book.get("industry_budget_cap")
             industry_room = max(0.0, stock_budget - sum(stocks.values()))
+            if room_cap is not None:
+                industry_room = min(industry_room, float(room_cap))
             refill_industry = True
         else:
             industry_room = float(industry_budget or 0.0)
@@ -1229,6 +1725,7 @@ class StrategyPipeline(SignalFunnelMixin):
             refill=refill_industry,
         )
         target = combine_by_light(grade, current, stocks, industry, low_vol)
+        target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}
         scale = self._note_drawdown_scale(trade_date, total_capital, brake)
         if scale < 1.0 - 1e-12:
@@ -1237,10 +1734,18 @@ class StrategyPipeline(SignalFunnelMixin):
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}
-        must_sell_stocks = str(grade).lower() in ("yellow", "red") and any(
+        must_sell_stocks = (
+            str(grade).lower() == "red" or stock_budget <= 1e-12
+        ) and any(
             is_stock(code) and weight > 1e-8 for code, weight in current.items()
         )
-        if respect_band and current and not must_sell_stocks:
+        held_must_exit = any(
+            weight > 1e-8
+            and is_stock(code)
+            and normalize_code(code) in must_exit
+            for code, weight in current.items()
+        )
+        if respect_band and current and not must_sell_stocks and not held_must_exit:
             band = float(book_cfg.get("rebalance_band", REBALANCE_BAND))
             min_util = float(book_cfg.get("min_utilization", MIN_UTILIZATION))
             risky_gap = _risky_sum(current, is_risky) - _risky_sum(target, is_risky)
@@ -1259,14 +1764,94 @@ class StrategyPipeline(SignalFunnelMixin):
                     current_positions=current_positions,
                     rebalance_skipped=True,
                 )
+        booked = holdings_frame(target)
+        scores = getattr(self, "_stock_scores", None) or {}
+        if scores and "code" in booked.columns:
+            stamped = []
+            for code, row_score in zip(booked["code"], booked["score"]):
+                val = scores.get(normalize_code(str(code)))
+                stamped.append(float(row_score) if val is None else float(val))
+            booked["score"] = stamped
         return self._book_result(
             trade_date,
             results,
             state,
-            holdings_frame(target),
+            booked,
             total_capital,
             current_positions=current_positions,
         )
+
+    def _apply_turnover_buffer(
+        self,
+        stocks: Dict[str, float],
+        current_positions: Optional[pd.DataFrame],
+        signals_df: Optional[pd.DataFrame],
+        trade_date: str,
+    ) -> Dict[str, float]:
+        """换手缓冲和最短持有。实盘和回测都走这里。"""
+        from zstock.strategy_management.sleeve_combine import is_stock
+
+        tc = getattr(self, "_turnover_controller", None)
+        if tc is None:
+            return stocks
+        score_map: Dict[str, float] = {}
+        if (
+            signals_df is not None
+            and not getattr(signals_df, "empty", True)
+            and "code" in signals_df.columns
+            and "final_score" in signals_df.columns
+        ):
+            for _, row in signals_df.iterrows():
+                code = normalize_code(str(row["code"]))
+                try:
+                    score_map[code] = float(row["final_score"])
+                except (TypeError, ValueError):
+                    continue
+        new_rows = [
+            {"code": code, "weight": float(weight), "score": score_map.get(code, float("nan"))}
+            for code, weight in stocks.items()
+            if float(weight) > 1e-8
+        ]
+        new_df = pd.DataFrame(new_rows, columns=["code", "weight", "score"])
+        cur_rows = []
+        if (
+            current_positions is not None
+            and not getattr(current_positions, "empty", True)
+            and "code" in current_positions.columns
+        ):
+            for _, row in current_positions.iterrows():
+                code = normalize_code(str(row["code"]))
+                if not is_stock(code):
+                    continue
+                try:
+                    score = float(row.get("score"))
+                except (TypeError, ValueError):
+                    score = float("nan")
+                if score != score or score == 0.0:
+                    score = score_map.get(code, score)
+                cur_rows.append(
+                    {
+                        "code": code,
+                        "weight": float(row.get("weight") or 0.0),
+                        "score": score,
+                        "entry_date": row.get("entry_date"),
+                    }
+                )
+        cur_df = pd.DataFrame(cur_rows, columns=["code", "weight", "score", "entry_date"])
+        buffered = tc.apply_buffer_mechanism(new_df, cur_df, trade_date=trade_date)
+        if buffered is None or buffered.empty:
+            return {}
+        out: Dict[str, float] = {}
+        for _, row in buffered.iterrows():
+            code = normalize_code(str(row["code"]))
+            if is_stock(code):
+                out[code] = float(row["weight"])
+                try:
+                    score_map[code] = float(row.get("score"))
+                except (TypeError, ValueError):
+                    pass
+        self._stock_scores = score_map
+        return out
 
     @staticmethod
     def _stamp_grade(signals_df: pd.DataFrame, grade: str) -> None:

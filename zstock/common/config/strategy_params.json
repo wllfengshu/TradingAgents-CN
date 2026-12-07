@@ -1,6 +1,6 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "v1.37.0 股票预算 30%，行业 ETF 单独 20%，其余低波",
+  "description": "灯和风格一起放缩股票仓。4 个板块，每个板块 2 只龙头里留合力最高的 1 只。一个板块手里只留 1 只，满 4 只不再买。最高收盘回撤 5% 卖，买入价跌 8% 也卖。买入当天不能卖。红灯清零。行业 ETF 最多 20%，其余低波。",
   "version": "1.37.0",
   "book_regime": {
     "enabled": true,
@@ -38,8 +38,14 @@
     "defense_policy_weight": 0.4,
     "defense_bank_weight": 0.3,
     "defense_gold_weight": 0.3,
-    "stock_budget": 0.3,
-    "industry_budget": 0.2,
+    "equity_scale": {
+      "light": {"green": 1.0, "yellow": 0.5, "red": 0.0},
+      "style": {"momentum": 1.0, "neutral": 0.7, "reversal": 0.4},
+      "cap": 0.4
+    },
+    "industry_budget": null,
+    "industry_budget_cap": 0.4,
+    "sector_name_cap": 1,
     "mom_window": 20,
     "vol_window": 20,
     "top_n": 3,
@@ -49,11 +55,13 @@
     "attack_idle": "industry",
     "regime_ma": 120,
     "regime_confirm": 5,
-    "dd_stop": 0.15,
-    "dd_min_days": 15,
-    "repair_ma": 60,
-    "repair_lookback": 20,
-    "min_history": 60
+    "min_history": 60,
+    "drawdown_brake": {
+      "enabled": true,
+      "peak_lookback_days": 120,
+      "start_drawdown": 0.30,
+      "max_drawdown": 0.40
+    }
   },
   "market_selection": {
     "stops_on_red": false,
@@ -94,7 +102,13 @@
   },
   "sector_layer": {
     "top_sectors": 4,
-    "gates": []
+    "gates": [
+      {
+        "field": "f41_sector_turnover_crowding",
+        "op": "lt",
+        "value": 0.8
+      }
+    ]
   },
   "dragon_layer": {
     "top_per_sector": 2,
@@ -110,7 +124,7 @@
     "min_sustained_days": 1,
     "by_regime": {
       "momentum": {
-        "threshold_pct": 0.005
+        "threshold_pct": 0.01
       },
       "reversal": {
         "threshold_pct": 0.01
@@ -118,6 +132,11 @@
       "neutral": {
         "threshold_pct": 0.01
       }
+    },
+    "sweet_spot_filter": {
+      "enabled": true,
+      "top_exclude_pct": 0.10,
+      "bottom_exclude_pct": 0.20
     }
   },
   "final_score": {
@@ -126,28 +145,25 @@
       "dragon": 0.35,
       "cooperative": 0.25
     },
-    "top_k": 5,
-    "rank_hold_buffer": 5,
-    "green_min_hold_days": 5,
-    "by_regime": {
-      "reversal": {
-        "top_k": 3
-      }
-    }
+    "top_k": 4,
+    "candidate_n": 4,
+    "entry_confirm_days": 1
   },
   "portfolio": {
-    "max_weight_per_stock": 0.2,
+    "max_weight_per_stock": 0.1,
     "max_sector_exposure": 0.4
   },
   "turnover_control": {
     "buffer_threshold": 0.25,
-    "min_hold_days": 8,
+    "min_hold_days": 0,
     "fill_open_slots": true,
     "fee_free_codes": ["511260", "511010", "511090", "511520", "518880"]
   },
   "exit_rules": {
     "hard_stop_loss_pct": -0.08,
-    "hard_stop_enabled": false,
+    "hard_stop_enabled": true,
+    "min_stock_price": 5,
+    "trend_trail_pct": -0.05,
     "rank_percentile_threshold": 0.85,
     "consecutive_days_out_of_candidates": 3,
     "flat_after_bad_days": 5,
@@ -165,7 +181,7 @@
     }
   },
   "target_equity": {
-    "enabled": true,
+    "enabled": false,
     "by_context": {
       "momentum_green": 1.0,
       "momentum_yellow": 1.0,
@@ -200,7 +216,7 @@
     "confirm_days": 5
   },
   "weak_regime_protection": {
-    "enabled": true,
+    "enabled": false,
     "reduce_only": {
       "enabled": true,
       "when_regime": [
@@ -222,35 +238,55 @@
       "momentum": [
         {
           "field": "f21_rps_20d",
-          "weight": 0.45,
+          "weight": 0.3,
           "polarity": "positive"
         },
         {
           "field": "f28_consistency",
-          "weight": 0.35,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "f30_sector_concentration",
+          "weight": 0.15,
+          "polarity": "negative"
+        },
+        {
+          "field": "f23_limit_up_density",
           "weight": 0.2,
-          "polarity": "positive"
+          "polarity": "negative"
+        },
+        {
+          "field": "f24_max_consecutive",
+          "weight": 0.15,
+          "polarity": "negative"
         }
       ],
       "reversal": [
         {
           "field": "f21_rps_20d",
-          "weight": 0.45,
+          "weight": 0.3,
           "polarity": "positive"
         },
         {
           "field": "f28_consistency",
-          "weight": 0.35,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "f30_sector_concentration",
+          "weight": 0.15,
+          "polarity": "negative"
+        },
+        {
+          "field": "f23_limit_up_density",
           "weight": 0.2,
-          "polarity": "positive"
+          "polarity": "negative"
+        },
+        {
+          "field": "f24_max_consecutive",
+          "weight": 0.15,
+          "polarity": "negative"
         }
       ]
     },
@@ -258,24 +294,34 @@
       "momentum": [
         {
           "field": "f31b_rps_percentile",
-          "weight": 0.55,
-          "polarity": "positive"
+          "weight": 0.25,
+          "polarity": "negative"
         },
         {
           "field": "f35_bollinger_trend",
-          "weight": 0.45,
+          "weight": 0.2,
+          "polarity": "negative"
+        },
+        {
+          "field": "f42_drawdown_resilience",
+          "weight": 0.55,
           "polarity": "positive"
         }
       ],
       "reversal": [
         {
           "field": "f31b_rps_percentile",
-          "weight": 0.55,
-          "polarity": "positive"
+          "weight": 0.25,
+          "polarity": "negative"
         },
         {
           "field": "f35_bollinger_trend",
-          "weight": 0.45,
+          "weight": 0.2,
+          "polarity": "negative"
+        },
+        {
+          "field": "f42_drawdown_resilience",
+          "weight": 0.55,
           "polarity": "positive"
         }
       ]
@@ -284,54 +330,54 @@
       "momentum": [
         {
           "field": "fcoop8_main_flow_trend_5d",
-          "weight": 0.276,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop7_super_large_net_ratio",
-          "weight": 0.23,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop1_main_net_ratio",
-          "weight": 0.23,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop6_main_force_aggression",
-          "weight": 0.184,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop5_main_flow_acceleration",
-          "weight": 0.08,
+          "weight": 0.2,
           "polarity": "positive"
         }
       ],
       "reversal": [
         {
           "field": "fcoop8_main_flow_trend_5d",
-          "weight": 0.276,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop7_super_large_net_ratio",
-          "weight": 0.23,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop1_main_net_ratio",
-          "weight": 0.23,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop6_main_force_aggression",
-          "weight": 0.184,
+          "weight": 0.2,
           "polarity": "positive"
         },
         {
           "field": "fcoop5_main_flow_acceleration",
-          "weight": 0.08,
+          "weight": 0.2,
           "polarity": "positive"
         }
       ]
@@ -339,7 +385,7 @@
   },
   "portfolio_optimization": {
     "fill_weights_to_position_scale": true,
-    "max_single_stock_cap": 0.2
+    "max_single_stock_cap": 0.1
   },
   "intraday_risk": {
     "default": {

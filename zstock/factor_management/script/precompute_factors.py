@@ -140,7 +140,13 @@ def _sort_ohlcv_item(item: Tuple[str, pd.DataFrame]) -> Tuple[str, pd.DataFrame]
 
 
 def _compute_sliced_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """进程池 worker：接收当日切片（可 pickle），绕过 GIL 真正多核计算。"""
+    """进程池 worker（旧路径，payload 自带切片数据）：接收当日切片，绕过 GIL 真正多核计算。
+
+    lookback 变长（400 天）后每日切片本身就很大，每次都 pickle 一份切片给 worker
+    会让子进程反复反序列化大对象、容易撞上 BrokenProcessPool。新代码走
+    _compute_day_from_shared_preload（worker 常驻一份 preload，只传 trade_date），
+    这个函数保留给没有预加载常驻时的调用方（如有）。
+    """
     return compute_day_factor_raws(
         **payload["data"],
         assume_sorted=True,
@@ -148,6 +154,44 @@ def _compute_sliced_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         compute_universe=payload["compute_universe"],
         quiet=True,
         fund_provider=payload.get("fund_provider"),
+    )
+
+
+# 子进程常驻的预加载数据：由 _init_worker_preload 在每个 worker 进程启动时设置一次，
+# 之后同一 worker 处理的每个交易日都直接复用，不再重复 pickle 传输。
+_WORKER_PRELOAD: Optional[Dict[str, Any]] = None
+_WORKER_LOOKBACK_DAYS: int = 400
+
+
+def _init_worker_preload(preload: Dict[str, Any], lookback_days: int) -> None:
+    """ProcessPoolExecutor(initializer=...) 回调：每个子进程启动时跑一次。
+
+    preload 在进程 spawn 时作为 initargs 传入，和普通 payload 一样要走一次 pickle，
+    但只传一次（worker 存活期间复用），不是每天都传，这才是省掉重复序列化的关键。
+    """
+    global _WORKER_PRELOAD, _WORKER_LOOKBACK_DAYS
+    _WORKER_PRELOAD = preload
+    _WORKER_LOOKBACK_DAYS = lookback_days
+
+
+def _compute_day_from_shared_preload(
+    trade_date: str, fund_provider: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """进程池 worker：用常驻的 _WORKER_PRELOAD 现场切片，只有 trade_date/fund_provider
+    这两个很小的参数需要跨进程传输，避免每天重复 pickle 一份完整历史窗口切片。
+    """
+    if _WORKER_PRELOAD is None:
+        raise RuntimeError("worker 未初始化 preload，_init_worker_preload 未被调用")
+    data = FactorPrecomputeService.slice_preloaded_data(
+        _WORKER_PRELOAD, trade_date, _WORKER_LOOKBACK_DAYS
+    )
+    return compute_day_factor_raws(
+        **data,
+        assume_sorted=True,
+        compute_sectors=_WORKER_PRELOAD["compute_sectors"],
+        compute_universe=_WORKER_PRELOAD["compute_universe"],
+        quiet=True,
+        fund_provider=fund_provider,
     )
 
 
@@ -168,6 +212,30 @@ def _compute_day_sync(
         compute_universe=preload["compute_universe"],
         quiet=quiet,
         fund_provider=preload.get("fund_provider"),
+    )
+
+
+def _compute_day_sync_for_thread(
+    preload: Dict[str, Any],
+    trade_date: str,
+    lookback_days: int,
+    fund_provider: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """线程池降级路径：preload 是闭包/参数直接引用主进程内存，不走 pickle。
+
+    与 _compute_day_sync 的区别只是 fund_provider 作为独立参数传入（区间模式下
+    每天单独查询，不像单日模式那样塞进 preload 字典里）。
+    """
+    data = FactorPrecomputeService.slice_preloaded_data(
+        preload, trade_date, lookback_days
+    )
+    return compute_day_factor_raws(
+        **data,
+        assume_sorted=True,
+        compute_sectors=preload["compute_sectors"],
+        compute_universe=preload["compute_universe"],
+        quiet=True,
+        fund_provider=fund_provider,
     )
 
 
@@ -312,6 +380,7 @@ def compute_day_factor_raws(
         assume_sorted=True,
         trade_date=trade_date,
         fund_provider=fund_provider,
+        sector_ohlcv_map=market_sector_ohlcv,
     )
     log(
         f"M3 完成: {len(dragon_raw_by_sector)} 个板块, "
@@ -470,7 +539,14 @@ class FactorPrecomputeService:
         )
 
         loop = asyncio.get_running_loop()
-        executor: Any = ProcessPoolExecutor(max_workers=pool_workers)
+        # preload 只在 worker 启动时传一次（initializer/initargs），不是每天重新 pickle
+        # 一份切片——lookback 变长（400 天）后每日切片本身很大，之前每天都传一份切片给
+        # worker 会撞上 BrokenProcessPool，这里改成常驻复用。
+        executor: Any = ProcessPoolExecutor(
+            max_workers=pool_workers,
+            initializer=_init_worker_preload,
+            initargs=(preload, lookback_days),
+        )
         exec_lock = asyncio.Lock()
         broken_count = 0
         sem = asyncio.Semaphore(pool_workers)
@@ -483,13 +559,34 @@ class FactorPrecomputeService:
             except Exception:
                 pass
 
-        async def _run_compute(payload: Dict[str, Any]) -> Dict[str, Any]:
+        def _new_process_pool(workers: int) -> Any:
+            return ProcessPoolExecutor(
+                max_workers=workers,
+                initializer=_init_worker_preload,
+                initargs=(preload, lookback_days),
+            )
+
+        async def _run_compute(trade_date: str, fund_provider: Optional[Dict]) -> Dict[str, Any]:
             nonlocal executor, mode, pool_workers, broken_count, sem
             last_err: Optional[BaseException] = None
             for attempt in range(4):
                 try:
+                    if mode == "process":
+                        return await loop.run_in_executor(
+                            executor,
+                            _compute_day_from_shared_preload,
+                            trade_date,
+                            fund_provider,
+                        )
+                    # 线程池降级：线程共享主进程内存，preload 直接闭包引用，不走
+                    # _WORKER_PRELOAD 全局（那个只给独立子进程用）。
                     return await loop.run_in_executor(
-                        executor, _compute_sliced_payload, payload
+                        executor,
+                        _compute_day_sync_for_thread,
+                        preload,
+                        trade_date,
+                        lookback_days,
+                        fund_provider,
                     )
                 except BrokenProcessPool as e:
                     last_err = e
@@ -511,7 +608,7 @@ class FactorPrecomputeService:
                             )
                         else:
                             pool_workers = 1
-                            executor = ProcessPoolExecutor(max_workers=1)
+                            executor = _new_process_pool(1)
                             sem = asyncio.Semaphore(1)
                             logger.warning("重建 ProcessPoolExecutor(workers=1)")
                 except Exception:
@@ -525,15 +622,8 @@ class FactorPrecomputeService:
             async with sem:
                 try:
                     t0 = perf_counter()
-                    payload = {
-                        "data": self.slice_preloaded_data(
-                            preload, td, lookback_days
-                        ),
-                        "compute_sectors": preload["compute_sectors"],
-                        "compute_universe": preload["compute_universe"],
-                        "fund_provider": await self._fundamental_for_date(td),
-                    }
-                    raw_result = await _run_compute(payload)
+                    fund_provider = await self._fundamental_for_date(td)
+                    raw_result = await _run_compute(td, fund_provider)
                     t1 = perf_counter()
                     counts = await self._store_all(
                         td,
@@ -589,16 +679,14 @@ class FactorPrecomputeService:
                 for td in failed_dates:
                     try:
                         t0 = perf_counter()
-                        payload = {
-                            "data": self.slice_preloaded_data(
-                                preload, td, lookback_days
-                            ),
-                            "compute_sectors": preload["compute_sectors"],
-                            "compute_universe": preload["compute_universe"],
-                            "fund_provider": await self._fundamental_for_date(td),
-                        }
+                        fund_provider = await self._fundamental_for_date(td)
                         raw_result = await loop.run_in_executor(
-                            retry_pool, _compute_sliced_payload, payload
+                            retry_pool,
+                            _compute_day_sync_for_thread,
+                            preload,
+                            td,
+                            lookback_days,
+                            fund_provider,
                         )
                         counts = await self._store_all(
                             td, raw_result, preload["stock_infos"]
@@ -700,9 +788,13 @@ class FactorPrecomputeService:
 
         start = normalize_date(start_date)
         end = normalize_date(end_date)
+        # 个股/板块窗口至少 400 个日历日：指数 120 日均线、f41 板块拥挤度 252 日滚动分位数
+        # 都需要这个长度，否则早期样本不足只能恒为 NaN（2026-12 起统一延长，之前是 120）。
         window_start = (
-            datetime.strptime(start, "%Y-%m-%d") - timedelta(days=lookback_days)
+            datetime.strptime(start, "%Y-%m-%d")
+            - timedelta(days=max(int(lookback_days), 400))
         ).strftime("%Y-%m-%d")
+        index_window_start = window_start
 
         t0 = perf_counter()
         all_stocks, stock_infos = await self._resolve_stock_universe(
@@ -801,7 +893,7 @@ class FactorPrecomputeService:
         # 指数数据单独查
         index_ohlcv_full = await self.query_service.get_ohlcv_batch(
             ["399300"],
-            window_start,
+            index_window_start,
             end,
             batch_size=1,
             date_chunk_days=DATE_CHUNK_DAYS,
@@ -968,11 +1060,14 @@ class FactorPrecomputeService:
                 stock_ohlcv[code] = df.iloc[left:right]
 
         index_ohlcv: Dict[str, Any] = {}
+        index_start = (
+            datetime.strptime(td, "%Y-%m-%d") - timedelta(days=max(int(lookback_days), 400))
+        ).strftime("%Y-%m-%d")
         for code, df in preload["index_ohlcv_full"].items():
             dates = preload["index_dates_index"].get(code, [])
             if df is None or df.empty or not dates:
                 continue
-            left = bisect_left(dates, start)
+            left = bisect_left(dates, index_start)
             right = bisect_right(dates, td)
             if right > left:
                 index_ohlcv[code] = df.iloc[left:right]
@@ -1098,6 +1193,7 @@ class FactorPrecomputeService:
         f27 = sector_raw.get("f27_new_high_ratio", {})
         f29 = sector_raw.get("f29_sector_breadth", {})
         f30 = sector_raw.get("f30_sector_concentration", {})
+        f41 = sector_raw.get("f41_sector_turnover_crowding", {})
 
         all_sector_codes = (
             set(f21)
@@ -1118,6 +1214,7 @@ class FactorPrecomputeService:
             | set(f27)
             | set(f29)
             | set(f30)
+            | set(f41)
         )
         docs = []
         for sc in all_sector_codes:
@@ -1141,6 +1238,7 @@ class FactorPrecomputeService:
                     "f27_new_high_ratio": f27.get(sc, float("nan")),
                     "f29_sector_breadth": f29.get(sc, float("nan")),
                     "f30_sector_concentration": f30.get(sc, float("nan")),
+                    "f41_sector_turnover_crowding": f41.get(sc, float("nan")),
                 }
             )
 
@@ -1247,6 +1345,16 @@ class FactorPrecomputeService:
                         "f40_holder_change": raw_dict.get(
                             "f40_holder_change", float("nan")
                         ),
+                        # F3.11 回撤期抗跌力（正极性，板块分歧期才分得出真假龙头）
+                        "f42_drawdown_resilience": raw_dict.get(
+                            "f42_drawdown_resilience", float("nan")
+                        ),
+                        # P4 行为金融/同伴效应（仅计算存库，暂不接入打分权重）
+                        "lottery_upl": raw_dict.get("lottery_upl", float("nan")),
+                        "imax_20d": raw_dict.get("imax_20d", float("nan")),
+                        "breakout_rate": raw_dict.get("breakout_rate", float("nan")),
+                        "peer_avg_f42": raw_dict.get("peer_avg_f42", float("nan")),
+                        "peer_dev_f42": raw_dict.get("peer_dev_f42", float("nan")),
                     }
                 )
 

@@ -49,24 +49,43 @@ def _experiments() -> List[Dict[str, Any]]:
         {"id": "year_2024", "start": "2024-01-01", "end": "2024-12-31", "book_regime": {}},
         {"id": "year_2025", "start": "2025-01-01", "end": "2025-12-31", "book_regime": {}},
         {"id": "year_2026", "start": "2026-01-01", "end": END_DEFAULT, "book_regime": {}},
-        # —— 全样本回撤锁敏感性 ——
+        # —— 2025/2026 回撤刹车敏感性（drawdown_brake 是实际生效的键；只用 2025/2026 数据，不碰 2020-2024）——
         {
-            "id": "full_dd15",
-            "start": "2020-01-01",
+            "id": "cold25_brake_default",
+            "start": "2025-01-01",
             "end": END_DEFAULT,
-            "book_regime": {"dd_stop": 0.15},
+            "book_regime": {
+                "drawdown_brake": {"enabled": True, "start_drawdown": 0.30, "max_drawdown": 0.40}
+            },
         },
         {
-            "id": "full_dd20",
-            "start": "2020-01-01",
+            "id": "cold25_brake_tight",
+            "start": "2025-01-01",
             "end": END_DEFAULT,
-            "book_regime": {"dd_stop": 0.20},
+            "book_regime": {
+                "drawdown_brake": {"enabled": True, "start_drawdown": 0.15, "max_drawdown": 0.20}
+            },
         },
         {
-            "id": "full_dd_off",
-            "start": "2020-01-01",
+            "id": "cold25_brake_off",
+            "start": "2025-01-01",
             "end": END_DEFAULT,
-            "book_regime": {"dd_stop": 0.99},
+            "book_regime": {"drawdown_brake": {"enabled": False}},
+        },
+        # —— 2025/2026 硬止损开/关对比（exit_rules.hard_stop_enabled）——
+        {
+            "id": "cold25_hardstop_on",
+            "start": "2025-01-01",
+            "end": END_DEFAULT,
+            "book_regime": {},
+            "exit_rules": {"hard_stop_enabled": True},
+        },
+        {
+            "id": "cold25_hardstop_off",
+            "start": "2025-01-01",
+            "end": END_DEFAULT,
+            "book_regime": {},
+            "exit_rules": {"hard_stop_enabled": False},
         },
         # —— 进攻确认对比（冷启动 2025）——
         {
@@ -129,14 +148,16 @@ async def _run_one_async(exp: Dict[str, Any], output_root: str, log: logging.Log
         "start": start,
         "end": end,
         "book_regime": exp.get("book_regime") or {},
+        "exit_rules": exp.get("exit_rules") or {},
         "status": "running",
         "started_at": datetime.now().isoformat(timespec="seconds"),
     }
     try:
         await init_zstock_database()
-        pipe = StrategyPipeline(
-            config_override={"book_regime": deepcopy(exp.get("book_regime") or {})}
-        )
+        override: Dict[str, Any] = {"book_regime": deepcopy(exp.get("book_regime") or {})}
+        if exp.get("exit_rules"):
+            override["exit_rules"] = deepcopy(exp["exit_rules"])
+        pipe = StrategyPipeline(config_override=override)
         fee = float((pipe.config.get("backtest") or {}).get("fee_rate", 0.0015))
         capital = float((pipe.config.get("backtest") or {}).get("initial_capital", 10_000_000))
         bt = Backtester(strategy_pipeline=pipe, initial_capital=capital, fee_rate=fee)

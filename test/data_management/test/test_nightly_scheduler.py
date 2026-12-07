@@ -20,6 +20,14 @@ def scheduler(tmp_path, monkeypatch):
     return sched
 
 
+def test_next_run_skips_weekend():
+    saturday = datetime(2026, 12, 5, 10, 0, 0)
+    monday = ns._next_run_at(21, 0, after=saturday)
+    assert monday == datetime(2026, 12, 7, 21, 0, 0)
+    friday_night = ns._next_run_at(21, 0, after=datetime(2026, 12, 4, 22, 0, 0))
+    assert friday_night == datetime(2026, 12, 7, 21, 0, 0)
+
+
 def test_parse_hhmm_and_status(scheduler):
     assert ns._parse_hhmm("21:30") == (21, 30)
     with pytest.raises(ValueError):

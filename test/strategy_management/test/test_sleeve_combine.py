@@ -3,8 +3,10 @@
 from zstock.strategy_management.sleeve_combine import (
     cap_stock_budget,
     combine_by_light,
+    equity_budget,
     fit_industry_beside_stocks,
     inverse_vol_weights,
+    lock_same_day_buys,
 )
 
 
@@ -24,7 +26,7 @@ def test_green_buys_stocks_then_industry_then_low_vol():
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
-def test_yellow_sells_stocks_and_buys_industry_etf():
+def test_yellow_keeps_scaled_stocks_then_industry():
     weights = combine_by_light(
         "yellow",
         current={"600000": 0.20, "600001": 0.10, "512880": 0.70},
@@ -32,14 +34,11 @@ def test_yellow_sells_stocks_and_buys_industry_etf():
         industry={"512010": 0.50, "511260": 0.50},
         low_vol={"511090": 0.35, "511260": 0.35, "518880": 0.30},
     )
-    assert "600000" not in weights
+    assert abs(weights["600000"] - 0.30) < 1e-8
+    assert abs(weights["600002"] - 0.20) < 1e-8
     assert "600001" not in weights
-    assert "600002" not in weights
     assert "512880" not in weights
     assert abs(weights["512010"] - 0.50) < 1e-8
-    assert abs(weights["511090"] - 0.175) < 1e-8
-    assert abs(weights["511260"] - 0.175) < 1e-8
-    assert abs(weights["518880"] - 0.15) < 1e-8
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
@@ -59,6 +58,14 @@ def test_red_drops_stocks_keeps_wanted_industry_and_buys_low_vol():
     assert abs(weights["511260"] - 0.35) < 1e-8
     assert abs(weights["511520"] - 0.30) < 1e-8
     assert abs(sum(weights.values()) - 1.0) < 1e-8
+
+
+def test_equity_budget_uses_light_and_style():
+    assert equity_budget("green", "momentum") == 1.0
+    assert abs(equity_budget("green", "neutral") - 0.7) < 1e-12
+    assert abs(equity_budget("green", "reversal") - 0.4) < 1e-12
+    assert abs(equity_budget("yellow", "momentum") - 0.5) < 1e-12
+    assert equity_budget("red", "momentum") == 0.0
 
 
 def test_stock_budget_scales_down_and_does_not_scale_up():
@@ -138,6 +145,16 @@ def test_blocked_theme_is_not_refilled_into_other_etfs():
     )
     assert "512480" not in fitted
     assert abs(fitted["512880"] - 0.25) < 1e-8
+
+
+def test_same_day_buy_stays_when_the_target_would_sell_it():
+    weights = lock_same_day_buys(
+        {"511090": 0.35, "511260": 0.35, "518880": 0.30},
+        {"600000": 0.20},
+    )
+    assert abs(weights["600000"] - 0.20) < 1e-8
+    assert abs(sum(weights.values()) - 1.0) < 1e-8
+    assert abs(weights["511090"] - 0.28) < 1e-8
 
 
 def test_inverse_vol_keeps_the_total_and_cuts_the_wilder_name():

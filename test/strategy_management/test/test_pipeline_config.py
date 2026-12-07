@@ -128,13 +128,13 @@ async def test_result_to_signals_and_precomputed_red(monkeypatch):
     assert empty.empty
 
     async def fake_load(method, td, **kwargs):
-        if method == "get_factor_market":
-            return {"trend_gap": -0.05}  # 占位；情绪由 mock 覆盖
+        if method == "get_factor_market_range":
+            return [{"trend_gap": -0.05, "trade_date": "2024-01-02"}]  # 占位；情绪由 mock 覆盖
         return []
 
     monkeypatch.setattr(
-        "zstock.strategy_management.pipeline.score_market_from_doc",
-        lambda doc, **kwargs: {
+        "zstock.strategy_management.pipeline.score_market_from_doc_series",
+        lambda docs, **kwargs: {
             "market_risk_level": "red",
             "position_scale_factor": 0.0,
             "market_composite_score": 5.0,

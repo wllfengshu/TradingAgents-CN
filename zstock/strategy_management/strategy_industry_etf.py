@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Sequence
 
 from zstock.common.book_codes import BOOK_OHLCV_CODES
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
+
+logger = logging.getLogger(__name__)
 
 
 def bond_code(
@@ -68,6 +71,17 @@ def industry_targets(
     index_ret = (
         _trailing_ret(index_series, index_i, mom_window) if index_i >= 0 else None
     )
+    if index_ret is None:
+        # 指数数据缺失/历史不够：没法验证"不输大盘"这条核心准入条件，不能悄悄放行。
+        # 整个门槛当天不通过，全部转国债，而不是让 index_ret is not None 的判断静默跳过。
+        logger.warning(
+            "行业ETF轮动：指数 %s 数据缺失或历史不足（mom_window=%s），"
+            "无法验证相对强度门槛，当天不选任何行业ETF，全部转国债",
+            index_code,
+            mom_window,
+        )
+        bond = bond_code(closes, _end_i(closes, str(cfg["bond_code"])), params=params)
+        return {bond: 1.0}
     ranked: List[tuple[float, str]] = []
     positive_n = 0
     for code in industry_etfs:
@@ -83,7 +97,7 @@ def industry_targets(
             positive_n += 1
         if score <= 0:
             continue
-        if index_ret is not None and etf_ret < index_ret + rel_gate:
+        if etf_ret < index_ret + rel_gate:
             continue
         if exit_ma20:
             ma = _sma(series, i, 20)

@@ -4,7 +4,7 @@
 公开接口（行情/资金流由调用方传入，本模块不查库）：
 - f21_rps / f22_main_flow / f23_limit_up_density / f24_max_consecutive
 - f25_volume_slope / f26_volume_growth / f27_new_high_ratio / f28_consistency
-- f29_sector_breadth / f30_sector_concentration
+- f29_sector_breadth / f30_sector_concentration / f41_sector_turnover_crowding
 - calculate_all_sector_factors_raw / raw_from_docs / aggregate_sector_ohlcv
 
 MongoDB 只存原始因子值；打分与选股在 strategy_management。
@@ -240,6 +240,9 @@ class SectorFactors:
         f30_concentration = SectorFactors.f30_sector_concentration(
             sector_stocks_use, stock_ohlcv, eligible_codes=eligible_codes
         )
+        f41_crowding = SectorFactors.f41_sector_turnover_crowding(
+            market_sector_ohlcv
+        )
         f27_new_high_ratio = SectorFactors.f27_new_high_ratio(
             sector_stocks_use, stock_ohlcv, window=20, eligible_codes=eligible_codes
         )
@@ -270,6 +273,7 @@ class SectorFactors:
             "f27_new_high_ratio": f27_new_high_ratio,
             "f29_sector_breadth": f29_breadth,
             "f30_sector_concentration": f30_concentration,
+            "f41_sector_turnover_crowding": f41_crowding,
         }
         for w, mp in f21_by_window.items():
             out[f"f21_rps_{w}d"] = mp
@@ -318,6 +322,7 @@ class SectorFactors:
             "f28_consistency": col("f28_consistency", default=0),
             "f29_sector_breadth": col("f29_sector_breadth"),
             "f30_sector_concentration": col("f30_sector_concentration"),
+            "f41_sector_turnover_crowding": col("f41_sector_turnover_crowding"),
         }
 
     # ===================== 公开单因子算子 =====================
@@ -1014,6 +1019,73 @@ class SectorFactors:
             top3 = sum(amounts[:3])
             total = sum(amounts)
             result[sector_code] = top3 / max(total, 1.0)
+        return result
+
+    @staticmethod
+    @factor(
+        FactorSpec(
+            field="f41_sector_turnover_crowding",
+            name_en="sector_turnover_crowding",
+            name_cn="板块拥挤度(RITC)",
+            definition="板块成交额占全市场成交额比例，滚动1年分位数",
+            inputs=("market_sector_ohlcv", "crowding_window"),
+            outputs=("Dict[sector_code, float]",),
+            layer="sector",
+            default_polarity="negative",
+            regimes=("momentum", "reversal"),
+        )
+    )
+    def f41_sector_turnover_crowding(
+        market_sector_ohlcv: Dict[str, pd.DataFrame],
+        window: int = 252,
+    ) -> Dict[str, float]:
+        """RITC：板块当日成交额 / 全市场当日成交额，再在该板块自身的历史序列里
+        算滚动 window 日分位数（0~1）。分位数越高表示该板块相对自己的历史更拥挤，
+        不是和其他板块比绝对占比（各板块体量天生不同，不能直接横截面比较占比大小，
+        要比"相对自己历史"的位置）。
+
+        Returns:
+            {sector_code: 分位数 0~1}；历史不足 window 的板块返回 nan（样本不够不给结论）。
+        """
+        result: Dict[str, float] = {}
+        if not market_sector_ohlcv:
+            return result
+        # 全市场逐日总成交额（跨全部板块按日期对齐求和）
+        totals: Dict[pd.Timestamp, float] = {}
+        per_sector_amount: Dict[str, pd.Series] = {}
+        for sector_code, df in market_sector_ohlcv.items():
+            if df is None or df.empty or "amount" not in df.columns:
+                continue
+            d = df.copy()
+            if "trade_date" not in d.columns:
+                continue
+            d["trade_date"] = pd.to_datetime(d["trade_date"], errors="coerce")
+            d = d.dropna(subset=["trade_date"]).sort_values("trade_date")
+            amt = pd.to_numeric(d["amount"], errors="coerce").fillna(0.0)
+            s = pd.Series(amt.to_numpy(), index=d["trade_date"].to_numpy())
+            per_sector_amount[sector_code] = s
+            for ts, v in s.items():
+                totals[ts] = totals.get(ts, 0.0) + float(v)
+        if not totals:
+            return result
+        market_total = pd.Series(totals).sort_index()
+
+        for sector_code, s in per_sector_amount.items():
+            if len(s) < 2:
+                result[sector_code] = float("nan")
+                continue
+            aligned_total = market_total.reindex(s.index)
+            share = s / aligned_total.replace(0.0, np.nan)
+            share = share.dropna()
+            if len(share) < min(window, 60):
+                # 样本太少，分位数没有统计意义，不给假结论
+                result[sector_code] = float("nan")
+                continue
+            tail = share.tail(window)
+            current = float(share.iloc[-1])
+            rank = float((tail <= current).sum())
+            pct = (rank - 1.0) / max(len(tail) - 1, 1)
+            result[sector_code] = max(0.0, min(1.0, pct))
         return result
 
     @staticmethod
