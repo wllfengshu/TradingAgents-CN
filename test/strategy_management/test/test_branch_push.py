@@ -238,7 +238,7 @@ def test_backtester_scale_helpers_and_stops():
             ]
         )
     }
-    stopped, _day_ret, tov, cost, _px = bt._apply_hard_stops(
+    stopped, _day_ret, tov, cost, _px, _sleeve = bt._apply_hard_stops(
         holdings,
         last_prices={"A": 8.0},
         name_rets={"A": -0.2},

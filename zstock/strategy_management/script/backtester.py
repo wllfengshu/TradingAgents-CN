@@ -871,6 +871,11 @@ class Backtester:
             name_rets: Dict[str, float] = {}
             equity_at_open = equity
             start_weights: Dict[str, float] = {}
+            # 三 sleeve 当日贡献，纯诊断字段（见 _apply_hard_stops 的 sleeve_returns），
+            # 写进 trades_log 供回测后按 sleeve 归因，不参与任何仓位/交易决策。
+            day_sleeve_returns: Dict[str, float] = {
+                "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
+            }
             if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
                 for _, row in last_holdings.iterrows():
                     start_weights[normalize_code(str(row["code"]))] = float(row.get("weight") or 0.0)
@@ -886,6 +891,7 @@ class Backtester:
                     stop_turnover,
                     stop_cost,
                     last_prices,
+                    day_sleeve_returns,
                 ) = self._apply_hard_stops(
                     last_holdings,
                     last_prices,
@@ -1129,6 +1135,9 @@ class Backtester:
                         "book_state": decision.state if decision is not None else "",
                         "market_grade": market_grade,
                         "regime": last_regime,
+                        "stock_day_ret": day_sleeve_returns["stock"],
+                        "etf_day_ret": day_sleeve_returns["industry_etf"],
+                        "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],
                     })
                     holdings_log.append({
                         "trade_date": td,
@@ -1185,6 +1194,9 @@ class Backtester:
                         'book_state': summary.get('book_state') or (decision.state if decision is not None else ''),
                         'market_grade': summary.get('market_grade') or '',
                         'regime': summary.get('regime') or last_regime,
+                        'stock_day_ret': day_sleeve_returns["stock"],
+                        'etf_day_ret': day_sleeve_returns["industry_etf"],
+                        'lowvol_day_ret': day_sleeve_returns["low_vol_or_bond_or_gold"],
                     })
                     holdings_log.append({
                         'trade_date': td,
@@ -1233,6 +1245,9 @@ class Backtester:
                         "book_state": decision.state if decision is not None else "",
                         "market_grade": grade_txt,
                         "regime": last_regime,
+                        "stock_day_ret": day_sleeve_returns["stock"],
+                        "etf_day_ret": day_sleeve_returns["industry_etf"],
+                        "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],
                     })
                     holdings_log.append({
                         "trade_date": td,
@@ -1755,24 +1770,34 @@ class Backtester:
     ) -> tuple:
         """相对入场价止损（按当日 low 触发）。
 
-        返回 (新持仓, day_return, 止损换手, 止损成本占比, last_prices)。
+        返回 (新持仓, day_return, 止损换手, 止损成本占比, last_prices, sleeve_returns)。
+        sleeve_returns 是 {"stock"/"industry_etf"/"low_vol_or_bond_or_gold": 当日贡献}，
+        纯诊断用（sleeve_combine.sleeve_of 分类，和止损触发后的实际成交价/止损价对齐，
+        不是简单的收盘价近似），不参与任何交易决策，只用于回测报告里的归因分析。
         跳空低开则按开盘价成交，否则按止损价。
         股票按 exit_rules.hard_stop_loss_pct。三策略账户不把行业 ETF 的 -6% 套进来。
         止损在 exit_rules.hard_stop_enabled 为假时不触发。
         """
-        def _held_day_return(frame: Optional[pd.DataFrame]) -> float:
+        from zstock.strategy_management.sleeve_combine import sleeve_of
+
+        def _held_day_return(frame: Optional[pd.DataFrame]) -> tuple:
+            sleeve = {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0}
             if frame is None or frame.empty:
-                return 0.0
+                return 0.0, sleeve
             total = 0.0
             for _, r in frame.iterrows():
                 code = normalize_code(str(r["code"]))
-                total += float(r["weight"]) * float(name_rets.get(code, 0.0))
-            return total
+                contrib = float(r["weight"]) * float(name_rets.get(code, 0.0))
+                total += contrib
+                sleeve[sleeve_of(code)] += contrib
+            return total, sleeve
 
         if not enabled or holdings is None or holdings.empty or hard_stop_pct is None:
-            return holdings, _held_day_return(holdings), 0.0, 0.0, last_prices
+            ret, sleeve = _held_day_return(holdings)
+            return holdings, ret, 0.0, 0.0, last_prices, sleeve
         if "entry_price" not in holdings.columns:
-            return holdings, _held_day_return(holdings), 0.0, 0.0, last_prices
+            ret, sleeve = _held_day_return(holdings)
+            return holdings, ret, 0.0, 0.0, last_prices, sleeve
 
         ind_set = industry_codes or set()
         ind_stop = industry_stop_pct if industry_stop_pct is not None else 0.0
@@ -1782,6 +1807,7 @@ class Backtester:
         sold_w = 0.0
         stop_cost = 0.0
         day_return = 0.0
+        sleeve_returns = {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0}
         prices = dict(last_prices)
         tc = getattr(self.strategy, "_turnover_controller", None)
         for _, row in holdings.iterrows():
@@ -1853,6 +1879,7 @@ class Backtester:
             if triggered:
                 sold_w += weight
                 day_return += weight * stop_ret
+                sleeve_returns[sleeve_of(code)] += weight * stop_ret
                 prices.pop(code, None)
                 stop_cost += weight * sell_rate
                 logger.info(
@@ -1861,10 +1888,11 @@ class Backtester:
                 )
                 continue
             day_return += weight * close_ret
+            sleeve_returns[sleeve_of(code)] += weight * close_ret
             keep_rows.append(row)
 
         if sold_w <= 0:
-            return holdings, day_return, 0.0, 0.0, last_prices
+            return holdings, day_return, 0.0, 0.0, last_prices, sleeve_returns
 
         stop_turnover = 0.5 * sold_w
         if not keep_rows:
@@ -1874,9 +1902,10 @@ class Backtester:
                 stop_turnover,
                 stop_cost,
                 prices,
+                sleeve_returns,
             )
         out = pd.DataFrame(keep_rows).reset_index(drop=True)
-        return out, day_return, stop_turnover, stop_cost, prices
+        return out, day_return, stop_turnover, stop_cost, prices, sleeve_returns
 
     def _min_stock_price(self) -> float:
         cfg = getattr(self.strategy, "config", None) or {}

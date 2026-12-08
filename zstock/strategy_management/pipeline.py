@@ -1688,9 +1688,13 @@ class StrategyPipeline(SignalFunnelMixin):
             if qs is None:
                 low_vol = {"511260": 1.0}
             else:
+                # 低波档里的黄金/银行二选一，不挑 ETF 轮动今天已经选中的那只：
+                # 两个 sleeve 各自独立选中同一只标的时，实际敞口是悄悄叠加的，
+                # 不是用户看到的两份权重分别代表两份独立仓位。
                 low_vol = await LowVolatilityStrategy(query_service=qs).select(
                     trade_date,
                     allow_gold=int(getattr(self, "_gold_left", 0) or 0) <= 0,
+                    exclude={normalize_code(c) for c in industry},
                 )
         else:
             low_vol = dict(low_vol_weights)
@@ -1705,13 +1709,24 @@ class StrategyPipeline(SignalFunnelMixin):
         # （light_now 和 light、cfg 对应的 equity_scale 都是同一份），直接复用。
         stock_budget = stock_room
         industry_budget = book.get("industry_budget")
+        stocks_empty = not stocks or sum(stocks.values()) <= 1e-12
         if industry_budget is None:
-            # 动态：ETF 轮动吃股票仓没用完的剩余空间，但不超过 industry_budget_cap
-            # （未配置时不封顶，维持历史行为）。
             room_cap = book.get("industry_budget_cap")
-            industry_room = max(0.0, stock_budget - sum(stocks.values()))
-            if room_cap is not None:
-                industry_room = min(industry_room, float(room_cap))
+            if stocks_empty and light != "red":
+                # 截面策略当天没有选出任何股票（M2/M3 空候选、硬止损清空、
+                # 风控把 budget 压到 0 等情况）：不再按 equity_scale 给股票
+                # sleeve 算出的（通常很小的）预算分一点残羹给 ETF，改成单独
+                # 给 ETF 轮动放到 industry_empty_stock_cap（默认 0.8）这个
+                # 上限，吃满之后剩下的交给低波（combine_by_light 的 residual
+                # 兜底，这里不用再手工算）。red 灯时 industry 在上面已经被
+                # 强制清空，这个分支对它是空操作，不用额外判断排除。
+                industry_room = float(book.get("industry_empty_stock_cap", 0.8))
+            else:
+                # 动态：ETF 轮动吃股票仓没用完的剩余空间，但不超过 industry_budget_cap
+                # （未配置时不封顶，维持历史行为）。
+                industry_room = max(0.0, stock_budget - sum(stocks.values()))
+                if room_cap is not None:
+                    industry_room = min(industry_room, float(room_cap))
             refill_industry = True
         else:
             industry_room = float(industry_budget or 0.0)

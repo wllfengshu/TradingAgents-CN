@@ -25,10 +25,12 @@ def low_volatility_targets(
     params: Optional[dict] = None,
     *,
     allow_gold: bool = True,
+    exclude: Optional[set] = None,
 ) -> Dict[str, float]:
     from zstock.strategy_management.market_book import _defense_trend_ok
 
     out: Dict[str, float] = {}
+    excluded = {normalize_code(str(c)) for c in (exclude or set())}
 
     def add(code: str, weight: float) -> None:
         if weight > 1e-8:
@@ -36,9 +38,18 @@ def low_volatility_targets(
 
     add(BOND30, WEIGHT_30Y)
     add(BOND, WEIGHT_10Y)
-    if allow_gold and _defense_trend_ok(closes, GOLD, params=params):
+    # 黄金/银行这档 30%：不选 ETF 轮动当天已经持有的那只，避免同一只标的被
+    # 两个 sleeve 各自独立选中、实际敞口被悄悄叠加。exclude 没传时（比如老
+    # 调用方/单测）行为和之前完全一样。
+    gold_ok = (
+        allow_gold
+        and GOLD not in excluded
+        and _defense_trend_ok(closes, GOLD, params=params)
+    )
+    bank_ok = BANK not in excluded and _defense_trend_ok(closes, BANK, params=params)
+    if gold_ok:
         add(GOLD, WEIGHT_SLEEVE)
-    elif _defense_trend_ok(closes, BANK, params=params):
+    elif bank_ok:
         add(BANK, WEIGHT_SLEEVE)
     else:
         add(POLICY, WEIGHT_SLEEVE)
@@ -56,11 +67,12 @@ class LowVolatilityStrategy:
         trade_date: Optional[str] = None,
         *,
         allow_gold: bool = True,
+        exclude: Optional[set] = None,
     ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
         closes = await _load_closes(qs, [BOND30, BOND, BANK, GOLD, POLICY], td)
-        return low_volatility_targets(closes, allow_gold=allow_gold)
+        return low_volatility_targets(closes, allow_gold=allow_gold, exclude=exclude)
 
 
 def _trade_day(trade_date: Optional[str]) -> str:

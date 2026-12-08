@@ -25,6 +25,20 @@ def is_risky(code: str) -> bool:
     return is_stock(code) or code in _INDUSTRY
 
 
+def sleeve_of(code: str) -> str:
+    """三 sleeve 归因用的分类：stock / industry_etf / low_vol_or_bond_or_gold。
+
+    只用于回测归因诊断（backtester.py 的 _apply_hard_stops 按 sleeve 拆
+    day_return），不参与任何权重分配或交易决策。
+    """
+    code = normalize_code(code)
+    if code in _INDUSTRY:
+        return "industry_etf"
+    if is_stock(code):
+        return "stock"
+    return "low_vol_or_bond_or_gold"
+
+
 _ETF_SW2 = {
     "512480": {"半导体", "元件", "光学光电子", "消费电子", "电子化学品", "其他电子"},
     "512400": {"工业金属", "贵金属", "小金属", "能源金属", "金属新材料"},

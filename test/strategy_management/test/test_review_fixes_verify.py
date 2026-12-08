@@ -107,7 +107,7 @@ def test_entry_price_fill_open_and_hard_stop_on_low():
             ]
         )
     }
-    out, day_ret, _tov, cost, _px = bt._apply_hard_stops(
+    out, day_ret, _tov, cost, _px, _sleeve = bt._apply_hard_stops(
         h_stop,
         {"600000": 9.3},
         {"600000": -0.07},

@@ -45,12 +45,13 @@
     },
     "industry_budget": null,
     "industry_budget_cap": 0.4,
+    "industry_empty_stock_cap": 0.8,
     "sector_name_cap": 1,
     "mom_window": 20,
     "vol_window": 20,
-    "top_n": 3,
+    "top_n": 4,
     "rank_buffer": 2,
-    "max_weight": 0.4,
+    "max_weight": 0.2,
     "vol_target": 0.25,
     "attack_idle": "industry",
     "regime_ma": 120,
@@ -59,8 +60,8 @@
     "drawdown_brake": {
       "enabled": true,
       "peak_lookback_days": 120,
-      "start_drawdown": 0.30,
-      "max_drawdown": 0.40
+      "start_drawdown": 0.12,
+      "max_drawdown": 0.20
     }
   },
   "market_selection": {
@@ -294,35 +295,25 @@
       "momentum": [
         {
           "field": "f31b_rps_percentile",
-          "weight": 0.25,
+          "weight": 0.5556,
           "polarity": "negative"
         },
         {
           "field": "f35_bollinger_trend",
-          "weight": 0.2,
+          "weight": 0.4444,
           "polarity": "negative"
-        },
-        {
-          "field": "f42_drawdown_resilience",
-          "weight": 0.55,
-          "polarity": "positive"
         }
       ],
       "reversal": [
         {
           "field": "f31b_rps_percentile",
-          "weight": 0.25,
+          "weight": 0.5556,
           "polarity": "negative"
         },
         {
           "field": "f35_bollinger_trend",
-          "weight": 0.2,
+          "weight": 0.4444,
           "polarity": "negative"
-        },
-        {
-          "field": "f42_drawdown_resilience",
-          "weight": 0.55,
-          "polarity": "positive"
         }
       ]
     },

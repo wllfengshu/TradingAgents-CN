@@ -99,7 +99,7 @@ def test_light_book_keeps_names_through_entry_stop():
             ]
         )
     }
-    out, day_ret, turn, _cost, _px = bt._apply_hard_stops(
+    out, day_ret, turn, _cost, _px, _sleeve = bt._apply_hard_stops(
         holdings,
         {"512800": 1.0},
         {"512800": -0.06},
@@ -115,7 +115,7 @@ def test_light_book_keeps_names_through_entry_stop():
     assert float(out["weight"].iloc[0]) == 0.4
     assert turn == 0.0
     assert abs(day_ret - (-0.06 * 0.4)) < 1e-9
-    sold, _ret, sold_turn, _sold_cost, _sold_px = bt._apply_hard_stops(
+    sold, _ret, sold_turn, _sold_cost, _sold_px, _sold_sleeve = bt._apply_hard_stops(
         holdings,
         {"512800": 1.0},
         {"512800": -0.06},
@@ -206,7 +206,7 @@ def test_hard_stop_on_real_price_path(ohlcv_by_code, strategy_params):
                 ]
             )
         }
-        out, _day_ret, turn, cost, _px = bt._apply_hard_stops(
+        out, _day_ret, turn, cost, _px, _sleeve = bt._apply_hard_stops(
             holdings,
             {code: last},
             {code: last / entry - 1.0},
@@ -225,7 +225,7 @@ def test_hard_stop_on_real_price_path(ohlcv_by_code, strategy_params):
             [{"trade_date": td, "open": last, "high": last, "low": last, "close": last}]
         )
     }
-    out, _day_ret, turn, cost, _px = bt._apply_hard_stops(
+    out, _day_ret, turn, cost, _px, _sleeve = bt._apply_hard_stops(
         holdings,
         {code: last},
         {code: last / entry - 1.0},
@@ -438,7 +438,7 @@ def test_handle_no_signal_empty_and_flat(real_signals, strategy_params):
 def test_apply_hard_stops_without_entry_price(real_signals):
     bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.0015)
     holdings = pd.DataFrame({"code": [str(real_signals.iloc[0]["code"])], "weight": [0.2]})
-    out, _day_ret, turn, cost, _px = bt._apply_hard_stops(
+    out, _day_ret, turn, cost, _px, _sleeve = bt._apply_hard_stops(
         holdings, {}, {}, {}, {}, "2024-01-02", -0.08
     )
     assert turn == 0.0
