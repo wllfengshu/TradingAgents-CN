@@ -1,12 +1,26 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
+import {
+  Alert,
+  Button,
+  Card,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from 'antd'
+import { EditOutlined, PlayCircleOutlined } from '@ant-design/icons'
+import type { ColumnsType } from 'antd/es/table'
 import { api, type BacktestSummary, type FactorMeta, type StrategyDetail } from '../api'
-import { LAYERS, LAYER_LABEL, REGIMES, REGIME_LABEL } from '../components/FactorPicker'
+import { LAYERS, LAYER_LABEL, flattenLayerEntries } from '../components/FactorPicker'
 import RangeUniverseControls, {
   type UniverseMode,
   UNIVERSE_OPTIONS,
   validateRange,
 } from '../components/RangeUniverseControls'
+
+const { Title, Paragraph, Text } = Typography
 
 export default function StrategyDetailPage() {
   const { id = '' } = useParams()
@@ -18,7 +32,6 @@ export default function StrategyDetailPage() {
   const [end, setEnd] = useState('2024-12-31')
   const [universeMode, setUniverseMode] = useState<UniverseMode>('funnel')
   const [error, setError] = useState('')
-  const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -28,7 +41,7 @@ export default function StrategyDetailPage() {
         const [s, bts, c] = await Promise.all([
           api.getStrategy(id),
           api.listBacktests(id),
-          api.factorCatalog(),
+          api.factorCatalog(false),
         ])
         setDoc(s)
         setHistory(bts.items)
@@ -66,7 +79,6 @@ export default function StrategyDetailPage() {
     }
     setBusy(true)
     setError('')
-    setMsg('')
     try {
       const res = await api.runBacktest(id, {
         start_date: start.trim(),
@@ -74,7 +86,7 @@ export default function StrategyDetailPage() {
         use_precomputed: true,
         universe_mode: universeMode,
       })
-      setMsg(`已提交回测 · ${start}~${end} · ${modeLabel} · job ${res.job_id}`)
+      message.success(`已提交回测 · ${start}~${end} · ${modeLabel}`)
       nav(`/research/backtests/${res.backtest_id}`)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -83,33 +95,74 @@ export default function StrategyDetailPage() {
     }
   }
 
-  return (
-    <>
-      <div className="page-head">
-        <div>
-          <p className="page-kicker">研究 / 策略</p>
-          <h1 className="page-title">{doc?.name || '策略'}</h1>
-          <p className="page-lead">{doc?.description || '无说明'}</p>
-        </div>
-        <div className="row" style={{ gap: 10 }}>
-          <Link to="/research/strategies" className="factors-link">
-            策略库
-          </Link>
-          <Link to={`/research/factors?id=${id}`}>
-            <button className="primary" type="button">
-              继续编辑
-            </button>
-          </Link>
-        </div>
-      </div>
-      {error && <p className="danger">{error}</p>}
-      {msg && <p className="ok">{msg}</p>}
+  const historyCols: ColumnsType<BacktestSummary> = [
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 100,
+      render: (status: string) => {
+        const color =
+          status === 'error' ? 'error' : status === 'ok' || status === 'done' ? 'success' : 'warning'
+        return <Tag color={color}>{status}</Tag>
+      },
+    },
+    {
+      title: '区间',
+      render: (_, b) => (
+        <Text code>
+          {b.start_date} ~ {b.end_date}
+        </Text>
+      ),
+    },
+    {
+      title: '收益',
+      width: 110,
+      render: (_, b) =>
+        b.metrics?.total_return != null
+          ? `${(Number(b.metrics.total_return) * 100).toFixed(2)}%`
+          : '—',
+    },
+    {
+      title: '时间',
+      dataIndex: 'created_at',
+      width: 180,
+      render: (v) => <Text type="secondary">{v || ''}</Text>,
+    },
+    {
+      title: '操作',
+      width: 100,
+      render: (_, b) => <Link to={`/research/backtests/${b.id}`}>查看结果</Link>,
+    },
+  ]
 
-      <section className="card stack backtest-setup">
-        <h2>回测设置</h2>
-        <p className="muted" style={{ margin: 0, fontSize: '0.88rem' }}>
+  return (
+    <div className="page-stack">
+      <div className="page-hero">
+        <div>
+          <Text type="secondary" className="page-kicker">
+            研究 / 策略
+          </Text>
+          <Title level={2} style={{ margin: '4px 0 8px' }}>
+            {doc?.name || '策略'}
+          </Title>
+          <Paragraph type="secondary" style={{ marginBottom: 0 }}>
+            {doc?.description || '无说明'}
+          </Paragraph>
+        </div>
+        <Space wrap>
+          <Button onClick={() => nav('/research/strategies')}>策略库</Button>
+          <Button type="primary" icon={<EditOutlined />} onClick={() => nav(`/research/factors?id=${id}`)}>
+            继续编辑
+          </Button>
+        </Space>
+      </div>
+
+      {error && <Alert type="error" showIcon closable title={error} onClose={() => setError('')} />}
+
+      <Card className="panel-card" title="回测设置">
+        <Paragraph type="secondary">
           选择区间与宇宙后发起回测；任务在后台执行，不会卡住页面。
-        </p>
+        </Paragraph>
         <RangeUniverseControls
           start={start}
           end={end}
@@ -120,101 +173,47 @@ export default function StrategyDetailPage() {
           startLabel="回测开始"
           endLabel="回测结束"
         />
-        <div className="row" style={{ gap: 10 }}>
-          <button className="primary" type="button" disabled={busy} onClick={() => void runBacktest()}>
-            {busy ? '提交中…' : '发起回测'}
-          </button>
-          <span className="muted" style={{ fontSize: '0.82rem' }}>
+        <Space style={{ marginTop: 16 }}>
+          <Button
+            type="primary"
+            icon={<PlayCircleOutlined />}
+            loading={busy}
+            onClick={() => void runBacktest()}
+          >
+            发起回测
+          </Button>
+          <Text type="secondary">
             当前：{start} ~ {end} · {modeLabel}
-          </span>
-        </div>
-      </section>
+          </Text>
+        </Space>
+      </Card>
 
-      <section className="card">
-        <h2>因子组合</h2>
+      <Card className="panel-card" title="因子组合">
         {LAYERS.map((layer) => {
-          const has = REGIMES.some((r) => (af?.[layer]?.[r] || []).length > 0)
-          if (!has) return null
+          const list = flattenLayerEntries(af, layer)
+          if (!list.length) return null
           return (
-            <div key={layer} style={{ marginBottom: '1rem' }}>
-              <div style={{ fontWeight: 600, marginBottom: 4 }}>{LAYER_LABEL[layer]}</div>
-              {REGIMES.map((r) => {
-                const list = af?.[layer]?.[r] || []
-                if (!list.length) return null
-                return (
-                  <div key={r} style={{ fontSize: '0.95rem', marginBottom: 4 }}>
-                    <span className="muted">{REGIME_LABEL[r]}：</span>
-                    {list
-                      .map(
-                        (e) =>
-                          `${nameByField.get(e.field) || e.field} · w=${e.weight} · ${
-                            e.polarity === 'negative' ? '反向' : '正向'
-                          }`,
-                      )
-                      .join('；')}
-                  </div>
-                )
-              })}
+            <div key={layer} style={{ marginBottom: 16 }}>
+              <Text strong style={{ display: 'block', marginBottom: 8 }}>
+                {LAYER_LABEL[layer]}
+              </Text>
+              <Space size={[6, 6]} wrap>
+                {list.map((e) => (
+                  <Tag key={e.field}>
+                    {nameByField.get(e.field) || e.field} · w={e.weight} ·{' '}
+                    {e.polarity === 'negative' ? '反向' : '正向'}
+                  </Tag>
+                ))}
+              </Space>
             </div>
           )
         })}
-        {!af && <p className="muted">无因子数据</p>}
-      </section>
+        {!af && <Text type="secondary">无因子数据</Text>}
+      </Card>
 
-      <section className="card">
-        <h2>历史回测</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>状态</th>
-              <th>区间</th>
-              <th>收益</th>
-              <th>时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {history.map((b) => (
-              <tr key={b.id}>
-                <td>
-                  <span
-                    className={
-                      b.status === 'error'
-                        ? 'danger'
-                        : b.status === 'ok' || b.status === 'done'
-                          ? 'ok'
-                          : 'warn'
-                    }
-                  >
-                    {b.status}
-                  </span>
-                </td>
-                <td className="mono">
-                  {b.start_date} ~ {b.end_date}
-                </td>
-                <td className="mono">
-                  {b.metrics?.total_return != null
-                    ? `${(Number(b.metrics.total_return) * 100).toFixed(2)}%`
-                    : '—'}
-                </td>
-                <td className="mono muted">{b.created_at || ''}</td>
-                <td>
-                  <Link to={`/research/backtests/${b.id}`} style={{ color: 'var(--primary)' }}>
-                    查看结果
-                  </Link>
-                </td>
-              </tr>
-            ))}
-            {!history.length && (
-              <tr>
-                <td colSpan={5} className="muted">
-                  暂无回测记录
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </section>
-    </>
+      <Card className="panel-card" title="历史回测">
+        <Table rowKey="id" columns={historyCols} dataSource={history} pagination={false} />
+      </Card>
+    </div>
   )
 }

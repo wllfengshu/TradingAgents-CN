@@ -1,3 +1,6 @@
+import { DatePicker, Form, Select, Space } from 'antd'
+import dayjs, { type Dayjs } from 'dayjs'
+
 export type UniverseMode = 'full' | 'prefilter' | 'funnel'
 
 export const UNIVERSE_OPTIONS: { value: UniverseMode; label: string }[] = [
@@ -34,6 +37,10 @@ type Props = {
   compact?: boolean
 }
 
+function toDay(v: string): Dayjs | null {
+  return v ? dayjs(v) : null
+}
+
 export default function RangeUniverseControls({
   start,
   end,
@@ -45,39 +52,32 @@ export default function RangeUniverseControls({
   endLabel = '结束',
   compact = false,
 }: Props) {
-  const ctl = compact ? 'ctl-sm range-ctl' : 'range-ctl'
   return (
-    <div
-      className="range-universe-controls row"
-      style={{ alignItems: 'flex-end', flexWrap: 'wrap', gap: compact ? 10 : 14 }}
-    >
-      <label className="range-field">
-        <div className="muted label-xs">{startLabel}</div>
-        <input
-          className={ctl}
-          type="date"
-          value={start}
-          onChange={(ev) => onStart(ev.target.value)}
+    <Space wrap size={compact ? 10 : 14} align="end" className="range-universe-controls">
+      <Form.Item label={startLabel} style={{ marginBottom: 0 }}>
+        <DatePicker
+          value={toDay(start)}
+          onChange={(d) => onStart(d ? d.format('YYYY-MM-DD') : '')}
+          allowClear={false}
+          style={{ width: compact ? 140 : 160 }}
         />
-      </label>
-      <label className="range-field">
-        <div className="muted label-xs">{endLabel}</div>
-        <input className={ctl} type="date" value={end} onChange={(ev) => onEnd(ev.target.value)} />
-      </label>
-      <label className="range-field">
-        <div className="muted label-xs">回测宇宙</div>
-        <select
-          className={ctl}
+      </Form.Item>
+      <Form.Item label={endLabel} style={{ marginBottom: 0 }}>
+        <DatePicker
+          value={toDay(end)}
+          onChange={(d) => onEnd(d ? d.format('YYYY-MM-DD') : '')}
+          allowClear={false}
+          style={{ width: compact ? 140 : 160 }}
+        />
+      </Form.Item>
+      <Form.Item label="回测宇宙" style={{ marginBottom: 0 }}>
+        <Select
           value={universeMode}
-          onChange={(ev) => onUniverseMode(ev.target.value as UniverseMode)}
-        >
-          {UNIVERSE_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-      </label>
-    </div>
+          onChange={(v) => onUniverseMode(v)}
+          options={UNIVERSE_OPTIONS}
+          style={{ width: compact ? 120 : 140 }}
+        />
+      </Form.Item>
+    </Space>
   )
 }

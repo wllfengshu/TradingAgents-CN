@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import { Alert, Card, Col, Row, Space, Statistic, Tag, Typography } from 'antd'
 import { api, type BacktestDetail } from '../api'
 import EquityChart from '../components/EquityChart'
+
+const { Title, Paragraph, Text } = Typography
 
 function pct(v: unknown) {
   if (v == null) return '—'
@@ -38,84 +41,73 @@ export default function BacktestPage() {
   }, [id])
 
   const m = doc?.metrics || {}
-  const statusClass =
-    doc?.status === 'error' ? 'danger' : doc?.status === 'ok' || doc?.status === 'done' ? 'ok' : 'warn'
+  const statusColor =
+    doc?.status === 'error' ? 'error' : doc?.status === 'ok' || doc?.status === 'done' ? 'success' : 'warning'
 
   return (
-    <>
-      <div className="page-head">
+    <div className="page-stack">
+      <div className="page-hero">
         <div>
-          <p className="page-kicker">研究 / 回测</p>
-          <h1 className="page-title">回测结果</h1>
-          <p className="page-lead">
-            状态 <span className={statusClass}>{doc?.status || '加载中'}</span>
-            {' · '}
-            <Link
-              to={doc?.strategy_id ? `/research/strategies/${doc.strategy_id}` : '/research/strategies'}
-              className="text-link"
-            >
-              回策略
-            </Link>
-            {' · '}
-            <Link to="/research/factors" className="text-link">
-              因子库
-            </Link>
-          </p>
+          <Text type="secondary" className="page-kicker">
+            研究 / 回测
+          </Text>
+          <Title level={2} style={{ margin: '4px 0 8px' }}>
+            回测结果
+          </Title>
+          <Paragraph type="secondary" style={{ marginBottom: 0 }}>
+            <Space wrap>
+              <Tag color={statusColor}>{doc?.status || '加载中'}</Tag>
+              <Link to={doc?.strategy_id ? `/research/strategies/${doc.strategy_id}` : '/research/strategies'}>
+                回策略
+              </Link>
+              <Link to="/research/factors">因子库</Link>
+            </Space>
+          </Paragraph>
         </div>
       </div>
-      {error && !doc && <p className="danger">{error}</p>}
-      {error && doc && (
-        <p className="muted">刷新失败（将自动重试）：{error}</p>
-      )}
-      {doc?.error && <p className="danger">{doc.error}</p>}
+
+      {error && !doc && <Alert type="error" showIcon title={error} />}
+      {error && doc && <Alert type="warning" showIcon title={`刷新失败（将自动重试）：${error}`} />}
+      {doc?.error && <Alert type="error" showIcon title={doc.error} />}
       {(doc?.status === 'running' || doc?.status === 'queued') && !doc?.equity?.length && (
-        <p className="muted">回测进行中，页面会自动刷新…</p>
+        <Alert type="info" showIcon title="回测进行中，页面会自动刷新…" />
       )}
 
-      <div className="stat-row" style={{ gridTemplateColumns: 'repeat(5, minmax(0, 1fr))' }}>
-        <div className="card soft-card stat-card">
-          <div className="label">累计收益</div>
-          <div className="value" style={{ fontSize: '1.65rem' }}>
-            {pct(m.total_return)}
-          </div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">年化</div>
-          <div className="value" style={{ fontSize: '1.65rem' }}>
-            {pct(m.annualized_return)}
-          </div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">最大回撤</div>
-          <div className="value" style={{ fontSize: '1.65rem' }}>
-            {pct(m.max_drawdown)}
-          </div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">夏普</div>
-          <div className="value" style={{ fontSize: '1.65rem' }}>
-            {m.sharpe != null ? Number(m.sharpe).toFixed(2) : '—'}
-          </div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">区间</div>
-          <div className="value" style={{ fontSize: '0.95rem', marginTop: 12 }}>
-            {doc?.start_date || '—'}
-            <br />~ {doc?.end_date || '—'}
-          </div>
-        </div>
-      </div>
+      <Row gutter={[12, 12]}>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card">
+            <Statistic title="累计收益" value={pct(m.total_return)} />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={5}>
+          <Card className="stat-card">
+            <Statistic title="年化" value={pct(m.annualized_return ?? m.annual_return)} />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={5}>
+          <Card className="stat-card">
+            <Statistic title="最大回撤" value={pct(m.max_drawdown)} />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={5}>
+          <Card className="stat-card">
+            <Statistic title="夏普" value={m.sharpe != null ? Number(m.sharpe).toFixed(2) : '—'} />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={5}>
+          <Card className="stat-card">
+            <Statistic
+              title="区间"
+              value={doc?.start_date && doc?.end_date ? `${doc.start_date} ~ ${doc.end_date}` : '—'}
+              styles={{ content: { fontSize: 14 } }}
+            />
+          </Card>
+        </Col>
+      </Row>
 
-      <section className="card">
-        <h2>净值曲线</h2>
-        {doc?.equity?.length ? (
-          <EquityChart data={doc.equity} />
-        ) : (
-          <p className="muted">
-            {doc?.status === 'running' || doc?.status === 'queued' ? '回测进行中…' : '暂无净值数据'}
-          </p>
-        )}
-      </section>
-    </>
+      <Card className="panel-card" title="权益曲线">
+        <EquityChart data={doc?.equity || []} />
+      </Card>
+    </div>
   )
 }

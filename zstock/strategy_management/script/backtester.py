@@ -855,6 +855,17 @@ class Backtester:
         prev_book_state: Optional[str] = None
         sleeve_lock_grade: Optional[str] = None
         self.strategy._sleeve_locked = False
+        # 股票 sleeve 自己的累计净值（只用 stock_day_ret 复利，不受 ETF/低波
+        # 稀释），配合 stock_sleeve_drawdown_lock 捕捉"慢跌"：指数相对 MA120
+        # 的灯色要连续多日确认才转红，账户层 drawdown_brake 也是整个账户的
+        # 净值（债券/低波部分通常跌不动，会把股票部分的真实跌幅摊薄），两
+        # 层都可能在股票 sleeve 已经跌穿两位数的时候还没反应过来（2026-06
+        # 到 08 实测过：灯真正转红在 08-03，但股票 sleeve 自己的回撤 06-18
+        # 就已经穿了 -8%，早了一个半月）。这里单独再记一条股票 sleeve 自己
+        # 的净值序列，和单日版 stock_sleeve_lock 并存、互不影响，任一触发
+        # 都会锁仓（见下面 stock_sleeve_drawdown_lock 的判断）。
+        stock_sleeve_nav = 1.0
+        stock_sleeve_nav_history: List[float] = []
 
         self._warmup_book_history(index_rows, asset_hist, trade_dates[0])
 
@@ -961,10 +972,25 @@ class Backtester:
                 grade_now = str(decision.grade or "yellow").lower()
                 if sleeve_lock_grade and grade_now != sleeve_lock_grade:
                     sleeve_lock_grade = None
+                stock_day = _stock_sleeve_return(start_weights, name_rets)
                 if bool(book_cfg.get("stock_sleeve_lock")):
-                    stock_day = _stock_sleeve_return(start_weights, name_rets)
                     lock_pct = float(book_cfg.get("stock_sleeve_lock_pct", -0.08))
                     if stock_day <= lock_pct + 1e-12:
+                        sleeve_lock_grade = grade_now
+                sleeve_dd_cfg = book_cfg.get("stock_sleeve_drawdown_lock") or {}
+                if bool(sleeve_dd_cfg.get("enabled")):
+                    stock_sleeve_nav *= 1.0 + stock_day
+                    stock_sleeve_nav_history.append(stock_sleeve_nav)
+                    lookback = int(sleeve_dd_cfg.get("peak_lookback_days", 120) or 120)
+                    window = (
+                        stock_sleeve_nav_history[-lookback:]
+                        if lookback > 0
+                        else stock_sleeve_nav_history
+                    )
+                    peak = max(window) if window else stock_sleeve_nav
+                    sleeve_dd = (stock_sleeve_nav / peak - 1.0) if peak > 0 else 0.0
+                    trigger = float(sleeve_dd_cfg.get("trigger_drawdown", -0.08))
+                    if sleeve_dd <= trigger + 1e-12:
                         sleeve_lock_grade = grade_now
                 self.strategy._sleeve_locked = bool(sleeve_lock_grade)
                 gold_code = normalize_code(str(book_cfg.get("gold_code") or "518880"))
@@ -1692,9 +1718,18 @@ class Backtester:
                         entry_dates_out.append(row.get("entry_date"))
                     continue
             prev_close = prices.get(code)
-            pre_close = _positive(today_row.get("pre_close")) or (
-                float(prev_close) if prev_close and prev_close > 0 else None
-            )
+            # 不信任 OHLCV 文档里任何名为 pre_close/preClose 的字段作为"昨收"：
+            # 2026-12-08 查实 zstock_ohlcv.pre_close（下划线，stockdb 原生字段，
+            # sync_ohlcv.py 当天首次写入）和同一条文档里的 close/open/preClose
+            # 不是同一复权基准（比如 000001 当天 preClose≈10.5、pre_close≈9.5，
+            # 差了近 10%，不是正常复权漂移）。之前这里优先读 today_row["pre_close"]，
+            # 因为这个字段在 sync_ohlcv.py 补写 float_share 之前从未被写入过
+            # （.get() 一直返回 None），所以一直安全回退到下面的 prev_close；
+            # 一旦这个字段有了值，就会用一个基准不一致的价格去除收益率分母，
+            # 把持仓收益算出离谱的数字（实测 2025 年化从 18% 被污染到 238%）。
+            # prev_close 是本回测自己逐日维护的收盘价，来自同一套自洽的 close
+            # 链条，不依赖任何外部字段，是唯一可信的"昨收"来源。
+            pre_close = float(prev_close) if prev_close and prev_close > 0 else None
             held_basis = _positive(row.get("basis_weight"))
             if held_basis is None:
                 held_basis = float(row["weight"]) if prev_close and prev_close > 0 else 0.0
@@ -1865,7 +1900,10 @@ class Backtester:
             same_day = str(row.get("entry_date") or "") == str(trade_date)
             sealed_down = False
             if today_row is not None:
-                pre = _positive(today_row.get("pre_close")) or _positive(bases.get(code))
+                # 同上（见 _mark_to_market_and_fill_entries 的注释）：不信任
+                # OHLCV 文档里的 pre_close 字段，bases[code] 是刚用本回测自己
+                # 维护的 prev_close 算出来的可信"昨收"，直接用它判断跌停封死。
+                pre = _positive(bases.get(code))
                 close_px = _positive(today_row.get("close"))
                 if pre and close_px and is_limit_down(code, pre, close_px, trade_date):
                     sealed_down = True

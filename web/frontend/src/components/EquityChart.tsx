@@ -1,3 +1,4 @@
+import { Empty } from 'antd'
 import {
   CartesianGrid,
   Line,
@@ -12,7 +13,7 @@ type Point = { date: string; equity: number }
 
 export default function EquityChart({ data }: { data: Point[] }) {
   if (!data.length) {
-    return <p className="muted">暂无净值数据</p>
+    return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无净值数据" />
   }
 
   return (
@@ -43,7 +44,7 @@ export default function EquityChart({ data }: { data: Point[] }) {
               fontSize: 12,
             }}
           />
-          <Line type="monotone" dataKey="equity" stroke="#2563EB" dot={false} strokeWidth={2.25} />
+          <Line type="monotone" dataKey="equity" stroke="#111827" dot={false} strokeWidth={2.25} />
         </LineChart>
       </ResponsiveContainer>
     </div>

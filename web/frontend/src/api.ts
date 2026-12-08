@@ -21,8 +21,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => request<{ ok: boolean }>('/api/health'),
   workbenchSummary: () => request<WorkbenchSummary>('/api/workbench/summary'),
-  factorCatalog: () =>
-    request<{ items: FactorMeta[]; by_layer: Record<string, FactorMeta[]> }>('/api/factors/catalog'),
+  factorCatalog: (catalogOnly = false) =>
+    request<{ items: FactorMeta[]; by_layer: Record<string, FactorMeta[]> }>(
+      `/api/factors/catalog?catalog_only=${catalogOnly ? 'true' : 'false'}`,
+    ),
   defaultTemplate: () => request<StrategyTemplate>('/api/strategies/default-template'),
   listStrategies: () => request<{ items: StrategySummary[] }>('/api/strategies'),
   getStrategy: (id: string) => request<StrategyDetail>(`/api/strategies/${id}`),
@@ -80,6 +82,8 @@ export const api = {
     }),
   mongoStatus: () => request<MongoStatus>('/api/mongo/status'),
   mongoCollections: () => request<{ items: MongoCollection[] }>('/api/mongo/collections'),
+  mongoCollectionMeta: (name: string) =>
+    request<MongoCollection>(`/api/mongo/collections/${encodeURIComponent(name)}/meta`),
   mongoQuery: (q: {
     collection: string
     code?: string
@@ -156,8 +160,15 @@ export type FactorMeta = {
   layer: string
   field: string
   name_cn: string
+  name_en?: string
+  definition?: string
+  inputs?: string[]
+  outputs?: string[]
   default_polarity: string
-  regimes: string[]
+  catalog?: boolean
+  eval?: boolean
+  /** 后端仍可能返回；因子库 UI 不再按此分类 */
+  regimes?: string[]
 }
 
 export type FactorEntry = { field: string; weight: number; polarity: string }
@@ -285,7 +296,7 @@ export type MongoStatus = {
 
 export type MongoCollection = {
   name: string
-  count: number
+  count?: number
   latest_trade_date?: string | null
 }
 

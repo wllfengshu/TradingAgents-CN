@@ -62,6 +62,11 @@
       "peak_lookback_days": 120,
       "start_drawdown": 0.12,
       "max_drawdown": 0.20
+    },
+    "stock_sleeve_drawdown_lock": {
+      "enabled": true,
+      "peak_lookback_days": 120,
+      "trigger_drawdown": -0.08
     }
   },
   "market_selection": {

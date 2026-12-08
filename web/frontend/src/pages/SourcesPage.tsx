@@ -1,11 +1,26 @@
 import { useCallback, useEffect, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Empty,
+  Row,
+  Space,
+  Statistic,
+  Tag,
+  Typography,
+} from 'antd'
+import { ApiOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { api, type SourceStatus } from '../api'
 
-function badgeTone(status: string) {
+const { Title, Paragraph, Text } = Typography
+
+function tagColor(status: string) {
   if (status === '正常') return 'success'
-  if (status === '异常') return 'danger'
-  if (status === '未配置') return 'warn'
-  return 'neutral'
+  if (status === '异常') return 'error'
+  if (status === '未配置') return 'warning'
+  return 'default'
 }
 
 function displayStatus(it: SourceStatus) {
@@ -53,97 +68,113 @@ export default function SourcesPage() {
   const attention = items.length ? items.length - okCount : 0
 
   return (
-    <div className="sources-page">
-      <div className="page-head">
+    <div className="page-stack">
+      <div className="page-hero">
         <div>
-          <p className="page-kicker">运维</p>
-          <h1 className="page-title">数据源</h1>
-          <p className="page-lead">查看并测试 akshare / QMT 桥 / stockdb，不写库、不改配置。</p>
+          <Text type="secondary" className="page-kicker">
+            运维
+          </Text>
+          <Title level={2} style={{ margin: '4px 0 8px' }}>
+            数据源
+          </Title>
+          <Paragraph type="secondary" style={{ marginBottom: 0 }}>
+            查看并测试 akshare / QMT 桥 / stockdb，不写库、不改配置。
+          </Paragraph>
         </div>
-        <div className="row">
-          <button className="primary" disabled={!!busy} onClick={() => void test('all')}>
-            {busy === 'all' ? '探测中…' : '全部探测'}
-          </button>
-          <button className="btn-outline" disabled={!!busy} onClick={() => void refresh()}>
+        <Space wrap>
+          <Button
+            type="primary"
+            icon={<ThunderboltOutlined />}
+            loading={busy === 'all'}
+            disabled={!!busy && busy !== 'all'}
+            onClick={() => void test('all')}
+          >
+            全部探测
+          </Button>
+          <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
             刷新状态
-          </button>
-        </div>
+          </Button>
+        </Space>
       </div>
 
-      {error && <p className="danger">{error}</p>}
+      {error && <Alert type="error" showIcon closable title={error} onClose={() => setError('')} />}
 
-      <div className="stat-row">
-        <div className="card soft-card stat-card">
-          <div className="label">数据源</div>
-          <div className="value hero-num">{items.length || '—'}</div>
-          <div className="hint">已注册连接</div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">正常</div>
-          <div className="value hero-num ok">{items.length ? okCount : '—'}</div>
-          <div className="hint">最近探测通过</div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">异常 / 未配</div>
-          <div className="value hero-num">{items.length ? attention : '—'}</div>
-          <div className="hint">需关注</div>
-        </div>
-      </div>
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={8}>
+          <Card className="stat-card">
+            <Statistic title="数据源" value={items.length || '—'} prefix={<ApiOutlined />} />
+          </Card>
+        </Col>
+        <Col xs={24} sm={8}>
+          <Card className="stat-card">
+            <Statistic title="正常" value={items.length ? okCount : '—'} styles={{ content: { color: '#059669' } }} />
+          </Card>
+        </Col>
+        <Col xs={24} sm={8}>
+          <Card className="stat-card">
+            <Statistic title="异常 / 未配" value={items.length ? attention : '—'} />
+          </Card>
+        </Col>
+      </Row>
 
-      <div className="sources-grid">
+      <Row gutter={[12, 12]}>
         {items.map((it) => {
           const status = displayStatus(it)
           return (
-            <article key={it.id} className="card soft-card source-card">
-              <header className="source-card-head">
-                <div>
-                  <h3 className="source-name">{it.name}</h3>
-                  <p className="source-id mono">{it.id}</p>
-                </div>
-                <span className={`badge badge-${badgeTone(status)}`}>{status}</span>
-              </header>
-
-              <dl className="source-meta">
-                <div>
-                  <dt>端点</dt>
-                  <dd className="mono">{it.endpoint || '—'}</dd>
-                </div>
-                <div>
-                  <dt>延迟</dt>
-                  <dd>{it.latency_ms != null ? `${it.latency_ms} ms` : '—'}</dd>
-                </div>
-                <div>
-                  <dt>最近探测</dt>
-                  <dd>{it.checked_at || '尚未探测'}</dd>
-                </div>
-              </dl>
-
-              {it.message && <p className="source-msg">{it.message}</p>}
-
-              <footer className="source-card-foot">
-                <button
-                  className="btn-outline"
-                  disabled={!!busy}
-                  onClick={() => void test(it.id as 'akshare' | 'qmt_bridge' | 'stockdb')}
-                >
-                  {busy === it.id ? '测试中…' : '测试连接'}
-                </button>
-              </footer>
-            </article>
+            <Col xs={24} md={12} lg={8} key={it.id}>
+              <Card
+                className="panel-card"
+                title={
+                  <Space orientation="vertical" size={0}>
+                    <Text strong>{it.name}</Text>
+                    <Text type="secondary" code style={{ fontSize: 12 }}>
+                      {it.id}
+                    </Text>
+                  </Space>
+                }
+                extra={<Tag color={tagColor(status)}>{status}</Tag>}
+                actions={[
+                  <Button
+                    key="test"
+                    type="link"
+                    loading={busy === it.id}
+                    disabled={!!busy && busy !== it.id}
+                    onClick={() => void test(it.id as 'akshare' | 'qmt_bridge' | 'stockdb')}
+                  >
+                    测试连接
+                  </Button>,
+                ]}
+              >
+                <Space orientation="vertical" size={8} style={{ width: '100%' }}>
+                  <div>
+                    <Text type="secondary">端点 </Text>
+                    <Text code>{it.endpoint || '—'}</Text>
+                  </div>
+                  <div>
+                    <Text type="secondary">延迟 </Text>
+                    <Text>{it.latency_ms != null ? `${it.latency_ms} ms` : '—'}</Text>
+                  </div>
+                  <div>
+                    <Text type="secondary">最近探测 </Text>
+                    <Text>{it.checked_at || '尚未探测'}</Text>
+                  </div>
+                  {it.message && <Text type="secondary">{it.message}</Text>}
+                </Space>
+              </Card>
+            </Col>
           )
         })}
+      </Row>
 
-        {!items.length && (
-          <div className="card soft-card empty-state sources-empty">
-            <p className="page-lead" style={{ marginBottom: 16 }}>
-              暂无状态数据，点击上方「全部探测」开始检查连接。
-            </p>
-            <button className="btn-outline" disabled={!!busy} onClick={() => void test('all')}>
-              {busy === 'all' ? '探测中…' : '全部探测'}
-            </button>
-          </div>
-        )}
-      </div>
+      {!items.length && (
+        <Card className="panel-card">
+          <Empty description="暂无状态数据，点击上方「全部探测」开始检查连接。">
+            <Button type="primary" loading={busy === 'all'} onClick={() => void test('all')}>
+              全部探测
+            </Button>
+          </Empty>
+        </Card>
+      )}
     </div>
   )
 }

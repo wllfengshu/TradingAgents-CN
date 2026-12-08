@@ -41,6 +41,7 @@ from zstock.strategy_management.market_book import (
     REBALANCE_BAND,
     BookDecision,
     MarketBook,
+    _cap_weights,
     book_result,
     holdings_frame,
     needs_book_trade,
@@ -1739,6 +1740,27 @@ class StrategyPipeline(SignalFunnelMixin):
             industry_room,
             refill=refill_industry,
         )
+        # fit_industry_beside_stocks 只保证 ETF 之间的相对比例和总预算
+        # （industry_room），不会单独限制某一只的最终权重：选中的 ETF 数
+        # 越少，industry_room 越大（比如空仓时的 0.8），单只实际分到的权重
+        # 就会被等比放大，可能远超 book_regime.max_weight 这个"每只上限"
+        # 配置本来的意图（实测过 2026-05-14：只选中 1 只 ETF 时，它吃满了
+        # 整个 0.8 的 room，而不是被压在 0.2）。这里按同一个配置键在最终
+        # 权重上再封一次顶，多出来的部分不强行摊给其它 ETF（没有"自由"的
+        # 标的可分，_cap_weights 就按原样留着不动），缩小后的 industry 总
+        # 和会让 combine_by_light 的 residual 变大，自然把这部分让给低波，
+        # 不需要在这里手工再分配一次。
+        etf_max_weight = book.get("max_weight")
+        if etf_max_weight is not None:
+            try:
+                cap = float(etf_max_weight)
+            except (TypeError, ValueError):
+                cap = None
+            if cap is not None and 0 < cap < 1:
+                etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS}
+                etf_part = {c: w for c, w in industry.items() if c in etf_codes}
+                if etf_part:
+                    industry = {**industry, **_cap_weights(etf_part, cap)}
         target = combine_by_light(grade, current, stocks, industry, low_vol)
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}

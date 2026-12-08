@@ -1,6 +1,6 @@
 # ZStock Web 控制台
 
-React + Vite 前端，FastAPI 后端。策略 / 回测 / 订单落 **MongoDB**；行情同步走 **stockdb → Mongo**。
+React + Vite + **Ant Design** 前端，FastAPI 后端。策略 / 回测 / 订单落 **MongoDB**；行情同步走 **stockdb → Mongo**。
 
 ## 启动
 
@@ -22,7 +22,7 @@ npm run dev
 | 导航 | 说明 |
 |------|------|
 | 工作台 | 今日状态、行情、快捷入口 |
-| 研究 | 因子库 / 策略库 / 回测 |
+| 研究 | 因子库（按层浏览，无动量/反转分栏）/ 策略库 / 回测 |
 | 运维 | 数据源探测 · Mongo 只读 · 任务与夜跑（Python 调度） |
 | 交易 | 订单只读 |
 

@@ -1,6 +1,29 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Col,
+  Collapse,
+  Divider,
+  Drawer,
+  Row,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from 'antd'
+import {
+  PlayCircleOutlined,
+  ReloadOutlined,
+  ScheduleOutlined,
+} from '@ant-design/icons'
+import type { ColumnsType } from 'antd/es/table'
+import {
   api,
   type FactorEvalDoc,
   type FactorEvalSummary,
@@ -8,17 +31,19 @@ import {
   type NightlyStatus,
 } from '../api'
 
-function jobDot(status: string) {
-  if (status === 'error') return 'bad'
-  if (status === 'ok' || status === 'done') return 'ok'
-  if (status === 'running' || status === 'queued') return 'warn'
-  return 'idle'
-}
+const { Title, Paragraph, Text } = Typography
 
 function fmtCell(v: unknown) {
   if (v == null) return '—'
   if (typeof v === 'number') return Number.isFinite(v) ? v.toFixed(4) : '—'
   return String(v)
+}
+
+function jobTagColor(status: string) {
+  if (status === 'error') return 'error'
+  if (status === 'ok' || status === 'done') return 'success'
+  if (status === 'running' || status === 'queued') return 'processing'
+  return 'default'
 }
 
 export default function JobsPage() {
@@ -27,7 +52,6 @@ export default function JobsPage() {
   const [evals, setEvals] = useState<FactorEvalSummary[]>([])
   const [evalDetail, setEvalDetail] = useState<FactorEvalDoc | null>(null)
   const [error, setError] = useState('')
-  const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState('')
 
   const refresh = useCallback(async () => {
@@ -62,7 +86,6 @@ export default function JobsPage() {
 
   useEffect(() => {
     void refresh()
-    // 有进行中的测评/任务时加快轮询，便于过程中看到进度
     const ms = hasRunningEval || hasRunningJob ? 2500 : 10000
     const t = setInterval(() => void refresh(), ms)
     return () => clearInterval(t)
@@ -72,6 +95,7 @@ export default function JobsPage() {
     setBusy(action)
     try {
       await api.nightlyAction(action)
+      message.success(`夜跑：${action}`)
       await refresh()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -82,10 +106,9 @@ export default function JobsPage() {
 
   async function trigger(action: string, extra?: Record<string, string | number | boolean>) {
     setBusy(action)
-    setMsg('')
     try {
       const res = await api.triggerData(action, extra)
-      setMsg(`已提交 ${action} · job ${res.job_id}`)
+      message.success(`已提交 ${action} · job ${res.job_id}`)
       await refresh()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -98,350 +121,384 @@ export default function JobsPage() {
   const failed = jobs.filter((j) => j.status === 'error').length
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
 
-  return (
-    <>
-      <div className="page-head">
-        <div>
-          <p className="page-kicker">运维</p>
-          <h1 className="page-title">任务与夜跑</h1>
-          <p className="page-lead">管理夜跑调度，触发同步、因子预计算与研究脚本。</p>
-        </div>
-        <button className="btn-outline" disabled={!!busy} onClick={() => void refresh()}>
-          刷新
-        </button>
-      </div>
-      {error && <p className="danger">{error}</p>}
-      {msg && <p className="ok">{msg}</p>}
-
-      <div className="stat-row">
-        <div className="card soft-card stat-card">
-          <div className="label">夜跑状态</div>
-          <div className="value" style={{ fontSize: '1.35rem', marginTop: 10 }}>
-            <span className={`status-dot ${nightlyOk ? 'ok' : 'warn'}`} style={{ marginRight: 8 }} />
-            {nightly?.status || '—'}
-          </div>
-          <div className="hint">下次 {nightly?.next_run || '—'}</div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">进行中</div>
-          <div className="value">{running}</div>
-          <div className="hint">queued / running</div>
-        </div>
-        <div className="card soft-card stat-card">
-          <div className="label">失败任务</div>
-          <div className="value">{failed}</div>
-          <div className="hint">近期 error</div>
-        </div>
-      </div>
-
-      <div className="grid-2">
-        <section className="card">
-          <h2>夜跑（Python 调度）</h2>
-          <ul className="bench-list" style={{ marginBottom: '1rem' }}>
-            <li>
-              <span>上次运行</span>
-              <span className="mono muted">{nightly?.last_run || '—'}</span>
-            </li>
-            <li>
-              <span>下次运行</span>
-              <span className="mono muted">{nightly?.next_run || '—'}</span>
-            </li>
-          </ul>
-          <div className="row">
-            <button className="primary" disabled={!!busy} onClick={() => void actNightly('run')}>
-              立即跑夜跑
-            </button>
-            <button disabled={!!busy} onClick={() => void actNightly('enable')}>
-              启用
-            </button>
-            <button disabled={!!busy} onClick={() => void actNightly('disable')}>
-              禁用
-            </button>
-          </div>
-          <p className="muted" style={{ marginTop: '0.85rem', fontSize: '0.85rem', marginBottom: 0 }}>
-            stockdb → Mongo 日线/资金流 → 因子预计算；随 API 进程内定时。
-          </p>
-        </section>
-
-        <section className="card">
-          <h2>行情同步</h2>
-          <div className="stack">
-            <button disabled={!!busy} onClick={() => void trigger('ohlcv')}>
-              同步日线
-            </button>
-            <button disabled={!!busy} onClick={() => void trigger('ohlcv_5m')}>
-              同步 5 分钟
-            </button>
-            <button disabled={!!busy} onClick={() => void trigger('ohlcv_1m')}>
-              同步 1 分钟
-            </button>
-            <button disabled={!!busy} onClick={() => void trigger('capital_flow')}>
-              同步资金流
-            </button>
-          </div>
-        </section>
-      </div>
-
-      <div className="grid-2" style={{ marginTop: '1rem' }}>
-        <section className="card">
-          <h2>因子 / 夜跑流水线</h2>
-          <div className="stack">
-            <button disabled={!!busy} onClick={() => void trigger('precompute')}>
-              预计算因子
-            </button>
-            <button className="primary" disabled={!!busy} onClick={() => void trigger('nightly')}>
-              跑完整夜跑流水线
-            </button>
-          </div>
-        </section>
-
-        <section className="card">
-          <h2>研究脚本</h2>
-          <div className="stack">
-            <button
-              disabled={!!busy}
-              onClick={() => void trigger('factor_eval', { years: String(new Date().getFullYear()) })}
-            >
-              因子测评（当年）
-            </button>
-            <button
-              disabled={!!busy}
-              onClick={() =>
-                void trigger('overnight_backtest', {
-                  skip_grid: true,
-                  skip_precompute: false,
-                  skip_eval: false,
-                })
-              }
-            >
-              隔夜回测（跳过网格）
-            </button>
-            <button disabled={!!busy} onClick={() => void trigger('style_detector', { plot: true })}>
-              市场风格检测
-            </button>
-          </div>
-          <p className="muted" style={{ marginTop: '0.85rem', fontSize: '0.85rem', marginBottom: 0 }}>
-            「因子测评（当年）」为全量；单因子请到 研究 → 因子库 行内「测评」。隔夜回测默认跳过网格；风格检测默认近 30 日并出图。
-          </p>
-        </section>
-      </div>
-
-      <section className="card" style={{ marginTop: '1rem' }}>
-        <div className="page-head" style={{ marginBottom: 8 }}>
-          <h2 style={{ margin: 0 }}>因子测评结果</h2>
-          <button type="button" className="btn-sm" disabled={!!busy} onClick={() => void refresh()}>
-            刷新结果
-          </button>
-        </div>
-        <p className="muted" style={{ marginTop: 0, fontSize: '0.85rem' }}>
-          任务一开始就会出现在此表；进行中约 2.5s 刷新进度，完成后可查看明细。
-        </p>
-        {evals.length ? (
-          <table>
-            <thead>
-              <tr>
-                <th>状态</th>
-                <th>因子</th>
-                <th>进度</th>
-                <th>区间</th>
-                <th>宇宙</th>
-                <th>行数</th>
-                <th>时间</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {evals.map((ev) => {
-                const st = ev.status || 'ok'
-                const stClass =
-                  st === 'error' ? 'danger' : st === 'running' ? 'warn' : 'ok'
-                return (
-                  <tr key={ev.id}>
-                    <td>
-                      <span className={stClass}>{st === 'running' ? '进行中' : st === 'error' ? '失败' : '完成'}</span>
-                    </td>
-                    <td>
-                      {ev.layer && ev.field ? (
-                        <span className="mono">
-                          {ev.layer}.{ev.field}
-                        </span>
-                      ) : (
-                        '批量'
-                      )}
-                    </td>
-                    <td style={{ fontSize: '0.82rem' }}>
-                      {ev.progress ||
-                        (ev.done != null && ev.total != null
-                          ? `${ev.done}/${ev.total}`
-                          : '—')}
-                    </td>
-                    <td className="mono">
-                      {ev.start || '—'} ~ {ev.end || '—'}
-                    </td>
-                    <td>{ev.universe_mode || '—'}</td>
-                    <td className="mono">{ev.row_count ?? '—'}</td>
-                    <td className="mono muted">{ev.updated_at || ev.created_at || ''}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        disabled={busy === 'eval'}
-                        onClick={() => void openEval(ev.id)}
-                      >
-                        {st === 'running' ? '看进度' : '查看'}
-                      </button>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+  const evalColumns: ColumnsType<FactorEvalSummary> = [
+    {
+      title: '状态',
+      width: 90,
+      render: (_, ev) => {
+        const st = ev.status || 'ok'
+        const color = st === 'error' ? 'error' : st === 'running' ? 'processing' : 'success'
+        const label = st === 'running' ? '进行中' : st === 'error' ? '失败' : '完成'
+        return <Tag color={color}>{label}</Tag>
+      },
+    },
+    {
+      title: '因子',
+      render: (_, ev) =>
+        ev.layer && ev.field ? (
+          <Text code>
+            {ev.layer}.{ev.field}
+          </Text>
         ) : (
-          <p className="muted empty-state">暂无测评结果。请到 研究 → 因子库 行内「测评」提交。</p>
-        )}
-        {evalDetail && (
-          <div className="card soft-card" style={{ marginTop: '0.85rem' }}>
-            <div className="page-head" style={{ marginBottom: 8 }}>
-              <div>
-                <strong>
-                  {evalDetail.layer}.{evalDetail.field}
-                </strong>
-                <span className="muted mono" style={{ marginLeft: 8, fontSize: '0.8rem' }}>
-                  {evalDetail.id}
-                </span>
+          '批量'
+        ),
+    },
+    {
+      title: '进度',
+      render: (_, ev) =>
+        ev.progress || (ev.done != null && ev.total != null ? `${ev.done}/${ev.total}` : '—'),
+    },
+    {
+      title: '区间',
+      render: (_, ev) => (
+        <Text code>
+          {ev.start || '—'} ~ {ev.end || '—'}
+        </Text>
+      ),
+    },
+    { title: '宇宙', dataIndex: 'universe_mode', render: (v) => v || '—' },
+    {
+      title: '行数',
+      dataIndex: 'row_count',
+      width: 80,
+      render: (v) => <Text code>{v ?? '—'}</Text>,
+    },
+    {
+      title: '时间',
+      render: (_, ev) => <Text type="secondary">{ev.updated_at || ev.created_at || ''}</Text>,
+    },
+    {
+      title: '',
+      width: 88,
+      render: (_, ev) => (
+        <Button
+          size="small"
+          loading={busy === 'eval'}
+          onClick={() => void openEval(ev.id)}
+        >
+          {ev.status === 'running' ? '看进度' : '查看'}
+        </Button>
+      ),
+    },
+  ]
+
+  const detailColumns: ColumnsType<Record<string, unknown>> = [
+    { title: 'layer', dataIndex: 'layer', render: fmtCell },
+    { title: 'field', dataIndex: 'field', render: (v) => <Text code>{fmtCell(v)}</Text> },
+    { title: 'Rank_IC', dataIndex: 'Rank_IC_Mean', render: (v) => <Text code>{fmtCell(v)}</Text> },
+    { title: 'ICIR', dataIndex: 'Rank_ICIR', render: (v) => <Text code>{fmtCell(v)}</Text> },
+    { title: 'Score', dataIndex: 'Total_Score', render: (v) => <Text code>{fmtCell(v)}</Text> },
+    { title: 'Grade', dataIndex: 'Grade', render: fmtCell },
+  ]
+
+  return (
+    <div className="page-stack">
+      <div className="page-hero">
+        <div>
+          <Text type="secondary" className="page-kicker">
+            运维
+          </Text>
+          <Title level={2} style={{ margin: '4px 0 8px' }}>
+            任务与夜跑
+          </Title>
+          <Paragraph type="secondary" style={{ marginBottom: 0 }}>
+            管理夜跑调度，触发同步、因子预计算与研究脚本。
+          </Paragraph>
+        </div>
+        <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
+          刷新
+        </Button>
+      </div>
+
+      {error && <Alert type="error" showIcon closable title={error} onClose={() => setError('')} />}
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} sm={8}>
+          <Card className="stat-card">
+            <Statistic
+              title="夜跑状态"
+              value={nightly?.status || '—'}
+              prefix={<Badge status={nightlyOk ? 'success' : 'warning'} />}
+              styles={{ content: { fontSize: 22 } }}
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              下次 {nightly?.next_run || '—'}
+            </Text>
+          </Card>
+        </Col>
+        <Col xs={24} sm={8}>
+          <Card className="stat-card">
+            <Statistic title="进行中" value={running} />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              queued / running
+            </Text>
+          </Card>
+        </Col>
+        <Col xs={24} sm={8}>
+          <Card className="stat-card">
+            <Statistic title="失败任务" value={failed} />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              近期 error
+            </Text>
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} lg={12}>
+          <Card
+            className="panel-card"
+            title={
+              <Space>
+                <ScheduleOutlined />
+                夜跑（Python 调度）
+              </Space>
+            }
+          >
+            {[
+              { k: '上次运行', v: nightly?.last_run || '—' },
+              { k: '下次运行', v: nightly?.next_run || '—' },
+            ].map((item) => (
+              <div className="kv-row" key={item.k}>
+                <Text type="secondary">{item.k}</Text>
+                <Text code>{item.v}</Text>
               </div>
-              <button type="button" className="btn-sm" onClick={() => setEvalDetail(null)}>
-                关闭
-              </button>
-            </div>
-            <p className="muted" style={{ fontSize: '0.85rem' }}>
+            ))}
+            <Space wrap style={{ marginTop: 12 }}>
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                loading={busy === 'run'}
+                disabled={!!busy && busy !== 'run'}
+                onClick={() => void actNightly('run')}
+              >
+                立即跑夜跑
+              </Button>
+              <Button disabled={!!busy} onClick={() => void actNightly('enable')}>
+                启用
+              </Button>
+              <Button disabled={!!busy} onClick={() => void actNightly('disable')}>
+                禁用
+              </Button>
+            </Space>
+            <Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
+              stockdb → Mongo 日线/资金流 → 因子预计算；随 API 进程内定时。
+            </Paragraph>
+          </Card>
+        </Col>
+
+        <Col xs={24} lg={12}>
+          <Card className="panel-card" title="行情同步">
+            <Space orientation="vertical" style={{ width: '100%' }}>
+              <Button block disabled={!!busy} onClick={() => void trigger('ohlcv')}>
+                同步日线
+              </Button>
+              <Button block disabled={!!busy} onClick={() => void trigger('ohlcv_5m')}>
+                同步 5 分钟
+              </Button>
+              <Button block disabled={!!busy} onClick={() => void trigger('ohlcv_1m')}>
+                同步 1 分钟
+              </Button>
+              <Button block disabled={!!busy} onClick={() => void trigger('capital_flow')}>
+                同步资金流
+              </Button>
+            </Space>
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[12, 12]}>
+        <Col xs={24} lg={12}>
+          <Card className="panel-card" title="因子 / 夜跑流水线">
+            <Space orientation="vertical" style={{ width: '100%' }}>
+              <Button block disabled={!!busy} onClick={() => void trigger('precompute')}>
+                预计算因子
+              </Button>
+              <Button
+                block
+                type="primary"
+                disabled={!!busy}
+                onClick={() => void trigger('nightly')}
+              >
+                跑完整夜跑流水线
+              </Button>
+            </Space>
+          </Card>
+        </Col>
+        <Col xs={24} lg={12}>
+          <Card className="panel-card" title="研究脚本">
+            <Space orientation="vertical" style={{ width: '100%' }}>
+              <Button
+                block
+                disabled={!!busy}
+                onClick={() => void trigger('factor_eval', { years: String(new Date().getFullYear()) })}
+              >
+                因子测评（当年）
+              </Button>
+              <Button
+                block
+                disabled={!!busy}
+                onClick={() =>
+                  void trigger('overnight_backtest', {
+                    skip_grid: true,
+                    skip_precompute: false,
+                    skip_eval: false,
+                  })
+                }
+              >
+                隔夜回测（跳过网格）
+              </Button>
+              <Button
+                block
+                disabled={!!busy}
+                onClick={() => void trigger('style_detector', { plot: true })}
+              >
+                市场风格检测
+              </Button>
+            </Space>
+            <Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
+              「因子测评（当年）」为全量；单因子请到 研究 → 因子库 行内「测评」。
+            </Paragraph>
+          </Card>
+        </Col>
+      </Row>
+
+      <Card
+        className="panel-card"
+        title="因子测评结果"
+        extra={
+          <Button size="small" disabled={!!busy} onClick={() => void refresh()}>
+            刷新结果
+          </Button>
+        }
+      >
+        <Paragraph type="secondary" style={{ marginTop: 0 }}>
+          任务一开始就会出现在此表；进行中约 2.5s 刷新进度，完成后可查看明细。
+        </Paragraph>
+        <Table
+          rowKey="id"
+          size="small"
+          columns={evalColumns}
+          dataSource={evals}
+          pagination={false}
+          locale={{ emptyText: '暂无测评结果。请到 研究 → 因子库 行内「测评」提交。' }}
+        />
+      </Card>
+
+      <Card className="panel-card" title="异步任务">
+        <Paragraph type="secondary" style={{ marginTop: 0 }}>
+          任务状态写入 zstock_jobs；测评明细见上方「因子测评结果」。
+        </Paragraph>
+        {jobs.length ? (
+          jobs.map((j) => {
+            const result = (j.result || {}) as Record<string, unknown>
+            const evalId = typeof result.eval_id === 'string' ? result.eval_id : ''
+            const backtestId =
+              typeof result.backtest_id === 'string' ? result.backtest_id : ''
+            const summary = Array.isArray(result.summary) ? result.summary : []
+            const badgeStatus =
+              jobTagColor(j.status) === 'processing'
+                ? 'processing'
+                : jobTagColor(j.status) === 'success'
+                  ? 'success'
+                  : jobTagColor(j.status) === 'error'
+                    ? 'error'
+                    : 'default'
+            return (
+              <div className="job-item" key={j.id}>
+                <Badge status={badgeStatus} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <Space wrap>
+                    <Text strong>{j.kind}</Text>
+                    <Tag color={jobTagColor(j.status)}>{j.status}</Tag>
+                    <Text type="secondary" code style={{ fontSize: 12 }}>
+                      {j.id}
+                    </Text>
+                  </Space>
+                  <div>
+                    <Text type="secondary">{j.message || '—'}</Text>
+                  </div>
+                  {(evalId || backtestId) && (
+                    <Space wrap style={{ marginTop: 4 }}>
+                      {evalId && (
+                        <Text>
+                          测评 <Link to="/ops/data">zstock_factor_evals</Link>
+                          <Text code style={{ marginLeft: 6 }}>
+                            {evalId}
+                          </Text>
+                        </Text>
+                      )}
+                      {backtestId && (
+                        <Text>
+                          回测 <Link to={`/research/backtests/${backtestId}`}>{backtestId}</Link>
+                        </Text>
+                      )}
+                    </Space>
+                  )}
+                  {summary.length > 0 && (
+                    <pre className="mono job-pre">{JSON.stringify(summary.slice(0, 5), null, 2)}</pre>
+                  )}
+                  {j.logs?.length ? (
+                    <Collapse
+                      size="small"
+                      style={{ marginTop: 6 }}
+                      items={[
+                        {
+                          key: 'logs',
+                          label: `日志 ${j.logs.length} 条`,
+                          children: <pre className="mono job-pre">{j.logs.slice(-30).join('\n')}</pre>,
+                        },
+                      ]}
+                    />
+                  ) : null}
+                </div>
+                <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                  {j.finished_at || j.created_at}
+                </Text>
+              </div>
+            )
+          })
+        ) : (
+          <Text type="secondary">暂无异步任务</Text>
+        )}
+      </Card>
+
+      <Drawer
+        title={
+          evalDetail ? (
+            <Space>
+              <Text strong>
+                {evalDetail.layer}.{evalDetail.field}
+              </Text>
+              <Text type="secondary" code style={{ fontSize: 12 }}>
+                {evalDetail.id}
+              </Text>
+            </Space>
+          ) : (
+            '测评明细'
+          )
+        }
+        open={!!evalDetail}
+        onClose={() => setEvalDetail(null)}
+        size={720}
+      >
+        {evalDetail && (
+          <>
+            <Paragraph type="secondary">
               {evalDetail.start} ~ {evalDetail.end} · {evalDetail.universe_mode} · period=
               {evalDetail.period}
-            </p>
-            <table>
-              <thead>
-                <tr>
-                  <th>layer</th>
-                  <th>field</th>
-                  <th>Rank_IC</th>
-                  <th>ICIR</th>
-                  <th>Score</th>
-                  <th>Grade</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(evalDetail.rows || []).slice(0, 50).map((r, i) => (
-                  <tr key={i}>
-                    <td>{fmtCell(r.layer)}</td>
-                    <td className="mono">{fmtCell(r.field)}</td>
-                    <td className="mono">{fmtCell(r.Rank_IC_Mean)}</td>
-                    <td className="mono">{fmtCell(r.Rank_ICIR)}</td>
-                    <td className="mono">{fmtCell(r.Total_Score)}</td>
-                    <td>{fmtCell(r.Grade)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+            </Paragraph>
+            <Divider style={{ margin: '12px 0' }} />
+            <Table
+              size="small"
+              rowKey={(row) => `${row.layer}-${row.field}-${row.Grade ?? ''}`}
+              columns={detailColumns}
+              dataSource={(evalDetail.rows || []).slice(0, 50)}
+              pagination={false}
+            />
+          </>
         )}
-      </section>
-
-      <section className="card" style={{ marginTop: '1rem' }}>
-        <h2>异步任务</h2>
-        <p className="muted" style={{ marginTop: 0, fontSize: '0.85rem' }}>
-          任务状态写入 zstock_jobs；测评明细见上方「因子测评结果」。
-        </p>
-        {jobs.length ? (
-          <ul className="job-list">
-            {jobs.map((j) => {
-              const result = (j.result || {}) as Record<string, unknown>
-              const evalId = typeof result.eval_id === 'string' ? result.eval_id : ''
-              const backtestId =
-                typeof result.backtest_id === 'string' ? result.backtest_id : ''
-              const summary = Array.isArray(result.summary) ? result.summary : []
-              return (
-                <li key={j.id} style={{ alignItems: 'flex-start' }}>
-                  <span className={`status-dot ${jobDot(j.status)}`} style={{ marginTop: 6 }} />
-                  <div className="job-main">
-                    <div className="job-title">
-                      {j.kind} · <span className="muted">{j.status}</span>
-                      <span className="mono muted" style={{ marginLeft: 8, fontSize: '0.75rem' }}>
-                        {j.id}
-                      </span>
-                    </div>
-                    <div className="muted" style={{ fontSize: '0.85rem' }}>
-                      {j.message || '—'}
-                    </div>
-                    {(evalId || backtestId || summary.length > 0) && (
-                      <div style={{ marginTop: 6, fontSize: '0.85rem' }}>
-                        {evalId && (
-                          <div>
-                            测评结果已入库{' '}
-                            <Link to="/ops/data" style={{ color: 'var(--primary)', fontWeight: 600 }}>
-                              zstock_factor_evals
-                            </Link>
-                            <span className="mono muted"> · {evalId}</span>
-                            {result.row_count != null ? ` · ${result.row_count} 行` : ''}
-                          </div>
-                        )}
-                        {backtestId && (
-                          <div>
-                            回测{' '}
-                            <Link
-                              to={`/research/backtests/${backtestId}`}
-                              style={{ color: 'var(--primary)', fontWeight: 600 }}
-                            >
-                              {backtestId}
-                            </Link>
-                          </div>
-                        )}
-                        {summary.length > 0 && (
-                          <pre
-                            className="mono"
-                            style={{
-                              margin: '6px 0 0',
-                              fontSize: '0.72rem',
-                              maxHeight: 140,
-                              overflow: 'auto',
-                              background: '#f8fafc',
-                              padding: 8,
-                              borderRadius: 8,
-                            }}
-                          >
-                            {JSON.stringify(summary.slice(0, 5), null, 2)}
-                          </pre>
-                        )}
-                      </div>
-                    )}
-                    {j.logs?.length ? (
-                      <details style={{ marginTop: 6 }}>
-                        <summary className="muted" style={{ cursor: 'pointer', fontSize: '0.8rem' }}>
-                          日志 {j.logs.length} 条
-                        </summary>
-                        <pre
-                          className="mono"
-                          style={{
-                            margin: '6px 0 0',
-                            fontSize: '0.7rem',
-                            maxHeight: 160,
-                            overflow: 'auto',
-                            whiteSpace: 'pre-wrap',
-                          }}
-                        >
-                          {j.logs.slice(-30).join('\n')}
-                        </pre>
-                      </details>
-                    ) : null}
-                  </div>
-                  <div className="mono muted job-time">{j.finished_at || j.created_at}</div>
-                </li>
-              )
-            })}
-          </ul>
-        ) : (
-          <p className="muted empty-state">暂无异步任务</p>
-        )}
-      </section>
-    </>
+      </Drawer>
+    </div>
   )
 }

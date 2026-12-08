@@ -1,69 +1,102 @@
 import { useMemo } from 'react'
+import { Button, Checkbox, Empty, InputNumber, Select, Space, Tabs, Typography } from 'antd'
 import type { ActiveFactors, FactorEntry, FactorMeta } from '../api'
 
+/** 策略打分层（不含 market 时序状态） */
 export const LAYERS = ['sector', 'dragon', 'force'] as const
-export const REGIMES = ['momentum', 'reversal'] as const
+export type ScoringLayer = (typeof LAYERS)[number]
 
-export const LAYER_LABEL: Record<(typeof LAYERS)[number], string> = {
+export const LAYER_LABEL: Record<ScoringLayer, string> = {
   sector: '板块',
   dragon: '龙头',
   force: '合力',
 }
 
-export const REGIME_LABEL: Record<(typeof REGIMES)[number], string> = {
-  momentum: '动量',
-  reversal: '反转',
+export const LIBRARY_LAYERS = ['sector', 'dragon', 'force', 'market'] as const
+export type LibraryLayer = (typeof LIBRARY_LAYERS)[number]
+
+export const LIBRARY_LAYER_LABEL: Record<LibraryLayer, string> = {
+  sector: '板块',
+  dragon: '龙头',
+  force: '合力',
+  market: '市场',
+}
+
+/** 展平：同层取 momentum（缺则 reversal），按 field 去重 */
+export function flattenLayerEntries(
+  src: ActiveFactors | undefined,
+  layer: ScoringLayer,
+): FactorEntry[] {
+  const layerCfg = src?.[layer]
+  if (!layerCfg || typeof layerCfg !== 'object') return []
+  const preferred = Array.isArray(layerCfg.momentum) ? layerCfg.momentum : []
+  const fallback = Array.isArray(layerCfg.reversal) ? layerCfg.reversal : []
+  const raw = preferred.length ? preferred : fallback
+  const seen = new Set<string>()
+  const out: FactorEntry[] = []
+  for (const e of raw) {
+    if (!e?.field || seen.has(e.field)) continue
+    seen.add(e.field)
+    out.push({
+      field: e.field,
+      weight: Number(e.weight) || 0,
+      polarity: e.polarity || 'positive',
+    })
+  }
+  return out
+}
+
+/** 写回 zstock：同一组因子镜像到 momentum / reversal */
+export function toZstockActiveFactors(
+  flat: Record<ScoringLayer, FactorEntry[]>,
+  profiles?: unknown,
+): ActiveFactors {
+  const out: ActiveFactors = {}
+  for (const layer of LAYERS) {
+    const entries = (flat[layer] || []).map((e) => ({
+      field: e.field,
+      weight: Number(e.weight) || 0,
+      polarity: e.polarity || 'positive',
+    }))
+    out[layer] = {
+      momentum: entries.map((e) => ({ ...e })),
+      reversal: entries.map((e) => ({ ...e })),
+    }
+  }
+  if (profiles !== undefined) out.profiles = profiles
+  return out
 }
 
 export function emptyActive(): ActiveFactors {
-  return {
-    sector: { momentum: [], reversal: [] },
-    dragon: { momentum: [], reversal: [] },
-    force: { momentum: [], reversal: [] },
-  }
+  return toZstockActiveFactors({ sector: [], dragon: [], force: [] })
 }
 
 export function cloneActive(src: ActiveFactors): ActiveFactors {
-  const out = emptyActive()
-  for (const layer of LAYERS) {
-    for (const regime of REGIMES) {
-      const list = src?.[layer]?.[regime]
-      out[layer]![regime] = Array.isArray(list)
-        ? list.map((x) => ({ field: x.field, weight: Number(x.weight), polarity: x.polarity }))
-        : []
-    }
+  const flat = {
+    sector: flattenLayerEntries(src, 'sector'),
+    dragon: flattenLayerEntries(src, 'dragon'),
+    force: flattenLayerEntries(src, 'force'),
   }
-  if (src.profiles) out.profiles = src.profiles
-  return out
+  return toZstockActiveFactors(flat, src.profiles)
 }
 
 export function countFactors(active: ActiveFactors): number {
   let n = 0
-  for (const layer of LAYERS) {
-    for (const regime of REGIMES) {
-      n += active[layer]?.[regime]?.length || 0
-    }
-  }
+  for (const layer of LAYERS) n += flattenLayerEntries(active, layer).length
   return n
 }
 
-export function layerWeightSum(active: ActiveFactors, layer: (typeof LAYERS)[number]): number {
-  let s = 0
-  for (const regime of REGIMES) {
-    for (const e of active[layer]?.[regime] || []) s += Number(e.weight) || 0
-  }
-  return s
+export function layerWeightSum(active: ActiveFactors, layer: ScoringLayer): number {
+  return flattenLayerEntries(active, layer).reduce((s, e) => s + (Number(e.weight) || 0), 0)
 }
 
 type Props = {
   catalog: FactorMeta[]
   active: ActiveFactors
-  layer: (typeof LAYERS)[number]
-  regime: (typeof REGIMES)[number]
-  onLayer: (l: (typeof LAYERS)[number]) => void
-  onRegime: (r: (typeof REGIMES)[number]) => void
+  layer: ScoringLayer
+  onLayer: (l: ScoringLayer) => void
   onChange: (next: ActiveFactors) => void
-  /** 单因子测评；不传则不显示「测评」按钮 */
+  catalogOnly?: boolean
   onEval?: (meta: FactorMeta) => void
   evalBusyField?: string
 }
@@ -72,27 +105,38 @@ export default function FactorPicker({
   catalog,
   active,
   layer,
-  regime,
   onLayer,
-  onRegime,
   onChange,
+  catalogOnly = true,
   onEval,
   evalBusyField,
 }: Props) {
-  const layerCatalog = useMemo(
-    () => catalog.filter((x) => x.layer === layer),
-    [catalog, layer],
-  )
+  const layerCatalog = useMemo(() => {
+    return catalog.filter((x) => {
+      if (x.layer !== layer) return false
+      if (catalogOnly && x.catalog === false) return false
+      return true
+    })
+  }, [catalog, layer, catalogOnly])
 
   const selectedMap = useMemo(() => {
     const map = new Map<string, FactorEntry>()
-    for (const e of active[layer]?.[regime] || []) map.set(e.field, e)
+    for (const e of flattenLayerEntries(active, layer)) map.set(e.field, e)
     return map
-  }, [active, layer, regime])
+  }, [active, layer])
+
+  function writeLayer(entries: FactorEntry[]) {
+    const flat = {
+      sector: flattenLayerEntries(active, 'sector'),
+      dragon: flattenLayerEntries(active, 'dragon'),
+      force: flattenLayerEntries(active, 'force'),
+    }
+    flat[layer] = entries
+    onChange(toZstockActiveFactors(flat, active.profiles))
+  }
 
   function toggle(meta: FactorMeta, on: boolean) {
-    const next = cloneActive(active)
-    const list = [...(next[layer]![regime] || [])]
+    const list = [...flattenLayerEntries(active, layer)]
     const idx = list.findIndex((x) => x.field === meta.field)
     if (on && idx < 0) {
       list.push({
@@ -103,91 +147,81 @@ export default function FactorPicker({
     } else if (!on && idx >= 0) {
       list.splice(idx, 1)
     }
-    next[layer]![regime] = list
-    onChange(next)
+    writeLayer(list)
   }
 
   function patchEntry(field: string, patch: Partial<FactorEntry>) {
-    const next = cloneActive(active)
-    next[layer]![regime] = (next[layer]![regime] || []).map((e) =>
-      e.field === field ? { ...e, ...patch } : e,
+    writeLayer(
+      flattenLayerEntries(active, layer).map((e) => (e.field === field ? { ...e, ...patch } : e)),
     )
-    onChange(next)
   }
 
   return (
     <div className="factor-picker">
-      <div className="tabs-layer" role="tablist" aria-label="因子层">
-        {LAYERS.map((l) => (
-          <button
-            key={l}
-            type="button"
-            role="tab"
-            aria-selected={layer === l}
-            className={layer === l ? 'active' : ''}
-            onClick={() => onLayer(l)}
-          >
-            {LAYER_LABEL[l]}
-          </button>
-        ))}
-      </div>
-      <p className="factor-picker-hint">风格剖面</p>
-      <div className="tabs-regime" role="tablist" aria-label="风格剖面">
-        {REGIMES.map((r) => (
-          <button
-            key={r}
-            type="button"
-            role="tab"
-            aria-selected={regime === r}
-            className={regime === r ? 'active' : ''}
-            onClick={() => onRegime(r)}
-          >
-            {REGIME_LABEL[r]}
-          </button>
-        ))}
-      </div>
+      <Tabs
+        activeKey={layer}
+        onChange={(k) => onLayer(k as ScoringLayer)}
+        items={LAYERS.map((l) => ({
+          key: l,
+          label: `${LAYER_LABEL[l]} · ${flattenLayerEntries(active, l).length}`,
+        }))}
+      />
 
-      {layerCatalog.map((meta) => {
-        const sel = selectedMap.get(meta.field)
-        const on = !!sel
-        return (
-          <div className={`factor-row${onEval ? ' with-eval' : ''}`} key={meta.field}>
-            <input type="checkbox" checked={on} onChange={(e) => toggle(meta, e.target.checked)} />
-            <div>
-              <div className="name">{meta.name_cn}</div>
-              <div className="field">{meta.field}</div>
+      <div className="factor-picker-list">
+        {layerCatalog.map((meta) => {
+          const sel = selectedMap.get(meta.field)
+          const on = !!sel
+          return (
+            <div className={`factor-row${on ? ' is-on' : ''}`} key={meta.field}>
+              <Checkbox checked={on} onChange={(e) => toggle(meta, e.target.checked)} />
+              <div className="factor-row-body">
+                <Space size={8} wrap>
+                  <Typography.Text strong>{meta.name_cn}</Typography.Text>
+                  <Typography.Text type="secondary" code style={{ fontSize: 12 }}>
+                    {meta.field}
+                  </Typography.Text>
+                </Space>
+                {meta.definition && (
+                  <Typography.Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ margin: '4px 0 0' }}>
+                    {meta.definition}
+                  </Typography.Paragraph>
+                )}
+              </div>
+              <InputNumber
+                size="small"
+                step={0.01}
+                min={0}
+                disabled={!on}
+                value={sel?.weight}
+                onChange={(v) => patchEntry(meta.field, { weight: Number(v) || 0 })}
+                style={{ width: 84 }}
+              />
+              <Select
+                size="small"
+                disabled={!on}
+                value={sel?.polarity || meta.default_polarity}
+                onChange={(v) => patchEntry(meta.field, { polarity: v })}
+                options={[
+                  { value: 'positive', label: '正向' },
+                  { value: 'negative', label: '反向' },
+                ]}
+                style={{ width: 96 }}
+              />
+              {onEval && meta.eval !== false && meta.layer !== 'market' && (
+                <Button
+                  size="small"
+                  loading={evalBusyField === meta.field}
+                  disabled={!!evalBusyField && evalBusyField !== meta.field}
+                  onClick={() => onEval(meta)}
+                >
+                  测评
+                </Button>
+              )}
             </div>
-            <input
-              type="number"
-              step="0.01"
-              disabled={!on}
-              value={sel?.weight ?? ''}
-              onChange={(e) => patchEntry(meta.field, { weight: Number(e.target.value) })}
-              title="权重"
-            />
-            <select
-              disabled={!on}
-              value={sel?.polarity || meta.default_polarity}
-              onChange={(e) => patchEntry(meta.field, { polarity: e.target.value })}
-            >
-              <option value="positive">正向</option>
-              <option value="negative">反向</option>
-            </select>
-            {onEval && (
-              <button
-                type="button"
-                className="btn-sm"
-                disabled={!!evalBusyField}
-                title="对该因子跑 IC/分层测评"
-                onClick={() => onEval(meta)}
-              >
-                {evalBusyField === meta.field ? '提交中…' : '测评'}
-              </button>
-            )}
-          </div>
-        )
-      })}
-      {!layerCatalog.length && <p className="muted">该层暂无因子目录</p>}
+          )
+        })}
+        {!layerCatalog.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该层暂无因子" />}
+      </div>
     </div>
   )
 }
