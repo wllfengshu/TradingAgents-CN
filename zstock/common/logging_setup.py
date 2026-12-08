@@ -53,11 +53,13 @@ def setup_logging(
     for h in list(root.handlers):
         root.removeHandler(h)
 
-    datefmt = "%H:%M:%S"
+    # 文件日志带完整日期，供跨天关联/AI 分析；控制台日志保留仅时间，交互时更简洁。
+    file_datefmt = "%Y-%m-%d %H:%M:%S"
+    console_datefmt = "%H:%M:%S"
     f_fmt = logging.Formatter(
-        file_fmt or "%(asctime)s %(levelname)-7s %(message)s", datefmt=datefmt
+        file_fmt or "%(asctime)s %(levelname)-7s %(message)s", datefmt=file_datefmt
     )
-    c_fmt = logging.Formatter(console_fmt or "%(message)s", datefmt=datefmt)
+    c_fmt = logging.Formatter(console_fmt or "%(message)s", datefmt=console_datefmt)
 
     if console:
         sh = logging.StreamHandler(sys.stdout)

@@ -130,6 +130,8 @@ class StockDbClient:
         fq: str = "qfq",
     ) -> Dict[str, pd.DataFrame]:
         """批量 K 线。返回 {6位代码: DataFrame}，列含 trade_date/open/high/low/close/volume。"""
+        from zstock.common.utils.common_utils import is_index_code
+
         sdk = self._require()
         symbols = [normalize_code(code) for code in codes if normalize_code(code)]
         if not symbols:
@@ -140,6 +142,18 @@ class StockDbClient:
         start_c = _compact_date(start)
         end_c = _compact_date(end)
         for code in symbols:
+            if is_index_code(code):
+                # 2026-12-08 查实：rd.get_data 对指数代码（399300 这类）
+                # 一直返回空 list，不是今天才断的——sync_ohlcv.py 的指数
+                # 同步从 2026-09-18 起就已经取不到数据，静默跳过（见那边
+                # "指数无数据，不用 ETF 外推收盘"的日志），期间有一次不在
+                # 代码库里的人工/临时操作用 510300 ETF 代理值回填了缺口，
+                # 和真实指数点位有 0.1~0.3% 的系统性偏差。
+                # 指数要用 sdk.get_price + 交易所后缀（sdk.normalize_code
+                # 查到的 "399300.XSHE"）才能取到数据，和个股走的 rd.get_data
+                # 是两条不同接口，这里按代码类型分流，个股路径完全不变。
+                out[code] = _index_bars_frame(sdk, code, start, end, frequency)
+                continue
             raw = sdk.rd.get_data(
                 [code],
                 start=start_c,
@@ -417,6 +431,50 @@ def _bars_frame(code: str, rows: list) -> pd.DataFrame:
             columns=["code", "trade_date", "open", "high", "low", "close", "volume", "amount"]
         )
     return frame
+
+
+def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> pd.DataFrame:
+    """指数日线：sdk.get_price + 交易所后缀，字段名和个股路径（_bars_frame）
+    对齐（trade_date/open/high/low/close/volume/amount），money→amount。
+    取不到或代码本身不是指数时返回空表，让调用方按"无数据"处理，不编造。
+    """
+    empty = pd.DataFrame(
+        columns=["code", "trade_date", "open", "high", "low", "close", "volume", "amount"]
+    )
+    try:
+        full_code = sdk.normalize_code(code)
+    except Exception as e:
+        logger.warning("指数 %s normalize_code 失败: %s", code, e)
+        return empty
+    try:
+        raw = sdk.get_price(
+            full_code,
+            start_date=normalize_date(start),
+            end_date=normalize_date(end),
+            frequency=frequency,
+            fields=["open", "high", "low", "close", "volume", "money"],
+        )
+    except Exception as e:
+        logger.warning("指数 %s(%s) get_price 失败: %s", code, full_code, e)
+        return empty
+    rows = _as_records(raw)
+    if not rows:
+        return empty
+    records = []
+    for row in rows:
+        records.append(
+            {
+                "code": code,
+                "trade_date": _normalize_bar_timestamp(row.get("index") or row.get("date")),
+                "open": row.get("open"),
+                "high": row.get("high"),
+                "low": row.get("low"),
+                "close": row.get("close"),
+                "volume": row.get("volume"),
+                "amount": row.get("money"),
+            }
+        )
+    return pd.DataFrame(records)
 
 
 def _trade_days(sdk, start: str, end: str) -> List[str]:
