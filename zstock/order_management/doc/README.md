@@ -267,8 +267,9 @@ flowchart LR
 | `query_order` | 按 `order_id` 查库中订单文档 |
 | `query_all_orders` | 查全部订单（可按 status 过滤） |
 | `cancel_order` | 发撤单请求，状态置 `pending_cancel`（终态由回报推进） |
-| `on_order_status` | 券商订单状态回报 → 更新 DB（终态不可回退） |
+| `on_order_status` | 券商订单状态回报 → 更新 DB（终态不可回退；`pending_cancel` 不被中间态打回） |
 | `on_trade` | 券商成交回报 → 记 fills、累加成交量并推进 partial/filled（按 `broker_trade_id` 幂等） |
+| `poll_broker_reports` | **回报的实际接入口**：轮询 `query_orders`/`query_trades`，翻译后调上面两个方法。QMT 桥没有推送回调，只能轮询；由 `OrderManagementPipeline.run_session` 在每个 intraday tick 前调用，不是独立定时任务 |
 | `get_account_info` | 现金 / 总资产 / 冻结资金 |
 | `get_positions` | 券商持仓列表（6 位 code）；查询失败返回 `None` |
 | `get_price_map` | 批量最新价 `{code: price}` |

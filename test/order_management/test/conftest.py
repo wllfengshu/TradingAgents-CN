@@ -62,6 +62,20 @@ def real_price_map(jan_signals, ohlcv_by_code) -> Dict[str, float]:
     return out
 
 
+def _matches(doc: Dict[str, Any], query: Optional[Dict[str, Any]]) -> bool:
+    """最小 Mongo 查询语义模拟：等值 + $in/$nin，够这套测试用的操作符用就行。"""
+    for k, v in (query or {}).items():
+        actual = doc.get(k)
+        if isinstance(v, dict):
+            if "$in" in v and actual not in v["$in"]:
+                return False
+            if "$nin" in v and actual in v["$nin"]:
+                return False
+        elif actual != v:
+            return False
+    return True
+
+
 class FakeDB:
     """注入订单落库，避免 UT 写真实 Mongo。"""
 
@@ -85,10 +99,10 @@ class FakeDB:
     async def query_one(self, collection, query=None, **kwargs):
         query = query or {}
         oid = query.get("order_id")
-        if oid:
-            return self.store.get(oid)
+        if oid and oid in self.store and _matches(self.store[oid], query):
+            return self.store[oid]
         for doc in self.store.values():
-            if all(doc.get(k) == v for k, v in query.items()):
+            if _matches(doc, query):
                 return doc
         return None
 
@@ -97,15 +111,16 @@ class FakeDB:
         docs = list(self.store.values())
         if not query:
             return docs
-        return [d for d in docs if all(d.get(k) == v for k, v in query.items())]
+        return [d for d in docs if _matches(d, query)]
 
     def _find_oid(self, query: Optional[Dict[str, Any]]) -> Optional[str]:
         query = query or {}
-        if query.get("order_id") and query["order_id"] in self.store:
-            return query["order_id"]
-        for oid, doc in self.store.items():
-            if all(doc.get(k) == v for k, v in query.items()):
-                return oid
+        oid = query.get("order_id")
+        if isinstance(oid, str) and oid in self.store and _matches(self.store[oid], query):
+            return oid
+        for o, doc in self.store.items():
+            if _matches(doc, query):
+                return o
         return None
 
     async def update_one(self, collection, query, update, upsert: bool = False):
@@ -120,6 +135,15 @@ class FakeDB:
         if not oid:
             if not upsert:
                 return 0
+            # 模拟真实 Mongo 的 order_id 唯一索引：query 里显式给了 order_id，
+            # 而这个 order_id 已经存在（只是没匹配上过滤条件，比如 status 不在
+            # 允许抢占的集合里），再按同 id "新插入"就会撞唯一索引——不能像
+            # 之前那样直接覆盖掉已有文档（会把 xt_order_id 等字段冲没）。
+            candidate_id = query.get("order_id") if isinstance(query, dict) else None
+            if candidate_id and candidate_id in self.store:
+                from pymongo.errors import DuplicateKeyError
+
+                raise DuplicateKeyError(f"E11000 duplicate key: order_id={candidate_id}")
             base = dict(setoninsert or {})
             base.update(set_patch or {})
             if isinstance(query, dict):
@@ -149,6 +173,10 @@ class FakeQMT:
         self._positions = positions or []
         self.capital = capital
         self.submitted: List[Dict[str, Any]] = []
+        # 轮询回报用：测试按需把这两个属性设成想模拟的桥返回值，默认空
+        # （没有任何回报可轮询）。
+        self.orders_raw: List[Dict[str, Any]] = []
+        self.trades_raw: List[Dict[str, Any]] = []
 
     def connect(self) -> bool:
         self._connected = True
@@ -174,15 +202,21 @@ class FakeQMT:
         return out
 
     def buy(self, code, amount, price=None, remark="", volume=None):
-        self.submitted.append({"side": "buy", "code": code, "volume": volume, "amount": amount})
+        self.submitted.append({"side": "buy", "code": code, "volume": volume, "amount": amount, "remark": remark})
         return 10001
 
     def sell(self, code, volume, price=None, remark=""):
-        self.submitted.append({"side": "sell", "code": code, "volume": volume})
+        self.submitted.append({"side": "sell", "code": code, "volume": volume, "remark": remark})
         return 10002
 
     def cancel_order(self, xt_order_id):
         return True
+
+    def query_orders(self, cancelable_only: bool = False):
+        return list(self.orders_raw)
+
+    def query_trades(self):
+        return list(self.trades_raw)
 
 
 def make_position(code: str, volume: int, price: float):

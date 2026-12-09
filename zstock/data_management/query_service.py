@@ -706,6 +706,16 @@ class DataQueryService:
                 ),
             ]
         )
+        # zstock_orders：order_id 全局唯一。broker.submit_order 靠这个唯一索引
+        # 做"先占位再下单"的原子抢占（见 order_management/broker.py），没有这个
+        # 唯一索引，并发请求可能绕过应用层检查各自插入一条同 order_id 的文档，
+        # 对应同一笔目标仓位被向券商重复提交两次。
+        await db["zstock_orders"].create_indexes(
+            [
+                IndexModel([("order_id", ASCENDING)], unique=True, name="order_id_unique"),
+                IndexModel([("status", ASCENDING)], name="status"),
+            ]
+        )
         logger.info("MongoDB 索引已就绪（含因子预计算集合）")
 
     # =========================== OHLCV 行情 ===========================

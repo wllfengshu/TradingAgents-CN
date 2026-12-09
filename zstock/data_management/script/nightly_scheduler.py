@@ -84,8 +84,48 @@ class NightlyScheduler:
             self.next_run = data.get("next_run")
         except Exception as e:
             logger.warning("读取调度状态失败，使用默认: %s", e)
-        self._recompute_next()
+        if not self._recover_missed_run():
+            self._recompute_next()
         self._save()
+
+    def _recover_missed_run(self) -> bool:
+        """进程重启时检测：上次记下的 next_run 已经过去，但那之后没有成功跑过
+        （last_run 早于那个 next_run，或当时失败了）——说明进程在定点前就挂了，
+        这一晚被整夜漏跑，状态文件却还显示"上次 ok"。
+
+        不处理的话，接下来 _recompute_next() 会直接把 next_run 顺延到下一个
+        交易日，当晚的同步 / 因子预计算 / 影子账就被静默跳过一整夜，没有任何
+        报错也没有人会发现。这里只负责把 next_run 拉回"现在"立即补跑一次；
+        如果补跑又失败，_execute() 会把状态标成 error 并触发告警，交给人工
+        用 run_now() 重试，不在这里做无限重试（避免反复撞一个短期内起不来
+        的下游服务）。
+
+        返回 True 表示已经把 next_run 拉到"现在"：调用方（_load）不能再紧接着
+        调用 _recompute_next()，否则它会看到 next_run == 当前时刻，判断"没有
+        严格晚于现在"而把刚设好的补跑时间重新顺延掉。
+        """
+        if not self.enabled or not self.next_run:
+            return False
+        try:
+            due = datetime.strptime(self.next_run, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return False
+        now = _now()
+        if due > now:
+            return False
+        ran_since = (
+            bool(self.last_run)
+            and self.last_status == "ok"
+            and self.last_run >= self.next_run
+        )
+        if ran_since:
+            return False
+        logger.warning(
+            "检测到夜跑错过定点 %s（last_status=%s），立即补跑而不是顺延到下一个交易日",
+            self.next_run, self.last_status,
+        )
+        self.next_run = now.isoformat(sep=" ")
+        return True
 
     def _save(self) -> None:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -175,6 +215,18 @@ class NightlyScheduler:
             self.running = False
             self._recompute_next()
             self._save()
+        if self.last_status == "error":
+            # 夜跑失败不能只靠次日盘前体检才被发现——那是等 LLM 判断风险等级
+            # 才可能推送，而且要等到第二天。这里当晚就直接推一条，发送本身
+            # 失败也不影响调度状态。
+            try:
+                from zstock.monitor_management.alerts import send_alert_async
+
+                await send_alert_async(
+                    f"### 🚨 夜跑失败\n- 时间: {self.last_run}\n- 消息: {self.last_message}"
+                )
+            except Exception:
+                logger.exception("夜跑失败告警发送异常")
 
     async def _loop(self) -> None:
         logger.info(

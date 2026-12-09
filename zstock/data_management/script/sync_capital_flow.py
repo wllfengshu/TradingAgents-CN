@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,6 +32,10 @@ from zstock.data_management.query_service import COL_CAPITAL_FLOW, COL_OHLCV, PE
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOOKBACK_DAYS = 15
+# 与 sync_ohlcv.py 对齐：stock_sdk 本身没有超时参数，这里只能在 asyncio 这
+# 一侧设上限，避免本地 stockdb 服务卡住时这个协程（以及它共享的事件循环）
+# 被无限期挂起。
+STOCKDB_BATCH_TIMEOUT_SECONDS = float(os.environ.get("STOCKDB_BATCH_TIMEOUT_SECONDS", "120"))
 
 
 async def _persist_capital_flow_bulk(df: pd.DataFrame) -> int:
@@ -170,8 +175,11 @@ async def sync_capital_flow_range(
         chunk = all_codes[i : i + code_batch]
         logger.info(f"  批 {bi}/{n_batches}  {chunk[0]}..{chunk[-1]} ({len(chunk)})")
         try:
-            frames = await asyncio.get_running_loop().run_in_executor(
-                None, _load_money_flow, chunk, start, end
+            frames = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(
+                    None, _load_money_flow, chunk, start, end
+                ),
+                timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
             )
             amount_map = await _load_ohlcv_amount_map(chunk, start, end)
             df = _frames_to_df(frames, amount_map)
@@ -185,6 +193,13 @@ async def sync_capital_flow_range(
             await asyncio.sleep(pause)
 
     logger.info(f"资金流同步完成: 写入 {total}, 失败批 {failed}")
+    if failed > 0:
+        # 与 sync_ohlcv.py 对齐：批次失败不能被调用方（nightly_pipeline.py）
+        # 当成"写入了 n 条就算 ok"——那样今天同步失败的股票，第二天读到的
+        # 还是昨天的资金流，和"今天真的没有资金流数据"完全区分不开。
+        raise RuntimeError(
+            f"sync_capital_flow 存在 {failed}/{n_batches} 个失败批次，数据不完整（已写入 {total} 条）"
+        )
     return total
 
 

@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import gc
 import logging
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -46,6 +48,11 @@ DEFAULT_START = "2025-01-01"
 
 # OHLCV 落库批量大小（每次 bulk_write 的最大文档数）
 PERSIST_BATCH_SIZE = 5000
+
+# 单个股票批从 stockdb 拉 K 线的超时上限（秒）。stock_sdk 本身不暴露超时参数，
+# 这里只能在 asyncio 这一侧设上限，超时后把该批记为失败继续下一批，不会无限
+# 期挂起整条同步流水线（见 _sync_one_freq 里的说明）。
+STOCKDB_BATCH_TIMEOUT_SECONDS = float(os.environ.get("STOCKDB_BATCH_TIMEOUT_SECONDS", "120"))
 
 # freq → stockdb frequency / Mongo period / 默认批与窗口
 FREQ_SPEC: Dict[str, Dict[str, object]] = {
@@ -345,8 +352,19 @@ async def _sync_one_freq(
                 len(chunk),
             )
             try:
-                df_all = _load_bars(chunk, ws, we, frequency=stockdb_freq)
+                df_all = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, functools.partial(_load_bars, chunk, ws, we, frequency=stockdb_freq)
+                    ),
+                    timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
+                )
             except Exception as e:
+                # _load_bars 是对本地 stockdb SDK 的同步阻塞调用，丢进线程池是为了
+                # 不卡住事件循环本身（nightly 调度与 Web API 共享同一个事件循环，
+                # 这里卡住会连带整个后端没法响应）；wait_for 的超时是应用层兜底
+                # ——stock_sdk 没有暴露 timeout 参数，线程本身卡死时无法被强行打断，
+                # 超时只保证"不会无限期等下去"，不保证底下的线程会退出，是已知的
+                # 有限折中，不是真正的硬超时。
                 failed_batches += 1
                 logger.error("  拉取失败 %s~%s 批 %s: %s", ws, we, bi, e)
                 continue
@@ -366,16 +384,24 @@ async def _sync_one_freq(
         logger.info("  ✓ 窗口完成 %s ~ %s  累计 %s 行", ws, we, total_ohlcv)
 
     total_index = 0
+    failed_index: List[str] = []
     if sync_index:
         logger.info("[%s] index ohlcv -- %s 个指数  %s ~ %s", freq, len(INDEX_CODES), start, end)
         for idx_code, idx_name in INDEX_CODES:
             try:
-                df_idx = _load_bars([idx_code], start, end, frequency=stockdb_freq)
+                df_idx = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, functools.partial(_load_bars, [idx_code], start, end, frequency=stockdb_freq)
+                    ),
+                    timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
+                )
             except Exception as e:
                 logger.warning("  指数 %s(%s) 拉取失败: %s", idx_name, idx_code, e)
+                failed_index.append(idx_code)
                 continue
             if df_idx is None or df_idx.empty:
                 logger.warning("  指数 %s(%s) 无数据，不用 ETF 外推收盘", idx_name, idx_code)
+                failed_index.append(idx_code)
                 continue
             n = len(df_idx)
             for batch_start in range(0, n, PERSIST_BATCH_SIZE):
@@ -383,7 +409,13 @@ async def _sync_one_freq(
                 await _persist_ohlcv(batch_df, mongo_period)
             total_index += n
             logger.info("  ✓ %s(%s): %s 行", idx_name, idx_code, n)
-        logger.info("  ✓ 指数 ohlcv 共写入 %s 行", total_index)
+        logger.info("  ✓ 指数 ohlcv 共写入 %s 行，缺失 %s 个", total_index, len(failed_index))
+
+    # 399300（沪深300）是影子账/市场灯判定唯一依赖的指数，缺它就该算作真失败，
+    # 顺着 failed_batches 往上传播阻断当晚影子账；399001/399006/899050 只是
+    # 补充展示用，缺失已经在日志里 warning 过，不额外计入失败让整夜被拦下来。
+    if "399300" in failed_index:
+        failed_batches += 1
 
     return total_ohlcv, total_index, failed_batches
 
@@ -488,6 +520,15 @@ async def main(argv: List[str] | None = None):
     logger.info("=" * 50)
 
     await db_module.db_manager.close_connections()
+
+    if grand_fail > 0:
+        # 调用方（nightly_pipeline.py）必须能分清"今天确实没有新数据"和"同步
+        # 失败没写入"——不能只看这里打了几行日志就认为同步"ok"。失败批次的
+        # 股票当晚没有新行情，第二天策略层会悄悄读到过期数据而不自知。
+        raise RuntimeError(
+            f"sync_ohlcv 存在 {grand_fail} 个失败批次/指数，数据不完整"
+        )
+    return {"ohlcv_rows": grand_ohlcv, "index_rows": grand_index, "failed_batches": grand_fail}
 
 
 if __name__ == "__main__":

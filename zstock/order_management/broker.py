@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
@@ -14,6 +16,72 @@ from zstock.data_management.query_service import get_data_query_service
 logger = logging.getLogger(__name__)
 
 _ORDERS_COLLECTION = "zstock_orders"
+
+_REMARK_ORDER_RE = re.compile(r"Order:(\S+)")
+
+
+def _extract_order_ref(remark: Any) -> Optional[str]:
+    """从我们自己下单时塞的 order_remark="Order:<order_id>" 里取回业务 order_id。"""
+    if not remark:
+        return None
+    m = _REMARK_ORDER_RE.search(str(remark))
+    return m.group(1) if m else None
+
+
+def _first(row: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """按候选字段名顺序取第一个非 None 的值——QMT 桥的真实字段名没有在本仓库
+    文档化过，用多个候选名兜底，而不是赌中一个具体命名。"""
+    for k in keys:
+        if k in row and row[k] is not None:
+            return row[k]
+    return default
+
+
+# xtquant 标准订单状态码（xtquant.xtconstant），QMT/miniQMT 生态里广泛使用、
+# 相对稳定公开的一套编码。这里没有拿到真实桥脚本（D:\GJZQqmt\1-脚本\HTTP桥_API.py
+# 不在本仓库）核对过 query_stock_orders 实际返回的是不是这套编码，接模拟盘后
+# 第一笔真实订单务必核对日志里 poll_broker_reports 有没有打"未知订单状态"的
+# 警告——打了就说明这张表要按真实返回值改，不能想当然信它。
+_XTQUANT_STATUS_CODE: Dict[int, str] = {
+    48: "accepted",   # 未报
+    49: "accepted",   # 待报
+    50: "accepted",   # 已报
+    51: "accepted",   # 已报待撤：真正的撤单结果由我们自己 cancel_order 落的
+                        # pending_cancel 状态占着（见 on_order_status 的保护），
+                        # 这里不覆盖，等终态（cancelled/filled）来了再推进。
+    52: "partial",    # 部成待撤
+    53: "cancelled",  # 部撤：剩余部分撤单，已成交部分由 on_trade 记录
+    54: "cancelled",  # 已撤
+    55: "partial",    # 部成
+    56: "filled",     # 已成
+    57: "rejected",   # 废单
+}
+_STATUS_STRING_ALIASES: Dict[str, str] = {
+    "未报": "accepted", "待报": "accepted", "已报": "accepted", "已报待撤": "accepted",
+    "部成待撤": "partial", "部撤": "cancelled", "已撤": "cancelled", "部成": "partial",
+    "已成": "filled", "废单": "rejected",
+    "accepted": "accepted", "reported": "accepted", "partial": "partial",
+    "partial_filled": "partial", "filled": "filled", "traded": "filled",
+    "cancelled": "cancelled", "canceled": "cancelled", "rejected": "rejected",
+}
+
+
+def _map_order_status(raw: Any) -> Optional[str]:
+    """桥返回的原始订单状态 → on_order_status 认识的字符串。
+
+    拿不准的状态码/字符串返回 None，调用方只记警告并跳过——绝不能把一个
+    没见过的状态猜成某个已知终态（比如猜成 filled），那样会污染账本。
+    """
+    if raw is None:
+        return None
+    try:
+        code = int(raw)
+    except (TypeError, ValueError):
+        code = None
+    if code is not None and code in _XTQUANT_STATUS_CODE:
+        return _XTQUANT_STATUS_CODE[code]
+    text = str(raw).strip()
+    return _STATUS_STRING_ALIASES.get(text) or _STATUS_STRING_ALIASES.get(text.lower())
 
 
 def _quote_date_is_stale(tick_time) -> bool:
@@ -132,37 +200,64 @@ class XtQuantExecutor:
     # 允许推进为终态/流转态的状态图（防止 broker 回报把 filled 打回 pending）
     _TERMINAL_STATUSES = frozenset({"filled", "cancelled", "rejected"})
 
+    # 处于这些状态的订单不能被重新抢占提交：已经在路上/已经进过桥/已终态。
+    _CLAIMED_STATUSES = frozenset(
+        {"submitting", "pending", "partial_filled", "filled", "cancelled", "rejected", "pending_cancel"}
+    )
+
     async def submit_order(self, order: Order) -> Optional[int]:
         """提交订单到券商，并将订单记录写入 MongoDB。
 
-        幂等性守卫：若 zstock_orders 中已有同 order_id 且状态是
-        pending / partial_filled / filled / cancelled，视为已提交（或已终态），
-        不重复调用 broker。此举防止 TWAP 分批因网络重试造成同一订单在
-        broker 端出现多笔真金真银的重复委托。
+        幂等性守卫：先原子抢占把状态切到 "submitting"（配合 zstock_orders.order_id
+        的唯一索引），只有抢占成功的那次调用才会真正去调 broker；没抢到就直接
+        复用已有记录。这堵住了"先查后写"之间的竞态窗口——两次并发调用（调度与
+        手动触发撞车、TWAP 重试等）不可能都认为自己可以下单。
+        抢占成功后若没能走到"提交成功"（价格无效/未知方向/broker 拒绝/异常），
+        finally 里会把状态释放回 created，否则这个 order_id 会卡在 submitting
+        永远无法重试。
         """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        claim_filter = {
+            "order_id": order.order_id,
+            "status": {"$nin": list(self._CLAIMED_STATUSES)},
+        }
         try:
-            # 幂等：查 DB
+            claimed = await self._db().update_one(
+                _ORDERS_COLLECTION,
+                claim_filter,
+                {"$set": {"status": "submitting", "claimed_at": now_iso}},
+                upsert=True,
+            )
+        except Exception as e:
+            # 并发抢占冲突（撞唯一索引）或其它写入异常，都当"没抢到"处理，
+            # 不能把这类异常当成"提交异常"直接吞掉返回 None——那样会掩盖
+            # 真实的并发冲突信号。
+            logger.warning("⚠️ 抢占订单 %s 失败，按已被占用处理: %s", order.order_id, e)
+            claimed = 0
+
+        if not claimed:
             existing = await self._db().query_one(
                 _ORDERS_COLLECTION, {"order_id": order.order_id}
             )
             if existing:
-                existing_status = existing.get("status")
                 xt_id = existing.get("xt_order_id")
-                # 已经进过桥（含负的队列序号）或已终态：不重发。
-                # 只有 created、或 pending 但没有桥序号，才是还没发出去。
+                existing_status = existing.get("status")
                 if xt_id not in (None, "", 0):
                     logger.warning(
                         "⚠️ 订单 %s 已有桥序号 %s (status=%s)，跳过重发",
                         order.order_id, xt_id, existing_status,
                     )
                     return int(xt_id)
-                if existing_status in ("filled", "cancelled", "rejected", "pending_cancel"):
-                    logger.warning(
-                        "⚠️ 订单 %s 已处于 %s，跳过重发",
-                        order.order_id, existing_status,
-                    )
-                    return None
+                logger.warning(
+                    "⚠️ 订单 %s 正被另一次调用处理或已终态 (status=%s)，跳过重发",
+                    order.order_id, existing_status,
+                )
+            else:
+                logger.error("❌ 抢占订单 %s 失败且查不到记录，放弃本次提交", order.order_id)
+            return None
 
+        succeeded_xt_id: Optional[int] = None
+        try:
             broker_code = self._to_broker_code(order.stock_code)
             self._ensure_limit_price(order, broker_code)
             if order.price is None or float(order.price) <= 0:
@@ -199,9 +294,8 @@ class XtQuantExecutor:
                 # 按 order_id 幂等——这里必须用 upsert 而不是 insert_one：
                 # 1) generator 侧可能已经把该 order_id 写为 status="created"，
                 #    再 insert_one 会 DuplicateKey；
-                # 2) TWAP 分批下 submit_order 会对同一 order_id 反复调用（网络重试
-                #    等场景），insert_one 会造成同一订单在库里出现多条。
-                now_iso = datetime.now(timezone.utc).isoformat()
+                # 2) 抢占步骤已经把这条记录建好/占住了，这里只是把它推进到 pending。
+                submit_iso = datetime.now(timezone.utc).isoformat()
                 await self._db().update_one(
                     _ORDERS_COLLECTION,
                     {"order_id": order.order_id},
@@ -214,8 +308,8 @@ class XtQuantExecutor:
                             "volume": order.volume,
                             "price": order.price,
                             "status": "pending",
-                            "submitted_at": now_iso,
-                            "updated_at": now_iso,
+                            "submitted_at": submit_iso,
+                            "updated_at": submit_iso,
                         },
                         "$setOnInsert": {
                             "order_id": order.order_id,
@@ -224,6 +318,7 @@ class XtQuantExecutor:
                     upsert=True,
                 )
                 logger.info(f"✅ 订单提交成功: xt_order_id={xt_order_id}")
+                succeeded_xt_id = xt_order_id
                 return xt_order_id
 
             logger.error(f"❌ 订单提交失败: {order.order_id}")
@@ -232,6 +327,16 @@ class XtQuantExecutor:
         except Exception as e:
             logger.error(f"❌ 提交订单异常: {e}")
             return None
+        finally:
+            if succeeded_xt_id is None:
+                try:
+                    await self._db().update_one(
+                        _ORDERS_COLLECTION,
+                        {"order_id": order.order_id, "status": "submitting"},
+                        {"$set": {"status": "created", "updated_at": datetime.now(timezone.utc).isoformat()}},
+                    )
+                except Exception:
+                    logger.exception("释放订单 %s 的 submitting 占位失败", order.order_id)
 
     def _buy(self, order: Order, broker_code: str) -> Optional[int]:
         """按股数下单；qmt_util.buy 支持 volume 参数时优先使用。"""
@@ -337,11 +442,12 @@ class XtQuantExecutor:
         return cancel_ok
 
     # ============ 订单状态机推进 ============
-    # 以下两个方法是 broker 回报的接入点。真实接入 QMT 需要在 QMTUtil
-    # 侧注册 xtquant.xttrader.XtQuantTrader.register_callback(...)
-    # 的 on_order / on_trade 回调，回调里调用这两个方法即可把状态机跑通。
-    # 目前 QMTUtil 未提供该注册钩子；下面两个方法保证了状态机在**上层
-    # 一旦能拿到回报**时就能正确推进，不再"永远停在 pending"。
+    # 以下两个方法是 broker 回报的接入点。真正的 XtQuantTrader 支持注册
+    # register_callback(...) 的 on_order / on_trade 推送，但这里走的是 HTTP
+    # 桥（QMTUtil），桥没有暴露推送钩子，所以接的是轮询：poll_broker_reports()
+    # 定期调 query_orders/query_trades，翻译后调这两个方法推进状态机。调用方
+    # 是 order_management/pipeline.py 的 run_session（每个 intraday tick 前轮询
+    # 一次），不是这两个方法自己的职责。
 
     async def on_order_status(
         self,
@@ -391,6 +497,14 @@ class XtQuantExecutor:
         # 部分成交不能被 accepted 打回 pending
         if doc.get("status") == "partial_filled" and new_status == "pending":
             new_status = "partial_filled"
+        # 撤单已经发出去了（pending_cancel），桥报的"已报待撤/部成待撤"这类
+        # 中间状态会被映射成 accepted/partial（见 _map_order_status），不能让
+        # 这类中间态把本地状态拉回 pending/partial_filled——真正的终态结果
+        # （cancelled 或撤单前已全部成交的 filled）来了再推进。poll_broker_reports
+        # 轮询式接入后，这个中间状态会反复被上报，没有这条保护会在每次轮询时
+        # 把 pending_cancel 打回去，状态在 pending_cancel ⇄ pending 之间来回跳。
+        if doc.get("status") == "pending_cancel" and new_status in ("pending", "partial_filled"):
+            new_status = "pending_cancel"
 
         update: Dict = {
             "status": new_status,
@@ -474,6 +588,141 @@ class XtQuantExecutor:
             },
         )
         return True
+
+    async def _resolve_xt_order_id(self, reported_xt_id: int, remark: Any) -> int:
+        """桥报的 order_id 如果和我们入队时记的不一致（见 submit_order 里
+        "桥入队成功时 order_id 为负的队列序号；正数是柜台号"——轮询到的订单
+        可能已经从队列号换成了柜台号），按 order_remark 里我们自己塞的业务
+        order_id 找回本地文档并纠正 xt_order_id，否则 on_order_status/
+        on_trade 按旧的队列号去查 Mongo 会查不到，更新落空。
+
+        两者一致、或找不到对应本地文档时原样返回 reported_xt_id。
+        """
+        order_ref = _extract_order_ref(remark)
+        if not order_ref:
+            return reported_xt_id
+        try:
+            doc = await self._db().query_one(_ORDERS_COLLECTION, {"order_id": order_ref})
+        except Exception:
+            return reported_xt_id
+        if not doc:
+            return reported_xt_id
+        stored_xt_id = doc.get("xt_order_id")
+        if stored_xt_id == reported_xt_id:
+            return reported_xt_id
+        logger.info(
+            "订单 %s 的 xt_order_id 从 %s 纠正为桥最新报告的 %s",
+            order_ref, stored_xt_id, reported_xt_id,
+        )
+        try:
+            await self._db().update_one(
+                _ORDERS_COLLECTION,
+                {"order_id": order_ref},
+                {"$set": {"xt_order_id": reported_xt_id, "updated_at": datetime.now(timezone.utc).isoformat()}},
+            )
+        except Exception:
+            logger.exception("纠正 xt_order_id 失败: order_id=%s", order_ref)
+        return reported_xt_id
+
+    async def poll_broker_reports(self) -> Dict[str, int]:
+        """轮询 query_stock_orders / query_stock_trades，推进本地订单状态机。
+
+        见 on_order_status/on_trade 上面的说明：这是接回报的实际入口，没有
+        它，提交成功的订单会永远停在 pending，intraday 的重挂/撤单逻辑会把
+        已经成交完的订单当成还没成交。
+
+        单次轮询失败（网络、字段解析）只记日志，不抛异常——调用方（intraday
+        tick 循环）不能因为这次轮询失败就整个中断。
+        """
+        try:
+            raw_orders = await asyncio.to_thread(self._qmt_util.query_orders)
+        except Exception as e:
+            logger.error("❌ 轮询订单状态失败: %s", e)
+            raw_orders = []
+        try:
+            raw_trades = await asyncio.to_thread(self._qmt_util.query_trades)
+        except Exception as e:
+            logger.error("❌ 轮询成交回报失败: %s", e)
+            raw_trades = []
+
+        status_updates = 0
+        trade_updates = 0
+        unresolved = 0
+
+        for row in raw_orders or []:
+            if not isinstance(row, dict):
+                unresolved += 1
+                continue
+            raw_xt_id = _first(row, "order_id", "xt_order_id")
+            try:
+                xt_id = int(raw_xt_id)
+            except (TypeError, ValueError):
+                unresolved += 1
+                continue
+            remark = _first(row, "order_remark", "remark")
+            xt_id = await self._resolve_xt_order_id(xt_id, remark)
+            status_raw = _first(row, "order_status", "status", "order_status_name")
+            mapped = _map_order_status(status_raw)
+            if mapped is None:
+                logger.warning(
+                    "轮询到未识别的订单状态 %r（xt_order_id=%s），跳过，不猜测终态",
+                    status_raw, xt_id,
+                )
+                continue
+            filled_vol = _first(row, "traded_volume", "filled_volume", default=0) or 0
+            try:
+                ok = await self.on_order_status(xt_id, mapped, filled_volume=int(filled_vol))
+            except Exception:
+                logger.exception("应用订单状态回报失败 xt_order_id=%s", xt_id)
+                continue
+            if ok:
+                status_updates += 1
+
+        for row in raw_trades or []:
+            if not isinstance(row, dict):
+                unresolved += 1
+                continue
+            raw_xt_id = _first(row, "order_id", "xt_order_id")
+            trade_id = _first(row, "traded_id", "trade_id", "order_sysid")
+            price = _first(row, "traded_price", "trade_price", "price")
+            volume = _first(row, "traded_volume", "trade_volume", "volume")
+            if raw_xt_id is None or trade_id is None or price is None or volume is None:
+                unresolved += 1
+                continue
+            try:
+                xt_id = int(raw_xt_id)
+            except (TypeError, ValueError):
+                unresolved += 1
+                continue
+            remark = _first(row, "order_remark", "remark")
+            xt_id = await self._resolve_xt_order_id(xt_id, remark)
+            trade_time = _first(row, "traded_time", "trade_time")
+            try:
+                ok = await self.on_trade(
+                    xt_id,
+                    filled_price=float(price),
+                    filled_volume=int(volume),
+                    broker_trade_id=str(trade_id),
+                    trade_time=str(trade_time) if trade_time else None,
+                )
+            except Exception:
+                logger.exception("应用成交回报失败 xt_order_id=%s", xt_id)
+                continue
+            if ok:
+                trade_updates += 1
+
+        if unresolved:
+            logger.warning(
+                "轮询回报中有 %d 条字段缺失/格式不对无法处理——核对 QMT 桥 "
+                "query_stock_orders/query_stock_trades 真实返回的字段名是否和这里"
+                "假设的一致（_first 里列的候选名）",
+                unresolved,
+            )
+        return {
+            "status_updates": status_updates,
+            "trade_updates": trade_updates,
+            "unresolved": unresolved,
+        }
 
     def get_account_info(self) -> Optional[Dict]:
         try:

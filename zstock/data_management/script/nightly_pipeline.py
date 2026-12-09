@@ -6,6 +6,7 @@
   2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
   3. precompute_factors  （写入 zstock_factor_*）
   4. shadow              （最新交易日的目标仓，不下单）
+  5. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
 
 默认增量窗口：最近 15 个自然日同步数据；因子预计算最近 5 个自然日
 （加载 lookback 天历史做滚动计算）。
@@ -64,10 +65,10 @@ def _setup_logging(log_dir: Optional[Path] = None) -> Path:
     )
 
 
-async def _run_ohlcv_sync(start: str, end: str) -> None:
+async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
     from zstock.data_management.script import sync_ohlcv
 
-    await sync_ohlcv.main([
+    return await sync_ohlcv.main([
         "--freq", "1d",
         "--start", start,
         "--end", end,
@@ -164,33 +165,38 @@ async def run_nightly(args: argparse.Namespace) -> int:
     errors: List[str] = []
 
     if not args.skip_sync and not args.skip_ohlcv:
-        logger.info("[1/4] sync_ohlcv (stockdb)")
+        logger.info("[1/5] sync_ohlcv (stockdb)")
         try:
-            await _run_ohlcv_sync(sync_start, end)
-            summary["steps"]["ohlcv"] = "ok"
+            result = await _run_ohlcv_sync(sync_start, end)
+            summary["steps"]["ohlcv"] = {"ok": True, **(result or {})}
         except Exception as e:
+            # sync_ohlcv.main 现在会在有失败批次时主动 raise，这里不能再把
+            # "跑完没抛异常"当成"今天数据齐了"——批次级失败必须算真失败，
+            # 阻断后面的影子账，否则策略层会悄悄读到不完整的当天数据。
             errors.append(f"ohlcv: {e}")
             summary["steps"]["ohlcv"] = f"fail: {e}"
             logger.error("ohlcv 同步失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["ohlcv"] = "skipped"
-        logger.info("[1/4] sync_ohlcv 跳过")
+        logger.info("[1/5] sync_ohlcv 跳过")
 
     if not args.skip_sync and not args.skip_flow:
-        logger.info("[2/4] sync_capital_flow (stockdb)")
+        logger.info("[2/5] sync_capital_flow (stockdb)")
         try:
             n = await _run_capital_flow_sync(sync_start, end)
             summary["steps"]["capital_flow"] = {"ok": True, "written": n}
         except Exception as e:
+            # 同上：sync_capital_flow_range 现在批次失败会 raise，不再是
+            # "写了 n 条就永远标 ok" 的硬编码。
             errors.append(f"capital_flow: {e}")
             summary["steps"]["capital_flow"] = f"fail: {e}"
             logger.error("资金流同步失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["capital_flow"] = "skipped"
-        logger.info("[2/4] sync_capital_flow 跳过")
+        logger.info("[2/5] sync_capital_flow 跳过")
 
     if not args.skip_factors:
-        logger.info("[3/4] precompute_factors -> MongoDB")
+        logger.info("[3/5] precompute_factors -> MongoDB")
         try:
             result = await _run_precompute(factor_start, end, int(args.lookback))
             summary["steps"]["factors"] = result
@@ -200,10 +206,10 @@ async def run_nightly(args: argparse.Namespace) -> int:
             logger.error("因子预计算失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["factors"] = "skipped"
-        logger.info("[3/4] precompute_factors 跳过")
+        logger.info("[3/5] precompute_factors 跳过")
 
     if not errors:
-        logger.info("[4/4] 影子账")
+        logger.info("[4/5] 影子账")
         try:
             summary["steps"]["shadow"] = await _run_shadow()
         except Exception as e:
@@ -212,7 +218,28 @@ async def run_nightly(args: argparse.Namespace) -> int:
             logger.error("影子账失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["shadow"] = "skipped"
-        logger.info("[4/4] 影子账跳过：前置步骤失败")
+        logger.info("[4/5] 影子账跳过：前置步骤失败")
+
+    logger.info("[5/5] 完整性抽查（最近 10 天全市场日线覆盖率）")
+    try:
+        from zstock.data_management.script.audit_db_completeness import quick_completeness_check
+
+        check = await quick_completeness_check(end)
+        summary["steps"]["completeness"] = check
+        if not check.get("ok"):
+            # 完整审计脚本本身能发现重复键/日期缺口，但从来没有接入任何自动化
+            # 流程——写得再好也没人会在它之外发现"今晚数据其实不全"。这里只
+            # 接一个最小子集（覆盖率），覆盖率不达标就算这一步失败，和其它
+            # 步骤一样推进 errors，触发调度层的失败告警（见 nightly_scheduler）。
+            errors.append(
+                f"completeness: 最近 10 天全市场日线覆盖率 "
+                f"{check.get('calendar_coverage_pct')}% 低于阈值"
+            )
+            logger.error("完整性抽查未达标: %s", check)
+    except Exception as e:
+        errors.append(f"completeness: {e}")
+        summary["steps"]["completeness"] = f"fail: {e}"
+        logger.error("完整性抽查异常: %s\n%s", e, traceback.format_exc())
 
     elapsed = (datetime.now() - t0).total_seconds()
     summary["elapsed_sec"] = round(elapsed, 1)

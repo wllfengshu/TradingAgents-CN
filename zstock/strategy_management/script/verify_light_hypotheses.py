@@ -21,6 +21,7 @@ from zstock.strategy_management.script.backtester import (
     Backtester,
     make_ohlcv_provider_from_dict,
 )
+from zstock.strategy_management.market_book import weight_map
 from zstock.strategy_management.strategy_industry_etf import IndustryEtfStrategy
 from zstock.strategy_management.strategy_low_volatility import LowVolatilityStrategy
 import zstock.strategy_management.sleeve_combine as sleeve_combine
@@ -173,6 +174,12 @@ def _install_patches() -> None:
         lowvol[td] = dict(out)
         return out
 
+    # combine_by_light 生产签名已经去掉了没用过的 current 形参（见
+    # sleeve_combine.py），但这里的 "keep_lowvol" 实验模式确实要用当前持仓
+    # 决定留哪些旧股票，所以在 targets() 里把 current_positions 存一份，供
+    # combine() 读取，不再依赖 combine_by_light 的调用参数传。
+    last_current: dict = {"w": {}}
+
     async def targets(self, trade_date, *, grade, state, results, **kwargs):
         raw = str(grade or "yellow").lower()
         use = CTX.hysteresis.step(raw) if CTX.hysteresis is not None else raw
@@ -180,6 +187,7 @@ def _install_patches() -> None:
         results["raw_grade"] = raw
         if CTX.grades is not None:
             CTX.grades.append((str(trade_date)[:10], raw, use))
+        last_current["w"] = weight_map(kwargs.get("current_positions"))
         return await orig_targets(
             self,
             trade_date,
@@ -189,11 +197,12 @@ def _install_patches() -> None:
             **kwargs,
         )
 
-    def combine(grade, current, stocks, industry_w, low_w):
+    def combine(grade, stocks, industry_w, low_w):
+        current = last_current["w"]
         if str(grade or "").lower() == "yellow" and CTX.yellow_mode:
             out = _yellow_targets(CTX.yellow_mode, current, stocks, industry_w, low_w)
         else:
-            out = orig_combine(grade, current, stocks, industry_w, low_w)
+            out = orig_combine(grade, stocks, industry_w, low_w)
         return _cap_red(grade, out, low_w, CTX.industry_cap)
 
     StrategyPipeline.score_signals = score

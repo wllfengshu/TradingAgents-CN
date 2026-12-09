@@ -1761,7 +1761,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 etf_part = {c: w for c, w in industry.items() if c in etf_codes}
                 if etf_part:
                     industry = {**industry, **_cap_weights(etf_part, cap)}
-        target = combine_by_light(grade, current, stocks, industry, low_vol)
+        target = combine_by_light(grade, stocks, industry, low_vol)
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}
         scale = self._note_drawdown_scale(trade_date, total_capital, brake)

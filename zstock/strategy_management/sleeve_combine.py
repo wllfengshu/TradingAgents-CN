@@ -290,14 +290,19 @@ def lock_same_day_buys(
 
 def combine_by_light(
     grade: str,
-    current: Mapping[str, float],
     stocks: Mapping[str, float],
     industry: Mapping[str, float],
     low_vol: Mapping[str, float],
 ) -> Dict[str, float]:
-    """返回合计为 1 的 {代码: 权重}。"""
+    """返回合计为 1 的 {代码: 权重}。
+
+    不接当前持仓：股票腿的延续性由调用方在这之前单独做（pipeline.py 的
+    _apply_turnover_buffer），行业 ETF 腿靠 fit_industry_beside_stocks 自己的
+    held_industry 参数。这里以前有一个同名 current 形参，算了却从没在函数体
+    里用过——那份延续性从来不是靠它生效的，删掉避免误导后来人以为改它能
+    影响换手。
+    """
     grade = str(grade or "yellow").lower()
-    current_w = _clean(current)
     stock_w = {c: w for c, w in _clean(stocks).items() if is_stock(c)}
     industry_w = _clean(industry)
     low_w = _clean(low_vol)

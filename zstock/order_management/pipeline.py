@@ -113,6 +113,55 @@ class OrderManagementPipeline:
         total_capital: Optional[float] = None,
         strategy: Optional[str] = None,
     ) -> Dict:
+        """执行完整管道（对外入口）。真正的逻辑在 _execute_full_pipeline_impl，
+        这里只是包一层：跑完之后按结果决定要不要实时推送告警，不依赖次日的
+        盘前 AI 体检才发现下单失败 / 对账异常。
+        """
+        summary = await self._execute_full_pipeline_impl(
+            target_positions,
+            current_positions=current_positions,
+            trade_date=trade_date,
+            price_map=price_map,
+            total_capital=total_capital,
+            strategy=strategy,
+        )
+        await self._alert_if_needed(summary)
+        return summary
+
+    async def _alert_if_needed(self, summary: Dict) -> None:
+        status = summary.get("status")
+        stats = summary.get("statistics") or {}
+        reconcile_status = stats.get("reconciliation_status")
+        if status != "failed" and reconcile_status != "error":
+            return
+        try:
+            lines = [
+                "### 🚨 执行层异常",
+                f"- status: {status}",
+                f"- error: {summary.get('error') or '（无详情）'}",
+            ]
+            if stats:
+                lines.append(
+                    f"- 订单: 生成{stats.get('orders_generated', '?')} / "
+                    f"提交{stats.get('orders_submitted', '?')} / "
+                    f"失败{stats.get('orders_failed', '?')}"
+                )
+                lines.append(f"- 对账: {reconcile_status}")
+            from zstock.monitor_management.alerts import send_alert_async
+
+            await send_alert_async("\n".join(lines))
+        except Exception:
+            logger.exception("执行层告警发送异常（不影响主流程）")
+
+    async def _execute_full_pipeline_impl(
+        self,
+        target_positions: pd.DataFrame,
+        current_positions: Optional[pd.DataFrame] = None,
+        trade_date: Optional[str] = None,
+        price_map: Optional[Dict[str, float]] = None,
+        total_capital: Optional[float] = None,
+        strategy: Optional[str] = None,
+    ) -> Dict:
         """
         执行完整管道。
 
@@ -321,6 +370,23 @@ class OrderManagementPipeline:
                 status = "failed"
                 error = f"已生成 {len(orders)} 笔订单但提交 0 笔（策略={current_strategy}）"
 
+            reconcile = results.get("reconciliation") or {}
+            reconciliation_status = reconcile.get("status", "error")
+            if reconciliation_status == "error":
+                # 对账发现偏差数 >= 一致数（或券商持仓压根刷新不出来），不能让
+                # 这单纯因为"订单都提交成功了"就被标成 success——那样仓位已经
+                # 和目标脱节，却被当作"一切正常"放过，没有任何人会被提醒。
+                reconcile_note = (
+                    f"对账 status={reconciliation_status}，偏差 "
+                    f"{reconcile.get('discrepancy_count', '?')} 处 >= 一致 "
+                    f"{reconcile.get('matched_count', '?')} 处"
+                )
+                if status == "success":
+                    status = "failed"
+                    error = reconcile_note
+                else:
+                    error = f"{error}；{reconcile_note}" if error else reconcile_note
+
             summary = {
                 "status": status,
                 "statistics": {
@@ -332,7 +398,7 @@ class OrderManagementPipeline:
                     "positions_count": 0 if positions is None else len(positions),
                     "cash_available": cash,
                     "total_value": total_value,
-                    "reconciliation_status": (results.get("reconciliation") or {}).get("status", "error"),
+                    "reconciliation_status": reconciliation_status,
                 },
                 "results": results,
             }
@@ -401,6 +467,15 @@ class OrderManagementPipeline:
             prices = dict(price_map or {})
             if prices_at is not None:
                 prices.update(prices_at(now) or {})
+            # 每次 tick 前先轮询券商回报，把 Mongo 里的订单状态推进到最新——
+            # 没有这一步，_open_order_rows() 读到的永远是提交时的 pending，
+            # 14:00 重挂/14:50 撤单买回会把早就成交完的订单当成还没成交，重复
+            # 下单。轮询失败（网络等）只记日志，不能让一次失败打断整条 tick
+            # 循环（poll_broker_reports 内部已经兜底，这里再加一层防御）。
+            try:
+                await self._xtquant_executor.poll_broker_reports()
+            except Exception:
+                logger.exception("intraday tick 轮询券商回报失败，本次 tick 按旧状态继续")
             actions = self._intraday.tick(now, prices, await self._open_order_rows())
             applied.extend(await self._dispatch_intraday(actions, day))
             if sleeper is not None:

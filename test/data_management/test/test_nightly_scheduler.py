@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -103,6 +104,62 @@ async def test_run_now_error_and_loop_trigger(scheduler, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await scheduler._loop()
     assert calls["n"] == 1
+
+
+def test_restart_after_missed_slot_catches_up_immediately(tmp_path, monkeypatch):
+    """进程在定点前崩溃、重启时已经过了那个点：不能顺延到下一个交易日。"""
+    state = tmp_path / "scheduler_state.json"
+    monkeypatch.setattr(ns, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(ns, "STATE_PATH", state)
+
+    missed_at = datetime(2026, 12, 9, 21, 0, 0)
+    state.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "hour": 21,
+                "minute": 0,
+                "last_run": "2026-12-08 21:00:00",
+                "last_status": "ok",
+                "last_message": "完成",
+                "next_run": missed_at.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ns, "_now", lambda: missed_at + timedelta(hours=1))
+    sched = ns.NightlyScheduler()
+    # 立即补跑：next_run 被拉回"现在"，不是顺延到下一个交易日。
+    assert sched.next_run == (missed_at + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def test_restart_after_already_ran_does_not_rerun(tmp_path, monkeypatch):
+    """定点已过，但那之后已经成功跑过——不是漏跑，不应该被当成补跑触发。"""
+    state = tmp_path / "scheduler_state.json"
+    monkeypatch.setattr(ns, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(ns, "STATE_PATH", state)
+
+    past_slot = datetime(2026, 12, 9, 21, 0, 0)
+    now = past_slot + timedelta(minutes=5)
+    state.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "hour": 21,
+                "minute": 0,
+                "last_run": past_slot.strftime("%Y-%m-%d %H:%M:%S"),
+                "last_status": "ok",
+                "last_message": "完成",
+                "next_run": past_slot.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ns, "_now", lambda: now)
+    sched = ns.NightlyScheduler()
+    # 已经成功跑过了，next_run 应该顺延到下一个交易日，不是"现在"。
+    assert sched.next_run != now.strftime("%Y-%m-%d %H:%M:%S")
+    assert datetime.strptime(sched.next_run, "%Y-%m-%d %H:%M:%S") > now
 
 
 def test_main_disable(tmp_path, monkeypatch):

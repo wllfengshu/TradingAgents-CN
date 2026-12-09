@@ -13,7 +13,6 @@ from zstock.strategy_management.sleeve_combine import (
 def test_green_buys_stocks_then_industry_then_low_vol():
     weights = combine_by_light(
         "green",
-        current={},
         stocks={"600000": 0.20},
         industry={"512880": 0.40, "512480": 0.20, "511260": 0.40},
         low_vol={"511090": 0.35, "511260": 0.35, "518880": 0.30},
@@ -29,7 +28,6 @@ def test_green_buys_stocks_then_industry_then_low_vol():
 def test_yellow_keeps_scaled_stocks_then_industry():
     weights = combine_by_light(
         "yellow",
-        current={"600000": 0.20, "600001": 0.10, "512880": 0.70},
         stocks={"600000": 0.30, "600002": 0.20},
         industry={"512010": 0.50, "511260": 0.50},
         low_vol={"511090": 0.35, "511260": 0.35, "518880": 0.30},
@@ -45,7 +43,6 @@ def test_yellow_keeps_scaled_stocks_then_industry():
 def test_red_drops_stocks_keeps_wanted_industry_and_buys_low_vol():
     weights = combine_by_light(
         "red",
-        current={"600000": 0.20, "512880": 0.30, "512480": 0.10},
         stocks={"600000": 0.20},
         industry={"512880": 0.40, "512010": 0.30, "511260": 0.30},
         low_vol={"511090": 0.35, "511260": 0.35, "511520": 0.30},
@@ -94,7 +91,6 @@ def test_reserved_industry_budget_stays_when_stocks_fill_thirty_percent():
     )
     weights = combine_by_light(
         "green",
-        current={},
         stocks=stocks,
         industry=industry,
         low_vol={"511090": 0.35, "511260": 0.35, "518880": 0.30},

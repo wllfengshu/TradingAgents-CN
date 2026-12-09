@@ -10,9 +10,20 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import List
 
 logger = logging.getLogger(__name__)
+
+# requests/urllib3 的异常文本经常把完整请求 URL（含 webhook 的 ?key=... 查询
+# 参数，这个参数本身就是唯一凭证）原样拼进去，例如连接超时/DNS 失败时的
+# ConnectionError。这些异常信息会被调用方（如 premarket_review.py）写进日志
+# 文件和落盘的报告 JSON/MD，必须在抛出前把 key 脱敏，不能让密钥明文落地。
+_KEY_PARAM_RE = re.compile(r"(key=)[^&\s)'\"]+", re.IGNORECASE)
+
+
+def _redact(text: str) -> str:
+    return _KEY_PARAM_RE.sub(r"\1***", str(text))
 
 # 企微 markdown 消息单条上限 4096 字节，留点余量按 4000 分片。
 _MAX_BYTES = 4000
@@ -52,15 +63,15 @@ def send_markdown(content: str) -> None:
         try:
             resp = requests.post(url, json=payload, timeout=10)
         except Exception as e:
-            raise WeComUnavailable(f"发送第 {i}/{total} 段失败: {e}") from e
+            raise WeComUnavailable(f"发送第 {i}/{total} 段失败: {_redact(e)}") from e
         if resp.status_code != 200:
-            raise WeComUnavailable(f"企微返回 HTTP {resp.status_code}: {resp.text[:200]}")
+            raise WeComUnavailable(f"企微返回 HTTP {resp.status_code}: {_redact(resp.text[:200])}")
         try:
             result = resp.json()
         except Exception as e:
-            raise WeComUnavailable(f"企微响应不是 JSON: {e}") from e
+            raise WeComUnavailable(f"企微响应不是 JSON: {_redact(e)}") from e
         if result.get("errcode") != 0:
-            raise WeComUnavailable(f"企微返回错误: {result}")
+            raise WeComUnavailable(f"企微返回错误: {_redact(result)}")
 
 
 def _split_by_bytes(text: str, max_bytes: int) -> List[str]:

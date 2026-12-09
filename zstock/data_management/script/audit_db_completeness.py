@@ -15,7 +15,7 @@ import asyncio
 import json
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -467,6 +467,57 @@ async def audit_one(
 
     report["elapsed_sec"] = round(time.time() - t0, 1)
     return report
+
+
+async def quick_completeness_check(
+    trade_date: str,
+    *,
+    lookback_days: int = 10,
+    min_coverage_pct: float = 95.0,
+    min_docs_per_day: int = 200,
+) -> Dict[str, Any]:
+    """夜跑最后一步用的轻量完整性检查：zstock_ohlcv 最近几个交易日，每天是否
+    有"够多"股票的日线（用文档数粗略代表覆盖面，不是精确到某只股票）。
+
+    完整审计脚本（本文件的 main_async / audit_one）能真正发现重复键/日期
+    缺口/按代码抽样缺口，但它是为人工一次性体检设计的——会扫重复、按代码
+    探测缺口，在真实数据量下跑一次要几十秒到分钟级，接进每晚流水线里跑
+    太慢，也没必要（代码级缺口交给人工用 main_async 单独查）。这里只用一条
+    按 period+trade_date 命中索引的聚合查询，统计每个交易日的文档数，和
+    "完全没同步/只同步了极少数股票"这类粗粒度失败做区分，足够快到每晚跑。
+    """
+    from zstock.common.utils.db_utils import get_database, init_zstock_database
+
+    await init_zstock_database()
+    db = get_database()
+    end = trade_date
+    start = _as_ymd(
+        datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=lookback_days)
+    ) or trade_date
+    trade_days = await _load_trade_days(db, start, end)
+    if not trade_days:
+        return {
+            "ok": True,
+            "reason": "no_trade_calendar_in_window",
+            "window": {"start": start, "end": end},
+        }
+
+    pipe = [
+        {"$match": {"period": "D", "trade_date": {"$in": trade_days}}},
+        {"$group": {"_id": "$trade_date", "n": {"$sum": 1}}},
+    ]
+    rows = await db["zstock_ohlcv"].aggregate(pipe, allowDiskUse=True).to_list(None)
+    counts = {_as_ymd(r.get("_id")) or str(r.get("_id")): int(r.get("n") or 0) for r in rows}
+    thin_days = [d for d in trade_days if counts.get(d, 0) < min_docs_per_day]
+    coverage_pct = round(100.0 * (len(trade_days) - len(thin_days)) / len(trade_days), 2)
+    return {
+        "ok": coverage_pct >= min_coverage_pct,
+        "window": {"start": start, "end": end},
+        "trade_days": len(trade_days),
+        "calendar_coverage_pct": coverage_pct,
+        "thin_days": thin_days,
+        "doc_counts": counts,
+    }
 
 
 async def main_async(argv: Optional[List[str]] = None) -> int:

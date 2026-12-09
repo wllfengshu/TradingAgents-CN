@@ -282,13 +282,18 @@ class OrderGenerator:
         price: Optional[float] = None,
     ) -> Order:
         self.order_sequence += 1
-        # order_id 需要跨进程/跨实例保证唯一：
-        # 单纯 "{trade_date}{sequence:04d}" 在"同一天重跑 pipeline / 崩溃重启 /
-        # 多账户多进程"场景下会与另一 OrderGenerator 实例产出同 id，
-        # 与 DB 唯一索引冲突或数据覆盖。加短 uuid 后缀彻底解决。
-        import uuid
-        suffix = uuid.uuid4().hex[:6]
-        order_id = f"{self.trade_date.replace('-', '')}{self.order_sequence:04d}{suffix}"
+        # order_id 必须是确定性的业务键（trade_date + code + direction），不能带
+        # 随机 uuid 或自增序号：broker.submit_order 的幂等判断是"按 order_id 查库，
+        # 已有同 id 就跳过重发"。如果每次调用 generate_orders() 都生成不同的
+        # order_id（哪怕目标持仓和当前持仓完全没变），这个幂等判断就形同虚设——
+        # 进程重启 / 调度与人工重复触发同一天的 pipeline，会把同样的买卖差额当成
+        # "新订单"再提交一遍，导致仓位翻倍或超卖。同一天同一代码同一方向只应
+        # 产出一笔父订单（sell_codes/buy_codes/adjust_codes 本身是按 code 去重的
+        # 集合），TWAP 子批次在 order_id 后面另加 "_B{i}" 后缀，不受影响。
+        # 当前系统只对接单一 QMT 账户（见 qmt_util.py 的 account_id），尚无多账户
+        # 并发写同一 zstock_orders 集合的场景；若未来接入多账户，这里要把
+        # account_id 一并编进 key，否则不同账户会撞到同一个 order_id。
+        order_id = f"{self.trade_date.replace('-', '')}-{normalize_code(stock_code)}-{direction[:1].upper()}"
         return Order(
             order_id=order_id,
             stock_code=normalize_code(stock_code),
