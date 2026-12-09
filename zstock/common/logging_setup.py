@@ -70,3 +70,45 @@ def setup_logging(
     fh.setFormatter(f_fmt)
     root.addHandler(fh)
     return path
+
+
+def attach_file_log(
+    script_name: str,
+    *,
+    log_file: Optional[PathLike] = None,
+    level: int = logging.INFO,
+    stamped: bool = True,
+    file_fmt: Optional[str] = None,
+) -> Path:
+    """给 root logger **追加**文件 handler，不拆除已有控制台/Web 落盘。
+
+    Web API 进程里跑 nightly_pipeline 时用这个：既保留 ``logs/web_backend.log``，
+    又单独生成 ``logs/nightly_pipeline_*.log`` 供调度日志预览读取。
+    同一路径已挂过则复用，避免重复写。
+    """
+    path = Path(log_file) if log_file is not None else default_log_path(
+        script_name, stamped=stamped
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = str(path.resolve())
+
+    root = logging.getLogger()
+    root.setLevel(min(root.level or level, level))
+    for h in root.handlers:
+        if isinstance(h, logging.FileHandler):
+            try:
+                existing = str(Path(getattr(h, "baseFilename", "")).resolve())
+                if existing.lower() == resolved.lower():
+                    return path
+            except Exception:
+                continue
+
+    fmt = logging.Formatter(
+        file_fmt or "%(asctime)s  %(levelname)-7s  %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    fh = logging.FileHandler(path, encoding="utf-8")
+    fh.setFormatter(fmt)
+    fh.setLevel(level)
+    root.addHandler(fh)
+    return path

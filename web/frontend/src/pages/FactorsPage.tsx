@@ -325,21 +325,6 @@ export default function FactorsPage() {
               />
             }
           >
-            <Space wrap style={{ marginBottom: 16 }}>
-              <Tag.CheckableTag checked={libLayer === 'all'} onChange={() => setLibLayer('all')}>
-                全部 · {layerCounts.all || 0}
-              </Tag.CheckableTag>
-              {LIBRARY_LAYERS.map((l) => (
-                <Tag.CheckableTag
-                  key={l}
-                  checked={libLayer === l}
-                  onChange={() => setLibLayer(l)}
-                >
-                  {LIBRARY_LAYER_LABEL[l]} · {layerCounts[l] || 0}
-                </Tag.CheckableTag>
-              ))}
-            </Space>
-
             <div className="factor-lib-grid">
               {libraryRows.map((meta) => {
                 const canEval = meta.eval !== false && meta.layer !== 'market'

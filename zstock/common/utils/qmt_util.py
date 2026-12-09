@@ -207,6 +207,23 @@ class QMTUtil:
         return positions
 
     def get_realtime_quote(self, codes: List[str]) -> Dict[str, Dict]:
+        """批量最新价 + 涨跌停价。
+
+        2026-12-09 对着真实桥核实过：`ContextInfo.get_full_tick()` 返回的字段是
+        `time, timetag, lastPrice, open, high, low, lastClose, amount, volume,
+        pvolume, stockStatus, openInt, settlementPrice, lastSettlementPrice,
+        askPrice, bidPrice, askVol, bidVol`——**没有 highLimit/lowLimit**，之前
+        这里读 `tick.get("highLimit")` 永远是 0，等于"涨停不买/跌停不卖"这道
+        安全阀在真实桥上从没生效过。改成用 `lastClose` + `limit_ratio(code)`
+        自己按板块规则算（主板10%/ST 5%/科创板20%/创业板按生效日期10%或20%/
+        北交所30%）。这里没有拿到个股名称，无法判断是否ST，统一按非ST算——
+        真正是ST的股票，这里算出的涨跌停价会比真实值宽（10% vs 5%），
+        最坏情况是我们自己按这个价提交的订单被交易所按真实涨跌停拒单，
+        不会导致价格错误成交。
+        若未来桥真的开始返回 highLimit/lowLimit（字段名对得上），优先用桥给的值。
+        """
+        from zstock.common.utils.common_utils import limit_price, limit_ratio
+
         self._require_connection()
         qmt_codes = [to_qmt_code(code) for code in codes]
         try:
@@ -222,10 +239,36 @@ class QMTUtil:
             if not isinstance(tick, dict):
                 continue
             last = tick.get("lastPrice", tick.get("last_price", 0.0))
+
+            raw_high = tick.get("highLimit") or tick.get("high_limit")
+            raw_low = tick.get("lowLimit") or tick.get("low_limit")
+            if raw_high and float(raw_high) > 0:
+                high_limit = float(raw_high)
+            else:
+                try:
+                    pre_close = float(tick.get("lastClose") or 0.0)
+                except (TypeError, ValueError):
+                    pre_close = 0.0
+                ratio = limit_ratio(original)
+                computed = limit_price(pre_close, ratio, up=True) if pre_close > 0 else float("nan")
+                high_limit = computed if computed == computed else 0.0  # nan 兜底为 0
+            if raw_low and float(raw_low) > 0:
+                low_limit = float(raw_low)
+            else:
+                try:
+                    pre_close = float(tick.get("lastClose") or 0.0)
+                except (TypeError, ValueError):
+                    pre_close = 0.0
+                ratio = limit_ratio(original)
+                computed = limit_price(pre_close, ratio, up=False) if pre_close > 0 else float("nan")
+                low_limit = computed if computed == computed else 0.0
+
             result[original] = {
                 "lastPrice": float(last or 0.0),
-                "highLimit": float(tick.get("highLimit") or tick.get("high_limit") or 0.0),
-                "lowLimit": float(tick.get("lowLimit") or tick.get("low_limit") or 0.0),
+                "highLimit": high_limit,
+                "lowLimit": low_limit,
+                # 优先给 epoch 毫秒（真实桥格式，_quote_date_is_stale 已支持解析），
+                # 拿不到再退回 timetag 字符串。
                 "time": tick.get("time") or tick.get("timetag") or "",
             }
         return result

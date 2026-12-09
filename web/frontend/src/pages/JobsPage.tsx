@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Alert,
@@ -7,12 +7,17 @@ import {
   Card,
   Col,
   Collapse,
+  DatePicker,
   Divider,
   Drawer,
+  Form,
+  Modal,
   Row,
+  Select,
   Space,
   Statistic,
   Table,
+  Tabs,
   Tag,
   Typography,
   message,
@@ -23,13 +28,20 @@ import {
   ScheduleOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
+import dayjs from 'dayjs'
 import {
   api,
   type FactorEvalDoc,
   type FactorEvalSummary,
   type JobInfo,
   type NightlyStatus,
+  type StyleRunResult,
 } from '../api'
+import {
+  UNIVERSE_OPTIONS,
+  type UniverseMode,
+  validateRange,
+} from '../components/RangeUniverseControls'
 import { formatDateTime } from '../datetime'
 
 const { Title, Paragraph, Text } = Typography
@@ -47,13 +59,103 @@ function jobTagColor(status: string) {
   return 'default'
 }
 
+function kindLabel(kind: string) {
+  const map: Record<string, string> = {
+    'data:ohlcv': '同步日线',
+    'data:ohlcv_1d': '同步日线',
+    'data:ohlcv_5m': '同步 5 分钟',
+    'data:ohlcv_1m': '同步 1 分钟',
+    'data:capital_flow': '同步资金流',
+    'data:precompute': '预计算因子',
+    'data:nightly': '夜跑流水线',
+    'scheduler:nightly': '立即跑夜跑',
+    'data:factor_eval': '因子测评',
+    'data:overnight_backtest': '隔夜回测',
+    'data:style_detector': '市场风格检测',
+    backtest: '策略回测',
+  }
+  return map[kind] || kind
+}
+
+function defaultRange(days = 15) {
+  const end = dayjs()
+  const start = end.subtract(Math.max(1, days) - 1, 'day')
+  return { start: start.format('YYYY-MM-DD'), end: end.format('YYYY-MM-DD') }
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
+}
+
+function styleArtifactUrl(runId: string, filename: string) {
+  return `/api/data/style-runs/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`
+}
+
+function regimeLabel(regime: string) {
+  if (regime === 'momentum') return '动量'
+  if (regime === 'reversal') return '反转'
+  if (regime === 'neutral') return '中性'
+  return regime
+}
+
+type TriggerKind =
+  | 'ohlcv'
+  | 'ohlcv_5m'
+  | 'ohlcv_1m'
+  | 'capital_flow'
+  | 'precompute'
+  | 'nightly'
+  | 'factor_eval'
+  | 'overnight_backtest'
+  | 'style_detector'
+
+const TRIGGER_META: Record<
+  TriggerKind,
+  { title: string; blurb: string; needsUniverse?: boolean; needsYearHint?: boolean }
+> = {
+  ohlcv: { title: '同步日线', blurb: '从 stockdb 拉取日线 OHLCV 写入 Mongo。' },
+  ohlcv_5m: { title: '同步 5 分钟', blurb: '从 stockdb 拉取 5 分钟 K 线写入 Mongo。' },
+  ohlcv_1m: { title: '同步 1 分钟', blurb: '从 stockdb 拉取 1 分钟 K 线写入 Mongo。' },
+  capital_flow: { title: '同步资金流', blurb: '从 stockdb 拉取个股资金流写入 Mongo。' },
+  precompute: {
+    title: '预计算因子',
+    blurb: '按区间滚动计算板块/龙头/合力等因子并落库，供回测与选股直接读。',
+  },
+  nightly: {
+    title: '按区间跑夜跑流水线',
+    blurb:
+      '与定时夜跑同一套步骤（stockdb 日线/资金流 → 因子预计算），作为异步任务提交，用你选的开始/结束日，结果在下方「异步任务」。',
+  },
+  factor_eval: {
+    title: '因子测评',
+    blurb: '对登记因子做横截面 IC/ICIR 测评；结果写入因子测评表。',
+    needsUniverse: true,
+  },
+  overnight_backtest: {
+    title: '隔夜回测',
+    blurb: '按结束日跑隔夜研究脚本（可跳过网格）；偏研究流水线，不是单策略详情回测。',
+    needsYearHint: true,
+  },
+  style_detector: {
+    title: '市场风格检测',
+    blurb: '检测区间内市场风格/灯色，可出图。',
+  },
+}
+
 export default function JobsPage() {
+  const init = defaultRange(15)
   const [nightly, setNightly] = useState<NightlyStatus | null>(null)
   const [jobs, setJobs] = useState<JobInfo[]>([])
   const [evals, setEvals] = useState<FactorEvalSummary[]>([])
   const [evalDetail, setEvalDetail] = useState<FactorEvalDoc | null>(null)
+  const [jobDetail, setJobDetail] = useState<JobInfo | null>(null)
+  const [styleFallback, setStyleFallback] = useState<StyleRunResult | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
+  const [start, setStart] = useState(init.start)
+  const [end, setEnd] = useState(init.end)
+  const [universeMode, setUniverseMode] = useState<UniverseMode>('funnel')
+  const [resultTab, setResultTab] = useState('jobs')
 
   const refresh = useCallback(async () => {
     try {
@@ -95,8 +197,19 @@ export default function JobsPage() {
   async function actNightly(action: string) {
     setBusy(action)
     try {
-      await api.nightlyAction(action)
-      message.success(`夜跑：${action}`)
+      const res = await api.nightlyAction(action)
+      if (action === 'run') {
+        const accepted = (res as { accepted?: boolean }).accepted
+        const msg = (res as { message?: string }).message
+        if (accepted === false) {
+          message.warning(msg || '夜跑已在执行中')
+        } else {
+          message.success(msg || '已提交后台执行，见下方执行结果')
+          setResultTab('jobs')
+        }
+      } else {
+        message.success(`夜跑调度：${action}`)
+      }
       await refresh()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -105,22 +218,202 @@ export default function JobsPage() {
     }
   }
 
-  async function trigger(action: string, extra?: Record<string, string | number | boolean>) {
-    setBusy(action)
-    try {
-      const res = await api.triggerData(action, extra)
-      message.success(`已提交 ${action} · job ${res.job_id}`)
-      await refresh()
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy('')
+  function buildExtra(kind: TriggerKind): Record<string, string | number | boolean> {
+    const base: Record<string, string | number | boolean> = {
+      start: start.trim(),
+      end: end.trim(),
     }
+    if (kind === 'factor_eval') {
+      base.universe_mode = universeMode
+    }
+    if (kind === 'overnight_backtest') {
+      base.skip_grid = true
+      base.skip_precompute = false
+      base.skip_eval = false
+      base.eval_year = Number(end.slice(0, 4)) || new Date().getFullYear()
+    }
+    if (kind === 'style_detector') {
+      base.plot = true
+    }
+    return base
+  }
+
+  function confirmTrigger(kind: TriggerKind) {
+    const meta = TRIGGER_META[kind]
+    const rangeErr = validateRange(start, end)
+    if (rangeErr) {
+      setError(rangeErr)
+      return
+    }
+    const modeLabel =
+      UNIVERSE_OPTIONS.find((o) => o.value === universeMode)?.label || universeMode
+    Modal.confirm({
+      title: `确认提交：${meta.title}`,
+      width: 480,
+      content: (
+        <Space orientation="vertical" size={8} style={{ width: '100%', marginTop: 8 }}>
+          <Text type="secondary">{meta.blurb}</Text>
+          <div className="kv-row">
+            <Text type="secondary">区间</Text>
+            <Text code>
+              {start} ~ {end}
+            </Text>
+          </div>
+          {meta.needsUniverse && (
+            <div className="kv-row">
+              <Text type="secondary">宇宙</Text>
+              <Text>{modeLabel}</Text>
+            </div>
+          )}
+          {meta.needsYearHint && (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              隔夜回测脚本会以结束日所在年（{end.slice(0, 4)}）作为研究年份参数。
+            </Text>
+          )}
+        </Space>
+      ),
+      okText: '提交任务',
+      cancelText: '取消',
+      onOk: async () => {
+        setBusy(kind)
+        try {
+          const res = await api.triggerData(kind, buildExtra(kind))
+          message.success(`已提交 ${meta.title} · job ${res.job_id}`)
+          setResultTab('jobs')
+          await refresh()
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e))
+          throw e
+        } finally {
+          setBusy('')
+        }
+      },
+    })
   }
 
   const running = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length
   const failed = jobs.filter((j) => j.status === 'error').length
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
+
+  const jobColumns: ColumnsType<JobInfo> = useMemo(
+    () => [
+      {
+        title: '状态',
+        width: 96,
+        render: (_, j) => <Tag color={jobTagColor(j.status)}>{j.status}</Tag>,
+      },
+      {
+        title: '任务',
+        render: (_, j) => (
+          <div>
+            <Text strong>{kindLabel(j.kind)}</Text>
+            <div>
+              <Text type="secondary" code style={{ fontSize: 12 }}>
+                {j.id}
+              </Text>
+            </div>
+          </div>
+        ),
+      },
+      {
+        title: '说明',
+        ellipsis: true,
+        render: (_, j) => <Text type="secondary">{j.message || '—'}</Text>,
+      },
+      {
+        title: '结果',
+        width: 260,
+        render: (_, j) => {
+          const result = asRecord(j.result)
+          const evalId = typeof result.eval_id === 'string' ? result.eval_id : ''
+          const backtestId =
+            typeof result.backtest_id === 'string' ? result.backtest_id : ''
+          const runId = typeof result.run_id === 'string' ? result.run_id : ''
+          const counts = asRecord(result.regime_counts)
+          const latest = asRecord(result.latest)
+          if (
+            !evalId &&
+            !backtestId &&
+            !runId &&
+            j.status !== 'ok' &&
+            j.status !== 'done'
+          ) {
+            return <Text type="secondary">—</Text>
+          }
+          return (
+            <Space orientation="vertical" size={2}>
+              {evalId && (
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0 }}
+                  onClick={() => void openEval(evalId)}
+                >
+                  查看测评 {evalId.slice(0, 8)}…
+                </Button>
+              )}
+              {backtestId && (
+                <Link to={`/research/backtests/${backtestId}`}>
+                  回测 {backtestId.slice(0, 8)}…
+                </Link>
+              )}
+              {runId && (
+                <>
+                  <Text style={{ fontSize: 12 }}>
+                    动量 {Number(counts.momentum) || 0} · 反转 {Number(counts.reversal) || 0} · 中性{' '}
+                    {Number(counts.neutral) || 0}
+                  </Text>
+                  {typeof latest.regime === 'string' && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      末日 {String(latest.trade_date || '')} · {regimeLabel(latest.regime)}
+                    </Text>
+                  )}
+                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setJobDetail(j)}>
+                    查看图表 / CSV
+                  </Button>
+                </>
+              )}
+              {!evalId &&
+                !backtestId &&
+                !runId &&
+                j.kind === 'data:style_detector' &&
+                (j.status === 'ok' || j.status === 'done') && (
+                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setJobDetail(j)}>
+                    查看最近产物
+                  </Button>
+                )}
+              {!evalId &&
+                !backtestId &&
+                !runId &&
+                j.kind !== 'data:style_detector' &&
+                (j.status === 'ok' || j.status === 'done') && (
+                  <Text type="secondary">已完成</Text>
+                )}
+            </Space>
+          )
+        },
+      },
+      {
+        title: '时间',
+        width: 168,
+        render: (_, j) => (
+          <Text type="secondary">{formatDateTime(j.finished_at || j.created_at)}</Text>
+        ),
+      },
+      {
+        title: '',
+        width: 88,
+        render: (_, j) => (
+          <Button size="small" onClick={() => setJobDetail(j)}>
+            详情
+          </Button>
+        ),
+      },
+    ],
+    // openEval closes over busy; stable enough for table
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  )
 
   const evalColumns: ColumnsType<FactorEvalSummary> = [
     {
@@ -172,11 +465,7 @@ export default function JobsPage() {
       title: '',
       width: 88,
       render: (_, ev) => (
-        <Button
-          size="small"
-          loading={busy === 'eval'}
-          onClick={() => void openEval(ev.id)}
-        >
+        <Button size="small" loading={busy === 'eval'} onClick={() => void openEval(ev.id)}>
           {ev.status === 'running' ? '看进度' : '查看'}
         </Button>
       ),
@@ -192,6 +481,44 @@ export default function JobsPage() {
     { title: 'Grade', dataIndex: 'Grade', render: fmtCell },
   ]
 
+  const jobResult = asRecord(jobDetail?.result)
+  const styleMerged = {
+    ...asRecord(styleFallback),
+    ...jobResult,
+  }
+  const styleRunId =
+    (typeof jobResult.run_id === 'string' && jobResult.run_id) ||
+    (typeof styleFallback?.run_id === 'string' ? styleFallback.run_id : '')
+  const styleCounts = asRecord(styleMerged.regime_counts)
+  const styleLatest = asRecord(styleMerged.latest)
+  const stylePreview = Array.isArray(styleMerged.preview)
+    ? (styleMerged.preview as Record<string, unknown>[])
+    : []
+
+  useEffect(() => {
+    if (!jobDetail || jobDetail.kind !== 'data:style_detector') {
+      setStyleFallback(null)
+      return
+    }
+    const result = asRecord(jobDetail.result)
+    if (typeof result.run_id === 'string' && result.run_id) {
+      setStyleFallback(null)
+      return
+    }
+    let alive = true
+    void (async () => {
+      try {
+        const latest = await api.latestStyleRun()
+        if (alive) setStyleFallback(latest)
+      } catch {
+        if (alive) setStyleFallback(null)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [jobDetail])
+
   return (
     <div className="page-stack">
       <div className="page-hero">
@@ -203,7 +530,7 @@ export default function JobsPage() {
             任务与夜跑
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            管理夜跑调度，触发同步、因子预计算与研究脚本。
+            管理每日定时夜跑，并手动触发同步 / 因子 / 研究任务；提交前先选区间，结果在下方查看。
           </Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
@@ -217,19 +544,19 @@ export default function JobsPage() {
         <Col xs={24} sm={8}>
           <Card className="stat-card">
             <Statistic
-              title="夜跑状态"
+              title="夜跑调度"
               value={nightly?.status || '—'}
               prefix={<Badge status={nightlyOk ? 'success' : 'warning'} />}
               styles={{ content: { fontSize: 22 } }}
             />
             <Text type="secondary" style={{ fontSize: 12 }}>
-              下次 {nightly?.next_run || '—'}
+              计划 {nightly?.schedule || '—'} · 下次 {nightly?.next_run || '—'}
             </Text>
           </Card>
         </Col>
         <Col xs={24} sm={8}>
           <Card className="stat-card">
-            <Statistic title="进行中" value={running} />
+            <Statistic title="进行中任务" value={running} />
             <Text type="secondary" style={{ fontSize: 12 }}>
               queued / running
             </Text>
@@ -245,24 +572,34 @@ export default function JobsPage() {
         </Col>
       </Row>
 
-      <Row gutter={[12, 12]}>
-        <Col xs={24} lg={12}>
-          <Card
-            className="panel-card"
-            title={
-              <Space>
-                <ScheduleOutlined />
-                夜跑（Python 调度）
-              </Space>
-            }
-          >
+      <Card
+        className="panel-card"
+        title={
+          <Space>
+            <ScheduleOutlined />
+            定时夜跑（Python 调度）
+          </Space>
+        }
+      >
+        <Paragraph style={{ marginTop: 0 }}>
+          这是挂在 API 进程里的<strong>闹钟</strong>（默认 {nightly?.schedule || '21:00'}）：
+          到点后自动执行下面的「夜跑流水线」步骤。启用/禁用只管会不会每天自动响；
+          「立即跑夜跑」= 现在按调度器默认回看天数跑一遍（不使用下方自选区间）。
+        </Paragraph>
+        <Row gutter={[12, 12]}>
+          <Col xs={24} md={12}>
             {[
+              { k: '状态', v: nightly?.status || '—' },
               { k: '上次运行', v: nightly?.last_run || '—' },
+              { k: '上次结果', v: nightly?.last_status || '—' },
+              { k: '上次信息', v: nightly?.last_message || '—' },
               { k: '下次运行', v: nightly?.next_run || '—' },
             ].map((item) => (
               <div className="kv-row" key={item.k}>
                 <Text type="secondary">{item.k}</Text>
-                <Text code>{item.v}</Text>
+                <Text code style={{ maxWidth: '70%', textAlign: 'right' }}>
+                  {item.v}
+                </Text>
               </div>
             ))}
             <Space wrap style={{ marginTop: 12 }}>
@@ -271,7 +608,65 @@ export default function JobsPage() {
                 icon={<PlayCircleOutlined />}
                 loading={busy === 'run'}
                 disabled={!!busy && busy !== 'run'}
-                onClick={() => void actNightly('run')}
+                onClick={() => {
+                  // 与 nightly_scheduler._execute → _parse_args([]) 默认一致
+                  const syncDays = 15
+                  const factorDays = 5
+                  const lookback = 120
+                  const endDay = dayjs().format('YYYY-MM-DD')
+                  const syncStart = dayjs().subtract(syncDays, 'day').format('YYYY-MM-DD')
+                  const factorStart = dayjs().subtract(factorDays, 'day').format('YYYY-MM-DD')
+                  Modal.confirm({
+                    title: '立即跑定时夜跑？',
+                    width: 520,
+                    content: (
+                      <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+                        <Text>
+                          用调度器默认参数立刻执行完整夜跑流水线（不使用下方「手动触发」里的自选区间），可能较久。
+                        </Text>
+                        <div>
+                          <Text strong>时间范围</Text>
+                          <div className="kv-row">
+                            <Text type="secondary">结束日</Text>
+                            <Text code>{endDay}（今天）</Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">行情/资金流同步</Text>
+                            <Text code>
+                              {syncStart} ~ {endDay}（近 {syncDays} 自然日）
+                            </Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">因子预计算</Text>
+                            <Text code>
+                              {factorStart} ~ {endDay}（近 {factorDays} 自然日）
+                            </Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">因子滚动窗口</Text>
+                            <Text code>lookback={lookback} 日</Text>
+                          </div>
+                        </div>
+                        <div>
+                          <Text strong>将依次执行</Text>
+                          <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                            <li>同步日线 OHLCV（stockdb → Mongo）</li>
+                            <li>同步资金流（stockdb → Mongo）</li>
+                            <li>预计算因子（板块 / 龙头 / 合力等写入 Mongo）</li>
+                            <li>写影子持仓（前置成功才做）</li>
+                            <li>最近 10 天全市场日线覆盖率抽查</li>
+                          </ol>
+                        </div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          提交后会出现在下方「执行结果」；本卡「调度日志」跟最新落盘文件。
+                        </Text>
+                      </Space>
+                    ),
+                    okText: '开始执行',
+                    cancelText: '取消',
+                    onOk: () => actNightly('run'),
+                  })
+                }}
               >
                 立即跑夜跑
               </Button>
@@ -282,186 +677,216 @@ export default function JobsPage() {
                 禁用
               </Button>
             </Space>
-            <Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
-              stockdb → Mongo 日线/资金流 → 因子预计算；随 API 进程内定时。
-            </Paragraph>
-          </Card>
-        </Col>
+          </Col>
+          <Col xs={24} md={12}>
+            <Collapse
+              size="small"
+              items={[
+                {
+                  key: 'logs',
+                  label: `调度日志预览（${nightly?.logs?.length || 0} 行）`,
+                  children: (
+                    <pre className="mono job-pre">
+                      {(nightly?.logs || []).join('\n') || '暂无日志'}
+                    </pre>
+                  ),
+                },
+              ]}
+            />
+          </Col>
+        </Row>
+      </Card>
 
-        <Col xs={24} lg={12}>
-          <Card className="panel-card" title="行情同步">
-            <Space orientation="vertical" style={{ width: '100%' }}>
-              <Button block disabled={!!busy} onClick={() => void trigger('ohlcv')}>
-                同步日线
-              </Button>
-              <Button block disabled={!!busy} onClick={() => void trigger('ohlcv_5m')}>
-                同步 5 分钟
-              </Button>
-              <Button block disabled={!!busy} onClick={() => void trigger('ohlcv_1m')}>
-                同步 1 分钟
-              </Button>
-              <Button block disabled={!!busy} onClick={() => void trigger('capital_flow')}>
-                同步资金流
-              </Button>
-            </Space>
-          </Card>
-        </Col>
-      </Row>
+      <Card className="panel-card" title="手动触发">
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title="先选区间，再点按钮；每次提交前会弹出确认。"
+          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日。定时调度的「立即跑夜跑」不受此项影响。"
+        />
+        <Space wrap align="end" style={{ marginBottom: 16 }}>
+          <Form.Item label="开始" style={{ marginBottom: 0 }}>
+            <DatePicker
+              value={start ? dayjs(start) : null}
+              onChange={(d) => setStart(d ? d.format('YYYY-MM-DD') : '')}
+              allowClear={false}
+              style={{ width: 150 }}
+            />
+          </Form.Item>
+          <Form.Item label="结束" style={{ marginBottom: 0 }}>
+            <DatePicker
+              value={end ? dayjs(end) : null}
+              onChange={(d) => setEnd(d ? d.format('YYYY-MM-DD') : '')}
+              allowClear={false}
+              style={{ width: 150 }}
+            />
+          </Form.Item>
+          <Form.Item label="测评宇宙" style={{ marginBottom: 0 }}>
+            <Select
+              value={universeMode}
+              onChange={(v) => setUniverseMode(v)}
+              options={UNIVERSE_OPTIONS}
+              style={{ width: 140 }}
+            />
+          </Form.Item>
+          <Button
+            size="small"
+            onClick={() => {
+              const r = defaultRange(15)
+              setStart(r.start)
+              setEnd(r.end)
+            }}
+          >
+            近 15 日
+          </Button>
+          <Button
+            size="small"
+            onClick={() => {
+              const r = defaultRange(30)
+              setStart(r.start)
+              setEnd(r.end)
+            }}
+          >
+            近 30 日
+          </Button>
+          <Button
+            size="small"
+            onClick={() => {
+              const y = dayjs().year()
+              setStart(`${y}-01-01`)
+              setEnd(dayjs().format('YYYY-MM-DD'))
+            }}
+          >
+            今年至今
+          </Button>
+        </Space>
 
-      <Row gutter={[12, 12]}>
-        <Col xs={24} lg={12}>
-          <Card className="panel-card" title="因子 / 夜跑流水线">
-            <Space orientation="vertical" style={{ width: '100%' }}>
-              <Button block disabled={!!busy} onClick={() => void trigger('precompute')}>
-                预计算因子
-              </Button>
-              <Button
-                block
-                type="primary"
-                disabled={!!busy}
-                onClick={() => void trigger('nightly')}
-              >
-                跑完整夜跑流水线
-              </Button>
-            </Space>
-          </Card>
-        </Col>
-        <Col xs={24} lg={12}>
-          <Card className="panel-card" title="研究脚本">
-            <Space orientation="vertical" style={{ width: '100%' }}>
-              <Button
-                block
-                disabled={!!busy}
-                onClick={() => void trigger('factor_eval', { years: String(new Date().getFullYear()) })}
-              >
-                因子测评（当年）
-              </Button>
-              <Button
-                block
-                disabled={!!busy}
-                onClick={() =>
-                  void trigger('overnight_backtest', {
-                    skip_grid: true,
-                    skip_precompute: false,
-                    skip_eval: false,
-                  })
-                }
-              >
-                隔夜回测（跳过网格）
-              </Button>
-              <Button
-                block
-                disabled={!!busy}
-                onClick={() => void trigger('style_detector', { plot: true })}
-              >
-                市场风格检测
-              </Button>
-            </Space>
-            <Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
-              「因子测评（当年）」为全量；单因子请到 研究 → 因子库 行内「测评」。
-            </Paragraph>
-          </Card>
-        </Col>
-      </Row>
+        <Row gutter={[12, 12]}>
+          <Col xs={24} lg={8}>
+            <Card size="small" type="inner" title="行情同步" styles={{ body: { paddingTop: 12 } }}>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
+                均从 stockdb → Mongo；按上方区间写入，不改调度配置。
+              </Paragraph>
+              <Space orientation="vertical" style={{ width: '100%' }}>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('ohlcv')}>
+                  同步日线
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('ohlcv_5m')}>
+                  同步 5 分钟
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('ohlcv_1m')}>
+                  同步 1 分钟
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('capital_flow')}>
+                  同步资金流
+                </Button>
+              </Space>
+            </Card>
+          </Col>
+
+          <Col xs={24} lg={8}>
+            <Card size="small" type="inner" title="因子 / 流水线（手动）" styles={{ body: { paddingTop: 12 } }}>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
+                和上面定时器跑的是<strong>同一套流水线</strong>，区别只是：这里按你选的区间立刻提交异步任务；
+                上面是闹钟到点（或「立即跑」）用默认回看天数。
+                <br />
+                <Text strong>预计算因子</Text>：只跑第三步。
+              </Paragraph>
+              <Space orientation="vertical" style={{ width: '100%' }}>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('precompute')}>
+                  预计算因子
+                </Button>
+                <Button
+                  block
+                  type="primary"
+                  disabled={!!busy}
+                  onClick={() => confirmTrigger('nightly')}
+                >
+                  按区间跑夜跑流水线
+                </Button>
+              </Space>
+            </Card>
+          </Col>
+
+          <Col xs={24} lg={8}>
+            <Card size="small" type="inner" title="研究脚本" styles={{ body: { paddingTop: 12 } }}>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
+                测评走上方区间与宇宙；单因子请到 研究 → 因子库 行内「测评」。
+              </Paragraph>
+              <Space orientation="vertical" style={{ width: '100%' }}>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('factor_eval')}>
+                  因子测评（当前区间）
+                </Button>
+                <Button
+                  block
+                  disabled={!!busy}
+                  onClick={() => confirmTrigger('overnight_backtest')}
+                >
+                  隔夜回测（跳过网格）
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('style_detector')}>
+                  市场风格检测
+                </Button>
+              </Space>
+            </Card>
+          </Col>
+        </Row>
+      </Card>
 
       <Card
         className="panel-card"
-        title="因子测评结果"
+        title="执行结果"
         extra={
           <Button size="small" disabled={!!busy} onClick={() => void refresh()}>
             刷新结果
           </Button>
         }
       >
-        <Paragraph type="secondary" style={{ marginTop: 0 }}>
-          任务一开始就会出现在此表；进行中约 2.5s 刷新进度，完成后可查看明细。
-        </Paragraph>
-        <Table
-          rowKey="id"
-          size="small"
-          columns={evalColumns}
-          dataSource={evals}
-          pagination={false}
-          locale={{ emptyText: '暂无测评结果。请到 研究 → 因子库 行内「测评」提交。' }}
+        <Tabs
+          activeKey={resultTab}
+          onChange={setResultTab}
+          items={[
+            {
+              key: 'jobs',
+              label: `异步任务 (${jobs.length})`,
+              children: (
+                <>
+                  <Paragraph type="secondary" style={{ marginTop: 0 }}>
+                    手动触发与策略回测都会出现在这里；有测评 / 回测产物时可直接点开。
+                  </Paragraph>
+                  <Table
+                    rowKey="id"
+                    size="small"
+                    columns={jobColumns}
+                    dataSource={jobs}
+                    pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                    locale={{ emptyText: '暂无异步任务' }}
+                  />
+                </>
+              ),
+            },
+            {
+              key: 'evals',
+              label: `因子测评 (${evals.length})`,
+              children: (
+                <>
+                  <Paragraph type="secondary" style={{ marginTop: 0 }}>
+                    任务一开始就会占位；进行中约 2.5s 刷新进度，完成后可看 IC 明细。
+                  </Paragraph>
+                  <Table
+                    rowKey="id"
+                    size="small"
+                    columns={evalColumns}
+                    dataSource={evals}
+                    pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                    locale={{ emptyText: '暂无测评结果。可在本页提交，或到因子库行内测评。' }}
+                  />
+                </>
+              ),
+            },
+          ]}
         />
-      </Card>
-
-      <Card className="panel-card" title="异步任务">
-        <Paragraph type="secondary" style={{ marginTop: 0 }}>
-          任务状态写入 zstock_jobs；测评明细见上方「因子测评结果」。
-        </Paragraph>
-        {jobs.length ? (
-          jobs.map((j) => {
-            const result = (j.result || {}) as Record<string, unknown>
-            const evalId = typeof result.eval_id === 'string' ? result.eval_id : ''
-            const backtestId =
-              typeof result.backtest_id === 'string' ? result.backtest_id : ''
-            const summary = Array.isArray(result.summary) ? result.summary : []
-            const badgeStatus =
-              jobTagColor(j.status) === 'processing'
-                ? 'processing'
-                : jobTagColor(j.status) === 'success'
-                  ? 'success'
-                  : jobTagColor(j.status) === 'error'
-                    ? 'error'
-                    : 'default'
-            return (
-              <div className="job-item" key={j.id}>
-                <Badge status={badgeStatus} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <Space wrap>
-                    <Text strong>{j.kind}</Text>
-                    <Tag color={jobTagColor(j.status)}>{j.status}</Tag>
-                    <Text type="secondary" code style={{ fontSize: 12 }}>
-                      {j.id}
-                    </Text>
-                  </Space>
-                  <div>
-                    <Text type="secondary">{j.message || '—'}</Text>
-                  </div>
-                  {(evalId || backtestId) && (
-                    <Space wrap style={{ marginTop: 4 }}>
-                      {evalId && (
-                        <Text>
-                          测评 <Link to="/ops/data">zstock_factor_evals</Link>
-                          <Text code style={{ marginLeft: 6 }}>
-                            {evalId}
-                          </Text>
-                        </Text>
-                      )}
-                      {backtestId && (
-                        <Text>
-                          回测 <Link to={`/research/backtests/${backtestId}`}>{backtestId}</Link>
-                        </Text>
-                      )}
-                    </Space>
-                  )}
-                  {summary.length > 0 && (
-                    <pre className="mono job-pre">{JSON.stringify(summary.slice(0, 5), null, 2)}</pre>
-                  )}
-                  {j.logs?.length ? (
-                    <Collapse
-                      size="small"
-                      style={{ marginTop: 6 }}
-                      items={[
-                        {
-                          key: 'logs',
-                          label: `日志 ${j.logs.length} 条`,
-                          children: <pre className="mono job-pre">{j.logs.slice(-30).join('\n')}</pre>,
-                        },
-                      ]}
-                    />
-                  ) : null}
-                </div>
-                <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
-                  {formatDateTime(j.finished_at || j.created_at)}
-                </Text>
-              </div>
-            )
-          })
-        ) : (
-          <Text type="secondary">暂无异步任务</Text>
-        )}
       </Card>
 
       <Drawer
@@ -497,6 +922,162 @@ export default function JobsPage() {
               dataSource={(evalDetail.rows || []).slice(0, 50)}
               pagination={false}
             />
+          </>
+        )}
+      </Drawer>
+
+      <Drawer
+        title={
+          jobDetail ? (
+            <Space>
+              <Text strong>{kindLabel(jobDetail.kind)}</Text>
+              <Tag color={jobTagColor(jobDetail.status)}>{jobDetail.status}</Tag>
+            </Space>
+          ) : (
+            '任务详情'
+          )
+        }
+        open={!!jobDetail}
+        onClose={() => setJobDetail(null)}
+        size={720}
+      >
+        {jobDetail && (
+          <>
+            <div className="kv-row">
+              <Text type="secondary">job id</Text>
+              <Text code>{jobDetail.id}</Text>
+            </div>
+            <div className="kv-row">
+              <Text type="secondary">说明</Text>
+              <Text>{jobDetail.message || '—'}</Text>
+            </div>
+            <div className="kv-row">
+              <Text type="secondary">创建 / 完成</Text>
+              <Text code>
+                {formatDateTime(jobDetail.created_at) || '—'} /{' '}
+                {formatDateTime(jobDetail.finished_at) || '—'}
+              </Text>
+            </div>
+            {typeof jobResult.eval_id === 'string' && (
+              <div className="kv-row">
+                <Text type="secondary">测评</Text>
+                <Button
+                  type="link"
+                  style={{ padding: 0 }}
+                  onClick={() => {
+                    const id = String(jobResult.eval_id)
+                    setJobDetail(null)
+                    void openEval(id)
+                  }}
+                >
+                  {jobResult.eval_id}
+                </Button>
+              </div>
+            )}
+            {typeof jobResult.backtest_id === 'string' && (
+              <div className="kv-row">
+                <Text type="secondary">回测</Text>
+                <Link to={`/research/backtests/${jobResult.backtest_id}`}>
+                  {jobResult.backtest_id}
+                </Link>
+              </div>
+            )}
+
+            {styleRunId && (
+              <>
+                <Divider style={{ margin: '12px 0' }} />
+                <Text strong>风格检测结果</Text>
+                {!jobResult.run_id && styleFallback?.run_id && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ margin: '8px 0' }}
+                    title="该任务未回传产物路径，已加载磁盘上最近一次风格检测结果。"
+                  />
+                )}
+                <div className="kv-row">
+                  <Text type="secondary">区间</Text>
+                  <Text code>
+                    {String(styleMerged.start || '—')} ~ {String(styleMerged.end || '—')}
+                  </Text>
+                </div>
+                <div className="kv-row">
+                  <Text type="secondary">统计</Text>
+                  <Text>
+                    动量 {Number(styleCounts.momentum) || 0} · 反转{' '}
+                    {Number(styleCounts.reversal) || 0} · 中性 {Number(styleCounts.neutral) || 0}（共{' '}
+                    {Number(styleMerged.total_days) || 0} 天）
+                  </Text>
+                </div>
+                {typeof styleLatest.regime === 'string' && (
+                  <div className="kv-row">
+                    <Text type="secondary">末日风格</Text>
+                    <Text>
+                      {String(styleLatest.trade_date || '')} · {regimeLabel(String(styleLatest.regime))}
+                    </Text>
+                  </div>
+                )}
+                <Space wrap style={{ margin: '8px 0 12px' }}>
+                  <Button href={styleArtifactUrl(styleRunId, 'style_detection.csv')} target="_blank">
+                    下载 CSV
+                  </Button>
+                  {styleMerged.plot_name && (
+                    <Button
+                      type="primary"
+                      href={styleArtifactUrl(styleRunId, 'style_detection.png')}
+                      target="_blank"
+                    >
+                      打开图表
+                    </Button>
+                  )}
+                </Space>
+                {styleMerged.plot_name && (
+                  <img
+                    src={styleArtifactUrl(styleRunId, 'style_detection.png')}
+                    alt="style detection"
+                    style={{
+                      width: '100%',
+                      borderRadius: 8,
+                      border: '1px solid #eef2f7',
+                      background: '#fff',
+                    }}
+                  />
+                )}
+                {stylePreview.length > 0 && (
+                  <Table
+                    size="small"
+                    style={{ marginTop: 12 }}
+                    rowKey={(row) => String(row.trade_date)}
+                    pagination={false}
+                    dataSource={stylePreview}
+                    columns={[
+                      { title: '日期', dataIndex: 'trade_date', width: 120 },
+                      {
+                        title: '风格',
+                        dataIndex: 'regime',
+                        render: (v: string) => regimeLabel(String(v || '')),
+                      },
+                      {
+                        title: 'volume_gap',
+                        dataIndex: 'volume_gap',
+                        render: (v) => <Text code>{fmtCell(v)}</Text>,
+                      },
+                      {
+                        title: 'strength',
+                        dataIndex: 'strength',
+                        render: (v) => <Text code>{fmtCell(v)}</Text>,
+                      },
+                    ]}
+                  />
+                )}
+              </>
+            )}
+
+            <Divider style={{ margin: '12px 0' }} />
+            <Text type="secondary">日志</Text>
+            <pre className="mono job-pre" style={{ marginTop: 8 }}>
+              {(jobDetail.logs || []).slice(-80).join('\n') || '暂无日志'}
+            </pre>
           </>
         )}
       </Drawer>

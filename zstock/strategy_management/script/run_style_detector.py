@@ -102,6 +102,23 @@ async def _run_detection(
     return df, results
 
 
+def _regime_summary(results: List[dict]) -> dict:
+    total = len(results)
+    counts = {"momentum": 0, "reversal": 0, "neutral": 0}
+    for r in results:
+        key = str(r.get("regime") or "neutral")
+        if key not in counts:
+            counts[key] = 0
+        counts[key] += 1
+    return {
+        "total_days": total,
+        "regime_counts": counts,
+        "regime_pct": {
+            k: (round(v / total * 100, 1) if total else 0.0) for k, v in counts.items()
+        },
+    }
+
+
 def _save_results(results: List[dict], output_dir: Path) -> Path:
     """保存检测结果为 CSV"""
     rows = []
@@ -120,22 +137,20 @@ def _save_results(results: List[dict], output_dir: Path) -> Path:
     df.to_csv(csv_path, index=False, encoding="utf-8-sig")
     logger.info(f"✅ 风格检测结果已保存: {csv_path}")
 
-    # 统计摘要
-    regime_counts = df["regime"].value_counts()
-    total = len(df)
+    summary = _regime_summary(results)
     logger.info("=" * 60)
     logger.info("风格统计摘要:")
     for regime in ["momentum", "reversal", "neutral"]:
-        count = regime_counts.get(regime, 0)
-        pct = count / total * 100 if total > 0 else 0
+        count = summary["regime_counts"].get(regime, 0)
+        pct = summary["regime_pct"].get(regime, 0.0)
         logger.info(f"  {regime}: {count} 天 ({pct:.1f}%)")
     logger.info("=" * 60)
 
     return csv_path
 
 
-def _plot_results(results: List[dict], output_dir: Path) -> None:
-    """绘制风格检测可视化"""
+def _plot_results(results: List[dict], output_dir: Path) -> Path:
+    """绘制风格检测可视化，返回图片路径。"""
     dates = [r["trade_date"] for r in results]
     gaps = [r["volume_gap"] for r in results]
     regimes = [r["regime"] for r in results]
@@ -178,6 +193,73 @@ def _plot_results(results: List[dict], output_dir: Path) -> None:
     fig.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"✅ 风格检测图表已保存: {plot_path}")
+    return plot_path
+
+
+async def run_style_detection(
+    start_date: str,
+    end_date: str,
+    *,
+    index_code: str = _DEFAULT_INDEX,
+    plot: bool = False,
+    output_dir: Path | None = None,
+    init_db: bool = True,
+) -> dict:
+    """执行风格检测并落盘；返回可写入 job.result 的摘要。"""
+    if init_db:
+        from zstock.common.utils import db_utils as db_module
+
+        await db_module.db_manager.init_mongodb()
+
+    if output_dir is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_dir = Path(__file__).resolve().parent / "output" / timestamp
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    logger.info(f"市场风格检测: {start_date} ~ {end_date}")
+    logger.info(f"指数: {index_code}")
+    logger.info(f"输出目录: {output_dir}")
+
+    _df, results = await _run_detection(start_date, end_date, index_code)
+    if not results:
+        raise RuntimeError("无检测结果")
+
+    csv_path = _save_results(results, output_dir)
+    plot_path = _plot_results(results, output_dir) if plot else None
+    summary = _regime_summary(results)
+    latest = results[-1]
+
+    payload = {
+        "ok": True,
+        "kind": "style_detector",
+        "start": start_date,
+        "end": end_date,
+        "index": index_code,
+        "run_id": output_dir.name,
+        "csv_name": csv_path.name,
+        "plot_name": plot_path.name if plot_path else None,
+        "total_days": summary["total_days"],
+        "regime_counts": summary["regime_counts"],
+        "regime_pct": summary["regime_pct"],
+        "latest": {
+            "trade_date": latest.get("trade_date"),
+            "regime": latest.get("regime"),
+            "volume_gap": latest.get("volume_gap"),
+            "strength": latest.get("strength"),
+        },
+        "preview": [
+            {
+                "trade_date": r.get("trade_date"),
+                "regime": r.get("regime"),
+                "volume_gap": r.get("volume_gap"),
+                "strength": r.get("strength"),
+            }
+            for r in results[-15:]
+        ],
+    }
+    logger.info("✅ 风格检测完成 run_id=%s", payload["run_id"])
+    return payload
 
 
 async def main(argv: list[str] | None = None) -> int:
@@ -192,32 +274,16 @@ async def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        from zstock.common.utils import db_utils as db_module
-        await db_module.db_manager.init_mongodb()
+        await run_style_detection(
+            args.start,
+            args.end,
+            index_code=args.index,
+            plot=bool(args.plot),
+            init_db=True,
+        )
     except Exception as e:
-        logging.error(f"数据库初始化失败: {e}")
+        logging.error("风格检测失败: %s", e)
         return 1
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = Path(__file__).resolve().parent / "output" / timestamp
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    logger.info(f"市场风格检测: {args.start} ~ {args.end}")
-    logger.info(f"指数: {args.index}")
-    logger.info(f"输出目录: {output_dir}")
-
-    _df, results = await _run_detection(args.start, args.end, args.index)
-
-    if not results:
-        logger.error("无检测结果，退出")
-        return 1
-
-    _save_results(results, output_dir)
-
-    if args.plot:
-        _plot_results(results, output_dir)
-
-    logger.info("✅ 风格检测完成")
     return 0
 
 

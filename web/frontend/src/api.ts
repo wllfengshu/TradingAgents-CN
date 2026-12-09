@@ -55,6 +55,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, ...(extra || {}) }),
     }),
+  latestStyleRun: () => request<StyleRunResult>('/api/data/style-runs/latest'),
   getJob: (id: string) => request<JobInfo>(`/api/jobs/${id}`),
   listJobs: () => request<{ items: JobInfo[] }>('/api/jobs'),
   listFactorEvals: () => request<{ items: FactorEvalSummary[] }>('/api/jobs/evals'),
@@ -62,7 +63,13 @@ export const api = {
     request<FactorEvalDoc>(`/api/jobs/evals/${encodeURIComponent(evalId)}`),
   nightlyStatus: () => request<NightlyStatus>('/api/jobs/scheduler/nightly'),
   nightlyAction: (action: string) =>
-    request<{ ok?: boolean; message?: string }>('/api/jobs/scheduler/nightly', {
+    request<{
+      ok?: boolean
+      message?: string
+      accepted?: boolean
+      status?: string
+      job_id?: string
+    }>('/api/jobs/scheduler/nightly', {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
@@ -244,6 +251,20 @@ export type JobInfo = {
   result?: unknown
 }
 
+export type StyleRunResult = {
+  ok?: boolean
+  kind?: string
+  run_id: string
+  start?: string
+  end?: string
+  csv_name?: string
+  plot_name?: string | null
+  total_days?: number
+  regime_counts?: Record<string, number>
+  latest?: Record<string, unknown>
+  preview?: Record<string, unknown>[]
+}
+
 export type FactorEvalSummary = {
   id: string
   job_id?: string
@@ -270,9 +291,14 @@ export type FactorEvalDoc = FactorEvalSummary & {
 export type NightlyStatus = {
   task_name: string
   exists: boolean
+  backend?: string
+  enabled?: boolean
   status?: string | null
   next_run?: string | null
   last_run?: string | null
+  last_status?: string | null
+  last_message?: string | null
+  schedule?: string | null
   logs: string[]
   raw?: string
 }

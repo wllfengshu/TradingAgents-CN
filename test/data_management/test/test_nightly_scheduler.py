@@ -61,10 +61,44 @@ async def test_run_now_ok_and_busy(scheduler, monkeypatch):
     )
     out = await scheduler.run_now()
     assert out["last_status"] == "ok"
+    assert out.get("accepted") is True
 
     scheduler.running = True
     busy = await scheduler.run_now()
     assert "执行中" in busy.get("message", "")
+    assert busy.get("accepted") is False
+
+
+@pytest.mark.asyncio
+async def test_run_now_background_returns_immediately(scheduler, monkeypatch):
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow(args):
+        started.set()
+        await release.wait()
+        return 0
+
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline.run_nightly",
+        _slow,
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline._parse_args",
+        lambda argv=None: object(),
+    )
+    out = await scheduler.run_now(background=True)
+    assert out.get("accepted") is True
+    assert out["last_status"] == "running"
+    await asyncio.wait_for(started.wait(), timeout=1)
+    busy = await scheduler.run_now(background=True)
+    assert busy.get("accepted") is False
+    release.set()
+    await asyncio.sleep(0.05)
+    assert scheduler.running is False
+    assert scheduler.last_status == "ok"
 
 
 @pytest.mark.asyncio
@@ -131,6 +165,32 @@ def test_restart_after_missed_slot_catches_up_immediately(tmp_path, monkeypatch)
     sched = ns.NightlyScheduler()
     # 立即补跑：next_run 被拉回"现在"，不是顺延到下一个交易日。
     assert sched.next_run == (missed_at + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def test_restart_clears_stale_running_status(tmp_path, monkeypatch):
+    """进程被杀时状态文件可能停在 running：重启应标成中断，避免 UI 永久 Running。"""
+    state = tmp_path / "scheduler_state.json"
+    monkeypatch.setattr(ns, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(ns, "STATE_PATH", state)
+    state.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "hour": 21,
+                "minute": 0,
+                "last_run": "2026-12-09 16:04:59",
+                "last_status": "running",
+                "last_message": "nightly_pipeline 执行中",
+                "next_run": "2026-12-09 21:00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ns, "_now", lambda: datetime(2026, 12, 9, 16, 30, 0))
+    sched = ns.NightlyScheduler()
+    assert sched.running is False
+    assert sched.last_status == "error"
+    assert "中断" in sched.last_message
 
 
 def test_restart_after_already_ran_does_not_rerun(tmp_path, monkeypatch):

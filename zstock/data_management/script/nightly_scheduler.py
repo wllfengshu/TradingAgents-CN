@@ -82,6 +82,10 @@ class NightlyScheduler:
             self.last_status = data.get("last_status")
             self.last_message = str(data.get("last_message") or "")
             self.next_run = data.get("next_run")
+            # 进程内 running 不会落盘；若状态文件仍是 running，说明上次进程被杀
+            if self.last_status == "running":
+                self.last_status = "error"
+                self.last_message = "进程重启，上次夜跑已中断"
         except Exception as e:
             logger.warning("读取调度状态失败，使用默认: %s", e)
         if not self._recover_missed_run():
@@ -187,22 +191,43 @@ class NightlyScheduler:
         self._save()
         return self.status()
 
-    async def run_now(self) -> Dict[str, Any]:
-        if self.running:
-            return {**self.status(), "message": "夜跑已在执行中"}
-        await self._execute()
-        return self.status()
+    async def run_now(self, *, background: bool = False) -> Dict[str, Any]:
+        """立即执行夜跑。
 
-    async def _execute(self) -> None:
-        self.running = True
-        self.last_run = _now().isoformat(sep=" ")
+        background=True：只提交后台任务并立刻返回（Web「立即跑夜跑」用，避免 HTTP 一直转圈）。
+        background=False：等流水线跑完再返回（CLI --run 用）。
+        """
+        if self.running:
+            return {**self.status(), "message": "夜跑已在执行中", "accepted": False}
+        if background:
+            self.running = True
+            self.last_run = _now().isoformat(sep=" ")
+            self.last_status = "running"
+            self.last_message = "已提交，后台执行中"
+            self._save()
+            asyncio.create_task(self._execute(claimed=True), name="zstock-nightly-run-now")
+            await asyncio.sleep(0)
+            return {**self.status(), "message": "已提交立即执行", "accepted": True}
+        await self._execute()
+        return {**self.status(), "accepted": True}
+
+    async def _execute(self, *, claimed: bool = False) -> None:
+        if not claimed:
+            if self.running:
+                return
+            self.running = True
+            self.last_run = _now().isoformat(sep=" ")
         self.last_status = "running"
         self.last_message = "nightly_pipeline 执行中"
         self._save()
         code = 1
         try:
+            from zstock.common.logging_setup import attach_file_log
             from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
 
+            # Web 进程内不能 setup_logging（会拆掉 web_backend handler）；追加专用文件
+            log_path = attach_file_log("nightly_pipeline")
+            logger.info("夜跑日志文件: %s", log_path)
             args = _parse_args([])
             code = await run_nightly(args)
             self.last_status = "ok" if code == 0 else "error"

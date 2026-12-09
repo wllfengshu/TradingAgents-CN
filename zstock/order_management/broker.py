@@ -37,11 +37,13 @@ def _first(row: Dict[str, Any], *keys: str, default: Any = None) -> Any:
     return default
 
 
-# xtquant 标准订单状态码（xtquant.xtconstant），QMT/miniQMT 生态里广泛使用、
-# 相对稳定公开的一套编码。这里没有拿到真实桥脚本（D:\GJZQqmt\1-脚本\HTTP桥_API.py
-# 不在本仓库）核对过 query_stock_orders 实际返回的是不是这套编码，接模拟盘后
-# 第一笔真实订单务必核对日志里 poll_broker_reports 有没有打"未知订单状态"的
-# 警告——打了就说明这张表要按真实返回值改，不能想当然信它。
+# xtquant 标准订单状态码（xtquant.xtconstant）。2026-12-09 直接读过真实桥脚本
+# （D:\GJZQqmt\1-脚本\HTTP桥_API.py，不在本仓库，靠用户贴路径读的）：它的
+# `_map_order` 把 `order_status` 原样取自 QMT 原生订单对象的 `m_nOrderStatus`，
+# 桥自己不做任何二次翻译，所以这张表对不对，就是这张表和 xtquant 真实枚举值
+# 对不对——但当时账上没有挂单，没能拿到一笔真实 pending 单核实具体数值。
+# 接模拟盘后第一笔真实订单务必核对日志里 poll_broker_reports 有没有打
+# "未知订单状态"的警告——打了就说明这张表要按真实返回值改，不能想当然信它。
 _XTQUANT_STATUS_CODE: Dict[int, str] = {
     48: "accepted",   # 未报
     49: "accepted",   # 待报
@@ -85,7 +87,41 @@ def _map_order_status(raw: Any) -> Optional[str]:
 
 
 def _quote_date_is_stale(tick_time) -> bool:
-    """行情时间里若能读出 YYYYMMDD，且不是上海今天，则视为陈旧。"""
+    """行情时间不是"上海今天"就视为陈旧，拒绝按这个报价下单。
+
+    2026-12-09 对着真实桥核实过，`tick_time` 实际可能是两种形态：
+      - epoch 毫秒整数，如 1796799349000（桥 get_full_tick 的 "time" 字段，
+        `get_realtime_quote` 现在优先传这个）
+      - "YYYYMMDD HH:MM:SS" 这类人类可读字符串（"timetag" 字段，"time" 拿不到
+        时的备选）
+    之前只按"从字符串里抠数字、当 YYYYMMDDHHMMSS 解析"处理，套在 13 位的毫秒
+    时间戳上会把前两位数字（如 "17"）当成世纪前缀，永远通不过
+    `startswith(("19","20"))`，导致这项检查对真实桥数据完全不生效（已用真实
+    账户数据证实）。这里先按数值量级识别 epoch 毫秒，不是才退回原来的字符串
+    解析，两种格式都要认。
+    """
+    if tick_time is None or tick_time == "":
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Asia/Shanghai")
+    except Exception:
+        return False
+    today = datetime.now(tz).strftime("%Y%m%d")
+
+    numeric: Optional[float] = None
+    if isinstance(tick_time, (int, float)):
+        numeric = float(tick_time)
+    elif isinstance(tick_time, str) and tick_time.strip().isdigit():
+        numeric = float(tick_time.strip())
+    if numeric is not None and numeric >= 1e12:  # 13 位量级才是毫秒戳，别把 8 位日期数字也当毫秒
+        try:
+            day = datetime.fromtimestamp(numeric / 1000.0, tz=tz).strftime("%Y%m%d")
+        except (OverflowError, OSError, ValueError):
+            return False
+        return day != today
+
     digits = "".join(ch for ch in str(tick_time or "") if ch.isdigit())
     if len(digits) < 12:
         return False
@@ -98,12 +134,6 @@ def _quote_date_is_stale(tick_time) -> bool:
     except ValueError:
         return False
     if not (1 <= month <= 12 and 1 <= dom <= 31):
-        return False
-    try:
-        from zoneinfo import ZoneInfo
-
-        today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
-    except Exception:
         return False
     return day != today
 
