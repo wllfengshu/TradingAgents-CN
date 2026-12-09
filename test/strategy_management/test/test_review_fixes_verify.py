@@ -232,6 +232,6 @@ def test_f35_from_ohlcv_and_runtime_stamp():
 
 def test_end_i_helper_exported_behavior():
     closes = {"A": [1.0, 2.0, 3.0], "B": [1.0]}
-    assert mb._end_i(closes, "A") == 2
-    assert mb._end_i(closes, "B") == 0
-    assert mb._end_i(closes, "missing") == -1
+    assert mb.end_i(closes, "A") == 2
+    assert mb.end_i(closes, "B") == 0
+    assert mb.end_i(closes, "missing") == -1

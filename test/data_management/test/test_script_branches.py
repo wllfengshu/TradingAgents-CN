@@ -26,15 +26,26 @@ async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
         raise RuntimeError("factors down")
 
     async def fake_lhb(start, end):
-        # 不真的打外部 akshare 接口；lhb 失败不影响下面的断言（它不计入
+        # 不真的打外部 stockdb 接口；lhb 失败不影响下面的断言（它不计入
         # critical_errors），这里让它直接"成功"更贴近真实夜跑里它和
         # ohlcv/flow/factors 互不干扰的设计。
-        return {"written": 0, "failed": 0, "total": 0}
+        return {"written": 0, "total": 0}
+
+    async def fake_completeness(trade_date, **kwargs):
+        # 第 6 步会打真实 Mongo，且"今天"是否覆盖完整取决于夜跑是否已经跑过
+        # ——不 mock 掉会让这个测试随运行时刻真假不定（夜跑定点前运行必然
+        # 因为当天数据量不足而判定不完整，和这里要测的"前面几步失败/跳过"
+        # 完全无关）。
+        return {"ok": True, "window": {"start": trade_date, "end": trade_date}}
 
     monkeypatch.setattr(np, "_run_ohlcv_sync", boom_ohlcv)
     monkeypatch.setattr(np, "_run_capital_flow_sync", boom_flow)
     monkeypatch.setattr(np, "_run_lhb_sync", fake_lhb)
     monkeypatch.setattr(np, "_run_precompute", boom_pre)
+    monkeypatch.setattr(
+        "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
+        fake_completeness,
+    )
 
     args = np._parse_args(["--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
     assert await np.run_nightly(args) == 1

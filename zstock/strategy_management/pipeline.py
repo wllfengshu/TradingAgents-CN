@@ -41,8 +41,8 @@ from zstock.strategy_management.market_book import (
     REBALANCE_BAND,
     BookDecision,
     MarketBook,
-    _cap_weights,
     book_result,
+    cap_weights,
     holdings_frame,
     needs_book_trade,
     weight_map,
@@ -1747,7 +1747,7 @@ class StrategyPipeline(SignalFunnelMixin):
         # 配置本来的意图（实测过 2026-05-14：只选中 1 只 ETF 时，它吃满了
         # 整个 0.8 的 room，而不是被压在 0.2）。这里按同一个配置键在最终
         # 权重上再封一次顶，多出来的部分不强行摊给其它 ETF（没有"自由"的
-        # 标的可分，_cap_weights 就按原样留着不动），缩小后的 industry 总
+        # 标的可分，cap_weights 就按原样留着不动），缩小后的 industry 总
         # 和会让 combine_by_light 的 residual 变大，自然把这部分让给低波，
         # 不需要在这里手工再分配一次。
         etf_max_weight = book.get("max_weight")
@@ -1760,7 +1760,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS}
                 etf_part = {c: w for c, w in industry.items() if c in etf_codes}
                 if etf_part:
-                    industry = {**industry, **_cap_weights(etf_part, cap)}
+                    industry = {**industry, **cap_weights(etf_part, cap)}
         target = combine_by_light(grade, stocks, industry, low_vol)
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}

@@ -43,20 +43,22 @@
 
 ### 组合执行
 
+进攻日的股票权重分配和风控上限不是独立的"组合优化器/风控器"类，而是一组共用纯函数，直接嵌在 `StrategyPipeline` 的执行路径和 `sleeve_combine` 里（历史上确实存在过 `PortfolioOptimizer`/`RiskManager` 两个类，但它们从未被这条路径实际调用，是完全独立、重复的死代码，已删除）：
+
 | 类 / 模块 | 作用 |
 |---|---|
-| **execution** | 进攻日股票执行管线：组合优化 → 风控 → 趋势/排名退出衔接 → 换手 → 仓位缩放；防守/中性日直接落账户权重。 |
-| **PortfolioOptimizer** | 按 `final_score` 在持仓名额内分配权重（等权 / 分数 / softmax），单股上限后再归一化。 |
-| **RiskManager** | 持仓合规检查与纠偏：权重和、单股上限、集中度、持仓数、行业暴露。 |
-| **TurnoverController** | Buffer 换手 + 最短持有 + 成本估算，抑制无意义调仓。 |
-| **exit_policy** | 退出规则：排名分位强制出、趋势/布林弱势退出（供回测日与执行层调用）。 |
+| **sleeve_combine** | 纯函数集合：行业 ETF 不买和手里股票同一板块的、按灯色+风格算出股票预算上限、回撤刹车、同日买入权重锁定，把股票/行业 ETF/低波三个 sleeve 合成为总权重为 1 的目标仓。 |
+| **rank_hold**（`strategy_section`） | 当天候选裁剪（按名次、同板块限额）、新买要连续入选满确认天数才买、已持仓优先保留、权重按名额均分并按单股上限封顶；个股的移动止盈判断（买入以来最高收盘回撤到位就卖）也在这里。 |
+| **TurnoverController** | Buffer 换手 + 最短持有 + 成本估算，抑制无意义调仓；在排名选股之后、按灯色合成之前执行。 |
+| **退出规则**（分布在 `pipeline.py` 与 `rank_hold` 里） | 不在当天候选、跌破个股止损价、或移动止盈触发，都会在换手之前标记为必须卖；一旦标记就要等真正清仓那天才解除，不会因为下一交易日又重新达标而撤销。 |
+| **market_book 里公开的工具函数** | 配置解析、均线、波动率、单票/组合权重封顶、选码等原本是模块私有函数，已去掉下划线对外公开，供 `pipeline.py` 和行业 ETF / 低波两个 sleeve 直接复用，避免同样的算法重复实现。 |
 
 ### 信号契约与宇宙
 
 | 类 / 模块 | 作用 |
 |---|---|
-| **signal_schema** | 信号 DataFrame 列约定、空表、候选去重与结果转表。 |
-| **universe_builder** | 按日构建测评/隔夜宇宙：`full` / `prefilter` / `funnel`（漏斗按日算 M3，与实盘一致）。 |
+| **schema**（`strategy_section`） | 信号 DataFrame 列约定、空表、候选去重与结果转表。 |
+| **universe**（`strategy_section`） | 按日构建测评/隔夜宇宙：`full` / `prefilter` / `funnel`（漏斗按日算 M3，与实盘一致）。 |
 
 ### 脚本（回测 / 网格 / 隔夜）
 
@@ -90,7 +92,7 @@ flowchart TB
     K -->|防守 defense| L[债 / 黄金等防守权重]
     K -->|中性 neutral| M[留下还要的股票<br/>其余买行业 ETF]
     K -->|进攻 attack| I
-    I --> N[组合优化 → 风控 → 退出 → 换手 → 仓位缩放<br/>开仓和账户状态用同一盏 M1 灯]
+    I --> N[排名选股 → 换手缓冲 → 强制退出 → 仓位缩放<br/>开仓和账户状态用同一盏 M1 灯]
     L --> O[目标持仓]
     M --> O
     N --> O
@@ -199,22 +201,24 @@ flowchart TB
     ATK --> BD
 ```
 
-### 4. 进攻日股票执行（execution）
+### 4. 进攻日股票执行
 
 ```mermaid
 flowchart LR
-    SIG[买入信号 buy] --> RO{红灯禁开新仓?}
-    RO -->|是| EMP[清空新开<br/>保留观察池供退出]
-    RO -->|否| OPT
+    SIG[信号表] --> ELIG[候选裁剪<br/>按名次 + 同板块限额]
+    ELIG --> CONF{连续入选满<br/>确认天数?}
+    CONF -->|否| HOLDCUR[先不新买<br/>继续持有]
+    CONF -->|是| RANK
+    HOLDCUR --> RANK
 
-    EMP --> OPT2[空目标或仅退出]
-    OPT[PortfolioOptimizer<br/>名额 + 按分加权] --> RISK
-    OPT2 --> RISK
-
-    RISK[RiskManager<br/>合规纠偏] --> EXIT
-    EXIT[趋势退出 / 与排名退出衔接] --> TOV
-    TOV[TurnoverController<br/>Buffer + 最短持有] --> SCALE
-    SCALE[按灯色 / 风格缩放仓位<br/>余量按行业 ETF] --> HOLD[最终持仓]
+    RANK[排名选股 + 权重分配<br/>已持仓优先保留，止损/移动止盈先剔除] --> BUDGET
+    BUDGET[按灯色 + 风格算出的<br/>股票预算封顶] --> TOV
+    TOV[TurnoverController<br/>Buffer + 最短持有] --> BUDGET2
+    BUDGET2[再按预算封顶] --> FORCE
+    FORCE[强制退出名单<br/>硬止损/跌停未成交的留到能卖为止] --> SLEEVE
+    SLEEVE[行业 ETF + 低波<br/>按灯色合成为总权重 1] --> LOCK
+    LOCK[当日买入锁定最低权重] --> BRAKE
+    BRAKE[回撤刹车缩放] --> HOLD[最终目标持仓]
 ```
 
 ### 5. 回测日循环（Backtester）
@@ -259,20 +263,25 @@ flowchart LR
 
 | 路径 | 说明 |
 |---|---|
-| `pipeline.py` | StrategyPipeline |
-| `signal_funnel.py` | SignalFunnelMixin（M1–M5） |
-| `sentiment.py` | 情绪与风格 |
-| `selection.py` | 板块 / 龙头 / 合力 / 合成 |
-| `market_book.py` | MarketBook / BookDecision |
-| `execution.py` | 进攻日执行阶段 |
-| `exit_policy.py` | 排名与趋势退出 |
-| `portfolio_optimizer.py` | 组合权重 |
-| `risk_manager.py` | 风控 |
-| `turnover_controller.py` | 换手 |
-| `signal_schema.py` | 信号表契约 |
-| `universe_builder.py` | 按日宇宙 |
+| `pipeline.py` | StrategyPipeline：总编排；三个 sleeve 最终合成也在这里 |
+| `sentiment.py` | 情绪红黄绿与风格判定 |
+| `market_book.py` | 跨日账户状态机 MarketBook / BookDecision；对外公开了一批配置解析 / 均线 / 波动率 / 权重封顶 / 选码的工具函数，供本包内其它模块复用 |
+| `sleeve_combine.py` | 三 sleeve（股票 / 行业 ETF / 低波）合成目标仓的纯函数集合 |
+| `strategy_industry_etf.py` | 行业 ETF 轮动 sleeve |
+| `strategy_low_volatility.py` | 低波（国债 / 政金债 / 黄金）sleeve |
+| `turnover_controller.py` | 换手缓冲 + 最短持有 + 成本估算 |
+| `live_target.py` | 实盘当日目标仓的落盘/续读（买入确认天数、黄金冷却跨进程保留） |
+| `strategy_section/funnel.py` | 信号漏斗 M1→M5 共用编排 |
+| `strategy_section/selection.py` | 板块 / 龙头 / 合力门禁 / 最终合成打分 |
+| `strategy_section/rank_hold.py` | 排名选股的候选裁剪、权重分配、移动止盈判断 |
+| `strategy_section/schema.py` | 信号表列约定、空表、候选去重 |
+| `strategy_section/universe.py` | 按日构建测评/隔夜宇宙 |
 | `script/backtester.py` | 回测器 |
-| `script/grid_search_real.py` | 网格搜索 |
-| `script/overnight_backtest.py` | 隔夜批跑 |
+| `script/grid_search_real.py` | 预计算路径上的参数网格搜索 |
+| `script/overnight_backtest.py` | 隔夜批跑：预检 / 备份 / 多区间回测 / 敏感度 / 网格 / 报告 |
+| `script/run_style_detector.py` | 单独跑风格检测 |
+| `script/run_night_backtests.py` | 过夜对照回测，`--suite book\|night\|xs_bull` 选择跑哪一组（原本是三个几乎同构的脚本，只有实验列表不同，已合并） |
+| `script/intraday_backtest.py` / `intraday_grid.py` | 日内风控参数（执行层 `order_management.intraday`）的离线回测与网格搜索，不是生产流水线的一部分 |
+| `script/analyze_holdings_vs_benchmark.py` / `rankic_live_fields.py` / `run_cross_section_dd.py` / `run_opt_search.py` / `verify_light_hypotheses.py` | 只读诊断 / 参数探索脚本，不进生产流水线，结果落在 `script/output/` 下 |
 
 因子公式与预计算落库在 `factor_management`；本包**只消费 raw**，不重复定义因子。

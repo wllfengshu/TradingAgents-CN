@@ -132,7 +132,7 @@ const TRIGGER_META: Record<
   lhb: {
     title: '同步龙虎榜',
     blurb:
-      '从 akshare（东方财富）拉取上榜清单 + 买方席位明细写入 Mongo，供「龙虎榜加分」因子使用。按 (代码,日期) 逐个查询，区间越长越慢。',
+      '从 stockdb 拉取区间内全市场上榜记录（按代码+日期合并买入/卖出/净额）写入 Mongo，供「龙虎榜加分」因子使用；不含机构/游资席位明细。',
   },
   precompute: {
     title: '预计算因子',

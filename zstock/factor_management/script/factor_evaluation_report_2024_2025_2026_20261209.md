@@ -1,6 +1,6 @@
 # 因子有效性测评报告（2024 / 2025 / 2026）
 
-生成时间: 2026-12-09 19:10
+生成时间: 2026-12-09 19:58
 
 ## 测评配置
 
@@ -72,7 +72,7 @@
 |------|------|------|------|------|
 | dragon.f38_turnover_anomaly | N/A | B(66) | D(23) | 2024 缺 turnover_rate；2026 已修复 |
 | force.fcoop4_turnover_quality | D(N=0) | D(31) | D(31) | 2024 常数 IC；2026 已修复 |
-| force.longhu_board_bonus | D(N=0) | D(N=0) | D(N=0) | 需 QMT 环境 sync_lhb |
+| force.longhu_board_bonus | D(N=0) | D(N=0) | D(N=0) | 2026-12-09 起数据源改为 stockdb（sync_lhb.py），只覆盖 2026-12 起同步过的区间，历史年份暂无回填 |
 
 ## 多口径对照（对齐 factor_ab_history）
 

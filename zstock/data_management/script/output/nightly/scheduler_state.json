@@ -2,8 +2,8 @@
   "enabled": true,
   "hour": 21,
   "minute": 0,
-  "last_run": "2026-12-09 16:20:12",
-  "last_status": "error",
-  "last_message": "进程重启，上次夜跑已中断",
+  "last_run": "2026-12-09 21:00:08",
+  "last_status": "running",
+  "last_message": "nightly_pipeline 执行中",
   "next_run": "2026-12-09 21:00:00"
 }

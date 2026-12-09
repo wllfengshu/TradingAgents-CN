@@ -1,4 +1,4 @@
-"""再挤几条分支：overnight init 回退、selection by_regime、execution 列级 grade、风控。"""
+"""再挤几条分支：overnight init 回退、selection by_regime、execution 列级 grade。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 import pandas as pd
 import pytest
 
-from zstock.strategy_management.strategy_section.risk import RiskManager
 from zstock.strategy_management.strategy_section.schema import extract_market_grade
 from zstock.strategy_management.script import overnight_backtest as ob
 from zstock.strategy_management.strategy_section.selection import (
@@ -48,55 +47,6 @@ def test_resolve_gate_by_regime_partial_keys():
     assert thr == pytest.approx(0.02)
     assert mode == "outflow"
     assert sus == 1
-
-
-def test_risk_manager_holdings_and_cash_flags():
-    rm = RiskManager()
-    over = pd.DataFrame(
-        {
-            "code": [f"c{i}" for i in range(6)],
-            "weight": [0.3, 0.25, 0.2, 0.15, 0.1, 0.1],  # sum=1.1
-            "sector_code": ["S"] * 6,
-        }
-    )
-    # allow_cash=True + 非法权重和
-    out1 = rm._check_compliance(
-        over,
-        limits_override={
-            "min_holdings": 1,
-            "max_holdings": 3,
-            "top_k": 2,
-            "max_top5_concentration": 0.3,
-            "max_weight_per_stock": 0.5,
-            "max_sector_exposure": 1.0,
-            "weight_sum_tolerance": 0.01,
-            "allow_cash": True,
-        },
-    )
-    assert any("权重和" in i for i in out1["issues"])
-
-    # allow_cash=False + 权重和刚好≈1（不报警）
-    exact = pd.DataFrame(
-        {
-            "code": ["a", "b"],
-            "weight": [0.5, 0.5],
-            "sector_code": ["S1", "S2"],
-        }
-    )
-    out2 = rm._check_compliance(
-        exact,
-        limits_override={
-            "min_holdings": 1,
-            "max_holdings": 5,
-            "top_k": 5,
-            "max_top5_concentration": 1.0,
-            "max_weight_per_stock": 0.6,
-            "max_sector_exposure": 1.0,
-            "weight_sum_tolerance": 0.01,
-            "allow_cash": False,
-        },
-    )
-    assert not any("权重和" in i for i in out2["issues"])
 
 
 @pytest.mark.asyncio

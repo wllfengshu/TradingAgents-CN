@@ -102,7 +102,7 @@ def test_force_empty_and_fallback_amount():
     assert (
         ForceFactors.lhb_bonus(
             "600000",
-            {"600000": [{"trade_date": "2024-01-02", "inst_buy_ratio": 0.5, "hot_money": True}]},
+            {"600000": [{"trade_date": "2024-01-02", "net_buy_ratio": 0.5, "hot_money": True}]},
         )
         >= 0
     )

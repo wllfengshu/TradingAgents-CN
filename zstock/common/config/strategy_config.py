@@ -362,7 +362,7 @@ def resolve_runtime_config(
 
 
 def build_risk_limits(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """由原始 JSON 派生风控 limits（与 RiskManager 期望结构一致）。"""
+    """由原始 JSON 派生风控检查所需的 limits 结构。"""
     params = params if params is not None else load_strategy_params()
 
     portfolio = params.get("portfolio", {})

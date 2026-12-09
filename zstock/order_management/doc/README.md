@@ -22,13 +22,36 @@
 orders.py     订单生成与成交对账
 broker.py     QMT 桥客户端与下单 / 回报
 timing.py     集合竞价 / TWAP / 尾盘时段策略
-intraday.py   盘中回撤卖出、14:00 重挂、14:50 撤单和尾盘买回
+intraday.py   盘中回撤卖出、14:00 重挂、14:50 撤单和尾盘买回（见下方"⚠️ 未接入生产"）
 pipeline.py   流程编排
+script/intraday_sim.py   用 5 分钟 K 回放 IntradayBook 规则的回测模拟器；不是 CLI 脚本，
+                          是纯库函数，唯一消费方是 strategy_management/script/intraday_backtest.py
 ```
+
+> ## ⚠️ `intraday.py`（`IntradayBook`）当前没有被生产调用链触发
+>
+> `IntradayBook` 的止盈保护 / 14:00 撤单重挂 / 14:50 清仓买回，只能通过
+> `OrderManagementPipeline.run_session()` 驱动（见下方"细节 6"）。2026-12-09
+> 核实过：**`run_session` 在整个代码库里没有任何生产调用点**——Web 后端唯一
+> 的下单入口 `web/backend/signal_service.py::execute_orders` 只调用
+> `execute_full_pipeline`（一次性提交目标仓位），从未调用过 `run_session`；
+> 夜跑调度、任何定时任务也都没有调用它。`run_session` 现在只被
+> `test/order_management/test/test_pipeline.py` 单测触发。
+>
+> 这不代表 `IntradayBook` 的逻辑有问题——它本身用 `intraday_backtest.py` 认真
+> 回测调过参（2026-12-08/09 两次迭代，删过又加回"尾盘买回"，因为实测两年
+> 收益会差 6 个百分点以上），逻辑是可信的。**问题纯粹是"接上了模拟盘之后，
+> 开盘后系统不会在盘中每 5 分钟检查一次这些规则"**——没有任何代码在调用
+> 这条路径。同理，`XtQuantExecutor.poll_broker_reports`（见细节 3）设计上
+> 挂在 `run_session` 的 tick 循环里，`run_session` 没被调用，它也不会在生产
+> 环境里真正执行。
+>
+> 2026-12-09 已和维护者确认：暂不接入，先在文档里标注清楚，等后续决定要不要
+> 把 `run_session` 接进 Web 后端的下单入口。
 
 日内阈值在 `strategy_params.json` 的 `intraday_risk`。`default` 是全部股票的统一参数。行业 ETF、国债、黄金在 `codes` 里按代码各写一行，例如 `518880`。表里没有的代码用 `default`。09:30 仍由策略层给出目标持仓，再交给 `IntradayBook.note_targets` 和 `on_open`。之后每 5 分钟调用 `tick`。
 
-典型串联：
+典型串联（当前生产实际走的路径，不含 intraday 盘中循环）：
 
 ```text
 StrategyPipeline → final_holdings (code + weight)
@@ -37,7 +60,7 @@ StrategyPipeline → final_holdings (code + weight)
 
 工作流：订单生成 → 按时段执行 → XtQuant 提交 → 目标股数 vs 券商持仓对账。
 
-订单集合：`zstock_orders`（`created` → `pending` → `filled` / `partial_filled` / `cancelled` / `rejected`）。
+订单集合：`zstock_orders`（`created` → `pending` → `filled` / `partial_filled` / `cancelled` / `rejected` / `pending_cancel`；撤单请求本身失败会落 `cancel_failed`，不是终态，可以再次 `cancel_order`）。
 
 ---
 
@@ -191,6 +214,8 @@ stateDiagram-v2
   pending --> partial_filled: on_trade 部分成交
   pending --> filled: on_trade / on_order_status 全成
   pending --> pending_cancel: cancel_order 已发请求
+  pending --> cancel_failed: cancel_order 发送本身失败（非终态，可再次撤单）
+  cancel_failed --> pending_cancel: 再次 cancel_order 成功
   partial_filled --> filled: 继续成交满量
   partial_filled --> pending_cancel: cancel_order
   pending_cancel --> cancelled: on_order_status cancelled
@@ -219,7 +244,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  P[pipeline<br/>编排] --> OG[orders<br/>生成/落库]
+  P[pipeline<br/>execute_full_pipeline<br/>生产唯一入口] --> OG[orders<br/>生成/落库]
   P --> ES[timing<br/>选时段]
   P --> XE[broker<br/>下单/查账]
   P --> TS[orders<br/>对账]
@@ -228,6 +253,10 @@ flowchart LR
   XE -->|pending/fills| DB
   XE <-->|HTTP 桥| QMT[QMT]
   TS -->|对比| XE
+
+  RS["pipeline.run_session<br/>⚠️ 无生产调用点"] -.-> IB[intraday<br/>IntradayBook]
+  RS -.->|每个 tick 前| PR[broker.poll_broker_reports]
+  PR -.-> XE
 ```
 
 ---
@@ -289,7 +318,8 @@ flowchart LR
 |------|------|
 | 09:15–09:25 | `auction_sell`（仅限价卖；买单 deferred） |
 | 09:25–09:30 / 午休 / 盘外 | `closed` |
-| 09:30–11:30、13:00–14:57 | `twap_buy`（连续竞价分批） |
+| 09:30–14:50 | `twap_buy`（连续竞价分批） |
+| 14:50–14:57 | `limit`（只整笔挂限价，不再拆批；和 `final` 走同一执行分支） |
 | 14:57–15:00 | `final`（收盘集合竞价，仅限价） |
 
 ### 6. `OrderManagementPipeline`（`pipeline.py`）
@@ -297,6 +327,23 @@ flowchart LR
 | 方法 | 作用 |
 |------|------|
 | `__init__` | 组装 OrderGenerator / XtQuantExecutor / TradeSettlement / ExecutionStrategy |
-| `execute_full_pipeline` | 完整管道：补行情/持仓/资金 → 生成订单 → 时段执行 → 落库 → 对账；返回摘要 Dict |
+| `execute_full_pipeline` | 完整管道：补行情/持仓/资金 → 生成订单 → 时段执行 → 落库 → 对账；返回摘要 Dict。**这是生产唯一会被调用的入口** |
+| `run_session` | 09:30 提交目标仓后，按给定时刻（默认每 5 分钟）循环调 `IntradayBook.tick` + `poll_broker_reports`。⚠️ **见上方警告，当前没有生产调用点，只被单测触发** |
 
 导出见包 `__init__`：`OrderGenerator`、`TradeSettlement`、`XtQuantExecutor`、`QMTClientFactory`、`QMTConnectionError`、`ExecutionStrategy`、`OrderManagementPipeline`。
+
+### 7. `IntradayBook`（`intraday.py`）⚠️ 见上方"未接入生产"说明
+
+| 方法 / 函数 | 作用 |
+|------|------|
+| `load_risk_table` | 从 `strategy_params.json` 的 `intraday_risk` 读出 `RiskTable`（default + 按代码覆盖） |
+| `risk_row_for` | 按代码取对应的风控参数行，表里没有的代码用 `default` |
+| `note_targets` | 09:30 记下策略当天要持有的代码（盘中被卖掉的，14:50 才买回这些） |
+| `sync` | 用券商持仓同步本地账本（volume / can_use / cost） |
+| `on_open` | 09:30：清空昨天的浮盈监听状态，今天重新从成本价判断 |
+| `tick` | 按时刻派发：5 分钟一次浮盈检查，14:00 一次重挂，14:50 一次撤单买回 |
+| `on_prices` | 每 5 分钟：浮盈超过激活线后跟踪峰值，回撤够给回线就卖出锁定利润 |
+| `on_resubmit` | 14:00：未成交单撤销后按最新价原方向原数量重新挂单 |
+| `on_cancel_and_rebuy` | 14:50：撤光全部未成交；今天策略要的、盘中被风控卖掉的买回来 |
+
+`script/intraday_sim.py::simulate_day` 是这套规则的回测回放版本（按 5 分钟 K 线逐根调用上述方法），供 `strategy_management/script/intraday_backtest.py` 做日内策略的历史回测，不是生产路径。

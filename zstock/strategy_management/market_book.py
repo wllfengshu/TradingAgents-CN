@@ -35,7 +35,7 @@ from zstock.common.utils.common_utils import normalize_code, normalize_date
 logger = logging.getLogger(__name__)
 
 
-def _cfg(params: Optional[dict] = None) -> Dict[str, object]:
+def resolve_book_cfg(params: Optional[dict] = None) -> Dict[str, object]:
     return get_book_regime_config(params)
 
 DEFENSE_BOND_WEIGHT = 0.70
@@ -60,7 +60,7 @@ class BookDecision:
     detail: Dict[str, object] = field(default_factory=dict)
 
 
-def _window(values: Sequence[float], i: int, length: int) -> Optional[List[float]]:
+def trailing_chunk(values: Sequence[float], i: int, length: int) -> Optional[List[float]]:
     if i - length + 1 < 0:
         return None
     chunk = list(values[i - length + 1 : i + 1])
@@ -69,8 +69,8 @@ def _window(values: Sequence[float], i: int, length: int) -> Optional[List[float
     return [float(v) for v in chunk]
 
 
-def _sma(values: Sequence[float], i: int, window: int) -> Optional[float]:
-    chunk = _window(values, i, window)
+def sma(values: Sequence[float], i: int, window: int) -> Optional[float]:
+    chunk = trailing_chunk(values, i, window)
     if chunk is None:
         return None
     return sum(chunk) / float(len(chunk))
@@ -113,7 +113,7 @@ def _momentum_score(prices: Sequence[float]) -> float:
     return annualized * r2
 
 
-def _annual_vol(returns: Sequence[float]) -> float:
+def annual_vol(returns: Sequence[float]) -> float:
     n = len(returns)
     if n < 2:
         return 0.0
@@ -122,7 +122,7 @@ def _annual_vol(returns: Sequence[float]) -> float:
     return math.sqrt(var) * math.sqrt(252.0)
 
 
-def _portfolio_vol(series: Sequence[Sequence[float]], weights: Sequence[float]) -> float:
+def portfolio_vol(series: Sequence[Sequence[float]], weights: Sequence[float]) -> float:
     n = len(weights)
     if n == 0:
         return 0.0
@@ -140,7 +140,7 @@ def _portfolio_vol(series: Sequence[Sequence[float]], weights: Sequence[float]) 
     return math.sqrt(max(var, 0.0)) * math.sqrt(252.0)
 
 
-def _cap_weights(weights: Dict[str, float], cap: float) -> Dict[str, float]:
+def cap_weights(weights: Dict[str, float], cap: float) -> Dict[str, float]:
     capped = dict(weights)
     for _ in range(len(capped) + 1):
         over = [code for code, weight in capped.items() if weight > cap + 1e-12]
@@ -160,7 +160,7 @@ def _cap_weights(weights: Dict[str, float], cap: float) -> Dict[str, float]:
     return capped
 
 
-def _pick_codes(
+def pick_codes(
     ranked: List[tuple[float, str]],
     held: Iterable[str],
     *,
@@ -186,17 +186,17 @@ def _pick_codes(
     return chosen
 
 
-def _ready(
+def is_ready(
     closes: Dict[str, Sequence[float]],
     code: str,
     i: int,
     params: Optional[dict] = None,
 ) -> bool:
-    cfg = _cfg(params)
+    cfg = resolve_book_cfg(params)
     series = closes.get(code) or []
     if i < 0 or i >= len(series):
         return False
-    return _window(series, i, int(cfg["min_history"])) is not None
+    return trailing_chunk(series, i, int(cfg["min_history"])) is not None
 
 
 def _gold_sleeve_ok(
@@ -205,7 +205,7 @@ def _gold_sleeve_ok(
     params: Optional[dict] = None,
 ) -> bool:
     """袖套趋势：收盘站上 MA_short，且 MA_short > MA_trend。黄金和银行 ETF 共用。"""
-    cfg = _cfg(params)
+    cfg = resolve_book_cfg(params)
     short_n = int(cfg.get("gold_ma_short", 20) or 20)
     trend_n = int(cfg.get("gold_ma_trend", 60) or 60)
     if short_n <= 0 or trend_n <= short_n:
@@ -213,14 +213,14 @@ def _gold_sleeve_ok(
     if i < 0 or i >= len(closes):
         return False
     px = closes[i]
-    ma_short = _sma(closes, i, short_n)
-    ma_trend = _sma(closes, i, trend_n)
+    ma_short = sma(closes, i, short_n)
+    ma_trend = sma(closes, i, trend_n)
     if px is None or ma_short is None or ma_trend is None:
         return False
     return float(px) > float(ma_short) and float(ma_short) > float(ma_trend)
 
 
-def _trailing_ret(series: Sequence[float], i: int, window: int) -> Optional[float]:
+def trailing_ret(series: Sequence[float], i: int, window: int) -> Optional[float]:
     if i < window or i >= len(series):
         return None
     base = float(series[i - window])
@@ -230,14 +230,14 @@ def _trailing_ret(series: Sequence[float], i: int, window: int) -> Optional[floa
     return last / base - 1.0
 
 
-def _end_i(closes: Dict[str, Sequence[float]], code: str) -> int:
+def end_i(closes: Dict[str, Sequence[float]], code: str) -> int:
     """各标的用自己序列末索引，避免长短历史混用 max(len)-1 把短序列整段踢掉。"""
     series = closes.get(code) or []
     return len(series) - 1
 
 
 
-def _defense_trend_ok(
+def defense_trend_ok(
     closes: Dict[str, Sequence[float]],
     code: str,
     params: Optional[dict] = None,
@@ -245,7 +245,7 @@ def _defense_trend_ok(
     """收盘站上 20 日均线，且 20 日均线高于 60 日均线。历史不够则不达标。"""
     series = list(closes.get(code) or [])
     i = len(series) - 1
-    if i < 0 or not _ready(closes, code, i, params=params):
+    if i < 0 or not is_ready(closes, code, i, params=params):
         return False
     return _gold_sleeve_ok(series, i, params=params)
 
@@ -269,7 +269,7 @@ def park_treasury(
 ) -> pd.DataFrame:
     """把权重缺口补进国债，使目标权重之和为 1。"""
     if bond is None:
-        bond = str(_cfg(params)["bond_code"])
+        bond = str(resolve_book_cfg(params)["bond_code"])
     if holdings is None or holdings.empty or "weight" not in getattr(holdings, "columns", []):
         return holdings_frame({bond: 1.0})
     frame = holdings.copy()
@@ -326,7 +326,7 @@ def needs_book_trade(
     params: Optional[dict] = None,
 ) -> bool:
     """股票和 ETF 偏离超过 band，或当前权重之和低于利用率下限时需要调仓。"""
-    cfg = _cfg(params)
+    cfg = resolve_book_cfg(params)
     if band is None:
         band = float(cfg["rebalance_band"])
     if min_utilization is None:

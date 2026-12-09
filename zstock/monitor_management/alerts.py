@@ -22,10 +22,12 @@ async def send_alert_async(content: str) -> bool:
 
     返回是否真的推送成功，仅供日志/观测使用；调用方不应据此改变自己的主流程。
     """
+    from zstock.monitor_management.event_log import event_source
     from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
 
     try:
-        await asyncio.to_thread(send_markdown, content)
+        with event_source("alert"):
+            await asyncio.to_thread(send_markdown, content)
         return True
     except WeComUnavailable as e:
         logger.warning("告警推送跳过: %s", e)

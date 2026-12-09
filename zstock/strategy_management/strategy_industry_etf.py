@@ -21,12 +21,12 @@ def bond_code(
     closes: Dict[str, Sequence[float]], i: int, params: Optional[dict] = None
 ) -> str:
     """行业仓剩余资金买哪只国债。十年国债日线够长用十年，否则用五年。"""
-    from zstock.strategy_management.market_book import _cfg, _ready
+    from zstock.strategy_management.market_book import is_ready, resolve_book_cfg
 
-    cfg = _cfg(params)
+    cfg = resolve_book_cfg(params)
     bond = str(cfg["bond_code"])
     fallback = str(cfg["bond_fallback"])
-    if _ready(closes, bond, i, params=params):
+    if is_ready(closes, bond, i, params=params):
         return bond
     return fallback
 
@@ -38,19 +38,19 @@ def industry_targets(
 ) -> Dict[str, float]:
     """七只行业 ETF 的动量权重，剩余买入国债。"""
     from zstock.strategy_management.market_book import (
-        _annual_vol,
-        _cap_weights,
-        _cfg,
-        _end_i,
-        _pick_codes,
-        _portfolio_vol,
-        _ready,
-        _sma,
-        _trailing_ret,
-        _window,
+        annual_vol,
+        cap_weights,
+        end_i,
+        is_ready,
+        pick_codes,
+        portfolio_vol,
+        resolve_book_cfg,
+        sma,
+        trailing_chunk,
+        trailing_ret,
     )
 
-    cfg = _cfg(params)
+    cfg = resolve_book_cfg(params)
     industry_etfs = cfg["industry_etfs"]
     mom_window = int(cfg["mom_window"])
     vol_window = int(cfg["vol_window"])
@@ -67,9 +67,9 @@ def industry_targets(
         return {str(cfg["bond_code"]): 1.0}
     held_set = [code for code in (held or []) if code in industry_etfs]
     index_series = closes.get(index_code) or []
-    index_i = _end_i(closes, index_code)
+    index_i = end_i(closes, index_code)
     index_ret = (
-        _trailing_ret(index_series, index_i, mom_window) if index_i >= 0 else None
+        trailing_ret(index_series, index_i, mom_window) if index_i >= 0 else None
     )
     if index_ret is None:
         # 指数数据缺失/历史不够：没法验证"不输大盘"这条核心准入条件，不能悄悄放行。
@@ -80,18 +80,18 @@ def industry_targets(
             index_code,
             mom_window,
         )
-        bond = bond_code(closes, _end_i(closes, str(cfg["bond_code"])), params=params)
+        bond = bond_code(closes, end_i(closes, str(cfg["bond_code"])), params=params)
         return {bond: 1.0}
     ranked: List[tuple[float, str]] = []
     positive_n = 0
     for code in industry_etfs:
         series = closes.get(code) or []
-        i = _end_i(closes, code)
+        i = end_i(closes, code)
         if i < 0:
             continue
-        if not _ready(closes, code, i, params=params):
+        if not is_ready(closes, code, i, params=params):
             continue
-        etf_ret = _trailing_ret(series, i, mom_window)
+        etf_ret = trailing_ret(series, i, mom_window)
         score = float(etf_ret) if etf_ret is not None and etf_ret > 0 else 0.0
         if score > 0:
             positive_n += 1
@@ -100,27 +100,27 @@ def industry_targets(
         if etf_ret < index_ret + rel_gate:
             continue
         if exit_ma20:
-            ma = _sma(series, i, 20)
+            ma = sma(series, i, 20)
             px = series[i] if 0 <= i < len(series) else None
             if ma is not None and px is not None and px < ma:
                 continue
         ranked.append((score, code))
     ranked.sort(reverse=True)
-    chosen = _pick_codes(
+    chosen = pick_codes(
         ranked, held_set, top_n=top_n, rank_buffer=rank_buffer
     )
     if exit_ma20:
         filtered = []
         for code in chosen:
             series = closes.get(code) or []
-            i = _end_i(closes, code)
-            ma = _sma(series, i, 20)
+            i = end_i(closes, code)
+            ma = sma(series, i, 20)
             px = series[i] if 0 <= i < len(series) else None
             if ma is not None and px is not None and px < ma:
                 continue
             filtered.append(code)
         chosen = filtered
-    bond = bond_code(closes, _end_i(closes, str(cfg["bond_code"])), params=params)
+    bond = bond_code(closes, end_i(closes, str(cfg["bond_code"])), params=params)
     if not chosen:
         return {bond: 1.0}
 
@@ -128,12 +128,12 @@ def industry_targets(
     vols: List[float] = []
     series_ret: List[List[float]] = []
     for code in chosen:
-        i = _end_i(closes, code)
-        prices = _window(closes[code], i, vol_window + 1)
+        i = end_i(closes, code)
+        prices = trailing_chunk(closes[code], i, vol_window + 1)
         if prices is None:
             continue
         rets = [prices[k] / prices[k - 1] - 1.0 for k in range(1, len(prices))]
-        vol = _annual_vol(rets)
+        vol = annual_vol(rets)
         if vol <= 1e-6:
             continue
         kept.append(code)
@@ -143,10 +143,10 @@ def industry_targets(
         return {bond: 1.0}
     inv = [1.0 / vol for vol in vols]
     total = sum(inv)
-    raw = _cap_weights(
+    raw = cap_weights(
         {code: weight / total for code, weight in zip(kept, inv)}, max_weight
     )
-    port = _portfolio_vol(series_ret, [raw[code] for code in kept])
+    port = portfolio_vol(series_ret, [raw[code] for code in kept])
     scale = vol_target / port if port > vol_target else 1.0
     targets: Dict[str, float] = {}
     used = 0.0

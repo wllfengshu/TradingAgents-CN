@@ -4,7 +4,7 @@
 步骤：
   1. sync_ohlcv          （stockdb → zstock_ohlcv）
   2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
-  3. sync_lhb            （akshare → zstock_lhb；失败不阻断后续步骤，见下）
+  3. sync_lhb            （stockdb → zstock_lhb；失败不阻断后续步骤，见下）
   4. precompute_factors  （写入 zstock_factor_*）
   5. shadow              （最新交易日的目标仓，不下单）
   6. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
@@ -218,7 +218,7 @@ async def run_nightly(args: argparse.Namespace) -> int:
         logger.info("[2/6] sync_capital_flow 跳过")
 
     if not args.skip_sync and not args.skip_lhb:
-        logger.info("[3/6] sync_lhb (akshare)")
+        logger.info("[3/6] sync_lhb (stockdb)")
         try:
             result = await _run_lhb_sync(sync_start, end)
             summary["steps"]["lhb"] = {"ok": True, **(result or {})}

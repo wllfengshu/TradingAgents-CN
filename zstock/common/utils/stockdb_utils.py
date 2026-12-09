@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence
@@ -457,45 +458,59 @@ def _bars_frame(code: str, rows: list) -> pd.DataFrame:
 def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> pd.DataFrame:
     """指数日线：sdk.get_price + 交易所后缀，字段名和个股路径（_bars_frame）
     对齐（trade_date/open/high/low/close/volume/amount），money→amount。
-    取不到或代码本身不是指数时返回空表，让调用方按"无数据"处理，不编造。
+
+    get_price 打远端（默认 12328），连接重置时经常直接空返回或抛错。
+    空结果和异常都重试几次，避免一次抖动把整次 OHLCV 同步打成失败。
+    仍取不到时返回空表，让调用方按「无数据」处理，不编造。
     """
     empty = pd.DataFrame(
         columns=["code", "trade_date", "open", "high", "low", "close", "volume", "amount"]
     )
-    try:
-        full_code = sdk.normalize_code(code)
-    except Exception as e:
-        logger.warning("指数 %s normalize_code 失败: %s", code, e)
-        return empty
-    try:
-        raw = sdk.get_price(
-            full_code,
-            start_date=normalize_date(start),
-            end_date=normalize_date(end),
-            frequency=frequency,
-            fields=["open", "high", "low", "close", "volume", "money"],
-        )
-    except Exception as e:
-        logger.warning("指数 %s(%s) get_price 失败: %s", code, full_code, e)
-        return empty
-    rows = _as_records(raw)
-    if not rows:
-        return empty
-    records = []
-    for row in rows:
-        records.append(
-            {
-                "code": code,
-                "trade_date": _normalize_bar_timestamp(row.get("index") or row.get("date")),
-                "open": row.get("open"),
-                "high": row.get("high"),
-                "low": row.get("low"),
-                "close": row.get("close"),
-                "volume": row.get("volume"),
-                "amount": row.get("money"),
-            }
-        )
-    return pd.DataFrame(records)
+    start_n = normalize_date(start)
+    end_n = normalize_date(end)
+    last_err: Optional[BaseException] = None
+    for attempt in range(3):
+        try:
+            full_code = sdk.normalize_code(code)
+            raw = sdk.get_price(
+                full_code,
+                start_date=start_n,
+                end_date=end_n,
+                frequency=frequency,
+                fields=["open", "high", "low", "close", "volume", "money"],
+            )
+        except Exception as e:
+            last_err = e
+            logger.warning(
+                "指数 %s get_price 第 %s 次失败: %s", code, attempt + 1, e
+            )
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        rows = _as_records(raw)
+        if rows:
+            records = []
+            for row in rows:
+                records.append(
+                    {
+                        "code": code,
+                        "trade_date": _normalize_bar_timestamp(
+                            row.get("index") or row.get("date")
+                        ),
+                        "open": row.get("open"),
+                        "high": row.get("high"),
+                        "low": row.get("low"),
+                        "close": row.get("close"),
+                        "volume": row.get("volume"),
+                        "amount": row.get("money"),
+                    }
+                )
+            return pd.DataFrame(records)
+        last_err = None
+        logger.warning("指数 %s get_price 第 %s 次返回空", code, attempt + 1)
+        time.sleep(0.4 * (attempt + 1))
+    if last_err is not None:
+        logger.warning("指数 %s get_price 重试后仍失败: %s", code, last_err)
+    return empty
 
 
 def _trade_days(sdk, start: str, end: str) -> List[str]:

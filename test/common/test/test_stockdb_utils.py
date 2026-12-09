@@ -76,6 +76,88 @@ def test_stockdb_require_and_flow_error():
         client.get_money_flow(["600000"], "2024-01-01", "2024-01-02")
 
 
+def test_get_billboard_list_passes_through_list_of_dicts():
+    class Sdk:
+        def get_billboard_list(self, stock_list=None, start_date=None, end_date=None, count=None):
+            assert stock_list is None
+            assert start_date == "2026-12-01"
+            assert end_date == "2026-12-09"
+            return [
+                {"code": "000062", "day": "2026-12-07", "buy_value": 1.0},
+                "not-a-dict-should-be-dropped",
+            ]
+
+    client = StockDbClient(sdk=Sdk())
+    client.connect()
+    rows = client.get_billboard_list("2026-12-01", "2026-12-09")
+    assert rows == [{"code": "000062", "day": "2026-12-07", "buy_value": 1.0}]
+
+
+def test_get_billboard_list_converts_dataframe_return():
+    import pandas as pd
+
+    class Sdk:
+        def get_billboard_list(self, stock_list=None, start_date=None, end_date=None, count=None):
+            return pd.DataFrame([{"code": "000062", "day": "2026-12-07", "buy_value": 1.0}])
+
+    client = StockDbClient(sdk=Sdk())
+    client.connect()
+    rows = client.get_billboard_list("2026-12-01", "2026-12-09")
+    assert rows == [{"code": "000062", "day": "2026-12-07", "buy_value": 1.0}]
+
+
+def test_get_billboard_list_missing_api_raises():
+    client = StockDbClient(sdk=object())
+    client.connect()
+    with pytest.raises(StockDbError, match="get_billboard_list"):
+        client.get_billboard_list("2026-12-01", "2026-12-09")
+
+
+def test_get_billboard_list_unexpected_type_raises():
+    class Sdk:
+        def get_billboard_list(self, **kwargs):
+            return "not a list or dataframe"
+
+    client = StockDbClient(sdk=Sdk())
+    client.connect()
+    with pytest.raises(StockDbError, match="未预期的类型"):
+        client.get_billboard_list("2026-12-01", "2026-12-09")
+
+
+def test_index_bars_retries_then_returns_rows(monkeypatch):
+    from zstock.common.utils import stockdb_utils as su
+
+    monkeypatch.setattr(su.time, "sleep", lambda *_a, **_k: None)
+    calls = {"n": 0}
+
+    class Sdk:
+        def normalize_code(self, code):
+            return f"{code}.XSHE"
+
+        def get_price(self, full_code, **kwargs):
+            calls["n"] += 1
+            if calls["n"] < 2:
+                raise RuntimeError("connection reset")
+            return [
+                {
+                    "index": "2026-12-08",
+                    "open": 1,
+                    "high": 2,
+                    "low": 0.5,
+                    "close": 1.5,
+                    "volume": 10,
+                    "money": 20,
+                }
+            ]
+
+    frame = su._index_bars_frame(Sdk(), "399300", "2026-12-08", "2026-12-09", "1d")
+    assert calls["n"] == 2
+    assert len(frame) == 1
+    assert frame["trade_date"].iloc[0] == "2026-12-08"
+    assert frame["close"].iloc[0] == 1.5
+    assert frame["amount"].iloc[0] == 20
+
+
 def test_group_bars_single_symbol_list_and_minute_frame():
     from zstock.common.utils.stockdb_utils import _bars_frame
 

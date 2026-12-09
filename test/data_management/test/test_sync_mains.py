@@ -144,7 +144,7 @@ async def test_sync_capital_flow_stockdb(monkeypatch):
 async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
     from zstock.data_management.script import nightly_pipeline as np
 
-    calls = {"ohlcv": 0, "flow": 0, "factors": 0}
+    calls = {"ohlcv": 0, "flow": 0, "lhb": 0, "factors": 0}
 
     async def fake_ohlcv(start, end):
         calls["ohlcv"] += 1
@@ -153,13 +153,29 @@ async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
         calls["flow"] += 1
         return 0
 
+    async def fake_lhb(start, end):
+        # 不真的打外部 stockdb 接口（测试不该依赖真实网络）。
+        calls["lhb"] += 1
+        return {"written": 0, "total": 0}
+
     async def fake_pre(start, end, lookback):
         calls["factors"] += 1
         return {"market": 1}
 
+    async def fake_completeness(trade_date, **kwargs):
+        # 第 6 步打真实 Mongo，"今天"是否完整取决于夜跑是否已经跑过——
+        # 不 mock 会让这个测试随运行时刻真假不定，和这里要测的"按 skip
+        # 标志决定跑哪几步"完全无关。
+        return {"ok": True, "window": {"start": trade_date, "end": trade_date}}
+
     monkeypatch.setattr(np, "_run_ohlcv_sync", fake_ohlcv)
     monkeypatch.setattr(np, "_run_capital_flow_sync", fake_flow)
+    monkeypatch.setattr(np, "_run_lhb_sync", fake_lhb)
     monkeypatch.setattr(np, "_run_precompute", fake_pre)
+    monkeypatch.setattr(
+        "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
+        fake_completeness,
+    )
 
     args = np._parse_args(
         [
@@ -170,10 +186,10 @@ async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
         ]
     )
     assert await np.run_nightly(args) == 0
-    assert calls == {"ohlcv": 0, "flow": 0, "factors": 0}
+    assert calls == {"ohlcv": 0, "flow": 0, "lhb": 0, "factors": 0}
 
     args2 = np._parse_args(
         ["--sync-days", "3", "--factor-days", "2", "--log-dir", str(tmp_path)]
     )
     assert await np.run_nightly(args2) == 0
-    assert calls == {"ohlcv": 1, "flow": 1, "factors": 1}
+    assert calls == {"ohlcv": 1, "flow": 1, "lhb": 1, "factors": 1}

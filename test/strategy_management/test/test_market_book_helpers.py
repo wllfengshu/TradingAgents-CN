@@ -27,35 +27,35 @@ from zstock.strategy_management.strategy_industry_etf import bond_code, industry
 
 
 def test_window_sma_trailing_slope_vol():
-    assert mb._window([1, 2, 3], 1, 3) is None
-    assert mb._window([1, 2, 0], 2, 3) is None
-    assert mb._window([1.0, 2.0, 3.0], 2, 3) == [1.0, 2.0, 3.0]
-    assert mb._sma([1.0, 2.0, 3.0], 2, 3) == pytest.approx(2.0)
+    assert mb.trailing_chunk([1, 2, 3], 1, 3) is None
+    assert mb.trailing_chunk([1, 2, 0], 2, 3) is None
+    assert mb.trailing_chunk([1.0, 2.0, 3.0], 2, 3) == [1.0, 2.0, 3.0]
+    assert mb.sma([1.0, 2.0, 3.0], 2, 3) == pytest.approx(2.0)
     assert mb._trailing_return([1.0, 1.1, 1.2], 2, 2) == pytest.approx(0.2)
     assert mb._trailing_return([1.0, 1.1], 0, 2) is None
     slope, r2 = mb._slope_r2([100.0, 101.0, 102.5, 104.0, 106.0])
     assert slope > 0 and r2 >= 0
     assert mb._momentum_score([100.0, 99.0, 98.0]) == 0.0
     assert mb._momentum_score([100.0, 101.0, 103.0, 106.0, 110.0]) >= 0.0
-    assert mb._annual_vol([0.01]) == 0.0
-    assert mb._annual_vol([0.01, -0.01, 0.02]) > 0
-    assert mb._portfolio_vol([], []) == 0.0
-    assert mb._portfolio_vol([[0.01], [0.02]], [0.5, 0.5]) == 0.0
-    vol = mb._portfolio_vol([[0.01, 0.02, -0.01], [0.0, 0.01, 0.01]], [0.6, 0.4])
+    assert mb.annual_vol([0.01]) == 0.0
+    assert mb.annual_vol([0.01, -0.01, 0.02]) > 0
+    assert mb.portfolio_vol([], []) == 0.0
+    assert mb.portfolio_vol([[0.01], [0.02]], [0.5, 0.5]) == 0.0
+    vol = mb.portfolio_vol([[0.01, 0.02, -0.01], [0.0, 0.01, 0.01]], [0.6, 0.4])
     assert vol >= 0
 
 
 def test_cap_pick_ready_bond_gold():
-    capped = mb._cap_weights({"a": 0.6, "b": 0.3, "c": 0.1}, 0.4)
+    capped = mb.cap_weights({"a": 0.6, "b": 0.3, "c": 0.1}, 0.4)
     assert capped["a"] == pytest.approx(0.4)
     assert abs(sum(capped.values()) - 1.0) < 1e-8
     ranked = [(0.9, "x"), (0.8, "y"), (0.7, "z"), (0.6, "w")]
-    picked = mb._pick_codes(ranked, held=["z", "w"])
+    picked = mb.pick_codes(ranked, held=["z", "w"])
     assert len(picked) <= mb.TOP_N
     assert "z" in picked or "x" in picked
     closes = {BOND: [1.0] * 80, "FALL": [1.0] * 80}
-    assert mb._ready(closes, BOND, 70)
-    assert not mb._ready(closes, "MISSING", 10)
+    assert mb.is_ready(closes, BOND, 70)
+    assert not mb.is_ready(closes, "MISSING", 10)
     assert bond_code(closes, 70) == BOND
     assert bond_code({}, 0) != BOND or bond_code({}, 0) == mb.BOND_FALLBACK
     # 上升趋势：close>MA20 且 MA20>MA60 → 允许黄金

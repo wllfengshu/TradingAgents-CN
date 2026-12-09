@@ -75,11 +75,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
-  listOrders: (q?: { code?: string; status?: string; env?: string }) => {
+  listOrders: (q?: { code?: string; status?: string; env?: string; trade_date?: string }) => {
     const params = new URLSearchParams()
     if (q?.code) params.set('code', q.code)
     if (q?.status) params.set('status', q.status)
     if (q?.env) params.set('env', q.env)
+    if (q?.trade_date) params.set('trade_date', q.trade_date)
     const qs = params.toString()
     return request<{ items: OrderRow[]; count: number }>(`/api/orders${qs ? `?${qs}` : ''}`)
   },
@@ -88,6 +89,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
+  monitorOverview: () => request<MonitorOverview>('/api/monitor/overview'),
+  monitorEvents: (kind?: 'ai' | 'wecom') =>
+    request<{ items: MonitorEvent[]; source_labels: Record<string, string> }>(
+      kind ? `/api/monitor/events?kind=${kind}` : '/api/monitor/events',
+    ),
+  monitorRun: (script: 'premarket_review' | 'premarket_scheduler', action: string) =>
+    request<{ accepted?: boolean; job_id?: string; status?: string; message?: string }>(
+      '/api/monitor/run',
+      { method: 'POST', body: JSON.stringify({ script, action }) },
+    ),
   sourcesStatus: () => request<{ items: SourceStatus[] }>('/api/sources/status'),
   sourcesTest: (source: 'akshare' | 'qmt_bridge' | 'stockdb' | 'all') =>
     request<{ items: SourceStatus[] }>('/api/sources/test', {
@@ -308,6 +319,58 @@ export type NightlyStatus = {
 }
 
 export type OrderRow = Record<string, unknown> & { id: string }
+
+export type MonitorEvent = {
+  id: string
+  kind: 'ai' | 'wecom' | string
+  status: string
+  source: string
+  summary: string
+  created_at: string
+  detail?: {
+    model?: string
+    elapsed_ms?: number
+    prompt_chars?: number
+    prompt_preview?: string
+    error?: string
+    content?: string
+    chunks?: number
+    analysis?: {
+      risk_level?: string
+      summary?: string
+      issues?: string[]
+      recommendation?: string
+    } | null
+  }
+}
+
+export type MonitorOverview = {
+  llm_configured: boolean
+  wecom_configured: boolean
+  llm_model?: string
+  scheduler?: {
+    enabled?: boolean
+    schedule?: string | null
+    next_run?: string | null
+    last_run?: string | null
+    last_status?: string | null
+    last_message?: string | null
+    status?: string | null
+    error?: string
+  }
+  counts: {
+    ai_ok: number
+    ai_error: number
+    ai_skipped: number
+    wecom_ok: number
+    wecom_error: number
+    wecom_skipped: number
+  }
+  daily: { date: string; ai: number; wecom: number }[]
+  latest_ai?: MonitorEvent | null
+  latest_wecom?: MonitorEvent | null
+  source_labels: Record<string, string>
+}
 
 export type SourceStatus = {
   id: string

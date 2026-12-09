@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -63,15 +64,36 @@ def analyze(prompt: str, *, timeout: float = 60.0) -> Dict[str, Any]:
 
     没配置 DASHSCOPE_API_KEY、请求失败、或者模型没按格式回复，都抛
     LLMUnavailable，调用方捕获后把"AI 分析"这一步标记为跳过。
+    每次调用（含跳过/失败）写入监控事件，供 Web「监控」页查看。
     """
+    started = time.perf_counter()
     cfg = _dashscope_config()
+    model = (cfg or {}).get("model") or ""
     if cfg is None:
-        raise LLMUnavailable("未配置 DASHSCOPE_API_KEY，跳过 AI 分析")
+        err = "未配置 DASHSCOPE_API_KEY，跳过 AI 分析"
+        _record_ai(
+            status="skipped",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err)
 
     try:
         import requests
     except ImportError as e:
-        raise LLMUnavailable(f"requests 未安装: {e}") from e
+        err = f"requests 未安装: {e}"
+        _record_ai(
+            status="error",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err) from e
 
     url = f"{cfg['base_url']}/chat/completions"
     headers = {
@@ -94,31 +116,119 @@ def analyze(prompt: str, *, timeout: float = 60.0) -> Dict[str, Any]:
     try:
         resp = requests.post(url, headers=headers, json=body, timeout=timeout)
     except Exception as e:
-        raise LLMUnavailable(f"调用 LLM 失败: {e}") from e
+        err = f"调用 LLM 失败: {e}"
+        _record_ai(
+            status="error",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err) from e
 
     if resp.status_code != 200:
-        raise LLMUnavailable(f"LLM 返回 HTTP {resp.status_code}: {resp.text[:300]}")
+        err = f"LLM 返回 HTTP {resp.status_code}: {resp.text[:300]}"
+        _record_ai(
+            status="error",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err)
 
     try:
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
     except Exception as e:
-        raise LLMUnavailable(f"LLM 响应格式不对: {e}") from e
+        err = f"LLM 响应格式不对: {e}"
+        _record_ai(
+            status="error",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err) from e
 
     parsed = _extract_json(content)
     if parsed is None:
-        raise LLMUnavailable(f"LLM 没有返回合法 JSON，原文: {content[:300]}")
+        err = f"LLM 没有返回合法 JSON，原文: {content[:300]}"
+        _record_ai(
+            status="error",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err)
 
     risk_level = str(parsed.get("risk_level") or "").lower()
     if risk_level not in {"none", "low", "medium", "high"}:
-        raise LLMUnavailable(f"LLM 返回的 risk_level 不合法: {risk_level!r}")
+        err = f"LLM 返回的 risk_level 不合法: {risk_level!r}"
+        _record_ai(
+            status="error",
+            summary=err,
+            prompt=prompt,
+            model=model,
+            elapsed_ms=_elapsed_ms(started),
+            error=err,
+        )
+        raise LLMUnavailable(err)
 
-    return {
+    result = {
         "risk_level": risk_level,
         "summary": str(parsed.get("summary") or ""),
         "issues": [str(x) for x in (parsed.get("issues") or [])],
         "recommendation": str(parsed.get("recommendation") or ""),
     }
+    _record_ai(
+        status="ok",
+        summary=f"{risk_level} · {result['summary']}"[:500],
+        prompt=prompt,
+        model=model,
+        elapsed_ms=_elapsed_ms(started),
+        analysis=result,
+    )
+    return result
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.perf_counter() - started) * 1000)
+
+
+def _record_ai(
+    *,
+    status: str,
+    summary: str,
+    prompt: str,
+    model: str,
+    elapsed_ms: int,
+    error: str = "",
+    analysis: Optional[Dict[str, Any]] = None,
+) -> None:
+    try:
+        from zstock.monitor_management.event_log import record_event
+
+        record_event(
+            "ai",
+            status,
+            summary,
+            detail={
+                "model": model,
+                "elapsed_ms": elapsed_ms,
+                "prompt_chars": len(prompt or ""),
+                "prompt_preview": (prompt or "")[:2000],
+                "error": error,
+                "analysis": analysis,
+            },
+        )
+    except Exception:
+        logger.debug("AI 事件记录失败", exc_info=True)
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:

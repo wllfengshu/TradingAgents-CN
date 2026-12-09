@@ -20,12 +20,16 @@
 ```
 
 ```text
-market_factors.py   M1 市场层
-sector_factors.py   M2 板块层
-dragon_factors.py   M3 龙头层
-force_factors.py    M4 合力层
+factors_market.py   M1 市场层
+factors_sector.py   M2 板块层
+factors_dragon.py   M3 龙头层
+factors_force.py    M4 合力层
+registry_bootstrap.py          触发 @factor 自注册，供 Web 因子目录读取
 script/precompute_factors.py   全市场预计算入库
 script/factor_evaluation.py    因子有效性测评 / 报告
+script/build_conditional_universe_and_eval.py   一次性研究脚本：复刻策略层打分/选股/
+                                主板过滤逻辑构造条件宇宙，不进生产流水线（见下方说明）
+script/run_eval_2025_2026.py   绕过 factor_evaluation.py -m 方式运行已知 bug 的包装层
 ```
 
 宇宙准入过滤见 `zstock.common.prefilters.PreFilters`；选股漏斗见 `strategy_management`。
@@ -236,6 +240,7 @@ flowchart TB
 | `f28_consistency` | 近 N 日排名 Top10% 天数（全市场板块排名） |
 | `f29_sector_breadth` | 当日上涨家数 / 成分数 |
 | `f30_sector_concentration` | Top3 成交额 / 板块总成交额 |
+| `f41_sector_turnover_crowding` | 板块拥挤度（RITC）：当日成交额占全市场比例，在板块自身历史序列里的滚动分位数 |
 
 ### 3. `DragonFactors`（M3）
 
@@ -262,6 +267,11 @@ flowchart TB
 | `f38_turnover_anomaly` | 当日换手 / 20 日均值 |
 | `f39_pb` | 收盘价 / BPS |
 | `f40_holder_change` | 股东户数相对变化 |
+| `f42_drawdown_resilience` | 板块回撤日（单日跌幅 < -3%）里个股相对板块的平均超额收益，越高越抗跌 |
+| `peer_avg_dev` | 同伴效应：板块内某因子（当前用 f42）均值，与个股相对该均值的偏离 |
+| `lottery_upl` | 近 N 日涨停天数占比（行为金融类，仅计算存库，暂不接入打分） |
+| `imax_20d` | 近 20 日单日最大涨幅（行为金融类，仅计算存库，暂不接入打分） |
+| `breakout_rate` | 近 N 日炸板率：盘中触及涨停但收盘未封住的天数占比（行为金融类，仅计算存库，暂不接入打分） |
 
 ### 4. `ForceFactors`（M4）
 
@@ -281,7 +291,7 @@ flowchart TB
 | `f_main_force_persistence` | 主力持续性 |
 | `f_mean_reversion_signal` | 均值回归信号 |
 | `sigmoid` | Sigmoid 映射工具 |
-| `lhb_bonus` | 龙虎榜加分（机构/游资等） |
+| `lhb_bonus` | 龙虎榜加分：上榜基础分 + 净买额占比够高的加分（2026-12-09 数据源改为 stockdb 后不再区分机构/游资，见下方说明） |
 
 ### 5. `script.precompute_factors`
 
@@ -305,6 +315,13 @@ flowchart TB
 | 方法 | 作用 |
 |------|------|
 | `main` | CLI：按日期区间跑 `FactorPrecomputeService` |
+
+### 6. 一次性研究脚本（不进生产流水线）
+
+| 脚本 | 作用 |
+|------|------|
+| `script/build_conditional_universe_and_eval.py` | 构造"条件宇宙"（按 M2 打分选 TopN 板块 ∩ 主板非ST）后跑因子测评。**复刻**了策略层 `factor_scoring.py::weighted_minmax_combine`、板块选择（等价 `score_sectors_from_raw`+`select_top_sectors`）、`PreFilters.apply_main_board_filter` 三段逻辑，供自身独立调用，不 import 原函数——目的是脚本自包含可审计，代价是策略层这三处逻辑如果改了公式，这里的复刻版本不会跟着变，需要人工同步。只读分析用途，不修改任何既有文件，也不在 `nightly_pipeline`/Web 任何地方被调用。 |
+| `script/run_eval_2025_2026.py` | 绕开 `factor_evaluation.py::async_main` 用 `-m` 方式运行时 `sys.modules` 查找失败的已知 bug，直接调 `FactorEvaluation.run_batch_years`；纯包装层，不含自己的业务逻辑。 |
 
 ### 7. `script.factor_evaluation.FactorEvaluation`
 

@@ -153,9 +153,7 @@ def _format_wecom_message(analysis: Dict[str, Any], prompt_summary: str) -> str:
 
 def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
     from zstock.common.utils.db_utils import _load_project_env
-    from zstock.monitor_management import collectors
-    from zstock.monitor_management.llm_client import LLMUnavailable, analyze
-    from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
+    from zstock.monitor_management.event_log import event_source
 
     # llm_client/wecom_sender 直接读 os.environ，但这条流程不碰 Mongo，不会
     # 像别的脚本那样"连库时顺带把 .env 加载进环境变量"，所以这里手动补一下，
@@ -164,6 +162,15 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
 
     cfg = _load_config()
     now = datetime.now()
+    with event_source("premarket_review"):
+        return _run_collected(cfg, now, use_llm=use_llm, push=push)
+
+
+def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: bool) -> Dict[str, Any]:
+    from zstock.monitor_management import collectors
+    from zstock.monitor_management.event_log import record_event
+    from zstock.monitor_management.llm_client import LLMUnavailable, analyze
+    from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
 
     logger.info("开始收集数据")
     targets = collectors.collect_target_positions()
@@ -201,13 +208,20 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
     else:
         result["llm_skipped"] = True
         result["llm_skip_reason"] = "--no-llm"
+        record_event(
+            "ai",
+            "skipped",
+            "未调用 AI（--no-llm）",
+            detail={"error": "--no-llm", "prompt_chars": len(prompt)},
+        )
 
     if push and analysis is not None:
         threshold = str(cfg["risk_alert_threshold"])
         level = analysis.get("risk_level", "none")
+        message = _format_wecom_message(analysis, prompt)
         if _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2):
             try:
-                send_markdown(_format_wecom_message(analysis, prompt))
+                send_markdown(message)
                 result["pushed"] = True
                 logger.info("已推送企微 risk_level=%s", level)
             except WeComUnavailable as e:
@@ -215,8 +229,28 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
                 logger.warning("推送跳过: %s", e)
         else:
             result["push_skip_reason"] = f"risk_level={level} 低于阈值 {threshold}，不推送"
+            record_event(
+                "wecom",
+                "skipped",
+                result["push_skip_reason"],
+                detail={"content": message, "error": result["push_skip_reason"]},
+            )
     elif push and analysis is None:
         result["push_skip_reason"] = "AI 分析跳过，无法判断是否需要推送"
+        record_event(
+            "wecom",
+            "skipped",
+            result["push_skip_reason"],
+            detail={"error": result["push_skip_reason"]},
+        )
+    elif not push:
+        result["push_skip_reason"] = "--no-push"
+        record_event(
+            "wecom",
+            "skipped",
+            "未推送企微（--no-push）",
+            detail={"error": "--no-push"},
+        )
 
     _write_report(now, prompt, result)
     return result

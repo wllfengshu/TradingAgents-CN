@@ -127,14 +127,16 @@ def test_fcoop5_acceleration_and_fcoop6_fcoop7_fcoop8():
     assert by_code[A]["fcoop8_main_flow_trend_5d"] == pytest.approx(float(np.clip(slope, -1.0, 1.0)))
 
 
-def test_lhb_bonus_base_and_institution():
+def test_lhb_bonus_base_and_net_buy_ratio():
+    """2026-12-09 数据源从 akshare 切到 stockdb 后，lhb 记录只剩汇总字段
+    net_buy_ratio（原来的 inst_buy_ratio/top1_buy_ratio 依赖席位明细，新
+    数据源没有，见 factors_force.py 里的切换说明）。"""
     cands, flow, ohlcv, last = _setup()
     lhb = {
         A: [
             {
                 "trade_date": last,
-                "inst_buy_ratio": 0.40,
-                "top1_buy_ratio": 0.20,
+                "net_buy_ratio": 0.40,
             }
         ]
     }
@@ -142,8 +144,18 @@ def test_lhb_bonus_base_and_institution():
         cands, stock_flow_recent=flow, stock_ohlcv=ohlcv, stock_lhb_recent=lhb, trade_date=last
     )
     by_code = {r["code"]: r for r in raw}
-    assert by_code[A]["longhu_board_bonus"] == pytest.approx(5.0 + 10.0 + 8.0)
+    assert by_code[A]["longhu_board_bonus"] == pytest.approx(5.0 + 15.0)
     assert by_code[B]["longhu_board_bonus"] == pytest.approx(0.0)
+
+
+def test_lhb_bonus_base_only_when_net_buy_ratio_below_threshold():
+    cands, flow, ohlcv, last = _setup()
+    lhb = {A: [{"trade_date": last, "net_buy_ratio": 0.10}]}
+    raw = ForceFactors.apply_cooperative_force_raw(
+        cands, stock_flow_recent=flow, stock_ohlcv=ohlcv, stock_lhb_recent=lhb, trade_date=last
+    )
+    by_code = {r["code"]: r for r in raw}
+    assert by_code[A]["longhu_board_bonus"] == pytest.approx(5.0)
 
 
 

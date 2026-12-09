@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { Breadcrumb, Layout as AntLayout, Menu, Typography, theme } from 'antd'
 import {
+  AlertOutlined,
   ApartmentOutlined,
   AppstoreOutlined,
   CloudServerOutlined,
@@ -34,6 +35,7 @@ function crumbItems(path: string) {
     return [{ title: <Link to="/ops/jobs">运维</Link> }, { title: '任务与夜跑' }]
   if (path.startsWith('/trade'))
     return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '订单' }]
+  if (path.startsWith('/monitor')) return [{ title: '监控' }, { title: '监控与告警' }]
   return [{ title: 'ZStock' }]
 }
 
@@ -47,6 +49,7 @@ function selectedKey(path: string): string {
   if (path.startsWith('/ops/data')) return '/ops/data'
   if (path.startsWith('/ops/jobs')) return '/ops/jobs'
   if (path.startsWith('/trade')) return '/trade/orders'
+  if (path.startsWith('/monitor')) return '/monitor'
   return path
 }
 
@@ -97,6 +100,17 @@ export default function Layout() {
             key: '/ops/jobs',
             icon: <ScheduleOutlined />,
             label: '任务与夜跑',
+          },
+        ],
+      },
+      {
+        type: 'group',
+        label: '监控',
+        children: [
+          {
+            key: '/monitor',
+            icon: <AlertOutlined />,
+            label: '监控与告警',
           },
         ],
       },

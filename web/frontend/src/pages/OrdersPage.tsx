@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Collapse,
+  DatePicker,
   Form,
   Input,
   Popconfirm,
@@ -15,6 +16,7 @@ import {
 } from 'antd'
 import { PlayCircleOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
+import dayjs from 'dayjs'
 import { formatDateTime } from '../datetime'
 import { api, type JobInfo, type OrderRow } from '../api'
 
@@ -46,6 +48,7 @@ export default function OrdersPage() {
   const [code, setCode] = useState('')
   const [status, setStatus] = useState('')
   const [env, setEnv] = useState('')
+  const [tradeDate, setTradeDate] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -61,6 +64,7 @@ export default function OrdersPage() {
         code: code || undefined,
         status: status || undefined,
         env: env || undefined,
+        trade_date: tradeDate || undefined,
       })
       setItems(res.items)
     } catch (e) {
@@ -283,6 +287,15 @@ export default function OrdersPage() {
               value={env}
               onChange={(e) => setEnv(e.target.value)}
               style={{ width: 120 }}
+            />
+          </Form.Item>
+          <Form.Item label="日期">
+            <DatePicker
+              allowClear
+              value={tradeDate ? dayjs(tradeDate) : null}
+              onChange={(d) => setTradeDate(d ? d.format('YYYY-MM-DD') : '')}
+              placeholder="交易日"
+              style={{ width: 150 }}
             />
           </Form.Item>
           <Form.Item>

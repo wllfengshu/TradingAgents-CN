@@ -5,99 +5,9 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from zstock.strategy_management.strategy_section.risk import RiskManager
 from zstock.strategy_management.script.backtester import Backtester, _append_book_bars
 from zstock.strategy_management.market_book import INDEX_CODE
 from test.strategy_management.test.conftest import make_offline_pipeline
-
-
-def test_risk_manager_cash_and_count_and_top_conc():
-    rm = RiskManager(
-        risk_limits={
-            "top_k": 2,
-            "min_holdings": 2,
-            "max_holdings": 2,
-            "max_weight_per_stock": 0.5,
-            "max_sector_exposure": 0.6,
-            "max_top5_concentration": 0.7,
-            "weight_sum_tolerance": 1e-3,
-            "allow_cash": False,
-        }
-    )
-    # too many + weight sum != 1 + top conc
-    df = pd.DataFrame(
-        {
-            "code": ["A", "B", "C"],
-            "weight": [0.5, 0.4, 0.3],
-            "sector_code": ["S1", "S1", "S2"],
-        }
-    )
-    out = rm._check_compliance(df)
-    assert out["status"] == "warning"
-    assert any("持仓数" in i for i in out["issues"])
-    assert any("权重和" in i for i in out["issues"])
-
-    # allow_cash True illegal negative / >1
-    rm2 = RiskManager(
-        risk_limits={
-            **rm.risk_limits,
-            "allow_cash": True,
-            "min_holdings": 1,
-            "max_holdings": 10,
-            "max_top5_concentration": 1.0,
-        }
-    )
-    bad = pd.DataFrame({"code": ["A"], "weight": [1.5]})
-    out2 = rm2._check_compliance(bad)
-    assert any("权重和" in i for i in out2["issues"])
-
-    # correction: all overweight → under_mask sum 0 path
-    holdings = pd.DataFrame(
-        {
-            "code": ["A", "B"],
-            "weight": [0.8, 0.8],
-            "sector_code": ["S1", "S2"],
-            "score": [1.0, 1.0],
-        }
-    )
-    rm3 = RiskManager(
-        risk_limits={
-            "top_k": 5,
-            "min_holdings": 1,
-            "max_holdings": 10,
-            "max_weight_per_stock": 0.3,
-            "max_sector_exposure": 1.0,
-            "max_top5_concentration": 1.0,
-            "weight_sum_tolerance": 1e-3,
-            "allow_cash": True,
-        }
-    )
-    compliance, corrected = rm3.apply_corrections(holdings)
-    assert float(corrected["weight"].max()) <= 0.3 + 1e-6
-
-    # sector only overweight, other_w sum 0 (single sector)
-    one_sector = pd.DataFrame(
-        {
-            "code": ["A", "B"],
-            "weight": [0.4, 0.4],
-            "sector_code": ["S1", "S1"],
-            "score": [1.0, 1.0],
-        }
-    )
-    rm4 = RiskManager(
-        risk_limits={
-            "top_k": 5,
-            "min_holdings": 1,
-            "max_holdings": 10,
-            "max_weight_per_stock": 1.0,
-            "max_sector_exposure": 0.5,
-            "max_top5_concentration": 1.0,
-            "weight_sum_tolerance": 1e-3,
-            "allow_cash": True,
-        }
-    )
-    _, corr2 = rm4.apply_corrections(one_sector)
-    assert float(corr2.groupby("sector_code")["weight"].sum().iloc[0]) <= 0.5 + 1e-6
 
 
 def test_backtester_scale_helpers_and_stops():

@@ -1,17 +1,52 @@
 """换手控制：buffer / 最短持有 / 成本。持仓代码与分数来自真实截面。"""
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from zstock.strategy_management.strategy_section.optimizer import PortfolioOptimizer
 from zstock.strategy_management.turnover_controller import TurnoverController
 
 
-def _optimize(signals, strategy_params):
+def _optimize(signals, strategy_params, max_holdings=5):
+    """按分数从高到低取前 n 只，按分数比例分配权重，单票不超过 cap。
+
+    只是本文件测试用来构造一份真实的加权持仓，不是在测算法本身——
+    PortfolioOptimizer 已删除（从未被 pipeline.py 消费，真正的仓位分配在
+    sleeve_combine.py），这里保留等价的最小实现。
+    """
     cap = float(strategy_params["portfolio"]["max_weight_per_stock"])
-    return PortfolioOptimizer().optimize_portfolio(
-        signals, min_holdings=1, max_holdings=5, max_weight_per_stock=cap
-    )["holdings_df"]
+    df = signals.copy()
+    if "final_score" not in df.columns:
+        df["final_score"] = 0.0
+    df = df.sort_values("final_score", ascending=False).reset_index(drop=True)
+    n = min(len(df), max_holdings)
+    df = df.head(n).copy()
+    scores = df["final_score"].astype(float).values
+    shifted = scores - scores.min() + 1e-6
+    w = shifted / shifted.sum()
+    for _ in range(10):
+        over = w > cap + 1e-12
+        if not over.any():
+            break
+        excess = (w[over] - cap).sum()
+        w[over] = cap
+        under = ~over
+        if not under.any() or w[under].sum() <= 0:
+            break
+        w[under] = w[under] + excess * (w[under] / w[under].sum())
+    w = np.clip(w, 0.0, cap)
+    df["weight"] = w
+    df = df[df["weight"] > 1e-6].copy()
+    w = df["weight"].values
+    n_eff = len(df)
+    target_sum = min(1.0, n_eff * cap)
+    wsum = float(w.sum())
+    if wsum > 1e-9 and wsum < target_sum - 1e-9:
+        w = w / wsum * target_sum
+        df["weight"] = w
+    if float(w.sum()) > 1.0 + 1e-9:
+        df["weight"] = w / w.sum()
+    return df[["code", "final_score", "weight"]].rename(columns={"final_score": "score"})
 
 
 def test_trading_days_between():

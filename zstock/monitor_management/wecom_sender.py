@@ -43,15 +43,20 @@ def _webhook_url() -> str:
 def send_markdown(content: str) -> None:
     """发一条（或分片发多条）markdown 消息。没配置 URL 或发送失败都抛
     WeComUnavailable，调用方捕获后把"推送"这一步标记为跳过，不中断整个流程。
+    每次尝试（含跳过/失败）写入监控事件。
     """
     url = _webhook_url()
     if not url:
-        raise WeComUnavailable("未配置 WECOM_WEBHOOK_URL，跳过推送")
+        err = "未配置 WECOM_WEBHOOK_URL，跳过推送"
+        _record_wecom(status="skipped", summary=err, content=content, error=err, chunks=0)
+        raise WeComUnavailable(err)
 
     try:
         import requests
     except ImportError as e:
-        raise WeComUnavailable(f"requests 未安装: {e}") from e
+        err = f"requests 未安装: {e}"
+        _record_wecom(status="error", summary=err, content=content, error=err, chunks=0)
+        raise WeComUnavailable(err) from e
 
     # 预留页眉空间来切分：真正发送时 chunk 可能还要加 "(i/total)\n\n" 页眉，
     # 提前按更小的上限切，才能保证加了页眉之后仍不超过企微的真实上限。
@@ -63,15 +68,51 @@ def send_markdown(content: str) -> None:
         try:
             resp = requests.post(url, json=payload, timeout=10)
         except Exception as e:
-            raise WeComUnavailable(f"发送第 {i}/{total} 段失败: {_redact(e)}") from e
+            err = f"发送第 {i}/{total} 段失败: {_redact(e)}"
+            _record_wecom(status="error", summary=err, content=content, error=err, chunks=total)
+            raise WeComUnavailable(err) from e
         if resp.status_code != 200:
-            raise WeComUnavailable(f"企微返回 HTTP {resp.status_code}: {_redact(resp.text[:200])}")
+            err = f"企微返回 HTTP {resp.status_code}: {_redact(resp.text[:200])}"
+            _record_wecom(status="error", summary=err, content=content, error=err, chunks=total)
+            raise WeComUnavailable(err)
         try:
             result = resp.json()
         except Exception as e:
-            raise WeComUnavailable(f"企微响应不是 JSON: {_redact(e)}") from e
+            err = f"企微响应不是 JSON: {_redact(e)}"
+            _record_wecom(status="error", summary=err, content=content, error=err, chunks=total)
+            raise WeComUnavailable(err) from e
         if result.get("errcode") != 0:
-            raise WeComUnavailable(f"企微返回错误: {_redact(result)}")
+            err = f"企微返回错误: {_redact(result)}"
+            _record_wecom(status="error", summary=err, content=content, error=err, chunks=total)
+            raise WeComUnavailable(err)
+    first = (content or "").strip().splitlines()
+    summary = first[0][:180] if first else "企微消息"
+    _record_wecom(status="ok", summary=summary, content=content, error="", chunks=total)
+
+
+def _record_wecom(
+    *,
+    status: str,
+    summary: str,
+    content: str,
+    error: str,
+    chunks: int,
+) -> None:
+    try:
+        from zstock.monitor_management.event_log import record_event
+
+        record_event(
+            "wecom",
+            status,
+            summary,
+            detail={
+                "content": content or "",
+                "error": error,
+                "chunks": chunks,
+            },
+        )
+    except Exception:
+        logger.debug("企微事件记录失败", exc_info=True)
 
 
 def _split_by_bytes(text: str, max_bytes: int) -> List[str]:

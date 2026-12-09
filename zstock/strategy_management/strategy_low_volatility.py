@@ -27,7 +27,7 @@ def low_volatility_targets(
     allow_gold: bool = True,
     exclude: Optional[set] = None,
 ) -> Dict[str, float]:
-    from zstock.strategy_management.market_book import _defense_trend_ok
+    from zstock.strategy_management.market_book import defense_trend_ok
 
     out: Dict[str, float] = {}
     excluded = {normalize_code(str(c)) for c in (exclude or set())}
@@ -44,9 +44,9 @@ def low_volatility_targets(
     gold_ok = (
         allow_gold
         and GOLD not in excluded
-        and _defense_trend_ok(closes, GOLD, params=params)
+        and defense_trend_ok(closes, GOLD, params=params)
     )
-    bank_ok = BANK not in excluded and _defense_trend_ok(closes, BANK, params=params)
+    bank_ok = BANK not in excluded and defense_trend_ok(closes, BANK, params=params)
     if gold_ok:
         add(GOLD, WEIGHT_SLEEVE)
     elif bank_ok:
