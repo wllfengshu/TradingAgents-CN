@@ -854,8 +854,6 @@ class Backtester:
         asset_hist: Dict[str, List[float]] = {}
         prev_book_state: Optional[str] = None
         sleeve_lock_grade: Optional[str] = None
-        dd_lock_active: bool = False
-        dd_lock_grade: Optional[str] = None
         self.strategy._sleeve_locked = False
         # 股票 sleeve 自己的累计净值（只用 stock_day_ret 复利，不受 ETF/低波
         # 稀释），配合 stock_sleeve_drawdown_lock 捕捉"慢跌"：指数相对 MA120
@@ -866,6 +864,18 @@ class Backtester:
         # 就已经穿了 -8%，早了一个半月）。这里单独再记一条股票 sleeve 自己
         # 的净值序列，和单日版 stock_sleeve_lock 并存、互不影响，任一触发
         # 都会锁仓（见下面 stock_sleeve_drawdown_lock 的判断）。
+        #
+        # 2026-12-09：strategy_params.json 里把这个锁关掉了（enabled: false）。
+        # 2026 全年实测：完全不锁 年化 9.40%/回撤 -10.91%，锁着 年化 4.34%/
+        # 回撤 -13.46%，两个维度都更差。原因不是触发阈值不对：锁一旦触发，
+        # pipeline 会把股票仓位权重清零，而这里恰恰是用实际持仓权重乘以当天
+        # 涨跌幅算 sleeve 自己的净值——权重清零后这个净值永远冻结在触发那一刻，
+        # 不管市场后面怎么涨都不会变，所以"等 sleeve 自己回血就解锁"这类思路
+        # 根本没有信号可用，只能死等灯色变化解锁（曾经试过加一个
+        # unlock_recovery_pct 独立解锁线，6 档阈值测出来的结果和不加时位位
+        # 相同，验证过确实是这个原因，不是阈值设得不合适）。要重新启用这个
+        # 锁，得先做一套"锁住期间仍按锁住前的权重虚拟追踪 sleeve 净值"的影子
+        # 计算，不能只调 trigger_drawdown。
         stock_sleeve_nav = 1.0
         stock_sleeve_nav_history: List[float] = []
 
@@ -974,9 +984,6 @@ class Backtester:
                 grade_now = str(decision.grade or "yellow").lower()
                 if sleeve_lock_grade and grade_now != sleeve_lock_grade:
                     sleeve_lock_grade = None
-                if dd_lock_active and grade_now != dd_lock_grade:
-                    dd_lock_active = False
-                    dd_lock_grade = None
                 stock_day = _stock_sleeve_return(start_weights, name_rets)
                 if bool(book_cfg.get("stock_sleeve_lock")):
                     lock_pct = float(book_cfg.get("stock_sleeve_lock_pct", -0.08))
@@ -996,21 +1003,8 @@ class Backtester:
                     sleeve_dd = (stock_sleeve_nav / peak - 1.0) if peak > 0 else 0.0
                     trigger = float(sleeve_dd_cfg.get("trigger_drawdown", -0.08))
                     if sleeve_dd <= trigger + 1e-12:
-                        dd_lock_active = True
-                        dd_lock_grade = grade_now
-                    else:
-                        # 回撤锁本来只能等灯色变了才解锁：2026 年实测过，锁住后
-                        # 灯色经常几个月不变，股票 sleeve 自己已经回血了也锁着，
-                        # 错过反弹，比完全不锁还差（9.55% vs 4.48%）。这里加一个
-                        # 独立的回血解锁：sleeve 自己从峰值的回撤收窄到
-                        # unlock_recovery_pct（比触发线更接近 0）就先放开，不用
-                        # 死等灯色变化；两个解锁条件谁先到都行。
-                        unlock_pct = sleeve_dd_cfg.get("unlock_recovery_pct")
-                        if unlock_pct is not None and dd_lock_active:
-                            if sleeve_dd >= float(unlock_pct) - 1e-12:
-                                dd_lock_active = False
-                                dd_lock_grade = None
-                self.strategy._sleeve_locked = bool(sleeve_lock_grade) or dd_lock_active
+                        sleeve_lock_grade = grade_now
+                self.strategy._sleeve_locked = bool(sleeve_lock_grade)
                 gold_code = normalize_code(str(book_cfg.get("gold_code") or "518880"))
                 gold_bar = _day_bar_frame(day_ohlcv, gold_code)
                 gold_px = None
