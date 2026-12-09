@@ -29,6 +29,7 @@ import {
   YAxis,
 } from 'recharts'
 import { api, type QuoteItem, type WorkbenchSummary } from '../api'
+import { formatDateTime } from '../datetime'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -87,7 +88,7 @@ export default function WorkbenchPage() {
   }
   if (latestBt) {
     timeline.push({
-      t: String(latestBt.created_at || ''),
+      t: formatDateTime(String(latestBt.created_at || '')),
       text: `回测 ${latestBt.status}${
         latestBt.metrics?.total_return != null
           ? ` · ${(Number(latestBt.metrics.total_return) * 100).toFixed(1)}%`
@@ -98,7 +99,7 @@ export default function WorkbenchPage() {
   }
   for (const j of data?.recent_jobs || []) {
     if (j.status === 'queued' || j.status === 'running') {
-      timeline.push({ t: j.created_at, text: `${j.kind} · ${j.status}`, href: '/ops/jobs' })
+      timeline.push({ t: formatDateTime(j.created_at), text: `${j.kind} · ${j.status}`, href: '/ops/jobs' })
     }
   }
   if (!timeline.length && data) timeline.push({ t: '—', text: '暂无近期活动' })

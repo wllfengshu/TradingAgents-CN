@@ -33,6 +33,12 @@ def _serialize(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     for key in ("created_at", "updated_at", "finished_at"):
         val = out.get(key)
         if isinstance(val, datetime):
+            # Motor/PyMongo 默认不带时区读回 BSON datetime（naive），但 _now()
+            # 写入时存的是 UTC 时刻；不补回 tzinfo 直接 isoformat() 会丢失
+            # "这是 UTC" 的信息，前端按本地时区解析就会整体偏移（2026-12-09
+            # 用户反馈时间差 8 小时，根因就是这里）。
+            if val.tzinfo is None:
+                val = val.replace(tzinfo=timezone.utc)
             out[key] = val.isoformat()
     return out
 

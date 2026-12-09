@@ -30,6 +30,7 @@ import {
   type JobInfo,
   type NightlyStatus,
 } from '../api'
+import { formatDateTime } from '../datetime'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -165,7 +166,7 @@ export default function JobsPage() {
     },
     {
       title: '时间',
-      render: (_, ev) => <Text type="secondary">{ev.updated_at || ev.created_at || ''}</Text>,
+      render: (_, ev) => <Text type="secondary">{formatDateTime(ev.updated_at || ev.created_at)}</Text>,
     },
     {
       title: '',
@@ -453,7 +454,7 @@ export default function JobsPage() {
                   ) : null}
                 </div>
                 <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
-                  {j.finished_at || j.created_at}
+                  {formatDateTime(j.finished_at || j.created_at)}
                 </Text>
               </div>
             )

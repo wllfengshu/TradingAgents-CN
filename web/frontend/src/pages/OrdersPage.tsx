@@ -15,15 +15,30 @@ import {
 } from 'antd'
 import { PlayCircleOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
+import { formatDateTime } from '../datetime'
 import { api, type JobInfo, type OrderRow } from '../api'
 
 const { Title, Paragraph, Text } = Typography
+
+// pipeline.py execute_full_pipeline 实际会返回的 execution.status 取值。
+// 之前页面只看外层 job.status（任务本身有没有跑完，不代表真的下单成功），
+// 2026-12-09 实测过一次：job.status=ok 但 execution.status=failed（市场
+// 午休拒绝提交，orders_submitted=0），页面却弹了绿色"下单完成"——对着真实
+// 资金操作，这个误导必须修，现在按 execution.status 本身判断提示颜色。
+const EXEC_OK_STATUSES = new Set(['success', 'no_orders', 'no_target'])
+const EXEC_WARN_STATUSES = new Set(['partial'])
 
 function execJobTagColor(status: string) {
   if (status === 'error') return 'error'
   if (status === 'ok') return 'success'
   if (status === 'running' || status === 'queued') return 'processing'
   return 'default'
+}
+
+function execStatusTagColor(status: string) {
+  if (EXEC_OK_STATUSES.has(status)) return 'success'
+  if (EXEC_WARN_STATUSES.has(status)) return 'warning'
+  return 'error'
 }
 
 export default function OrdersPage() {
@@ -77,9 +92,16 @@ export default function OrdersPage() {
             stopPolling()
             setExecBusy(false)
             if (job.status === 'ok') {
-              const execResult = (job.result as { execution?: { status?: string } } | undefined)
+              const execResult = (job.result as { execution?: { status?: string; error?: string } } | undefined)
                 ?.execution
-              message.success(`下单完成 · status=${execResult?.status ?? 'ok'}`)
+              const execStatus = execResult?.status ?? 'unknown'
+              if (EXEC_OK_STATUSES.has(execStatus)) {
+                message.success(`下单完成 · status=${execStatus}`)
+              } else if (EXEC_WARN_STATUSES.has(execStatus)) {
+                message.warning(`下单部分完成 · status=${execStatus}`)
+              } else {
+                message.error(`下单未成功 · status=${execStatus}${execResult?.error ? `：${execResult.error}` : ''}`)
+              }
             } else {
               message.error(`下单失败：${job.message || '未知错误'}`)
             }
@@ -137,7 +159,9 @@ export default function OrdersPage() {
       title: '时间',
       width: 180,
       render: (_, o) => (
-        <Text type="secondary">{String(o.created_at ?? o.trade_date ?? o.updated_at ?? '')}</Text>
+        <Text type="secondary">
+          {formatDateTime(String(o.created_at ?? o.trade_date ?? o.updated_at ?? ''))}
+        </Text>
       ),
     },
   ]
@@ -182,9 +206,16 @@ export default function OrdersPage() {
         {execJob && (
           <div style={{ marginTop: 16 }}>
             <Space wrap>
-              <Tag color={execJobTagColor(execJob.status)}>{execJob.status}</Tag>
+              <Tag color={execJobTagColor(execJob.status)}>任务 {execJob.status}</Tag>
+              {(() => {
+                const execResult = (execJob.result as { execution?: { status?: string } } | undefined)
+                  ?.execution
+                return execResult?.status ? (
+                  <Tag color={execStatusTagColor(execResult.status)}>执行 {execResult.status}</Tag>
+                ) : null
+              })()}
               <Text type="secondary">job {execJob.id}</Text>
-              <Text type="secondary">{execJob.finished_at || execJob.created_at}</Text>
+              <Text type="secondary">{formatDateTime(execJob.finished_at || execJob.created_at)}</Text>
             </Space>
             <div style={{ marginTop: 4 }}>
               <Text type={execJob.status === 'error' ? 'danger' : undefined}>

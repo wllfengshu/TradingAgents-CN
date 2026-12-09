@@ -4,6 +4,7 @@ import { Alert, Button, Card, Popconfirm, Space, Table, Tag, Typography, message
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { api, type StrategySummary } from '../api'
+import { formatDateTime } from '../datetime'
 import { LAYER_LABEL } from '../components/FactorPicker'
 
 const { Title, Paragraph, Text } = Typography
@@ -99,7 +100,7 @@ export default function StrategiesPage() {
       width: 180,
       render: (v) => (
         <Text type="secondary" style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
-          {v || '—'}
+          {v ? formatDateTime(v) : '—'}
         </Text>
       ),
     },

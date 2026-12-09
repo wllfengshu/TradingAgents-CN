@@ -13,6 +13,7 @@ import {
 import { EditOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { api, type BacktestSummary, type FactorMeta, type StrategyDetail } from '../api'
+import { formatDateTime } from '../datetime'
 import { LAYERS, LAYER_LABEL, flattenLayerEntries } from '../components/FactorPicker'
 import RangeUniverseControls, {
   type UniverseMode,
@@ -126,7 +127,7 @@ export default function StrategyDetailPage() {
       title: '时间',
       dataIndex: 'created_at',
       width: 180,
-      render: (v) => <Text type="secondary">{v || ''}</Text>,
+      render: (v) => <Text type="secondary">{v ? formatDateTime(v) : ''}</Text>,
     },
     {
       title: '操作',

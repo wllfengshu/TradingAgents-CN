@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from zstock.common.config.strategy_config import load_strategy_params
@@ -12,6 +14,26 @@ from test.data_management.test.conftest import FakeMongoDB
 @pytest.fixture
 def db():
     return FakeMongoDB()
+
+
+def test_serialize_marks_naive_datetime_as_utc():
+    """FakeMongoDB 不做真实 BSON 往返，不会丢时区信息，测不出这个坑：
+    真实 Motor/PyMongo 默认把 BSON datetime 读回成不带 tzinfo 的 naive
+    datetime（即使写入时是 UTC），isoformat() 直接转会丢掉"这是 UTC"的
+    标记，前端按本地时区解析就会整体偏移 8 小时（2026-12-09 用户反馈的
+    "订单模块时间差8小时"根因）。这里直接构造一个 naive datetime 模拟
+    真实 Mongo 读回的样子，断言序列化结果带着 UTC 偏移量。
+    """
+    naive = datetime(2026, 11, 15, 4, 49, 19, 729000)  # 模拟 Motor 读回的 naive datetime
+    assert naive.tzinfo is None
+    out = ss._serialize({"created_at": naive, "updated_at": naive, "name": "x"})
+    assert out["created_at"] == "2026-11-15T04:49:19.729000+00:00"
+    assert out["updated_at"] == "2026-11-15T04:49:19.729000+00:00"
+
+    # 已经带时区的 datetime（比如内存里刚创建、还没走过 Mongo 往返的）不应被篡改。
+    aware = datetime(2026, 11, 15, 4, 49, 19, tzinfo=timezone.utc)
+    out2 = ss._serialize({"created_at": aware})
+    assert out2["created_at"] == aware.isoformat()
 
 
 def test_count_active_factors_and_template():
