@@ -39,42 +39,42 @@ STOCKDB_BATCH_TIMEOUT_SECONDS = float(os.environ.get("STOCKDB_BATCH_TIMEOUT_SECO
 
 
 async def _persist_capital_flow_bulk(df: pd.DataFrame) -> int:
-    """批量 upsert 资金流。返回写入条数。"""
+    """批量 upsert 资金流。返回写入条数。
+
+    必须走 ``get_database()``：Web 隔离任务注入的是 ContextVar 客户端，
+    不能写 ``db_manager.mongo_db``（主循环客户端，会报不同 event loop）。
+    """
     if df is None or df.empty:
         return 0
-    try:
-        from pymongo import UpdateOne
-        from zstock.common.utils import db_utils as db_module
+    from pymongo import UpdateOne
+    from zstock.common.utils import db_utils as db_module
 
-        await db_module.db_manager.init_mongodb()
-        db = db_module.db_manager.mongo_db
+    await db_module.db_manager.init_mongodb()
+    db = db_module.get_database()
 
-        if "code" in df.columns and not pd.api.types.is_numeric_dtype(df["code"]):
-            df = df.copy()
-            df["code"] = df["code"].astype(str).str.zfill(6)
+    if "code" in df.columns and not pd.api.types.is_numeric_dtype(df["code"]):
+        df = df.copy()
+        df["code"] = df["code"].astype(str).str.zfill(6)
 
-        now = datetime.now(timezone.utc)
-        ops = []
-        for record in df.to_dict(orient="records"):
-            code = record.get("code")
-            td = record.get("trade_date")
-            period = record.get("period") or PERIOD_L2_DAILY
-            if not code or not td:
-                continue
-            payload = {**record, "period": period, "updated_at": now}
-            ops.append(
-                UpdateOne(
-                    {"code": code, "trade_date": td, "period": period},
-                    {"$set": payload},
-                    upsert=True,
-                )
+    now = datetime.now(timezone.utc)
+    ops = []
+    for record in df.to_dict(orient="records"):
+        code = record.get("code")
+        td = record.get("trade_date")
+        period = record.get("period") or PERIOD_L2_DAILY
+        if not code or not td:
+            continue
+        payload = {**record, "period": period, "updated_at": now}
+        ops.append(
+            UpdateOne(
+                {"code": code, "trade_date": td, "period": period},
+                {"$set": payload},
+                upsert=True,
             )
-        if ops:
-            await db[COL_CAPITAL_FLOW].bulk_write(ops, ordered=False)
-        return len(ops)
-    except Exception as e:
-        logger.error(f"capital_flow 批量落库失败: {e}")
-        return 0
+        )
+    if ops:
+        await db[COL_CAPITAL_FLOW].bulk_write(ops, ordered=False)
+    return len(ops)
 
 
 async def _load_ohlcv_amount_map(
@@ -168,10 +168,19 @@ async def sync_capital_flow_range(
     all_codes = [s["code"] for s in all_stocks if s.get("code")]
     logger.info(f"资金流同步 {len(all_codes)} 只 ({source})  {start} ~ {end}")
 
+    def _abort_checkpoint() -> None:
+        try:
+            from web.backend.job_store import check_job_aborted
+
+            check_job_aborted()
+        except ImportError:
+            return
+
     total = 0
     failed = 0
     n_batches = (len(all_codes) + code_batch - 1) // code_batch if all_codes else 0
     for bi, i in enumerate(range(0, len(all_codes), code_batch), 1):
+        _abort_checkpoint()
         chunk = all_codes[i : i + code_batch]
         logger.info(f"  批 {bi}/{n_batches}  {chunk[0]}..{chunk[-1]} ({len(chunk)})")
         try:

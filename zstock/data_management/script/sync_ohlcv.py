@@ -104,44 +104,40 @@ def _parse_freqs(raw: str) -> List[str]:
 async def _persist_ohlcv(df: pd.DataFrame, period: str) -> None:
     if df is None or df.empty:
         return
-    try:
-        from pymongo import UpdateOne
-        from zstock.common.utils import db_utils as db_module
-        from zstock.data_management.query_service import COL_OHLCV
+    from pymongo import UpdateOne
+    from zstock.common.utils import db_utils as db_module
+    from zstock.data_management.query_service import COL_OHLCV
 
-        db = db_module.db_manager.mongo_db
-        if db is None:
-            await db_module.db_manager.init_mongodb()
-            db = db_module.db_manager.mongo_db
+    # 隔离任务必须用 get_database()（ContextVar），不能碰主循环 mongo_db
+    await db_module.db_manager.init_mongodb()
+    db = db_module.get_database()
 
-        ops = []
-        for record in df.to_dict(orient="records"):
-            code = record.get("code")
-            td = record.get("trade_date")
-            if not code or not td:
-                continue
-            # numpy 类型转原生，便于 Mongo 序列化
-            clean = {}
-            for k, v in record.items():
-                if hasattr(v, "item"):
-                    try:
-                        v = v.item()
-                    except Exception:
-                        pass
-                clean[k] = v
-            clean["period"] = period
-            ops.append(
-                UpdateOne(
-                    {"code": code, "trade_date": td, "period": period},
-                    {"$set": clean},
-                    upsert=True,
-                )
+    ops = []
+    for record in df.to_dict(orient="records"):
+        code = record.get("code")
+        td = record.get("trade_date")
+        if not code or not td:
+            continue
+        # numpy 类型转原生，便于 Mongo 序列化
+        clean = {}
+        for k, v in record.items():
+            if hasattr(v, "item"):
+                try:
+                    v = v.item()
+                except Exception:
+                    pass
+            clean[k] = v
+        clean["period"] = period
+        ops.append(
+            UpdateOne(
+                {"code": code, "trade_date": td, "period": period},
+                {"$set": clean},
+                upsert=True,
             )
-        if ops:
-            await db[COL_OHLCV].bulk_write(ops, ordered=False)
-            logger.info("落库 %s(%s): %s 条", COL_OHLCV, period, len(ops))
-    except Exception as e:
-        logger.error("ohlcv 落库失败: %s", e)
+        )
+    if ops:
+        await db[COL_OHLCV].bulk_write(ops, ordered=False)
+        logger.info("落库 %s(%s): %s 条", COL_OHLCV, period, len(ops))
 
 
 def _enrich_turnover_rate(df: pd.DataFrame, codes: List[str]) -> pd.DataFrame:
@@ -337,11 +333,21 @@ async def _sync_one_freq(
         code_batch,
     )
 
+    def _abort_checkpoint() -> None:
+        try:
+            from web.backend.job_store import check_job_aborted
+
+            check_job_aborted()
+        except ImportError:
+            return
+
     total_ohlcv = 0
     failed_batches = 0
     for wi, (ws, we) in enumerate(windows, 1):
+        _abort_checkpoint()
         logger.info("[%s] 窗口 %s/%s  %s ~ %s", freq, wi, len(windows), ws, we)
         for bi, i in enumerate(range(0, len(all_codes), code_batch), 1):
+            _abort_checkpoint()
             chunk = all_codes[i : i + code_batch]
             logger.info(
                 "  股票批 %s/%s  %s..%s (%s 只)",

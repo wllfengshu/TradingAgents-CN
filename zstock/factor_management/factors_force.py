@@ -36,11 +36,18 @@ _SUSTAINED_WINDOWS = (3, 5, 10)
 _DEFAULT_SUSTAINED_WINDOW = 5
 
 # P1a 龙虎榜加分（LHB）阈值
-_LHB_INST_RATIO_THRESHOLD = 0.30  # 机构买入占比 >30% 加分
-_LHB_TOP1_RATIO_THRESHOLD = 0.30  # 买一席位占比 <30% 加分
-_LHB_INST_BONUS = 10.0  # 机构买入占比加分
-_LHB_TOP1_BONUS = 8.0   # 游资分散加分
-_LHB_BASE_BONUS = 5.0   # 上榜基础加分
+#
+# 2026-12-09 数据源从 akshare/东方财富切到 stockdb 的 get_billboard_list()：
+# 后者只给"股票+上榜原因"级别的买入额/卖出额/净额汇总，不像东方财富那样提供
+# 逐个营业部席位的买入占比明细，所以原来按"机构席位占比""买一席位占比"算的
+# inst_buy_ratio / top1_buy_ratio 这两个字段在新数据源下根本算不出来。改成
+# 唯一能从汇总数字里稳健算出的信号：净买额占（买入+卖出）总额的比例——
+# 买方资金越是压倒性地多于卖方，越接近"资金一致看多"的信号，用来近似原来
+# "机构买入占比"想表达的意图（强资金倾向），但不再区分资金来源是机构还是
+# 游资（那个区分依赖席位名称，现在拿不到）。
+_LHB_NET_BUY_RATIO_THRESHOLD = 0.30  # 净买额占比 >30% 加分
+_LHB_NET_BUY_BONUS = 15.0  # 净买额占比够高的加分（替代原机构+游资两项加分的合并）
+_LHB_BASE_BONUS = 5.0   # 上榜基础加分（不变）
 
 # 各因子字段名（apply_cooperative_force_raw 输出）：
 #   fcoop1 主力净流入占比 / fcoop2 主散比 / fcoop3 持续性 / fcoop4 换手质量 /
@@ -809,7 +816,8 @@ class ForceFactors:
         """
         P1a 龙虎榜加分计算。
 
-        返回值：基础加分 + 机构加分 + 游资加分，范围 [0, ~25]
+        返回值：基础加分 + 净买额占比加分，范围 [0, 20]（见上方 2026-12-09 的
+        数据源切换说明：不再区分机构/游资来源，只看资金净流向是否足够压倒性）。
         """
         if not code or code not in stock_lhb_recent:
             return 0.0
@@ -826,15 +834,9 @@ class ForceFactors:
 
         bonus = _LHB_BASE_BONUS  # 上榜基础 +5
 
-        # LHB1：机构买入占比
-        inst_buy_ratio = float(latest.get("inst_buy_ratio", 0.0) or 0.0)
-        if inst_buy_ratio > _LHB_INST_RATIO_THRESHOLD:
-            bonus += _LHB_INST_BONUS
-
-        # LHB2：游资分散度（买一席位占比）。仅当买一席位确实存在且占比低于阈值时加分
-        top1_buy_ratio = float(latest.get("top1_buy_ratio", 0.0) or 0.0)
-        if 0.0 < top1_buy_ratio < _LHB_TOP1_RATIO_THRESHOLD:
-            bonus += _LHB_TOP1_BONUS
+        net_buy_ratio = float(latest.get("net_buy_ratio", 0.0) or 0.0)
+        if net_buy_ratio > _LHB_NET_BUY_RATIO_THRESHOLD:
+            bonus += _LHB_NET_BUY_BONUS
 
         return bonus
 

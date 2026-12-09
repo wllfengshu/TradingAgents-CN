@@ -57,6 +57,8 @@ export const api = {
     }),
   latestStyleRun: () => request<StyleRunResult>('/api/data/style-runs/latest'),
   getJob: (id: string) => request<JobInfo>(`/api/jobs/${id}`),
+  abortJob: (id: string) =>
+    request<JobInfo>(`/api/jobs/${encodeURIComponent(id)}/abort`, { method: 'POST' }),
   listJobs: () => request<{ items: JobInfo[] }>('/api/jobs'),
   listFactorEvals: () => request<{ items: FactorEvalSummary[] }>('/api/jobs/evals'),
   getFactorEval: (evalId: string) =>
@@ -249,6 +251,8 @@ export type JobInfo = {
   finished_at?: string | null
   logs: string[]
   result?: unknown
+  params?: Record<string, unknown> | null
+  abort_requested?: boolean
 }
 
 export type StyleRunResult = {

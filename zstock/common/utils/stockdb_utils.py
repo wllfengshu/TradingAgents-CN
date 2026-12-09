@@ -166,6 +166,27 @@ class StockDbClient:
             out[code] = _bars_frame(code, grouped.get(code) or [])
         return out
 
+    def get_billboard_list(self, start: str, end: str) -> List[dict]:
+        """龙虎榜：全市场区间内所有上榜记录（stock_list=None 不限股票）。
+
+        2026-12-09 实测：SDK 返回的是 list[dict]，不是官方文档宣称的
+        pandas.DataFrame；也走远程接口（不是 127.0.0.1:7899 本地服务），
+        延迟可能明显高于本地资金流/K线接口。这里不假设返回类型，是
+        list[dict] 就按原样返回，是 DataFrame 就转成同样的结构，其它类型
+        直接报错，不猜测字段含义。
+        """
+        sdk = self._require()
+        fn = getattr(sdk, "get_billboard_list", None)
+        if fn is None:
+            raise StockDbError("stock_sdk 无 get_billboard_list，无法读本地龙虎榜")
+        raw = fn(stock_list=None, start_date=start, end_date=end)
+        if isinstance(raw, list):
+            return [r for r in raw if isinstance(r, dict)]
+        to_dict = getattr(raw, "to_dict", None)
+        if callable(to_dict):
+            return list(to_dict(orient="records"))
+        raise StockDbError(f"get_billboard_list 返回了未预期的类型: {type(raw)!r}")
+
     def get_money_flow(
         self,
         codes: Sequence[str],

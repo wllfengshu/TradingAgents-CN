@@ -38,7 +38,10 @@ KNOWN_KEYS: Dict[str, List[str]] = {
     "market_quotes": ["code", "trade_date"],
     "zstock_factor_market": ["trade_date"],
     "zstock_factor_sector": ["sector_code", "trade_date"],
-    "zstock_factor_dragon": ["code", "trade_date"],
+    # 同一只股票同一天可能同属多个板块各自的龙头候选（query_service.py 的
+    # ensure_indexes 里就是这么设计的，故意不建唯一索引），自然键必须带
+    # sector_code；少了它会把"合法的多板块同日多条"误判成重复。
+    "zstock_factor_dragon": ["code", "trade_date", "sector_code"],
     "zstock_factor_force": ["code", "trade_date"],
     "zstock_fundamental_holder": ["code", "ann_date", "end_date", "shareholder"],
     "zstock_fundamental_pershare": ["code", "ann_date"],
@@ -180,6 +183,18 @@ async def _dup_in_window(
     group_id = {f: f"${f}" for f in key_fields}
     try:
         t0 = time.time()
+        if large and not date_field:
+            # 之前这里会直接落到下面"小表全表 $group"分支，对着大表（可能
+            # 千万级文档）跑一次不带任何窗口限制的 $group——这个函数存在的
+            # 理由就是避免这种扫描。没有日期字段可以窗口化时，没有安全的
+            # 办法把扫描范围缩小到可控大小（抽样后 $group 也无法保证两条
+            # 重复文档同时落进采样，结果不可信），所以直接跳过，不是把
+            # "跳过"伪装成"查过了没发现重复"。
+            return {
+                "checked": False,
+                "reason": "large_without_date_field_skip_full_scan",
+                "key": list(key_fields),
+            }
         if large and date_field:
             # 大表无唯一索引：只扫窗口末 120 个日历日，避免千万级全窗 group
             from datetime import datetime as _dt, timedelta as _td
@@ -288,12 +303,20 @@ async def _code_gaps(
     trade_set = set(trade_days)
     worst = []
     for code in codes:
-        # 单边日期格式查询（zstock 主表多为 YYYY-MM-DD），走 code/symbol+date 索引
+        # 兼容 YYYY-MM-DD 和 YYYYMMDD 两种日期格式（_distinct_dates_in_window /
+        # _dup_in_window 都这么做）。gap_tables 里的 zstock_* 主表确实都是
+        # 带横杠格式，但同一张 KNOWN_KEYS 表里也挂着 stock_daily_quotes 这类
+        # 不一定是 zstock 自己写的历史/第三方表——如果它存的是不带横杠的
+        # YYYYMMDD，单边查询会让所有探针代码都显示"100% 缺失"，是假结果,
+        # 不是真的缺数据。
         pipe = [
             {
                 "$match": {
                     code_field: code,
-                    date_field: {"$gte": start, "$lte": end},
+                    "$or": [
+                        {date_field: {"$gte": start, "$lte": end}},
+                        {date_field: {"$gte": start.replace("-", ""), "$lte": end.replace("-", "")}},
+                    ],
                 }
             },
             {"$group": {"_id": f"${date_field}"}},

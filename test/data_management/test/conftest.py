@@ -27,6 +27,10 @@ def _match(doc: Dict[str, Any], query: Dict[str, Any]) -> bool:
                 return False
             if "$lte" in expected and not (actual is not None and actual <= expected["$lte"]):
                 return False
+            if "$lt" in expected and not (actual is not None and actual < expected["$lt"]):
+                return False
+            if "$gt" in expected and not (actual is not None and actual > expected["$gt"]):
+                return False
             if "$regex" in expected:
                 if actual is None or re.search(expected["$regex"], str(actual)) is None:
                     return False

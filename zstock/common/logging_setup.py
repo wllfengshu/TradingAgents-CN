@@ -42,7 +42,26 @@ def setup_logging(
     """配置 root logger：可选控制台 + 文件（默认 ``logs/<script>_时间戳.log``）。
 
     ``log_file`` 显式传入时按该路径写（单测可用临时目录）。
+
+    Web 隔离任务上下文（``job_store.get_current_job_id()`` 有值）下**不拆除**
+    已有 handler，改走 ``attach_file_log``，避免拆掉 ``web_backend.log``。
     """
+    try:
+        from web.backend.job_store import ensure_job_log_handler, get_current_job_id
+
+        if get_current_job_id():
+            path = attach_file_log(
+                script_name,
+                log_file=log_file,
+                level=level,
+                stamped=stamped,
+                file_fmt=file_fmt,
+            )
+            ensure_job_log_handler()
+            return path
+    except Exception:
+        pass
+
     path = Path(log_file) if log_file is not None else default_log_path(
         script_name, stamped=stamped
     )

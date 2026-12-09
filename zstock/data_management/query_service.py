@@ -115,6 +115,24 @@ class DataQueryService:
             cur = chunk_end + timedelta(days=1)
         return windows
 
+    @staticmethod
+    def _trade_date_range_filter(period: str, start: str, end: str) -> Dict[str, str]:
+        """trade_date 区间过滤条件（$gte/$lte 或分钟周期下的 $gte/$lt）。
+
+        分钟周期（5m/1m）的 trade_date 存的是 "YYYY-MM-DD HH:MM:SS"，日/周/
+        月线存的是裸日期 "YYYY-MM-DD"。按裸日期字符串 $lte 比较分钟线会把
+        结束日当天的全部分钟 bar 排除掉——"2026-09-16 09:35:00" 在字符串
+        序上大于裸日期 "2026-09-16"（前缀相同、更长的字符串更大），不满足
+        <=。分钟周期改用"次日 0 点"的独占上界 $lt，日/周/月线保持原来的
+        $lte（trade_date 本身就是裸日期，没有这个问题）。
+        """
+        if period in ("5m", "1m"):
+            end_exclusive = (
+                datetime.strptime(end[:10], "%Y-%m-%d") + timedelta(days=1)
+            ).strftime("%Y-%m-%d")
+            return {"$gte": start, "$lt": end_exclusive}
+        return {"$gte": start, "$lte": end}
+
     _instance: ClassVar[Optional["DataQueryService"]] = None
 
     @classmethod
@@ -352,6 +370,12 @@ class DataQueryService:
             missing = [k for k in key_fields if k not in doc]
             if missing:
                 raise ValueError(f"bulk_upsert 文档缺少 key_fields: {missing}")
+            # 只查"字段存在"不够：值是 None/空字符串时，多条本该是不同记录的
+            # 文档会共享同一个 filter（比如 code=None 的两条），upsert 会把
+            # 后一条悄悄覆盖前一条，而不是报错或各自成一条文档。
+            blank = [k for k in key_fields if doc[k] in (None, "")]
+            if blank:
+                raise ValueError(f"bulk_upsert 文档的 key_fields 值为空: {blank}")
             flt = {k: doc[k] for k in key_fields}
             ops.append(UpdateOne(flt, {"$set": doc}, upsert=True))
 
@@ -634,15 +658,19 @@ class DataQueryService:
                 ),
             ]
         )
-        # zstock_lhb（龙虎榜）
-        # 兼容历史自动命名索引，避免 create_indexes 因同 key 不同 name 冲突（code 85）
-        for legacy_idx in ("code_1_trade_date_-1", "trade_date_-1"):
+        # zstock_lhb（龙虎榜）：(code, trade_date) 一天一条，改成唯一索引
+        # （sync_lhb.py 按这个组合 upsert，不像龙头因子那样同一天同一股票
+        # 可能合法地出现多条）。"code_date_desc" 以前不是唯一索引，这里要
+        # 先删掉旧的再建，否则 create_indexes 会因为同名不同 options 冲突。
+        # 兼容更早期的历史自动命名索引，同理先清掉。
+        for legacy_idx in ("code_1_trade_date_-1", "trade_date_-1", "code_date_desc"):
             await _safe_drop_index(COL_LHB, legacy_idx)
         await db[COL_LHB].create_indexes(
             [
                 IndexModel(
                     [("code", ASCENDING), ("trade_date", DESCENDING)],
-                    name="code_date_desc",
+                    unique=True,
+                    name="code_date_unique",
                 ),
                 IndexModel(
                     [("trade_date", DESCENDING)],
@@ -738,7 +766,7 @@ class DataQueryService:
             {
                 "code": code,
                 "period": p,
-                "trade_date": {"$gte": norm_start, "$lte": norm_end},
+                "trade_date": self._trade_date_range_filter(p, norm_start, norm_end),
             },
             sort=[("trade_date", 1)],
         )
@@ -798,7 +826,7 @@ class DataQueryService:
                         {
                             "code": {"$in": chunk},
                             "period": p,
-                            "trade_date": {"$gte": win_start, "$lte": win_end},
+                            "trade_date": self._trade_date_range_filter(p, win_start, win_end),
                         },
                         projection=_OHLCV_PROJECTION,
                         sort=[("code", 1), ("trade_date", 1)],

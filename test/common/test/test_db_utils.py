@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -37,14 +38,21 @@ def test_mongo_settings_with_auth(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
     def _load():
-        import os
-
+        # 模拟 _load_project_env 的真实语义（已存在的 env var 不覆盖），但必须
+        # 经 monkeypatch.setenv 写入，不能直接 os.environ.setdefault：后者不会
+        # 被 monkeypatch 追踪，这几个变量（尤其 MONGODB_HOST=mongo.test 这种
+        # 假主机名）会在本测试结束后一直留在 os.environ 里，污染同一 pytest
+        # 进程里之后所有真连 Mongo 的测试（之前就是这样把 nightly_pipeline
+        # 相关测试搞挂的：它们会在 test_db_utils.py 跑完之后尝试连一个解析
+        # 不出来的假主机名）。
         for raw in env_file.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+            key = key.strip()
+            if key not in os.environ:
+                monkeypatch.setenv(key, value.strip().strip('"').strip("'"))
 
     monkeypatch.setattr(db_utils, "_load_project_env", _load)
     cfg = db_utils._mongo_settings()
@@ -185,3 +193,41 @@ async def test_init_skips_when_override_set(monkeypatch):
         assert called == []
     finally:
         db_utils._db_override.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_close_connections_skips_global_client_when_override_set():
+    """隔离会话期间调用 close_connections() 不能关掉全局 db_manager 的连接
+    ——否则 Web 后端"触发同步"/"立即跑夜跑"这类 isolated=True 任务跑完后，
+    主循环自己的路由会因为全局连接被关掉而全部报 MongoDB 客户端未初始化，
+    直到进程重启（这是 2026-12-09 确认过的真实 bug，和 init_mongodb() 早就
+    有的 override 检查不对称）。"""
+    conn = db_utils.MongoConnection()
+    fake_client = MagicMock()
+    fake_client.close = MagicMock()
+    conn.mongo_client = fake_client
+    conn.mongo_db = object()
+
+    token = db_utils._db_override.set(object())
+    try:
+        await conn.close_connections()
+        fake_client.close.assert_not_called()
+        assert conn.mongo_client is fake_client
+        assert conn.mongo_db is not None
+    finally:
+        db_utils._db_override.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_close_connections_closes_global_client_without_override():
+    conn = db_utils.MongoConnection()
+    fake_client = MagicMock()
+    fake_client.close = MagicMock()
+    conn.mongo_client = fake_client
+    conn.mongo_db = object()
+
+    assert db_utils._db_override.get() is None
+    await conn.close_connections()
+    fake_client.close.assert_called_once()
+    assert conn.mongo_client is None
+    assert conn.mongo_db is None

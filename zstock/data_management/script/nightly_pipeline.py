@@ -4,9 +4,15 @@
 步骤：
   1. sync_ohlcv          （stockdb → zstock_ohlcv）
   2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
-  3. precompute_factors  （写入 zstock_factor_*）
-  4. shadow              （最新交易日的目标仓，不下单）
-  5. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
+  3. sync_lhb            （akshare → zstock_lhb；失败不阻断后续步骤，见下）
+  4. precompute_factors  （写入 zstock_factor_*）
+  5. shadow              （最新交易日的目标仓，不下单）
+  6. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
+
+1/2/4/5 任意一步失败会跳过第 5 步影子账（这几步是策略当天打分真正依赖的
+数据）；3（龙虎榜）失败只影响整体 ok 判定和告警，不阻断影子账——因为龙虎榜
+加分因子目前不在生效权重表里，不应该让一个当前不影响选股打分的辅助数据源
+拖累整条流水线。
 
 默认增量窗口：最近 15 个自然日同步数据；因子预计算最近 5 个自然日
 （加载 lookback 天历史做滚动计算）。
@@ -82,6 +88,12 @@ async def _run_capital_flow_sync(start: str, end: str) -> int:
     return await sync_capital_flow_range(start, end)
 
 
+async def _run_lhb_sync(start: str, end: str) -> Dict[str, Any]:
+    from zstock.data_management.script.sync_lhb import sync_lhb_range
+
+    return await sync_lhb_range(start, end)
+
+
 async def _run_precompute(start: str, end: str, lookback: int) -> Dict[str, Any]:
     from zstock.common.utils import db_utils as db_module
     from zstock.data_management.query_service import get_data_query_service
@@ -112,6 +124,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--skip-sync", action="store_true", help="跳过 stockdb 同步")
     p.add_argument("--skip-ohlcv", action="store_true", help="跳过日线同步")
     p.add_argument("--skip-flow", action="store_true", help="跳过资金流同步")
+    p.add_argument("--skip-lhb", action="store_true", help="跳过龙虎榜同步")
     p.add_argument("--skip-factors", action="store_true", help="跳过因子预计算")
     p.add_argument(
         "--log-dir",
@@ -163,9 +176,16 @@ async def run_nightly(args: argparse.Namespace) -> int:
     logger.info("=" * 60)
 
     errors: List[str] = []
+    # critical_errors 只收行情/资金流/因子预计算这三步——它们是策略当天打分
+    # 真正依赖的数据，任意一步没跑成，当天目标仓的试算（影子账）就建立在
+    # 残缺数据上，必须跳过。errors 收全部六步的失败，用于整体 ok/exit code
+    # 判断和调度层告警，范围更宽，但不是"要不要跑影子账"的判断依据——否则
+    # 龙虎榜/完整性抽查这类目前不影响选股打分的辅助步骤失败，会连带把影子
+    # 账也挡掉，没必要。
+    critical_errors: List[str] = []
 
     if not args.skip_sync and not args.skip_ohlcv:
-        logger.info("[1/5] sync_ohlcv (stockdb)")
+        logger.info("[1/6] sync_ohlcv (stockdb)")
         try:
             result = await _run_ohlcv_sync(sync_start, end)
             summary["steps"]["ohlcv"] = {"ok": True, **(result or {})}
@@ -174,14 +194,15 @@ async def run_nightly(args: argparse.Namespace) -> int:
             # "跑完没抛异常"当成"今天数据齐了"——批次级失败必须算真失败，
             # 阻断后面的影子账，否则策略层会悄悄读到不完整的当天数据。
             errors.append(f"ohlcv: {e}")
+            critical_errors.append(f"ohlcv: {e}")
             summary["steps"]["ohlcv"] = f"fail: {e}"
             logger.error("ohlcv 同步失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["ohlcv"] = "skipped"
-        logger.info("[1/5] sync_ohlcv 跳过")
+        logger.info("[1/6] sync_ohlcv 跳过")
 
     if not args.skip_sync and not args.skip_flow:
-        logger.info("[2/5] sync_capital_flow (stockdb)")
+        logger.info("[2/6] sync_capital_flow (stockdb)")
         try:
             n = await _run_capital_flow_sync(sync_start, end)
             summary["steps"]["capital_flow"] = {"ok": True, "written": n}
@@ -189,38 +210,58 @@ async def run_nightly(args: argparse.Namespace) -> int:
             # 同上：sync_capital_flow_range 现在批次失败会 raise，不再是
             # "写了 n 条就永远标 ok" 的硬编码。
             errors.append(f"capital_flow: {e}")
+            critical_errors.append(f"capital_flow: {e}")
             summary["steps"]["capital_flow"] = f"fail: {e}"
             logger.error("资金流同步失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["capital_flow"] = "skipped"
-        logger.info("[2/5] sync_capital_flow 跳过")
+        logger.info("[2/6] sync_capital_flow 跳过")
+
+    if not args.skip_sync and not args.skip_lhb:
+        logger.info("[3/6] sync_lhb (akshare)")
+        try:
+            result = await _run_lhb_sync(sync_start, end)
+            summary["steps"]["lhb"] = {"ok": True, **(result or {})}
+        except Exception as e:
+            # 龙虎榜加分因子目前不在生效权重表里（active_factors.force 没有
+            # longhu_board_bonus），这一步失败只计入 errors 影响整体 ok/
+            # 告警，不计入 critical_errors——不应该因为一个当前不影响选股
+            # 打分的辅助数据源失败，就连带把下面的因子预计算、影子账都挡掉。
+            errors.append(f"lhb: {e}")
+            summary["steps"]["lhb"] = f"fail: {e}"
+            logger.error("龙虎榜同步失败: %s\n%s", e, traceback.format_exc())
+    else:
+        summary["steps"]["lhb"] = "skipped"
+        logger.info("[3/6] sync_lhb 跳过")
 
     if not args.skip_factors:
-        logger.info("[3/5] precompute_factors -> MongoDB")
+        logger.info("[4/6] precompute_factors -> MongoDB")
         try:
             result = await _run_precompute(factor_start, end, int(args.lookback))
             summary["steps"]["factors"] = result
         except Exception as e:
             errors.append(f"factors: {e}")
+            critical_errors.append(f"factors: {e}")
             summary["steps"]["factors"] = f"fail: {e}"
             logger.error("因子预计算失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["factors"] = "skipped"
-        logger.info("[3/5] precompute_factors 跳过")
+        logger.info("[4/6] precompute_factors 跳过")
 
-    if not errors:
-        logger.info("[4/5] 影子账")
+    if not critical_errors:
+        logger.info("[5/6] 影子账")
         try:
             summary["steps"]["shadow"] = await _run_shadow()
         except Exception as e:
             errors.append(f"shadow: {e}")
+            critical_errors.append(f"shadow: {e}")
             summary["steps"]["shadow"] = f"fail: {e}"
             logger.error("影子账失败: %s\n%s", e, traceback.format_exc())
     else:
         summary["steps"]["shadow"] = "skipped"
-        logger.info("[4/5] 影子账跳过：前置步骤失败")
+        logger.info("[5/6] 影子账跳过：前置关键步骤失败")
 
-    logger.info("[5/5] 完整性抽查（最近 10 天全市场日线覆盖率）")
+    logger.info("[6/6] 完整性抽查（最近 10 天全市场日线覆盖率）")
     try:
         from zstock.data_management.script.audit_db_completeness import quick_completeness_check
 

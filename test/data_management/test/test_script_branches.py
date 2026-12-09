@@ -25,8 +25,15 @@ async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
     async def boom_pre(start, end, lookback):
         raise RuntimeError("factors down")
 
+    async def fake_lhb(start, end):
+        # 不真的打外部 akshare 接口；lhb 失败不影响下面的断言（它不计入
+        # critical_errors），这里让它直接"成功"更贴近真实夜跑里它和
+        # ohlcv/flow/factors 互不干扰的设计。
+        return {"written": 0, "failed": 0, "total": 0}
+
     monkeypatch.setattr(np, "_run_ohlcv_sync", boom_ohlcv)
     monkeypatch.setattr(np, "_run_capital_flow_sync", boom_flow)
+    monkeypatch.setattr(np, "_run_lhb_sync", fake_lhb)
     monkeypatch.setattr(np, "_run_precompute", boom_pre)
 
     args = np._parse_args(["--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
@@ -77,8 +84,6 @@ async def test_persist_capital_flow_empty_and_error(monkeypatch):
             raise RuntimeError("mongo boom")
 
     class BoomMgr:
-        mongo_db = BoomDB()
-
         async def init_mongodb(self):
             return None
 
@@ -86,10 +91,15 @@ async def test_persist_capital_flow_empty_and_error(monkeypatch):
         "zstock.common.utils.db_utils.db_manager",
         BoomMgr(),
     )
+    monkeypatch.setattr(
+        "zstock.common.utils.db_utils.get_database",
+        lambda: BoomDB(),
+    )
     df = pd.DataFrame(
         [{"code": "000060", "trade_date": "2024-01-02", "main_net": 1.0, "period": PERIOD_L2_DAILY}]
     )
-    assert await scf._persist_capital_flow_bulk(df) == 0
+    with pytest.raises(RuntimeError, match="mongo boom"):
+        await scf._persist_capital_flow_bulk(df)
 
 
 @pytest.mark.asyncio

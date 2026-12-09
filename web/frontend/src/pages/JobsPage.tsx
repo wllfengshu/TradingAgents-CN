@@ -55,8 +55,17 @@ function fmtCell(v: unknown) {
 function jobTagColor(status: string) {
   if (status === 'error') return 'error'
   if (status === 'ok' || status === 'done') return 'success'
-  if (status === 'running' || status === 'queued') return 'processing'
+  if (status === 'running') return 'processing'
+  if (status === 'queued') return 'warning'
   return 'default'
+}
+
+function jobStatusLabel(status: string) {
+  if (status === 'queued') return 'queued · 排队'
+  if (status === 'running') return 'running · 执行'
+  if (status === 'ok' || status === 'done') return status
+  if (status === 'error') return 'error'
+  return status
 }
 
 function kindLabel(kind: string) {
@@ -66,12 +75,14 @@ function kindLabel(kind: string) {
     'data:ohlcv_5m': '同步 5 分钟',
     'data:ohlcv_1m': '同步 1 分钟',
     'data:capital_flow': '同步资金流',
+    'data:lhb': '同步龙虎榜',
     'data:precompute': '预计算因子',
     'data:nightly': '夜跑流水线',
     'scheduler:nightly': '立即跑夜跑',
     'data:factor_eval': '因子测评',
     'data:overnight_backtest': '隔夜回测',
     'data:style_detector': '市场风格检测',
+    'scheduler:premarket': '立即跑盘前体检',
     backtest: '策略回测',
   }
   return map[kind] || kind
@@ -103,6 +114,7 @@ type TriggerKind =
   | 'ohlcv_5m'
   | 'ohlcv_1m'
   | 'capital_flow'
+  | 'lhb'
   | 'precompute'
   | 'nightly'
   | 'factor_eval'
@@ -117,6 +129,11 @@ const TRIGGER_META: Record<
   ohlcv_5m: { title: '同步 5 分钟', blurb: '从 stockdb 拉取 5 分钟 K 线写入 Mongo。' },
   ohlcv_1m: { title: '同步 1 分钟', blurb: '从 stockdb 拉取 1 分钟 K 线写入 Mongo。' },
   capital_flow: { title: '同步资金流', blurb: '从 stockdb 拉取个股资金流写入 Mongo。' },
+  lhb: {
+    title: '同步龙虎榜',
+    blurb:
+      '从 akshare（东方财富）拉取上榜清单 + 买方席位明细写入 Mongo，供「龙虎榜加分」因子使用。按 (代码,日期) 逐个查询，区间越长越慢。',
+  },
   precompute: {
     title: '预计算因子',
     blurb: '按区间滚动计算板块/龙头/合力等因子并落库，供回测与选股直接读。',
@@ -218,10 +235,14 @@ export default function JobsPage() {
     }
   }
 
-  function buildExtra(kind: TriggerKind): Record<string, string | number | boolean> {
+  function buildExtra(
+    kind: TriggerKind,
+    rangeStart: string,
+    rangeEnd: string,
+  ): Record<string, string | number | boolean> {
     const base: Record<string, string | number | boolean> = {
-      start: start.trim(),
-      end: end.trim(),
+      start: rangeStart,
+      end: rangeEnd,
     }
     if (kind === 'factor_eval') {
       base.universe_mode = universeMode
@@ -230,7 +251,7 @@ export default function JobsPage() {
       base.skip_grid = true
       base.skip_precompute = false
       base.skip_eval = false
-      base.eval_year = Number(end.slice(0, 4)) || new Date().getFullYear()
+      base.eval_year = Number(rangeEnd.slice(0, 4)) || new Date().getFullYear()
     }
     if (kind === 'style_detector') {
       base.plot = true
@@ -240,11 +261,16 @@ export default function JobsPage() {
 
   function confirmTrigger(kind: TriggerKind) {
     const meta = TRIGGER_META[kind]
-    const rangeErr = validateRange(start, end)
+    // 提交瞬间快照，避免 Modal.onOk 晚触发时读到后来被改掉的 start/end
+    const rangeStart = start.trim()
+    const rangeEnd = end.trim()
+    const rangeErr = validateRange(rangeStart, rangeEnd)
     if (rangeErr) {
       setError(rangeErr)
       return
     }
+    const daySpan =
+      Math.round((Date.parse(rangeEnd) - Date.parse(rangeStart)) / 86400000) + 1
     const modeLabel =
       UNIVERSE_OPTIONS.find((o) => o.value === universeMode)?.label || universeMode
     Modal.confirm({
@@ -255,8 +281,13 @@ export default function JobsPage() {
           <Text type="secondary">{meta.blurb}</Text>
           <div className="kv-row">
             <Text type="secondary">区间</Text>
-            <Text code>
-              {start} ~ {end}
+            <Text>
+              <Text code>
+                {rangeStart} ~ {rangeEnd}
+              </Text>
+              <Text type="secondary" style={{ marginLeft: 8 }}>
+                共 {daySpan} 个自然日
+              </Text>
             </Text>
           </div>
           {meta.needsUniverse && (
@@ -267,7 +298,7 @@ export default function JobsPage() {
           )}
           {meta.needsYearHint && (
             <Text type="secondary" style={{ fontSize: 12 }}>
-              隔夜回测脚本会以结束日所在年（{end.slice(0, 4)}）作为研究年份参数。
+              隔夜回测脚本会以结束日所在年（{rangeEnd.slice(0, 4)}）作为研究年份参数。
             </Text>
           )}
         </Space>
@@ -277,8 +308,10 @@ export default function JobsPage() {
       onOk: async () => {
         setBusy(kind)
         try {
-          const res = await api.triggerData(kind, buildExtra(kind))
-          message.success(`已提交 ${meta.title} · job ${res.job_id}`)
+          const res = await api.triggerData(kind, buildExtra(kind, rangeStart, rangeEnd))
+          message.success(
+            `已提交 ${meta.title} · ${rangeStart}~${rangeEnd}（${daySpan} 日）· job ${res.job_id}`,
+          )
           setResultTab('jobs')
           await refresh()
         } catch (e) {
@@ -291,7 +324,9 @@ export default function JobsPage() {
     })
   }
 
-  const running = jobs.filter((j) => j.status === 'queued' || j.status === 'running').length
+  const queuedCount = jobs.filter((j) => j.status === 'queued').length
+  const runningCount = jobs.filter((j) => j.status === 'running').length
+  const running = queuedCount + runningCount
   const failed = jobs.filter((j) => j.status === 'error').length
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
 
@@ -300,7 +335,7 @@ export default function JobsPage() {
       {
         title: '状态',
         width: 96,
-        render: (_, j) => <Tag color={jobTagColor(j.status)}>{j.status}</Tag>,
+        render: (_, j) => <Tag color={jobTagColor(j.status)}>{jobStatusLabel(j.status)}</Tag>,
       },
       {
         title: '任务',
@@ -402,17 +437,56 @@ export default function JobsPage() {
       },
       {
         title: '',
-        width: 88,
-        render: (_, j) => (
-          <Button size="small" onClick={() => setJobDetail(j)}>
-            详情
-          </Button>
-        ),
+        width: 160,
+        render: (_, j) => {
+          const canAbort =
+            (j.status === 'queued' || j.status === 'running') && !j.abort_requested
+          const aborting =
+            !!j.abort_requested && (j.status === 'queued' || j.status === 'running')
+          return (
+            <Space size={4}>
+              <Button size="small" onClick={() => setJobDetail(j)}>
+                详情
+              </Button>
+              {aborting && <Tag color="warning">终止中</Tag>}
+              {canAbort && (
+                <Button
+                  size="small"
+                  danger
+                  disabled={!!busy}
+                  onClick={() => {
+                    Modal.confirm({
+                      title: '终止任务？',
+                      content: `${kindLabel(j.kind)}（${j.id}）将标记终止，当前批次结束后停止（非强杀）。`,
+                      okText: '终止',
+                      okButtonProps: { danger: true },
+                      cancelText: '取消',
+                      onOk: async () => {
+                        setBusy(`abort:${j.id}`)
+                        try {
+                          await api.abortJob(j.id)
+                          message.success('已请求终止')
+                          await refresh()
+                        } catch (e) {
+                          setError(e instanceof Error ? e.message : String(e))
+                          throw e
+                        } finally {
+                          setBusy('')
+                        }
+                      },
+                    })
+                  }}
+                >
+                  终止
+                </Button>
+              )}
+            </Space>
+          )
+        },
       },
     ],
-    // openEval closes over busy; stable enough for table
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
+    [busy],
   )
 
   const evalColumns: ColumnsType<FactorEvalSummary> = [
@@ -558,7 +632,7 @@ export default function JobsPage() {
           <Card className="stat-card">
             <Statistic title="进行中任务" value={running} />
             <Text type="secondary" style={{ fontSize: 12 }}>
-              queued / running
+              排队 {queuedCount} · 执行 {runningCount}
             </Text>
           </Card>
         </Col>
@@ -703,7 +777,7 @@ export default function JobsPage() {
           showIcon
           style={{ marginBottom: 12 }}
           title="先选区间，再点按钮；每次提交前会弹出确认。"
-          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日。定时调度的「立即跑夜跑」不受此项影响。"
+          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日。定时调度的「立即跑夜跑」不受此项影响。重任务（同步/夜跑/测评等）全局串行：后提交的会显示 queued 排队，获锁后才变 running。"
         />
         <Space wrap align="end" style={{ marginBottom: 16 }}>
           <Form.Item label="开始" style={{ marginBottom: 0 }}>
@@ -730,6 +804,16 @@ export default function JobsPage() {
               style={{ width: 140 }}
             />
           </Form.Item>
+          <Button
+            size="small"
+            onClick={() => {
+              const r = defaultRange(2)
+              setStart(r.start)
+              setEnd(r.end)
+            }}
+          >
+            近 2 日
+          </Button>
           <Button
             size="small"
             onClick={() => {
@@ -780,6 +864,9 @@ export default function JobsPage() {
                 </Button>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('capital_flow')}>
                   同步资金流
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('lhb')}>
+                  同步龙虎榜
                 </Button>
               </Space>
             </Card>
@@ -931,7 +1018,7 @@ export default function JobsPage() {
           jobDetail ? (
             <Space>
               <Text strong>{kindLabel(jobDetail.kind)}</Text>
-              <Tag color={jobTagColor(jobDetail.status)}>{jobDetail.status}</Tag>
+              <Tag color={jobTagColor(jobDetail.status)}>{jobStatusLabel(jobDetail.status)}</Tag>
             </Space>
           ) : (
             '任务详情'
@@ -948,9 +1035,45 @@ export default function JobsPage() {
               <Text code>{jobDetail.id}</Text>
             </div>
             <div className="kv-row">
+              <Text type="secondary">时间范围</Text>
+              <Text code>
+                {(() => {
+                  const p = asRecord(jobDetail.params)
+                  if (typeof p.start === 'string' && typeof p.end === 'string' && p.start && p.end) {
+                    return `${p.start} ~ ${p.end}`
+                  }
+                  const fromLog = (jobDetail.logs || []).find((ln) =>
+                    /\d{4}-\d{2}-\d{2}~\d{4}-\d{2}-\d{2}/.test(ln),
+                  )
+                  const m = fromLog?.match(/(\d{4}-\d{2}-\d{2})~(\d{4}-\d{2}-\d{2})/)
+                  if (m) return `${m[1]} ~ ${m[2]}`
+                  return '—'
+                })()}
+              </Text>
+            </div>
+            <div className="kv-row">
               <Text type="secondary">说明</Text>
               <Text>{jobDetail.message || '—'}</Text>
             </div>
+            {jobDetail.abort_requested &&
+              (jobDetail.status === 'queued' || jobDetail.status === 'running') && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ margin: '8px 0' }}
+                  title="终止中"
+                  description="已请求终止，等待当前批次结束后停止（非强杀）。"
+                />
+              )}
+            {jobDetail.status === 'queued' && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ margin: '8px 0' }}
+                title="排队中"
+                description="等待其它隔离任务释放串行锁后再执行。"
+              />
+            )}
             <div className="kv-row">
               <Text type="secondary">创建 / 完成</Text>
               <Text code>
@@ -1076,7 +1199,7 @@ export default function JobsPage() {
             <Divider style={{ margin: '12px 0' }} />
             <Text type="secondary">日志</Text>
             <pre className="mono job-pre" style={{ marginTop: 8 }}>
-              {(jobDetail.logs || []).slice(-80).join('\n') || '暂无日志'}
+              {(jobDetail.logs || []).slice(-120).join('\n') || '暂无日志'}
             </pre>
           </>
         )}

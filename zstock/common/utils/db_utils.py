@@ -130,7 +130,24 @@ class MongoConnection:
             raise
 
     async def close_connections(self) -> None:
+        """关闭全局 Mongo 连接。
+
+        隔离会话（ContextVar 已注入）期间必须no-op——这里和 init_mongodb()
+        的检查完全对称。原因：sync_ohlcv.py / sync_capital_flow.py /
+        nightly_pipeline.py 这几个脚本的入口函数在"独立进程跑的 CLI"和
+        "被 Web 后端当一个隔离任务调用"两种场景下是同一份代码，它们各自在
+        跑完/出错时会调用这个方法收尾。独立 CLI 场景下这是对的（进程马上就
+        退出）；但隔离任务场景下，这个方法操作的是 db_manager 这个全局单例，
+        不是 isolated_mongo_session 自己开的临时连接——如果不跳过，会把
+        FastAPI 主循环自己也在用的全局连接关掉，而隔离会话退出时自己的
+        finally 只会关它自己那个临时客户端，没有人会再把全局连接重新连上，
+        直到进程重启。2026-12-09 确认过这条路径真实可达：Web 后端"触发
+        同步"/"立即跑夜跑"按钮都是 isolated=True 跑的。
+        """
         global mongo_client, mongo_db
+        if _db_override.get() is not None:
+            logger.debug("隔离会话内，跳过关闭全局 Mongo 连接")
+            return
         if self.mongo_client is not None:
             try:
                 self.mongo_client.close()

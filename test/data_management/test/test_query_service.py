@@ -47,6 +47,47 @@ async def test_get_ohlcv_batch_real_names(stock_ohlcv_docs):
     assert empty == {}
 
 
+def test_trade_date_range_filter_daily_uses_inclusive_lte():
+    f = DataQueryService._trade_date_range_filter("D", "2026-09-01", "2026-09-16")
+    assert f == {"$gte": "2026-09-01", "$lte": "2026-09-16"}
+
+
+def test_trade_date_range_filter_minute_uses_exclusive_next_day():
+    """分钟周期 trade_date 带时间戳，裸日期 $lte 会把结束日当天的分钟线全
+    排除掉——这里必须是次日 0 点的独占上界。"""
+    f = DataQueryService._trade_date_range_filter("5m", "2026-09-01", "2026-09-16")
+    assert f == {"$gte": "2026-09-01", "$lt": "2026-09-17"}
+    assert "2026-09-16 14:55:00" < f["$lt"]
+    assert not ("2026-09-16 14:55:00" <= "2026-09-16")  # 回归前的 bug 行为
+
+
+@pytest.mark.asyncio
+async def test_get_ohlcv_minute_period_includes_end_date_bars():
+    """get_ohlcv 对分钟周期查询，结束日当天的分钟线必须真的被查出来
+    （回归前：$lte 裸日期会让它们全部消失，无数据抛 ValueError）。"""
+    docs = [
+        {"code": "600000", "period": "5m", "trade_date": "2026-09-16 09:35:00", "close": 10.1},
+        {"code": "600000", "period": "5m", "trade_date": "2026-09-16 14:55:00", "close": 10.3},
+        {"code": "600000", "period": "5m", "trade_date": "2026-09-17 09:35:00", "close": 10.5},
+    ]
+    qs = _make_qs({COL_OHLCV: docs})
+    df, _ = await qs.get_ohlcv("600000", "2026-09-16", "2026-09-16", period="5m")
+    assert len(df) == 2
+    assert set(df["trade_date"]) == {"2026-09-16 09:35:00", "2026-09-16 14:55:00"}
+
+
+@pytest.mark.asyncio
+async def test_get_ohlcv_batch_minute_period_includes_end_date_bars():
+    docs = [
+        {"code": "600000", "period": "1m", "trade_date": "2026-09-16 09:31:00", "close": 10.1},
+        {"code": "600000", "period": "1m", "trade_date": "2026-09-16 14:59:00", "close": 10.3},
+        {"code": "600000", "period": "1m", "trade_date": "2026-09-17 09:31:00", "close": 10.5},
+    ]
+    qs = _make_qs({COL_OHLCV: docs})
+    batch = await qs.get_ohlcv_batch(["600000"], "2026-09-16", "2026-09-16", period="1m")
+    assert len(batch["600000"]) == 2
+
+
 @pytest.mark.asyncio
 async def test_stock_info_and_universe(stock_info_sample):
     docs = list(stock_info_sample.get("sample") or [])

@@ -62,6 +62,20 @@ async def test_bulk_upsert_real_ohlcv(stock_ohlcv_docs):
             [{"code": "603201"}],
             key_fields=["code", "trade_date"],
         )
+    # key_fields 字段存在但值为空/None：多条本该是不同记录的文档会共享同一个
+    # upsert filter，后写的会悄悄覆盖先写的，必须拒绝而不是静默执行。
+    with pytest.raises(ValueError, match="为空"):
+        await qs.bulk_upsert(
+            COL_OHLCV,
+            [{"code": None, "trade_date": "2024-01-02", "period": "D"}],
+            key_fields=["code", "trade_date", "period"],
+        )
+    with pytest.raises(ValueError, match="为空"):
+        await qs.bulk_upsert(
+            COL_OHLCV,
+            [{"code": "", "trade_date": "2024-01-02", "period": "D"}],
+            key_fields=["code", "trade_date", "period"],
+        )
 
 
 def test_reset_instance(monkeypatch):
