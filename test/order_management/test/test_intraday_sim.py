@@ -1,4 +1,4 @@
-"""5 分钟回放：隔夜仓回撤卖出后尾盘买回；当天买入的 T+1 不卖。"""
+"""5 分钟回放：隔夜仓浮盈回吐卖出后尾盘买回；当天买入的 T+1 不卖。"""
 
 import pandas as pd
 
@@ -20,23 +20,28 @@ def _bars(code: str, points: list) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def test_overnight_drawdown_sells_and_buys_back_at_close():
+def test_overnight_profit_giveback_sells_and_buys_back_at_close():
+    """成本 10.0：09:35 涨到 11.0（10% 浮盈，超过默认激活线 5%，先武装不卖），
+    10:00 回撤到 10.5（从峰值给回 4.5%，超过给回线 4%，触发卖出），14:50 按
+    目标权重买回来。2026-12-09 实测过"当天不买回、交给次日调仓"这个变体：
+    两年回测比当天买回差 6pp+（A 股常见卖在高点后快速反弹，不买回的次日机会
+    成本远大于当天买回的手续费），所以当天买回保留了下来。"""
     book = IntradayBook()
-    positions = {"000001": SharePos(shares=1000, cost=12.0, can_use=1000)}
+    positions = {"000001": SharePos(shares=1000, cost=10.0, can_use=1000)}
     result = simulate_day(
         book,
         positions,
         cash=0.0,
         target_weights={"000001": 1.0},
-        bars_by_code={"000001": _bars("000001", [("09:35", 12.0), ("10:00", 10.7), ("14:50", 10.8), ("15:00", 10.8)])},
-        prev_close={"000001": 11.0},
+        bars_by_code={"000001": _bars("000001", [("09:35", 11.0), ("10:00", 10.5), ("14:50", 10.6), ("15:00", 10.6)])},
+        prev_close={"000001": 10.5},
         trade_date="2026-11-20",
         fee_rate=0.0,
         stamp_tax=0.0,
     )
     sells = [t for t in result.trades if t["side"] == "sell"]
     buys = [t for t in result.trades if t["side"] == "buy"]
-    assert sells and sells[0]["reason"] == "持仓回撤"
+    assert sells and sells[0]["reason"] == "盈利回撤"
     assert buys and buys[0]["reason"] == "尾盘买回"
     assert "000001" in result.positions
 

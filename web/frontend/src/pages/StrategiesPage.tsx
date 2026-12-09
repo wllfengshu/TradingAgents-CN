@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { Alert, Button, Card, Popconfirm, Space, Table, Tag, Typography, message } from 'antd'
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
@@ -72,11 +72,7 @@ export default function StrategiesPage() {
       dataIndex: 'name',
       render: (_, s) => (
         <div>
-          <Link to={`/research/strategies/${s.id}`}>
-            <Text strong style={{ color: 'inherit' }}>
-              {s.name}
-            </Text>
-          </Link>
+          <Text strong>{s.name}</Text>
           <div>
             <Text type="secondary" style={{ fontSize: 12 }}>
               {s.description || '无说明'}
@@ -111,17 +107,19 @@ export default function StrategiesPage() {
       title: '',
       width: 88,
       render: (_, s) => (
-        <Popconfirm title={`确定删除策略「${s.name}」？`} onConfirm={() => void onDelete(s)}>
-          <Button
-            type="text"
-            danger
-            size="small"
-            icon={<DeleteOutlined />}
-            loading={busyId === s.id}
-          >
-            删除
-          </Button>
-        </Popconfirm>
+        <div onClick={(e) => e.stopPropagation()}>
+          <Popconfirm title={`确定删除策略「${s.name}」？`} onConfirm={() => void onDelete(s)}>
+            <Button
+              type="text"
+              danger
+              size="small"
+              icon={<DeleteOutlined />}
+              loading={busyId === s.id}
+            >
+              删除
+            </Button>
+          </Popconfirm>
+        </div>
       ),
     },
   ]
@@ -154,6 +152,16 @@ export default function StrategiesPage() {
           columns={columns}
           dataSource={items}
           pagination={false}
+          onRow={(s) => ({
+            onClick: () => {
+              if (!s.id) {
+                setError('策略缺少 id，无法打开详情')
+                return
+              }
+              nav(`/research/strategies/${s.id}`)
+            },
+            style: { cursor: 'pointer' },
+          })}
           locale={{
             emptyText: (
               <Space orientation="vertical" align="center" style={{ padding: 24 }}>

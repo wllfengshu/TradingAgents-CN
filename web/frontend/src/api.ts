@@ -74,6 +74,11 @@ export const api = {
     const qs = params.toString()
     return request<{ items: OrderRow[]; count: number }>(`/api/orders${qs ? `?${qs}` : ''}`)
   },
+  executeOrders: (body?: { trade_date?: string; prefer_precomputed?: boolean }) =>
+    request<{ job_id: string; status: string; trade_date: string }>('/api/orders/execute', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   sourcesStatus: () => request<{ items: SourceStatus[] }>('/api/sources/status'),
   sourcesTest: (source: 'akshare' | 'qmt_bridge' | 'stockdb' | 'all') =>
     request<{ items: SourceStatus[] }>('/api/sources/test', {

@@ -1,0 +1,288 @@
+"""盘前体检：收集昨晚调仓目标 + 系统日志 + 财经快讯，交给 LLM 判断有没有问题，
+达到阈值才发企微。不管 AI/企微能不能用，本地报告每次都会写一份。
+
+用法：
+    python -m zstock.monitor_management.script.premarket_review
+    python -m zstock.monitor_management.script.premarket_review --no-push   # 只看本地报告，不发企微
+    python -m zstock.monitor_management.script.premarket_review --no-llm   # 连 AI 分析也跳过，只收集数据
+
+定时调度（随 Web API 启动，也可单独跑）：
+    python -m zstock.monitor_management.script.premarket_scheduler
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+logger = logging.getLogger(__name__)
+
+OUTPUT_DIR = Path(__file__).resolve().parent / "output" / "premarket"
+
+_RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
+_RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
+
+
+def _setup_logging() -> Path:
+    from zstock.common.logging_setup import default_log_path, setup_logging
+
+    path = default_log_path("premarket_review")
+    return setup_logging(
+        "premarket_review",
+        log_file=path,
+        file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+        console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+    )
+
+
+def _load_config() -> Dict[str, Any]:
+    from zstock.common.config.strategy_config import load_strategy_params
+
+    params = load_strategy_params()
+    cfg = dict(params.get("premarket_review") or {})
+    cfg.setdefault("risk_alert_threshold", "medium")
+    cfg.setdefault("news_limit", 20)
+    cfg.setdefault("log_lookback_hours", 16)
+    return cfg
+
+
+def _fmt_holdings(holdings: list) -> str:
+    if not holdings:
+        return "（空仓）"
+    return "、".join(f"{h.get('code')} {float(h.get('weight') or 0):.1%}" for h in holdings)
+
+
+def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str, Any]) -> str:
+    lines = [f"# 盘前体检 {datetime.now().strftime('%Y-%m-%d %H:%M')}", ""]
+
+    lines.append("## 1. 昨晚计算的调仓目标")
+    if not targets.get("available"):
+        lines.append(f"- ⚠️ 拿不到调仓目标: {targets.get('error')}")
+    else:
+        stale = targets.get("stale_days")
+        stale_note = ""
+        if stale is not None and stale > 1:
+            stale_note = f"（⚠️ 距今 {stale} 天前的旧数据，不是最新交易日算出来的）"
+        lines.append(f"- 交易日: {targets.get('trade_date')} {stale_note}")
+        lines.append(f"- 市场灯色: {targets.get('market_grade')}  仓位状态: {targets.get('book_state')}  市场状态: {targets.get('regime')}")
+        lines.append(f"- 目标持仓: {_fmt_holdings(targets.get('holdings') or [])}")
+    lines.append("")
+
+    lines.append("## 2. 系统运行状况")
+    sched = health.get("nightly_scheduler") or {}
+    if not sched.get("available"):
+        lines.append(f"- ⚠️ 拿不到夜跑调度状态: {sched.get('error')}")
+    else:
+        lines.append(
+            f"- 夜跑调度: enabled={sched.get('enabled')} last_run={sched.get('last_run')} "
+            f"last_status={sched.get('last_status')} last_message={sched.get('last_message')}"
+        )
+
+    nightly_log = health.get("nightly_log_errors") or {}
+    if not nightly_log.get("available"):
+        lines.append(f"- ⚠️ 拿不到夜跑日志: {nightly_log.get('error')}")
+    elif nightly_log.get("stale"):
+        lines.append(f"- ⚠️ 最新夜跑日志文件 {nightly_log.get('file')} 已经是 {nightly_log.get('mtime')} 的旧文件，今晚可能没跑")
+    elif nightly_log.get("lines"):
+        lines.append(f"- 夜跑日志 {nightly_log.get('file')} 里的报错/警告：")
+        for line in nightly_log["lines"][-15:]:
+            lines.append(f"  - {line}")
+    else:
+        lines.append(f"- 夜跑日志 {nightly_log.get('file')} 没有报错")
+
+    backend = health.get("web_backend_errors") or {}
+    if not backend.get("available"):
+        lines.append(f"- ⚠️ 拿不到 Web 后端日志: {backend.get('error')}")
+    elif backend.get("lines"):
+        lines.append("- Web 后端日志里的报错/警告：")
+        for line in backend["lines"][-15:]:
+            lines.append(f"  - {line}")
+    else:
+        lines.append("- Web 后端日志没有报错")
+
+    bridge = health.get("qmt_bridge") or {}
+    if not bridge.get("available"):
+        lines.append(f"- ⚠️ QMT 下单桥日志拿不到: {bridge.get('error')}")
+    elif bridge.get("events"):
+        lines.append("- QMT 下单桥最近的异常事件：")
+        for ev in bridge["events"][-15:]:
+            lines.append(f"  - {json.dumps(ev, ensure_ascii=False)}")
+    else:
+        lines.append("- QMT 下单桥没有异常事件")
+    lines.append("")
+
+    lines.append("## 3. 国内外财经快讯")
+    if not news.get("available"):
+        lines.append(f"- ⚠️ 拿不到新闻: {news.get('error')}")
+    elif not news.get("items"):
+        lines.append("- 没有抓到新闻")
+    else:
+        for item in news["items"]:
+            lines.append(f"- [{item.get('published_at')}] {item.get('title')}：{item.get('summary')}")
+
+    return "\n".join(lines)
+
+
+def _format_wecom_message(analysis: Dict[str, Any], prompt_summary: str) -> str:
+    level = analysis.get("risk_level", "none")
+    label = _RISK_LABEL.get(level, level)
+    lines = [
+        f"### 盘前体检：{label}",
+        f"**{analysis.get('summary') or ''}**",
+        "",
+    ]
+    issues = analysis.get("issues") or []
+    if issues:
+        lines.append("**问题：**")
+        for issue in issues:
+            lines.append(f"- {issue}")
+        lines.append("")
+    if analysis.get("recommendation"):
+        lines.append(f"**建议：** {analysis['recommendation']}")
+    return "\n".join(lines)
+
+
+def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
+    from zstock.common.utils.db_utils import _load_project_env
+    from zstock.monitor_management import collectors
+    from zstock.monitor_management.llm_client import LLMUnavailable, analyze
+    from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
+
+    # llm_client/wecom_sender 直接读 os.environ，但这条流程不碰 Mongo，不会
+    # 像别的脚本那样"连库时顺带把 .env 加载进环境变量"，所以这里手动补一下，
+    # 不然 DASHSCOPE_API_KEY/WECOM_WEBHOOK_URL 配在 .env 里也读不到。
+    _load_project_env()
+
+    cfg = _load_config()
+    now = datetime.now()
+
+    logger.info("开始收集数据")
+    targets = collectors.collect_target_positions()
+    health = collectors.collect_system_health(lookback_hours=int(cfg["log_lookback_hours"]))
+    news = collectors.collect_news(limit=int(cfg["news_limit"]))
+    logger.info(
+        "数据收集完成 targets.available=%s news.available=%s",
+        targets.get("available"), news.get("available"),
+    )
+
+    prompt = build_prompt(targets, health, news)
+
+    result: Dict[str, Any] = {
+        "generated_at": now.isoformat(sep=" "),
+        "targets": targets,
+        "health": health,
+        "news_count": len(news.get("items") or []),
+        "llm_skipped": False,
+        "llm_skip_reason": None,
+        "analysis": None,
+        "pushed": False,
+        "push_skip_reason": None,
+    }
+
+    analysis: Optional[Dict[str, Any]] = None
+    if use_llm:
+        try:
+            analysis = analyze(prompt)
+            result["analysis"] = analysis
+            logger.info("AI 分析完成 risk_level=%s", analysis.get("risk_level"))
+        except LLMUnavailable as e:
+            result["llm_skipped"] = True
+            result["llm_skip_reason"] = str(e)
+            logger.warning("AI 分析跳过: %s", e)
+    else:
+        result["llm_skipped"] = True
+        result["llm_skip_reason"] = "--no-llm"
+
+    if push and analysis is not None:
+        threshold = str(cfg["risk_alert_threshold"])
+        level = analysis.get("risk_level", "none")
+        if _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2):
+            try:
+                send_markdown(_format_wecom_message(analysis, prompt))
+                result["pushed"] = True
+                logger.info("已推送企微 risk_level=%s", level)
+            except WeComUnavailable as e:
+                result["push_skip_reason"] = str(e)
+                logger.warning("推送跳过: %s", e)
+        else:
+            result["push_skip_reason"] = f"risk_level={level} 低于阈值 {threshold}，不推送"
+    elif push and analysis is None:
+        result["push_skip_reason"] = "AI 分析跳过，无法判断是否需要推送"
+
+    _write_report(now, prompt, result)
+    return result
+
+
+def _write_report(now: datetime, prompt: str, result: Dict[str, Any]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    day = now.strftime("%Y-%m-%d")
+    json_path = OUTPUT_DIR / f"{day}.json"
+    md_path = OUTPUT_DIR / f"{day}.md"
+
+    json_path.write_text(
+        json.dumps({**result, "prompt": prompt}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    analysis = result.get("analysis")
+    lines = [prompt, "", "---", ""]
+    if analysis:
+        level = analysis.get("risk_level", "none")
+        lines.append(f"## AI 分析结果：{_RISK_LABEL.get(level, level)}")
+        lines.append(analysis.get("summary") or "")
+        if analysis.get("issues"):
+            lines.append("")
+            lines.append("问题：")
+            for issue in analysis["issues"]:
+                lines.append(f"- {issue}")
+        if analysis.get("recommendation"):
+            lines.append("")
+            lines.append(f"建议：{analysis['recommendation']}")
+    else:
+        lines.append(f"## AI 分析：跳过（{result.get('llm_skip_reason')}）")
+    lines.append("")
+    if result.get("pushed"):
+        lines.append("已推送企微。")
+    else:
+        lines.append(f"未推送企微：{result.get('push_skip_reason')}")
+
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+    logger.info("本地报告已写入 %s / %s", md_path, json_path)
+
+
+def _parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="盘前体检：调仓目标 + 系统日志 + 新闻 -> AI 分析 -> 企微告警")
+    p.add_argument("--no-llm", action="store_true", help="跳过 AI 分析，只收集数据写本地报告")
+    p.add_argument("--no-push", action="store_true", help="不发企微，只写本地报告")
+    return p.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = _parse_args(argv)
+    log_path = _setup_logging()
+    logger.info("日志文件: %s", log_path)
+    result = run(use_llm=not args.no_llm, push=not args.no_push)
+    logger.info(
+        "盘前体检结束 risk_level=%s pushed=%s",
+        (result.get("analysis") or {}).get("risk_level"),
+        result.get("pushed"),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    raise SystemExit(main())

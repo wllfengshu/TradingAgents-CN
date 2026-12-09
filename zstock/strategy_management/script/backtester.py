@@ -854,6 +854,8 @@ class Backtester:
         asset_hist: Dict[str, List[float]] = {}
         prev_book_state: Optional[str] = None
         sleeve_lock_grade: Optional[str] = None
+        dd_lock_active: bool = False
+        dd_lock_grade: Optional[str] = None
         self.strategy._sleeve_locked = False
         # 股票 sleeve 自己的累计净值（只用 stock_day_ret 复利，不受 ETF/低波
         # 稀释），配合 stock_sleeve_drawdown_lock 捕捉"慢跌"：指数相对 MA120
@@ -972,6 +974,9 @@ class Backtester:
                 grade_now = str(decision.grade or "yellow").lower()
                 if sleeve_lock_grade and grade_now != sleeve_lock_grade:
                     sleeve_lock_grade = None
+                if dd_lock_active and grade_now != dd_lock_grade:
+                    dd_lock_active = False
+                    dd_lock_grade = None
                 stock_day = _stock_sleeve_return(start_weights, name_rets)
                 if bool(book_cfg.get("stock_sleeve_lock")):
                     lock_pct = float(book_cfg.get("stock_sleeve_lock_pct", -0.08))
@@ -991,8 +996,21 @@ class Backtester:
                     sleeve_dd = (stock_sleeve_nav / peak - 1.0) if peak > 0 else 0.0
                     trigger = float(sleeve_dd_cfg.get("trigger_drawdown", -0.08))
                     if sleeve_dd <= trigger + 1e-12:
-                        sleeve_lock_grade = grade_now
-                self.strategy._sleeve_locked = bool(sleeve_lock_grade)
+                        dd_lock_active = True
+                        dd_lock_grade = grade_now
+                    else:
+                        # 回撤锁本来只能等灯色变了才解锁：2026 年实测过，锁住后
+                        # 灯色经常几个月不变，股票 sleeve 自己已经回血了也锁着，
+                        # 错过反弹，比完全不锁还差（9.55% vs 4.48%）。这里加一个
+                        # 独立的回血解锁：sleeve 自己从峰值的回撤收窄到
+                        # unlock_recovery_pct（比触发线更接近 0）就先放开，不用
+                        # 死等灯色变化；两个解锁条件谁先到都行。
+                        unlock_pct = sleeve_dd_cfg.get("unlock_recovery_pct")
+                        if unlock_pct is not None and dd_lock_active:
+                            if sleeve_dd >= float(unlock_pct) - 1e-12:
+                                dd_lock_active = False
+                                dd_lock_grade = None
+                self.strategy._sleeve_locked = bool(sleeve_lock_grade) or dd_lock_active
                 gold_code = normalize_code(str(book_cfg.get("gold_code") or "518880"))
                 gold_bar = _day_bar_frame(day_ohlcv, gold_code)
                 gold_px = None

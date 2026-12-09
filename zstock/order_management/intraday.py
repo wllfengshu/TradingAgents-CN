@@ -1,13 +1,29 @@
 """日内风控。策略层仍在 09:30 决定买什么；这里只决定盘中卖不卖、尾盘买不买回。
 
 时刻（上海时间，每个交易日）：
-  09:30 一次。调用方先跑策略，再把今天的目标代码交给 note_targets，并记下开盘价。
-  每 5 分钟。持仓回撤、日内回撤、盈利回撤，命中就卖掉当前能卖的全部。
+  09:30 一次。调用方先跑策略，再把今天的目标代码交给 note_targets，并调 on_open。
+  每 5 分钟。只做浮盈保护：成本价浮盈超过 profit_activate_pct 才开始跟踪当日峰值，
+            之后从峰值回撤 profit_dd 就卖掉当前能卖的全部，锁定已经到手的利润。
   14:00 一次。未成交委托按最新价撤了重挂。
   14:50 一次。先撤销全部未成交。今天策略本来要买、盘中被风控卖掉的，再下一笔买回。
 
 T+1 当天买入的份额卖不掉，也不记回补。T+0 当天买入的可以卖。
 行业 ETF、国债、黄金按代码各有一行。表里没有的代码用股票默认值。
+
+2026-12-08 之前这里还有"持仓回撤"（比峰值跌 position_dd 就卖）和"日内回撤"
+（比今天开盘跌 intraday_dd 就卖）两个无差别止损，用 intraday_backtest.py 实测
+2025-01-02~2026-11-18 发现它们只会在震荡里反复触发日内进出、尾盘又买回来（买回
+价平均比卖出价还贵），对最大回撤没有保护作用，净拖累两年收益约 9 个百分点，
+所以整个删掉了，只保留这里的浮盈保护。
+
+2026-12-08 当天还短暂删过"14:50 当天买回"这一段，理由是手续费拆分实验显示
+"当天卖出、当天买回"的来回成本（买入+卖出手续费+印花税，约 0.35% 仓位价值）
+吃掉了浮盈保护理论增量的 68%。但 2026-12-09 用 intraday_backtest.py 重新跑了
+一次完整的两年回测对比才发现：删掉当天买回后，总收益从 10.53%（有当天买回）
+掉到 4.03%（无当天买回），比什么都不做的基准 10.21% 还差 6pp 以上——A 股常见
+"卖在高点后快速反弹"的行情下，不买回导致次日大概率错过反弹的损失，远大于当天
+来回的手续费。于是把 14:50 买回这段加回来了，手续费拆分那个分析本身没错，
+只是漏算了"隔夜不买回"这个决定本身的机会成本，不能只看手续费这一项。
 """
 
 from __future__ import annotations
@@ -31,9 +47,7 @@ _CLOSE = time_obj(15, 0)
 class RiskRow:
     name: str
     settle: str
-    position_dd: float
-    intraday_dd: float
-    profit_activate_cny: float
+    profit_activate_pct: float
     profit_dd: float
     limit_pct: float
     code: str = ""
@@ -49,9 +63,7 @@ def _row_from(item: dict, code: str = "") -> RiskRow:
     return RiskRow(
         name=str(item.get("name") or code or "股票"),
         settle=str(item.get("settle") or "T1").upper(),
-        position_dd=float(item["position_dd"]),
-        intraday_dd=float(item["intraday_dd"]),
-        profit_activate_cny=float(item["profit_activate_cny"]),
+        profit_activate_pct=float(item["profit_activate_pct"]),
         profit_dd=float(item["profit_dd"]),
         limit_pct=float(item["limit_pct"]),
         code=normalize_code(code) if code else "",
@@ -82,8 +94,6 @@ class _Lot:
     volume: int
     can_use: int
     cost: float
-    peak: float
-    day_open: Optional[float] = None
     profit_on: bool = False
     profit_peak: float = 0.0
     rebuy: int = 0
@@ -97,7 +107,6 @@ class IntradayBook:
     lots: Dict[str, _Lot] = field(default_factory=dict)
     day_target: set = field(default_factory=set)
     _day: str = ""
-    _opened: bool = False
     _resubmitted: bool = False
     _cancelled: bool = False
     _last_slot: Optional[datetime] = None
@@ -119,30 +128,20 @@ class IntradayBook:
                 volume=volume,
                 can_use=can_use,
                 cost=float(cost),
-                peak=float(cost) if cost > 0 else 0.0,
-                day_open=float(cost) if self._opened and cost > 0 else None,
             )
             return
         lot.volume = volume
         lot.can_use = can_use
         if cost > 0:
             lot.cost = float(cost)
-        if lot.peak <= 0 and lot.cost > 0:
-            lot.peak = lot.cost
 
     def on_open(self, prices: Dict[str, float], day: str) -> None:
-        """09:30。记下开盘价，清掉昨天的盈利监听。持仓最高价留着。"""
+        """09:30。清掉昨天的浮盈监听，今天重新从成本价判断要不要开始保护利润。"""
         self._day = day
-        self._opened = True
         self._resubmitted = False
         self._cancelled = False
         self._last_slot = None
-        for code, lot in self.lots.items():
-            px = prices.get(code)
-            if px is None or px <= 0:
-                continue
-            lot.day_open = float(px)
-            lot.peak = max(lot.peak, float(px))
+        for lot in self.lots.values():
             lot.profit_on = False
             lot.profit_peak = 0.0
             lot.rebuy = 0
@@ -176,7 +175,6 @@ class IntradayBook:
             if px is None or px <= 0 or lot.volume <= 0:
                 continue
             px = float(px)
-            lot.peak = max(lot.peak, px)
             reason = self._exit_reason(lot, px, risk_row_for(code, self.rows))
             if reason is None:
                 continue
@@ -250,20 +248,27 @@ class IntradayBook:
         return actions
 
     def _exit_reason(self, lot: _Lot, price: float, row: RiskRow) -> Optional[str]:
-        if lot.peak > 0 and (lot.peak - price) / lot.peak >= row.position_dd:
-            return "持仓回撤"
-        if lot.day_open and lot.day_open > 0 and (lot.day_open - price) / lot.day_open >= row.intraday_dd:
-            return "日内回撤"
-        if lot.cost > 0 and lot.volume > 0:
-            pnl = (price - lot.cost) * lot.volume
-            if not lot.profit_on:
-                if pnl >= row.profit_activate_cny:
-                    lot.profit_on = True
-                    lot.profit_peak = price
-                return None
-            lot.profit_peak = max(lot.profit_peak, price)
-            if lot.profit_peak > 0 and (lot.profit_peak - price) / lot.profit_peak >= row.profit_dd:
-                return "盈利回撤"
+        """只做浮盈保护：成本价浮盈超过 profit_activate_pct 才开始跟踪当日峰值，
+        之后从峰值回撤 profit_dd 就卖，锁定已经到手的利润。
+
+        2026-12-08 之前这里还有"持仓回撤"（比峰值跌 position_dd 就卖）和
+        "日内回撤"（比今天开盘跌 intraday_dd 就卖）两个无差别止损。用
+        intraday_backtest.py 跑过 2025-01-02~2026-11-18 的 A/B：开着这两个的
+        收益比关掉少 9 个百分点，最大回撤几乎没变（没防住真正的大跌），查成交发现
+        它们在震荡里反复触发、尾盘又买回来，买回价平均比卖出价还贵，纯粹是来回
+        交手续费，没有保护作用，所以整个删掉，只留这里的浮盈保护。
+        """
+        if lot.cost <= 0 or lot.volume <= 0:
+            return None
+        pnl_pct = (price - lot.cost) / lot.cost
+        if not lot.profit_on:
+            if pnl_pct >= row.profit_activate_pct:
+                lot.profit_on = True
+                lot.profit_peak = price
+            return None
+        lot.profit_peak = max(lot.profit_peak, price)
+        if lot.profit_peak > 0 and (lot.profit_peak - price) / lot.profit_peak >= row.profit_dd:
+            return "盈利回撤"
         return None
 
     def _sellable(self, code: str, lot: _Lot) -> int:

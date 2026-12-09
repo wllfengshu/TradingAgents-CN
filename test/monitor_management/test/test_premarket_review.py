@@ -1,0 +1,212 @@
+"""premarket_review：build_prompt 是纯函数，直接测；run() 的推送门槛逻辑
+（risk_level 够不够高才发企微）用假的 collectors/llm_client/wecom_sender 验证。"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from zstock.monitor_management.script import premarket_review as pr
+
+
+# --------------------------------------------------------------- build_prompt --
+
+def test_build_prompt_flags_missing_targets():
+    text = pr.build_prompt(
+        {"available": False, "error": "没有影子账"},
+        {"nightly_scheduler": {"available": False, "error": "x"},
+         "nightly_log_errors": {"available": False, "error": "x"},
+         "web_backend_errors": {"available": False, "error": "x"},
+         "qmt_bridge": {"available": False, "error": "x"}},
+        {"available": False, "error": "没有新闻"},
+    )
+    assert "没有影子账" in text
+    assert "⚠️" in text
+
+
+def test_build_prompt_flags_stale_targets():
+    text = pr.build_prompt(
+        {
+            "available": True,
+            "trade_date": "2026-12-01",
+            "market_grade": "red",
+            "book_state": "defense",
+            "regime": "reversal",
+            "holdings": [{"code": "511090", "weight": 0.35}],
+            "stale_days": 7,
+        },
+        {"nightly_scheduler": {"available": False, "error": "x"},
+         "nightly_log_errors": {"available": False, "error": "x"},
+         "web_backend_errors": {"available": False, "error": "x"},
+         "qmt_bridge": {"available": False, "error": "x"}},
+        {"available": True, "items": []},
+    )
+    assert "7 天前" in text
+    assert "511090" in text
+
+
+def test_build_prompt_includes_news_and_bridge_events():
+    text = pr.build_prompt(
+        {"available": False, "error": "x"},
+        {
+            "nightly_scheduler": {"available": True, "enabled": True, "last_run": "t", "last_status": "ok", "last_message": ""},
+            "nightly_log_errors": {"available": True, "file": "a.log", "stale": False, "lines": []},
+            "web_backend_errors": {"available": True, "lines": []},
+            "qmt_bridge": {
+                "available": True,
+                "events": [{"event": "ORDER_SUBMIT_FAILED", "error": "下单失败"}],
+            },
+        },
+        {"available": True, "items": [{"title": "标题", "summary": "摘要", "published_at": "t", "url": "u"}]},
+    )
+    assert "标题" in text
+    assert "ORDER_SUBMIT_FAILED" in text
+
+
+# ------------------------------------------------------------------------ run --
+
+def _fake_collectors(monkeypatch, targets=None, health=None, news=None):
+    import zstock.monitor_management.collectors as collectors
+
+    monkeypatch.setattr(
+        collectors, "collect_target_positions",
+        lambda: targets or {"available": False, "error": "no targets"},
+    )
+    monkeypatch.setattr(
+        collectors, "collect_system_health",
+        lambda lookback_hours=16: health or {
+            "nightly_scheduler": {"available": False, "error": "x"},
+            "nightly_log_errors": {"available": False, "error": "x"},
+            "web_backend_errors": {"available": False, "error": "x"},
+            "qmt_bridge": {"available": False, "error": "x"},
+        },
+    )
+    monkeypatch.setattr(
+        collectors, "collect_news",
+        lambda limit=20: news or {"available": True, "items": []},
+    )
+
+
+def test_run_pushes_when_risk_above_threshold(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(
+        pr, "_load_config",
+        lambda: {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+    )
+    _fake_collectors(monkeypatch)
+
+    import zstock.monitor_management.llm_client as llm_client
+    import zstock.monitor_management.wecom_sender as wecom_sender
+
+    monkeypatch.setattr(
+        llm_client, "analyze",
+        lambda prompt, timeout=60.0: {
+            "risk_level": "high", "summary": "s", "issues": ["i"], "recommendation": "r",
+        },
+    )
+    sent = []
+    monkeypatch.setattr(wecom_sender, "send_markdown", lambda content: sent.append(content))
+
+    result = pr.run()
+    assert result["pushed"] is True
+    assert sent  # 真的调用了发送
+    assert (tmp_path / f"{result['generated_at'][:10]}.json").is_file()
+    assert (tmp_path / f"{result['generated_at'][:10]}.md").is_file()
+
+
+def test_run_skips_push_when_risk_below_threshold(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(
+        pr, "_load_config",
+        lambda: {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+    )
+    _fake_collectors(monkeypatch)
+
+    import zstock.monitor_management.llm_client as llm_client
+    import zstock.monitor_management.wecom_sender as wecom_sender
+
+    monkeypatch.setattr(
+        llm_client, "analyze",
+        lambda prompt, timeout=60.0: {
+            "risk_level": "low", "summary": "s", "issues": [], "recommendation": "一切正常",
+        },
+    )
+    sent = []
+    monkeypatch.setattr(wecom_sender, "send_markdown", lambda content: sent.append(content))
+
+    result = pr.run()
+    assert result["pushed"] is False
+    assert sent == []
+    assert "低于阈值" in result["push_skip_reason"]
+
+
+def test_run_skips_llm_gracefully_when_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(
+        pr, "_load_config",
+        lambda: {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+    )
+    _fake_collectors(monkeypatch)
+
+    import zstock.monitor_management.llm_client as llm_client
+
+    def _raise(prompt, timeout=60.0):
+        raise llm_client.LLMUnavailable("未配置 DEEPSEEK_API_KEY")
+
+    monkeypatch.setattr(llm_client, "analyze", _raise)
+
+    result = pr.run()
+    assert result["llm_skipped"] is True
+    assert result["analysis"] is None
+    assert result["pushed"] is False
+    assert "AI 分析跳过" in result["push_skip_reason"]
+    # 即使 AI 不可用，本地报告也必须写出来
+    report = tmp_path / f"{result['generated_at'][:10]}.md"
+    assert report.is_file()
+    assert "跳过" in report.read_text(encoding="utf-8")
+
+
+def test_run_no_llm_flag_skips_analysis_without_calling_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(
+        pr, "_load_config",
+        lambda: {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+    )
+    _fake_collectors(monkeypatch)
+
+    import zstock.monitor_management.llm_client as llm_client
+
+    def _should_not_be_called(*a, **k):
+        raise AssertionError("use_llm=False 时不应该调用 analyze")
+
+    monkeypatch.setattr(llm_client, "analyze", _should_not_be_called)
+
+    result = pr.run(use_llm=False)
+    assert result["llm_skipped"] is True
+    assert result["llm_skip_reason"] == "--no-llm"
+
+
+def test_run_no_push_flag_skips_wecom_even_with_high_risk(tmp_path, monkeypatch):
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(
+        pr, "_load_config",
+        lambda: {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+    )
+    _fake_collectors(monkeypatch)
+
+    import zstock.monitor_management.llm_client as llm_client
+    import zstock.monitor_management.wecom_sender as wecom_sender
+
+    monkeypatch.setattr(
+        llm_client, "analyze",
+        lambda prompt, timeout=60.0: {"risk_level": "high", "summary": "s", "issues": [], "recommendation": "r"},
+    )
+
+    def _should_not_be_called(content):
+        raise AssertionError("push=False 时不应该调用 send_markdown")
+
+    monkeypatch.setattr(wecom_sender, "send_markdown", _should_not_be_called)
+
+    result = pr.run(push=False)
+    assert result["pushed"] is False

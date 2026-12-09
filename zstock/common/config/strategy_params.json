@@ -384,28 +384,34 @@
     "max_single_stock_cap": 0.1
   },
   "intraday_risk": {
+    "_comment": "2026-12-08 起只做浮盈保护：浮盈超过 profit_activate_pct 才跟踪当日峰值，回撤 profit_dd 就卖。删掉了之前的 position_dd/intraday_dd 无差别止损（回测证明净拖累收益、不防回撤）。阈值按百分比不按金额，不随账户规模变化。",
     "default": {
       "name": "股票",
       "settle": "T1",
-      "position_dd": 0.10,
-      "intraday_dd": 0.08,
-      "profit_activate_cny": 150000,
+      "profit_activate_pct": 0.05,
       "profit_dd": 0.04,
       "limit_pct": 0.10
     },
     "codes": [
-      {"code": "159928", "name": "消费", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "512010", "name": "医药", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "512880", "name": "证券", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "512660", "name": "军工", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "512400", "name": "有色", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "512800", "name": "银行", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "512480", "name": "半导体", "settle": "T1", "position_dd": 0.08, "intraday_dd": 0.04, "profit_activate_cny": 100000, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "511260", "name": "十年国债", "settle": "T0", "position_dd": 0.02, "intraday_dd": 0.01, "profit_activate_cny": 30000, "profit_dd": 0.02, "limit_pct": 0.10},
-      {"code": "511010", "name": "五年国债", "settle": "T0", "position_dd": 0.02, "intraday_dd": 0.01, "profit_activate_cny": 30000, "profit_dd": 0.02, "limit_pct": 0.10},
-      {"code": "511090", "name": "三十年国债", "settle": "T0", "position_dd": 0.02, "intraday_dd": 0.01, "profit_activate_cny": 30000, "profit_dd": 0.02, "limit_pct": 0.10},
-      {"code": "511520", "name": "政金债", "settle": "T0", "position_dd": 0.02, "intraday_dd": 0.01, "profit_activate_cny": 30000, "profit_dd": 0.02, "limit_pct": 0.10},
-      {"code": "518880", "name": "黄金", "settle": "T0", "position_dd": 0.06, "intraday_dd": 0.02, "profit_activate_cny": 80000, "profit_dd": 0.03, "limit_pct": 0.10}
+      {"code": "159928", "name": "消费", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "512010", "name": "医药", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "512880", "name": "证券", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "512660", "name": "军工", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "512400", "name": "有色", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "512800", "name": "银行", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "512480", "name": "半导体", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "511260", "name": "十年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
+      {"code": "511010", "name": "五年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
+      {"code": "511090", "name": "三十年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
+      {"code": "511520", "name": "政金债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
+      {"code": "518880", "name": "黄金", "settle": "T0", "profit_activate_pct": 0.03, "profit_dd": 0.03, "limit_pct": 0.10}
     ]
+  },
+  "premarket_review": {
+    "_comment": "盘前体检（zstock/monitor_management）：risk_alert_threshold 是 AI 判定的 risk_level 达到这个级别才推企微，取值 none/low/medium/high；news_limit 是抓几条财经快讯；log_lookback_hours 是日志回看窗口；schedule_time 是每天自动跑的时间（盘前，早于 09:15 开盘集合竞价）。",
+    "risk_alert_threshold": "medium",
+    "news_limit": 20,
+    "log_lookback_hours": 16,
+    "schedule_time": "08:20"
   }
 }

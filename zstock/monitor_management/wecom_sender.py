@@ -1,0 +1,112 @@
+"""企业微信群机器人 webhook 发送：POST 一段 markdown 文本。
+
+repo 里没有现成的企微/webhook 发送代码（全库搜过 企微/企业微信/wecom/
+qyapi.weixin.qq.com/webhook，零命中），参考了 daily_stock_analysis 项目里
+`src/notification_sender/wechat_sender.py` 的最小实现（群机器人 webhook，
+不是企微智能机器人那套更复杂的长连接 AI Bot）。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import List
+
+logger = logging.getLogger(__name__)
+
+# 企微 markdown 消息单条上限 4096 字节，留点余量按 4000 分片。
+_MAX_BYTES = 4000
+# 分片页眉 "(i/total)\n\n" 的预留字节数：两位数页码足够（99 页论），超了会在
+# send_markdown 里按真实页眉长度重新核验，这里只是切分时留的安全余量。
+_HEADER_RESERVE_BYTES = 32
+
+
+class WeComUnavailable(Exception):
+    """没配置 webhook URL，或发送失败，调用方应当把这当成"跳过推送"处理。"""
+
+
+def _webhook_url() -> str:
+    return os.environ.get("WECOM_WEBHOOK_URL", "").strip()
+
+
+def send_markdown(content: str) -> None:
+    """发一条（或分片发多条）markdown 消息。没配置 URL 或发送失败都抛
+    WeComUnavailable，调用方捕获后把"推送"这一步标记为跳过，不中断整个流程。
+    """
+    url = _webhook_url()
+    if not url:
+        raise WeComUnavailable("未配置 WECOM_WEBHOOK_URL，跳过推送")
+
+    try:
+        import requests
+    except ImportError as e:
+        raise WeComUnavailable(f"requests 未安装: {e}") from e
+
+    # 预留页眉空间来切分：真正发送时 chunk 可能还要加 "(i/total)\n\n" 页眉，
+    # 提前按更小的上限切，才能保证加了页眉之后仍不超过企微的真实上限。
+    chunks = _split_by_bytes(content, _MAX_BYTES - _HEADER_RESERVE_BYTES)
+    total = len(chunks)
+    for i, chunk in enumerate(chunks, start=1):
+        body = chunk if total == 1 else f"({i}/{total})\n\n{chunk}"
+        payload = {"msgtype": "markdown", "markdown": {"content": body}}
+        try:
+            resp = requests.post(url, json=payload, timeout=10)
+        except Exception as e:
+            raise WeComUnavailable(f"发送第 {i}/{total} 段失败: {e}") from e
+        if resp.status_code != 200:
+            raise WeComUnavailable(f"企微返回 HTTP {resp.status_code}: {resp.text[:200]}")
+        try:
+            result = resp.json()
+        except Exception as e:
+            raise WeComUnavailable(f"企微响应不是 JSON: {e}") from e
+        if result.get("errcode") != 0:
+            raise WeComUnavailable(f"企微返回错误: {result}")
+
+
+def _split_by_bytes(text: str, max_bytes: int) -> List[str]:
+    """按 UTF-8 字节数切分，不切断单个字符（中文多字节，不能按字符数简单切）。
+
+    先按行切；单行本身就超过 max_bytes（比如一条很长的新闻摘要或 JSON 事件）
+    再在行内按字符累加字节数切，不能直接按字节 slice，否则会在多字节字符
+    中间切断导致乱码/编码异常。
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return [text]
+    chunks: List[str] = []
+    buf = ""
+    for line in text.split("\n"):
+        pieces = (
+            _wrap_long_line(line, max_bytes)
+            if len(line.encode("utf-8")) > max_bytes
+            else [line]
+        )
+        for piece in pieces:
+            candidate = buf + ("\n" if buf else "") + piece
+            if len(candidate.encode("utf-8")) > max_bytes and buf:
+                chunks.append(buf)
+                buf = piece
+            else:
+                buf = candidate
+    if buf:
+        chunks.append(buf)
+    return chunks or [text]
+
+
+def _wrap_long_line(line: str, max_bytes: int) -> List[str]:
+    """单行超过上限时按字符累加字节数切，保证每片都在字符边界上。"""
+    pieces: List[str] = []
+    buf = ""
+    buf_bytes = 0
+    for ch in line:
+        ch_bytes = len(ch.encode("utf-8"))
+        if buf and buf_bytes + ch_bytes > max_bytes:
+            pieces.append(buf)
+            buf = ch
+            buf_bytes = ch_bytes
+        else:
+            buf += ch
+            buf_bytes += ch_bytes
+    if buf:
+        pieces.append(buf)
+    return pieces

@@ -104,7 +104,18 @@ async def test_no_orders_when_already_aligned(target_holdings, real_price_map, f
 
 
 @pytest.mark.asyncio
-async def test_session_sells_on_intraday_drawdown(target_holdings, real_price_map, fake_db, initial_capital):
+async def test_session_sells_on_profit_giveback_and_buys_back_at_close(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """浮盈保护端到端：盘中先涨够激活线（不卖），再从峰值回撤够给回线才卖，
+    14:50 按目标权重买回来。
+
+    2026-12-08 起日内只剩浮盈保护，删掉了"持仓回撤"/"日内回撤"这两个无差别止损
+    （intraday_backtest.py 实测证明它们净拖累收益、不防回撤），所以这里不能再靠
+    一次性大跌触发卖出，要先让它涨到激活浮盈保护，再回撤给回线。2026-12-09 又
+    实测过"当天不买回、交给次日调仓"这个变体：两年回测比当天买回差 6pp+，所以
+    当天买回保留了下来，这里要验证买回确实发生。
+    """
     from datetime import datetime
 
     row = target_holdings.iloc[0]
@@ -127,6 +138,16 @@ async def test_session_sells_on_intraday_drawdown(target_holdings, real_price_ma
     async def _noop(_seconds):
         return None
 
+    def _prices_at(now):
+        # 09:30 开盘；10:00 涨 8%（超过默认激活线 5%，先武装浮盈保护，不卖）；
+        # 10:05 从峰值回撤到只剩 3%（回撤 (1.08-1.03)/1.08≈4.6%，超过给回线 4%，触发卖出）；
+        # 14:50 收盘前按目标权重买回来。
+        if now == datetime(2024, 1, 2, 10, 0):
+            return {code: px * 1.08}
+        if now == datetime(2024, 1, 2, 10, 5):
+            return {code: px * 1.03}
+        return {code: px}
+
     out = await pipe.run_session(
         target,
         current_positions=pd.DataFrame([{"stock_code": code, "volume": vol}]),
@@ -134,12 +155,21 @@ async def test_session_sells_on_intraday_drawdown(target_holdings, real_price_ma
         price_map=real_price_map,
         total_capital=initial_capital,
         strategy="twap_buy",
-        clocks=[datetime(2024, 1, 2, 9, 30), datetime(2024, 1, 2, 10, 0)],
-        prices_at=lambda now: {code: px * 0.8},
+        clocks=[
+            datetime(2024, 1, 2, 9, 30),
+            datetime(2024, 1, 2, 10, 0),
+            datetime(2024, 1, 2, 10, 5),
+            datetime(2024, 1, 2, 14, 50),
+        ],
+        prices_at=_prices_at,
         sleeper=_noop,
     )
     sells = [a for a in out["intraday"] if a.get("action") == "sell" and a.get("code") == code]
+    buys = [a for a in out["intraday"] if a.get("action") == "buy" and a.get("code") == code]
     assert sells
+    assert sells[0]["reason"] == "盈利回撤"
+    assert buys
+    assert buys[0]["reason"] == "尾盘买回"
     assert out["open"]["status"] == "no_orders"
 
 

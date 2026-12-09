@@ -1,7 +1,9 @@
 """用 5 分钟 K 走一遍日内规则。
 
-09:30 那根 K 按目标权重调仓。之后每根 K 检查持仓回撤、日内回撤、盈利回撤。
-14:50 那根 K 把今天策略还要的、盘中卖掉的买回来。
+09:30 那根 K 按目标权重调仓。之后每根 K 只做浮盈保护检查。14:50 那根 K 把今天
+策略还要的、盘中卖掉的买回来（2026-12-09 实测过"当天不买回、交给次日调仓"这个
+变体，发现它比当天买回差 6pp+——A 股常见卖在高点后快速反弹，不买回的隔夜/次日
+机会成本远大于当天买回要付的那点手续费，所以当天买回保留了下来）。
 立即按收盘价成交，所以没有未成交单，14:00 重挂和 14:50 撤单在这里不产生第二笔价格。
 """
 
@@ -204,8 +206,6 @@ def _buy(book, positions, cash, code, qty, price, trade_date, reason, trades, fe
     was_flat = code not in book.lots or book.lots[code].volume <= 0
     _sync_lot(book, code, pos)
     if was_flat and code in book.lots:
-        book.lots[code].peak = price
-        book.lots[code].day_open = price
         book.lots[code].profit_on = False
     trades.append({"trade_date": trade_date, "code": code, "side": "buy", "volume": qty, "price": price, "reason": reason})
     return cash
