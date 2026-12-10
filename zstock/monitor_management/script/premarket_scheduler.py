@@ -4,7 +4,7 @@ Python 进程内盘前体检调度，和 nightly_scheduler.py 是同一个模式
 
 随 Web API 启动；也可单独跑：
     python -m zstock.monitor_management.script.premarket_scheduler
-    python -m zstock.monitor_management.script.premarket_scheduler --time 08:20
+    python -m zstock.monitor_management.script.premarket_scheduler --time 08:30
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 STATE_DIR = Path(__file__).resolve().parent / "output"
 STATE_PATH = STATE_DIR / "scheduler_state.json"
 DEFAULT_HOUR = 8
-DEFAULT_MINUTE = 20
+DEFAULT_MINUTE = 30
 
 
 def _now() -> datetime:
@@ -34,7 +34,7 @@ def _now() -> datetime:
 
 
 def _parse_hhmm(value: str) -> Tuple[int, int]:
-    parts = (value or "08:20").strip().split(":")
+    parts = (value or "08:30").strip().split(":")
     hour = int(parts[0])
     minute = int(parts[1]) if len(parts) > 1 else 0
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
@@ -48,7 +48,7 @@ def _default_hhmm() -> Tuple[int, int]:
 
         schedule_time = str(
             (load_strategy_params().get("premarket_review") or {}).get("schedule_time")
-            or "08:20"
+            or "08:30"
         )
         return _parse_hhmm(schedule_time)
     except Exception:

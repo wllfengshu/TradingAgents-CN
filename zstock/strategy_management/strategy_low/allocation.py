@@ -2,10 +2,15 @@
 
 合计 100%：30 年国债 35%，10 年国债 35%，其余 30% 只买一只。
 这 30% 先看黄金，趋势达标就买黄金；黄金不达标再看银行；银行也不达标就买政金债。
-趋势：收盘高于 20 日均线，且 20 日均线高于 60 日均线。
+趋势：经典金叉/死叉双均线状态——20 日均线 > 60 日均线。不要求收盘同时站上
+20 日均线，只看两条均线谁在上面；20 日线从下方穿到上方那天开始算达标（金
+叉），直到 20 日线又跌回 60 日线下方（死叉）才不达标，不受收盘单日回落影响。
 
-双均线趋势确认这个原始值来自 factor_management.factors_low（LowFactors）；本
-文件只做"选哪个标的、配多少权重"这个决策。
+双均线状态这个原始值来自 factor_management.factors_low（LowFactors）；本文件
+只做"选哪个标的、配多少权重"这个决策。
+
+2026-12-10 去掉了黄金止损+买回冷却——没有任何回测依据支撑这条规则，黄金现在
+完全只看上面的双均线状态。
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ def _defense_trend_ok(
     code: str,
     params: Optional[dict] = None,
 ) -> bool:
-    """收盘站上 20 日均线，且 20 日均线高于 60 日均线。历史不够则不达标。"""
+    """经典金叉/死叉双均线状态：20 日均线 > 60 日均线。历史不够则不达标。"""
     from zstock.strategy_management.market_book import is_ready, resolve_book_cfg
 
     series = list(closes.get(code) or [])

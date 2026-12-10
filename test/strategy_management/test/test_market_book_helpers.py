@@ -56,11 +56,11 @@ def test_cap_pick_ready_bond_gold():
     closes = {BOND: [1.0] * 80, "FALL": [1.0] * 80}
     assert mb.is_ready(closes, BOND, 70)
     assert not mb.is_ready(closes, "MISSING", 10)
-    # 上升趋势：close>MA20 且 MA20>MA60 → 允许黄金
+    # 经典金叉/死叉双均线状态：MA20>MA60 → 允许黄金
     up = [100.0 + i * 0.5 for i in range(80)]
     assert LowFactors.dual_ma_trend(up, 79, 20, 60) is True
     assert LowFactors.dual_ma_trend([1.0] * 5, 2, 20, 60) is None
-    # 下跌后反弹仅站上 MA20、MA20 仍低于 MA60 → 禁止黄金
+    # 下跌后刚反弹几天，MA20 仍低于 MA60（还没发生金叉）→ 禁止黄金
     down = [200.0 - i * 0.8 for i in range(70)]
     bounce = down + [down[-1] * 1.02, down[-1] * 1.03, down[-1] * 1.04]
     assert LowFactors.dual_ma_trend(bounce, len(bounce) - 1, 20, 60) is False

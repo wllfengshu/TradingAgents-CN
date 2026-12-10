@@ -27,7 +27,7 @@
 
 - `../../common/config/strategy_params.json` 的 `premarket_review` 块：
   `risk_alert_threshold`（none/low/medium/high，默认 medium）、`news_limit`、
-  `log_lookback_hours`、`schedule_time`（默认 08:20，早于 09:15 开盘集合竞价）。
+  `log_lookback_hours`、`schedule_time`（默认 08:30，早于 09:15 开盘集合竞价）。
 - `../../../.env` 里的 `DASHSCOPE_API_KEY`/`DASHSCOPE_URL`/`DASHSCOPE_MODEL`（AI 分析）
   和 `WECOM_WEBHOOK_URL`（企微推送）。两个都没配时，脚本仍能跑完、写出本地
   报告，只是会在报告里写清楚"AI 分析跳过"/"未推送企微"，不是 bug。
@@ -38,12 +38,12 @@
 python -m zstock.monitor_management.script.premarket_review          # 跑一次完整流程
 python -m zstock.monitor_management.script.premarket_review --no-llm # 只收集数据，不调 AI
 python -m zstock.monitor_management.script.premarket_review --no-push # 不发企微，只写本地报告
-python -m zstock.monitor_management.script.premarket_scheduler --run-once --time 08:20
+python -m zstock.monitor_management.script.premarket_scheduler --run-once --time 08:30
 ```
 
 不用操作系统的定时任务——调度跑在 Web 后端进程内（随 `../../../web/backend/main.py` 的
 FastAPI lifespan 启动 `premarket_scheduler.scheduler`，和 `nightly_scheduler`
-是同一个单例+asyncio轮询模式），所以要让 08:20 的自动体检生效，后端进程必须
+是同一个单例+asyncio轮询模式），所以要让 08:30 的自动体检生效，后端进程必须
 在跑；后端重启后这个调度会自动重新启动。
 
 Web 端：`GET/POST /api/jobs/scheduler/premarket`（和 `/scheduler/nightly` 同构）。

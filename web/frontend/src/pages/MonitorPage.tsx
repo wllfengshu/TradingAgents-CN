@@ -373,7 +373,7 @@ export default function MonitorPage() {
           <Col xs={24} lg={12}>
             <Text strong>premarket_scheduler.py</Text>
             <Paragraph type="secondary" style={{ margin: '4px 0 8px' }}>
-              每天 {overview?.scheduler?.schedule || '08:20'} 的调度器。立即跑走和定时相同的路径（完整体检）。
+              每天 {overview?.scheduler?.schedule || '08:30'} 的调度器。立即跑走和定时相同的路径（完整体检）。
               当前{' '}
               {overview?.scheduler?.enabled === false
                 ? '已禁用'

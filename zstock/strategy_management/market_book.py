@@ -264,10 +264,13 @@ def book_should_rebalance(
     day_index: int,
     every: int,
     light_changed: bool,
-    gold_exit: bool,
 ) -> bool:
-    """灯变了或黄金止损当天就调。否则 every>0 时每 every 个交易日调一次。"""
-    if light_changed or gold_exit:
+    """灯变了当天就调。否则 every>0 时每 every 个交易日调一次。
+
+    2026-12-10 删掉了 gold_exit 参数：黄金止损+冷却机制已整体移除（见
+    pipeline.py 顶部注释），不再有事件需要强制当天重算。
+    """
+    if light_changed:
         return True
     step = int(every or 0)
     if step > 0:

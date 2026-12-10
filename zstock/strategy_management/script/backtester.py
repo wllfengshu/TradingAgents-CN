@@ -1005,19 +1005,8 @@ class Backtester:
                     if sleeve_dd <= trigger + 1e-12:
                         sleeve_lock_grade = grade_now
                 self.strategy._sleeve_locked = bool(sleeve_lock_grade)
-                gold_code = normalize_code(str(book_cfg.get("gold_code") or "518880"))
-                gold_bar = _day_bar_frame(day_ohlcv, gold_code)
-                gold_px = None
-                if gold_bar is not None and not getattr(gold_bar, "empty", True):
-                    try:
-                        gold_px = float(gold_bar.iloc[-1].get("close"))
-                    except (TypeError, ValueError):
-                        gold_px = None
-                gold_exit = self.strategy.note_gold_stop(td, last_holdings, gold_px)
                 every = int(book_cfg.get("rebalance_every_days") or 0)
-                do_rebalance = book_should_rebalance(
-                    i, every, state_changed, gold_exit
-                )
+                do_rebalance = book_should_rebalance(i, every, state_changed)
                 refresh_satellites = True
 
             if do_rebalance:

@@ -6,9 +6,6 @@
     "enabled": true,
     "confirm_green_days": 2,
     "gold_ma_confirm_days": 2,
-    "gold_exit_confirm_days": 0,
-    "gold_sleeve_stop_pct": -0.06,
-    "gold_stop_cooldown_days": 5,
     "gold_ma_short": 20,
     "gold_ma_trend": 60,
     "attack_skip_neutral_on_green": true,
@@ -422,6 +419,6 @@
     "risk_alert_threshold": "medium",
     "news_limit": 20,
     "log_lookback_hours": 16,
-    "schedule_time": "08:20"
+    "schedule_time": "08:30"
   }
 }

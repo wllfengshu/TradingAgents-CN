@@ -112,24 +112,9 @@ def test_build_index_bars_shape():
 
 
 def test_book_rebalance_follows_light_and_ten_day_clock():
-    assert book_should_rebalance(3, 10, True, False) is True
-    assert book_should_rebalance(3, 10, False, True) is True
-    assert book_should_rebalance(3, 10, False, False) is False
-    assert book_should_rebalance(10, 10, False, False) is True
-    assert book_should_rebalance(4, 0, False, False) is True
-
-
-def test_gold_stop_sells_and_then_waits():
-    from zstock.strategy_management.pipeline import StrategyPipeline
-
-    pipe = StrategyPipeline(signals=object())
-    held = pd.DataFrame([{"code": "518880", "weight": 0.3, "entry_price": 10.0}])
-    assert pipe.note_gold_stop("2026-02-02", held, 9.3) is True
-    assert pipe._gold_left == 6
-    flat = pd.DataFrame([{"code": "511520", "weight": 0.3, "entry_price": 1.0}])
-    for day in ("2026-02-03", "2026-02-04", "2026-02-05", "2026-02-06", "2026-02-09"):
-        assert pipe.note_gold_stop(day, flat, 9.0) is False
-        assert pipe._gold_left > 0
-    assert pipe.note_gold_stop("2026-02-10", flat, 9.0) is False
-    assert pipe._gold_left == 0
-    assert pipe.note_gold_stop("2026-02-10", flat, 9.0) is False
+    # 2026-12-10 起 book_should_rebalance 去掉了 gold_exit 参数（黄金止损+冷却
+    # 机制已整体移除，没有事件需要强制当天重算）。
+    assert book_should_rebalance(3, 10, True) is True
+    assert book_should_rebalance(3, 10, False) is False
+    assert book_should_rebalance(10, 10, False) is True
+    assert book_should_rebalance(4, 0, False) is True

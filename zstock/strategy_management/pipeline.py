@@ -199,24 +199,6 @@ def _median(values) -> float:
     return (series[mid - 1] + series[mid]) / 2.0
 
 
-def _gold_entry_price(holdings: Optional[pd.DataFrame], gold: str) -> Optional[float]:
-    """手里黄金的买入价。没持有或还没成交价时返回 None。"""
-    if holdings is None or getattr(holdings, "empty", True) or "code" not in holdings.columns:
-        return None
-    for _, row in holdings.iterrows():
-        if normalize_code(str(row["code"])) != gold:
-            continue
-        try:
-            weight = float(row.get("weight") or 0.0)
-            entry = float(row.get("entry_price"))
-        except (TypeError, ValueError):
-            return None
-        if weight <= 1e-8 or entry != entry or entry <= 0:
-            return None
-        return entry
-    return None
-
-
 class StrategyPipeline(SignalFunnelMixin):
     """
     编排：情绪+选股 → Book(红黄绿账户) → 组合 → 风控 → 换手。
@@ -282,15 +264,11 @@ class StrategyPipeline(SignalFunnelMixin):
         self._pipeline_result: Dict[str, Any] = {}
         self.book = MarketBook(params=self.config)
         self._dragon_field_cache: Dict[str, Dict[str, Dict[str, float]]] = {}
-        self._gold_left = 0
         self._entry_streak: Dict[str, int] = {}
         self._sector_of: Dict[str, str] = {}
         self._stock_scores: Dict[str, float] = {}
         self._runtime_state_path: Optional[str] = None
         self._runtime_state_loaded = False
-        self._gold_breach = 0
-        self._gold_stop_date: Optional[str] = None
-        self._gold_stop_exit = False
         self._hard_stop_block: Set[str] = set()
         self._exit_latch: Set[str] = set()
         self._last_pipeline_date: Optional[str] = None
@@ -599,60 +577,12 @@ class StrategyPipeline(SignalFunnelMixin):
             style_regime=regime,
         )
 
-    def note_gold_stop(
-        self,
-        trade_date: str,
-        holdings: Optional[pd.DataFrame],
-        gold_close: Optional[float],
-    ) -> bool:
-        """黄金相对买入价跌破止损时，当天卖出，随后若干交易日不再买回。
-
-        同一交易日重复调用不重复扣冷却。返回今天是否仍持有黄金且必须卖出。
-        """
-        from zstock.common.book_codes import GOLD
-        from zstock.common.config.strategy_config import get_book_regime_config
-
-        td = normalize_date(trade_date)
-        if self._gold_stop_date == td:
-            return bool(self._gold_stop_exit)
-        self._gold_stop_date = td
-        cfg = get_book_regime_config(self.config)
-        stop = float(cfg.get("gold_sleeve_stop_pct") or 0.0)
-        cool = max(0, int(cfg.get("gold_stop_cooldown_days") or 0))
-        confirm = max(0, int(cfg.get("gold_exit_confirm_days") or 0))
-        gold = normalize_code(str(cfg.get("gold_code") or GOLD))
-        if self._gold_left > 0:
-            self._gold_left -= 1
-        entry = _gold_entry_price(holdings, gold)
-        just_stopped = False
-        if stop < 0 and entry is not None and gold_close is not None:
-            try:
-                px = float(gold_close)
-            except (TypeError, ValueError):
-                px = float("nan")
-            if px == px and px > 0:
-                if px / entry - 1.0 <= stop + 1e-12:
-                    self._gold_breach += 1
-                else:
-                    self._gold_breach = 0
-                if self._gold_breach >= max(1, confirm):
-                    just_stopped = True
-                    self._gold_breach = 0
-                    # 今天先卖。冷却从下一个交易日算，所以多留 1 次。
-                    self._gold_left = max(self._gold_left, cool + 1)
-        holding = entry is not None
-        self._gold_stop_exit = bool(holding and (just_stopped or self._gold_left > 0))
-        return self._gold_stop_exit
-
     def export_runtime_state(self) -> Dict[str, Any]:
-        """跨日要留的状态：买入确认天数、板块、黄金冷却、分数。"""
+        """跨日要留的状态：买入确认天数、板块、分数、强制退出名单。"""
         return {
             "entry_streak": {str(k): int(v) for k, v in self._entry_streak.items()},
             "sector_of": {str(k): str(v) for k, v in self._sector_of.items()},
             "stock_scores": {str(k): float(v) for k, v in self._stock_scores.items()},
-            "gold_left": int(self._gold_left),
-            "gold_breach": int(self._gold_breach),
-            "gold_stop_date": self._gold_stop_date,
             "exit_latch": sorted(self._exit_latch),
         }
 
@@ -681,16 +611,6 @@ class StrategyPipeline(SignalFunnelMixin):
             except (TypeError, ValueError):
                 continue
         self._stock_scores = cleaned
-        try:
-            self._gold_left = int(state.get("gold_left") or 0)
-        except (TypeError, ValueError):
-            self._gold_left = 0
-        try:
-            self._gold_breach = int(state.get("gold_breach") or 0)
-        except (TypeError, ValueError):
-            self._gold_breach = 0
-        raw_date = state.get("gold_stop_date")
-        self._gold_stop_date = str(raw_date) if raw_date else None
         latch = state.get("exit_latch") or []
         self._exit_latch = {
             normalize_code(str(code)) for code in latch if normalize_code(str(code))
@@ -943,29 +863,6 @@ class StrategyPipeline(SignalFunnelMixin):
         kept = signals.loc[keep].copy()
         kept.attrs = dict(getattr(signals, "attrs", {}))
         return kept
-
-    async def _refresh_gold_stop(self, trade_date: str, holdings: Optional[pd.DataFrame]) -> None:
-        """用黄金收盘更新止损冷却。同一交易日重复调用不会再扣一次。"""
-        from zstock.common.book_codes import GOLD
-
-        if self._query_service is None:
-            self.note_gold_stop(trade_date, holdings, None)
-            return
-        start = (datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
-        close = None
-        try:
-            frame, _ = await self._query_service.get_ohlcv(GOLD, start, trade_date[:10], period="daily")
-            if frame is not None and not getattr(frame, "empty", True) and "close" in frame.columns:
-                view = frame
-                if "trade_date" in frame.columns:
-                    days = frame["trade_date"].map(lambda value: str(value)[:10])
-                    view = frame.loc[days <= trade_date[:10]]
-                if view is not None and not getattr(view, "empty", True):
-                    close = float(view["close"].iloc[-1])
-        except Exception as exc:
-            logger.warning("黄金收盘读取失败: %s", exc)
-            close = None
-        self.note_gold_stop(trade_date, holdings, close)
 
     async def _load_factor_docs(self, method: str, trade_date: str, **kwargs):
         """按日从 query_service 读取已落库因子（生产在 factor_management 预计算脚本）。"""
@@ -1424,7 +1321,6 @@ class StrategyPipeline(SignalFunnelMixin):
         results["book_state"] = _state_for_grade(results["market_grade"])
         self._stamp_grade(signals_df, results["market_grade"])
         # self._index_mom20 已经在信号生成之前设置过了（见上方注释），这里不用再赋值一次。
-        await self._refresh_gold_stop(td, current_positions)
         try:
             return await self._targets_by_light(
                 td,
@@ -1695,7 +1591,6 @@ class StrategyPipeline(SignalFunnelMixin):
                 # 不是用户看到的两份权重分别代表两份独立仓位。
                 low_vol = await LowVolatilityStrategy(query_service=qs).select(
                     trade_date,
-                    allow_gold=int(getattr(self, "_gold_left", 0) or 0) <= 0,
                     exclude={normalize_code(c) for c in industry},
                 )
         else:

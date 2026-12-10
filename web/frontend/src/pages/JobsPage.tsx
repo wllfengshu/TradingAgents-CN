@@ -631,7 +631,7 @@ export default function JobsPage() {
             任务与夜跑
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            API 进程里挂着两个闹钟：夜跑 {nightly?.schedule || '21:00'}、盘前体检 {premarket?.schedule || '08:20'}。下面也可以按区间手动触发同步和测评。
+            API 进程里挂着两个闹钟：夜跑 {nightly?.schedule || '21:00'}、盘前体检 {premarket?.schedule || '08:30'}。下面也可以按区间手动触发同步和测评。
           </Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
@@ -657,7 +657,7 @@ export default function JobsPage() {
                 <Badge status={premarketOk ? 'success' : 'warning'} />
                 <Text>
                   {' '}
-                  盘前 {premarket?.schedule || '08:20'} · {premarket?.status || '—'}
+                  盘前 {premarket?.schedule || '08:30'} · {premarket?.status || '—'}
                 </Text>
               </div>
             </div>
@@ -689,7 +689,7 @@ export default function JobsPage() {
         title={
           <Space>
             <ScheduleOutlined />
-            定时夜跑（Python 调度）
+            定时盘后夜跑（Python 调度）
           </Space>
         }
       >
@@ -795,10 +795,19 @@ export default function JobsPage() {
               size="small"
               items={[
                 {
-                  key: 'logs',
-                  label: `调度日志预览（${nightly?.logs?.length || 0} 行）`,
+                  key: 'report',
+                  label: '最近一份夜跑报告',
                   children: (
-                    <pre className="mono job-pre">
+                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
+                      {(nightly?.latest_report || '').trim() || '暂无报告'}
+                    </pre>
+                  ),
+                },
+                {
+                  key: 'logs',
+                  label: '调度日志预览（100 行）',
+                  children: (
+                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
                       {(nightly?.logs || []).join('\n') || '暂无日志'}
                     </pre>
                   ),
@@ -819,7 +828,7 @@ export default function JobsPage() {
         }
       >
         <Paragraph style={{ marginTop: 0 }}>
-          同样挂在 API 进程里，默认 {premarket?.schedule || '08:20'}（早于开盘集合竞价）。
+          同样挂在 API 进程里，默认 {premarket?.schedule || '08:30'}（早于开盘集合竞价）。
           到点收集调仓目标、系统日志和财经快讯，交给 AI 判断；风险达到阈值才发企微。
           「立即跑盘前」不使用下方自选区间。
         </Paragraph>
@@ -881,8 +890,17 @@ export default function JobsPage() {
                   key: 'report',
                   label: '最近一份盘前报告',
                   children: (
-                    <pre className="mono job-pre" style={{ maxHeight: 240 }}>
+                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
                       {(premarket?.latest_report || '').trim() || '暂无报告'}
+                    </pre>
+                  ),
+                },
+                {
+                  key: 'logs',
+                  label: '调度日志预览（100 行）',
+                  children: (
+                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
+                      {(premarket?.logs || []).join('\n') || '暂无日志'}
                     </pre>
                   ),
                 },

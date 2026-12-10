@@ -291,26 +291,23 @@ export default function FactorsPage() {
 
       {!composeMode && (
         <>
-          <Row gutter={[12, 12]}>
-            <Col xs={12} sm={8} md={4} lg={4}>
-              <Card
-                className={`stat-card clickable${libLayer === 'all' ? ' is-active' : ''}`}
-                onClick={() => setLibLayer('all')}
-              >
-                <Statistic title="全部因子" value={layerCounts.all || 0} prefix={<ExperimentOutlined />} />
-              </Card>
-            </Col>
+          <div className="factor-filter-row">
+            <Card
+              className={`stat-card clickable${libLayer === 'all' ? ' is-active' : ''}`}
+              onClick={() => setLibLayer('all')}
+            >
+              <Statistic title="全部因子" value={layerCounts.all || 0} prefix={<ExperimentOutlined />} />
+            </Card>
             {LIBRARY_LAYERS.map((l) => (
-              <Col xs={12} sm={8} md={4} lg={3} key={l}>
-                <Card
-                  className={`stat-card clickable${libLayer === l ? ' is-active' : ''}`}
-                  onClick={() => setLibLayer(l)}
-                >
-                  <Statistic title={LIBRARY_LAYER_LABEL[l]} value={layerCounts[l] || 0} />
-                </Card>
-              </Col>
+              <Card
+                key={l}
+                className={`stat-card clickable${libLayer === l ? ' is-active' : ''}`}
+                onClick={() => setLibLayer(l)}
+              >
+                <Statistic title={LIBRARY_LAYER_LABEL[l]} value={layerCounts[l] || 0} />
+              </Card>
             ))}
-          </Row>
+          </div>
 
           <Card
             className="panel-card"

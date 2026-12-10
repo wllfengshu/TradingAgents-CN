@@ -44,3 +44,17 @@ def test_policy_when_neither_trends():
     assert BANK not in weights
     assert GOLD not in weights
     assert abs(sum(weights.values()) - 1.0) < 1e-8
+
+
+def test_dual_ma_state_ignores_single_day_close_dip_below_short_ma():
+    """2026-12-10 起趋势判断改成经典金叉/死叉双均线状态（20日均线>60日均线），
+    不再额外要求收盘站上20日均线——单日收盘大跳水、跌破20日均线但没把20日均线
+    拖到60日均线下方时，仍然算达标，不会因为这一天的回落被临时换出。"""
+    series = [100.0]
+    for _ in range(84):
+        series.append(series[-1] * 1.01)
+    series.append(series[-1] * 0.85)  # 单日大跳水，跌破20日均线，但20日均线仍远高于60日均线
+
+    weights = low_volatility_targets({GOLD: series, BANK: [1.0] * 5})
+    assert weights[GOLD] == WEIGHT_SLEEVE
+    assert BANK not in weights
