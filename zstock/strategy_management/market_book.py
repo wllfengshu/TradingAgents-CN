@@ -535,17 +535,25 @@ def positions_to_weights_frame(
     positions: Optional[list],
     total_capital: float,
 ) -> pd.DataFrame:
-    """QMT 持仓 → 策略层 current_positions（code, weight）。"""
+    """QMT 持仓 → 策略层 current_positions（code, weight, entry_price）。
+
+    entry_price 取 QMT 持仓自带的 cost_price（券商算好的真实成本价，已经处理
+    过分批成交的加权平均）——2026-12-10 补上：之前这里只算了 weight，没把
+    cost_price 往外传，导致 pipeline.py 里依赖 entry_price 的硬止损等机制在
+    实盘里拿到的 current_positions 永远没有这一列，从未真正触发过。
+    """
     if not positions or total_capital <= 0:
-        return pd.DataFrame(columns=["code", "weight", "score"])
+        return pd.DataFrame(columns=["code", "weight", "score", "entry_price"])
     rows: List[dict] = []
     for p in positions:
         if isinstance(p, dict):
             code = normalize_code(p.get("code") or "")
             raw_mv = p.get("market_value")
+            raw_cost = p.get("cost_price")
         else:
             code = normalize_code(getattr(p, "code", "") or "")
             raw_mv = getattr(p, "market_value", None)
+            raw_cost = getattr(p, "cost_price", None)
         mv: Optional[float]
         try:
             mv = float(raw_mv) if raw_mv is not None else None
@@ -557,9 +565,22 @@ def positions_to_weights_frame(
             mv = vol * px
         if mv is None or mv <= 0:
             continue
-        rows.append({"code": code, "weight": mv / float(total_capital), "score": 0.0})
+        try:
+            entry_price = float(raw_cost) if raw_cost is not None else None
+        except (TypeError, ValueError):
+            entry_price = None
+        if entry_price is not None and entry_price <= 0:
+            entry_price = None
+        rows.append(
+            {
+                "code": code,
+                "weight": mv / float(total_capital),
+                "score": 0.0,
+                "entry_price": entry_price,
+            }
+        )
     if not rows:
-        return pd.DataFrame(columns=["code", "weight", "score"])
+        return pd.DataFrame(columns=["code", "weight", "score", "entry_price"])
     return pd.DataFrame(rows)
 
 

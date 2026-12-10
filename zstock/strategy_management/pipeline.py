@@ -253,7 +253,7 @@ class StrategyPipeline(SignalFunnelMixin):
         if turnover_controller is None:
             tov = self.runtime.get("turnover_control", {})
             turnover_controller = TurnoverController(
-                buffer_threshold=float(tov.get("buffer_threshold", 0.25)),
+                buffer_threshold=float(tov.get("buffer_threshold", 0.10)),
                 min_hold_days=int(tov.get("min_hold_days", 3)),
                 fee_rate=float(tov.get("fee_rate", 0.0015)),
                 stamp_tax=float(tov.get("stamp_tax", 0.0005)),
@@ -267,6 +267,7 @@ class StrategyPipeline(SignalFunnelMixin):
         self._entry_streak: Dict[str, int] = {}
         self._sector_of: Dict[str, str] = {}
         self._stock_scores: Dict[str, float] = {}
+        self._entry_dates: Dict[str, str] = {}
         self._runtime_state_path: Optional[str] = None
         self._runtime_state_loaded = False
         self._hard_stop_block: Set[str] = set()
@@ -578,12 +579,13 @@ class StrategyPipeline(SignalFunnelMixin):
         )
 
     def export_runtime_state(self) -> Dict[str, Any]:
-        """跨日要留的状态：买入确认天数、板块、分数、强制退出名单。"""
+        """跨日要留的状态：买入确认天数、板块、分数、强制退出名单、持仓入场日。"""
         return {
             "entry_streak": {str(k): int(v) for k, v in self._entry_streak.items()},
             "sector_of": {str(k): str(v) for k, v in self._sector_of.items()},
             "stock_scores": {str(k): float(v) for k, v in self._stock_scores.items()},
             "exit_latch": sorted(self._exit_latch),
+            "entry_dates": {str(k): str(v) for k, v in self._entry_dates.items()},
         }
 
     def load_runtime_state(self, state: Optional[Dict[str, Any]]) -> None:
@@ -615,6 +617,13 @@ class StrategyPipeline(SignalFunnelMixin):
         self._exit_latch = {
             normalize_code(str(code)) for code in latch if normalize_code(str(code))
         }
+        entry_dates = state.get("entry_dates") or {}
+        cleaned_entry_dates: Dict[str, str] = {}
+        for code, value in entry_dates.items():
+            name = normalize_code(str(code))
+            if name and value:
+                cleaned_entry_dates[name] = str(value)[:10]
+        self._entry_dates = cleaned_entry_dates
 
     def bind_runtime_state(self, path: str) -> None:
         """实盘进程每天新建管道时，从这份文件读昨天的状态，收盘再写回。"""
@@ -652,6 +661,58 @@ class StrategyPipeline(SignalFunnelMixin):
         except OSError as exc:
             logger.warning("运行状态写入失败 %s: %s", path, exc)
 
+    def _track_entry_dates(
+        self, current_positions: Optional[pd.DataFrame], trade_date: str
+    ) -> Optional[pd.DataFrame]:
+        """确保 current_positions 有可用的 entry_date：已经有效值的行不改；缺失/
+        空值的行从跨日持久状态（self._entry_dates）回填，第一次出现的代码记为
+        今天入场；不再持有的代码从状态里移除（之后重新买入算全新入场）。
+
+        2026-12-10 新增：实盘（web/backend/signal_service.py 用 QMT 真实持仓
+        构造 current_positions）和影子账（live_target.py 只读回自己的
+        code/weight）都从来没有往 current_positions 里塞 entry_date，导致
+        硬止损/移动止盈/当日买入保护/最短持有这些依赖 entry_date 的机制在
+        实盘里从未真正生效过——回测里一直正常是因为 backtester.py 自己模拟
+        成交时会补全这一列。这里让 pipeline 自己记住"这只代码是哪天第一次被
+        我看到持有的"，不再要求调用方把 entry_date 塞进 DataFrame。
+        已经带着有效 entry_date 的行（比如 backtester.py 自己模拟出来的）不
+        覆盖，保持原有回测行为不变。
+        """
+        today = str(trade_date)[:10]
+        if (
+            current_positions is None
+            or getattr(current_positions, "empty", True)
+            or "code" not in current_positions.columns
+        ):
+            self._entry_dates = {}
+            return current_positions
+
+        df = current_positions.copy()
+        if "entry_date" not in df.columns:
+            df["entry_date"] = None
+        new_tracked: Dict[str, str] = {}
+        entry_dates_col: List[Any] = []
+        for _, row in df.iterrows():
+            code = normalize_code(str(row.get("code")))
+            try:
+                weight = float(row.get("weight") or 0.0)
+            except (TypeError, ValueError):
+                weight = 0.0
+            raw_entry = row.get("entry_date")
+            has_valid = raw_entry is not None and str(raw_entry) not in ("", "nan", "NaT", "None")
+            if weight > 1e-8 and code:
+                if has_valid:
+                    stamped = str(raw_entry)[:10]
+                else:
+                    stamped = self._entry_dates.get(code) or today
+                entry_dates_col.append(stamped)
+                new_tracked[code] = stamped
+            else:
+                entry_dates_col.append(raw_entry)
+        df["entry_date"] = entry_dates_col
+        self._entry_dates = new_tracked
+        return df
+
     def _min_stock_price(self) -> float:
         try:
             return float((self.config.get("exit_rules") or {}).get("min_stock_price") or 5)
@@ -668,6 +729,23 @@ class StrategyPipeline(SignalFunnelMixin):
             return None
         return stop if stop < 0 else None
 
+    def _etf_hard_stop_pct(self) -> Optional[float]:
+        """行业 ETF 轮动池 + 黄金 + 银行共用一个止损比例，固定 6%（不是股票的 8%）。
+
+        2026-12-10 新增：之前这几个 sleeve 完全没有基于买入价的止损，只靠每天
+        重新排名/双均线状态间接"退出"——真正大幅不利的单日波动之间没有任何
+        兜底。先定一个固定值，不随参数网格搜索调整（和黄金止损+冷却那套一样，
+        没有验证依据的参数不应该先调参再上线）。
+        """
+        book_cfg = self.config.get("book_regime") or {}
+        if not bool(book_cfg.get("etf_hard_stop_enabled", True)):
+            return None
+        try:
+            stop = float(book_cfg.get("etf_hard_stop_pct", -0.06))
+        except (TypeError, ValueError):
+            return None
+        return stop if stop < 0 else None
+
     def note_hard_stop_sells(self, codes) -> None:
         """当天已经因止损卖掉的股票，这次选股不能再买回。"""
         blocked = set(getattr(self, "_hard_stop_block", set()) or set())
@@ -677,25 +755,34 @@ class StrategyPipeline(SignalFunnelMixin):
                 blocked.add(norm)
         self._hard_stop_block = blocked
 
-    def _stops_from_positions(
+    async def _price_stop_block(
         self,
         positions: Optional[pd.DataFrame],
         ohlcv_by_code,
         trade_date: str,
+        stop_pct: Optional[float],
+        code_filter,
     ) -> Set[str]:
-        """手里的股票，当天最低价触及买入价的止损线，就列入当天禁买。"""
-        from zstock.strategy_management.sleeve_combine import is_stock
+        """持仓里满足 code_filter 的标的，当天最低价触及买入价 stop_pct 的止损线
+        就列入当天禁买；买入当天不触发。
+
+        ohlcv_by_code 没给某只的今天行情时自己现查最近几天兜底（和
+        _trail_break_codes 的自愈逻辑一致）——2026-12-10 补上：实盘入口
+        （web/backend/signal_service.py）一直没往 execute_full_pipeline 传
+        ohlcv_by_code，这个止损（以及股票原有的硬止损）在实盘里从未真正算出
+        触发过，回测里之所以一直正常是因为 backtester.py 自己把全量行情塞进
+        了 ohlcv_by_code。改成自愈后不再依赖调用方记得传这个参数。
+        """
         from zstock.strategy_management.strategy_section.rank_hold import last_bar_asof
 
-        stop = self._hard_stop_pct()
-        if stop is None or positions is None or getattr(positions, "empty", True):
+        if stop_pct is None or positions is None or getattr(positions, "empty", True):
             return set()
         if "code" not in positions.columns or "entry_price" not in positions.columns:
             return set()
-        blocked: Set[str] = set()
+        candidates: List[Tuple[str, float]] = []
         for _, row in positions.iterrows():
             code = normalize_code(str(row.get("code")))
-            if not is_stock(code):
+            if not code_filter(code):
                 continue
             try:
                 entry = float(row.get("entry_price"))
@@ -703,7 +790,33 @@ class StrategyPipeline(SignalFunnelMixin):
                 continue
             if not (entry > 0):
                 continue
+            if str(row.get("entry_date") or "")[:10] == trade_date[:10]:
+                continue
+            candidates.append((code, entry))
+        if not candidates:
+            return set()
+
+        frames: Dict[str, pd.DataFrame] = {}
+        for code, _entry in candidates:
             frame = (ohlcv_by_code or {}).get(code)
+            if frame is not None and not getattr(frame, "empty", True):
+                frames[code] = frame
+        missing = [code for code, _ in candidates if code not in frames]
+        if missing and self._query_service is not None:
+            start = (
+                datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=10)
+            ).strftime("%Y-%m-%d")
+            try:
+                batch = await self._query_service.get_ohlcv_batch(missing, start, trade_date[:10])
+            except Exception as exc:
+                logger.warning("止损行情读取失败: %s", exc)
+                batch = {}
+            for code, frame in (batch or {}).items():
+                frames[normalize_code(str(code))] = frame
+
+        blocked: Set[str] = set()
+        for code, entry in candidates:
+            frame = frames.get(code)
             if frame is None or getattr(frame, "empty", True):
                 continue
             bar = last_bar_asof(frame, trade_date)
@@ -718,11 +831,43 @@ class StrategyPipeline(SignalFunnelMixin):
                     low = float(bar.get("close"))
                 except (TypeError, ValueError):
                     continue
-            if str(row.get("entry_date") or "")[:10] == trade_date[:10]:
-                continue
-            if low == low and low > 0 and low <= entry * (1.0 + stop) + 1e-12:
+            if low == low and low > 0 and low <= entry * (1.0 + stop_pct) + 1e-12:
                 blocked.add(code)
         return blocked
+
+    async def _stops_from_positions(
+        self,
+        positions: Optional[pd.DataFrame],
+        ohlcv_by_code,
+        trade_date: str,
+    ) -> Set[str]:
+        """手里的股票，当天最低价触及买入价的止损线，就列入当天禁买。"""
+        from zstock.strategy_management.sleeve_combine import is_stock
+
+        return await self._price_stop_block(
+            positions, ohlcv_by_code, trade_date, self._hard_stop_pct(), is_stock
+        )
+
+    async def _etf_stops_from_positions(
+        self,
+        positions: Optional[pd.DataFrame],
+        ohlcv_by_code,
+        trade_date: str,
+    ) -> Set[str]:
+        """手里的行业 ETF / 黄金 / 银行，当天最低价触及买入价的止损线，就列入当天禁买。"""
+        from zstock.common.book_codes import BANK, GOLD, INDUSTRY_ETFS
+
+        etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS} | {
+            normalize_code(GOLD),
+            normalize_code(BANK),
+        }
+        return await self._price_stop_block(
+            positions,
+            ohlcv_by_code,
+            trade_date,
+            self._etf_hard_stop_pct(),
+            lambda code: code in etf_codes,
+        )
 
     def _entry_confirm_days(self, cfg: Dict[str, Any]) -> int:
         try:
@@ -1258,6 +1403,12 @@ class StrategyPipeline(SignalFunnelMixin):
             self._hard_stop_block = set()
         self._last_pipeline_date = td
 
+        # 补全/跟踪 entry_date：已经带着有效值的不覆盖（回测自己模拟出来的，
+        # 行为不变）；实盘/影子账传进来的 current_positions 从来没有这一列，
+        # 这里从跨日状态回填——否则硬止损/移动止盈/当日买入保护/最短持有这些
+        # 依赖 entry_date 的机制在实盘里不会触发（见 _track_entry_dates 文档）。
+        current_positions = self._track_entry_dates(current_positions, td)
+
         logger.info("=" * 60)
         logger.info(f"🚀 策略层管道启动 trade_date={td}")
         logger.info("=" * 60)
@@ -1461,7 +1612,7 @@ class StrategyPipeline(SignalFunnelMixin):
         else:
             signals_df = await self._drop_untradable_stocks(signals_df, trade_date)
             blocked = set(getattr(self, "_hard_stop_block", set()) or set())
-            blocked |= self._stops_from_positions(
+            blocked |= await self._stops_from_positions(
                 current_positions, ohlcv_by_code, trade_date
             )
             self._hard_stop_block = blocked
@@ -1558,6 +1709,13 @@ class StrategyPipeline(SignalFunnelMixin):
                 for code, weight in stocks.items()
                 if normalize_code(code) not in must_exit
             }
+        from zstock.common.book_codes import BANK, GOLD
+
+        # 行业ETF/黄金/银行当天触发止损的，这一轮都不选（无冷却，第二天满足
+        # 条件可以立刻再买回——2026-12-10 新增，和股票的硬止损同一套机制。
+        etf_stop_codes = await self._etf_stops_from_positions(
+            current_positions, ohlcv_by_code, trade_date
+        )
         qs = self._query_service
         if industry_weights is None:
             if qs is None:
@@ -1567,10 +1725,12 @@ class StrategyPipeline(SignalFunnelMixin):
                 held_etf = [
                     code
                     for code in (normalize_code(c) for c in weight_map(current_positions))
-                    if code in industry_codes
+                    if code in industry_codes and code not in etf_stop_codes
                 ]
                 industry = await IndustryEtfStrategy(query_service=qs).select(
-                    trade_date, held=held_etf
+                    trade_date,
+                    held=held_etf,
+                    exclude=etf_stop_codes & industry_codes,
                 )
         else:
             industry = dict(industry_weights)
@@ -1586,12 +1746,14 @@ class StrategyPipeline(SignalFunnelMixin):
             if qs is None:
                 low_vol = {"511260": 1.0}
             else:
-                # 低波档里的黄金/银行二选一，不挑 ETF 轮动今天已经选中的那只：
-                # 两个 sleeve 各自独立选中同一只标的时，实际敞口是悄悄叠加的，
-                # 不是用户看到的两份权重分别代表两份独立仓位。
+                # 低波档里的黄金/银行二选一，不挑 ETF 轮动今天已经选中的那只，
+                # 也不挑今天刚止损卖出的那只：前者是避免两个 sleeve 各自独立
+                # 选中同一只标的、实际敞口被悄悄叠加；后者是止损卖出当天不能
+                # 立刻换个 sleeve 的名义买回来，等于没止损。
                 low_vol = await LowVolatilityStrategy(query_service=qs).select(
                     trade_date,
-                    exclude={normalize_code(c) for c in industry},
+                    exclude={normalize_code(c) for c in industry}
+                    | (etf_stop_codes & {normalize_code(GOLD), normalize_code(BANK)}),
                 )
         else:
             low_vol = dict(low_vol_weights)

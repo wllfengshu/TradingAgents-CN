@@ -845,10 +845,26 @@ class Backtester:
         book_band = float(book_cfg.get("rebalance_band", 0.03))
         book_min_util = float(book_cfg.get("min_utilization", 0.90))
         book_bond = str(book_cfg.get("bond_code") or "511260")
-        industry_stop_pct = float(book_cfg.get("industry_stop_loss_pct", 0.0) or 0.0)
-        industry_codes = {
+        # 2026-12-10：行业ETF + 黄金 + 银行统一用 etf_hard_stop_pct（固定 -6%，
+        # 和股票的 -8% 分开）；国债/政金债不设止损。此前这里的 industry_stop_pct
+        # 在 book_on=True（生产默认）时被强制清 0，导致行业ETF 反而落回股票的
+        # -8%（_apply_hard_stops 的默认分支），不是"没有止损"；GOLD/BANK/债券
+        # 当时压根不在 industry_codes 里，同样落回股票的 -8%——都是确认过的
+        # bug，不是设计意图，这次一并修正。
+        from zstock.common.book_codes import BANK, BOND, BOND_FALLBACK, BOND30, GOLD, POLICY
+
+        etf_hard_stop_enabled = bool(book_cfg.get("etf_hard_stop_enabled", True))
+        etf_stop_pct = (
+            float(book_cfg.get("etf_hard_stop_pct", -0.06) or 0.0)
+            if etf_hard_stop_enabled
+            else 0.0
+        )
+        etf_codes = {
             normalize_code(str(c))
             for c in (book_cfg.get("industry_etfs") or [])
+        } | {normalize_code(GOLD), normalize_code(BANK)}
+        bond_codes = {
+            normalize_code(c) for c in (BOND, BOND_FALLBACK, BOND30, POLICY)
         }
         index_rows: List[dict] = []
         asset_hist: Dict[str, List[float]] = {}
@@ -923,8 +939,9 @@ class Backtester:
                     day_ohlcv,
                     td,
                     hard_stop_pct,
-                    industry_stop_pct=0.0 if book_on else industry_stop_pct,
-                    industry_codes=industry_codes,
+                    etf_stop_pct=etf_stop_pct,
+                    etf_codes=etf_codes,
+                    bond_codes=bond_codes,
                     enabled=hard_stops_enabled,
                 )
                 before_codes = set(start_weights)
@@ -1800,8 +1817,9 @@ class Backtester:
         trade_date: str,
         hard_stop_pct: float,
         *,
-        industry_stop_pct: Optional[float] = None,
-        industry_codes: Optional[set] = None,
+        etf_stop_pct: Optional[float] = None,
+        etf_codes: Optional[set] = None,
+        bond_codes: Optional[set] = None,
         enabled: bool = True,
     ) -> tuple:
         """相对入场价止损（按当日 low 触发）。
@@ -1811,7 +1829,10 @@ class Backtester:
         纯诊断用（sleeve_combine.sleeve_of 分类，和止损触发后的实际成交价/止损价对齐，
         不是简单的收盘价近似），不参与任何交易决策，只用于回测报告里的归因分析。
         跳空低开则按开盘价成交，否则按止损价。
-        股票按 exit_rules.hard_stop_loss_pct。三策略账户不把行业 ETF 的 -6% 套进来。
+        股票按 exit_rules.hard_stop_loss_pct；行业ETF/黄金/银行按 etf_stop_pct
+        （2026-12-10 统一为 -6%，和股票的 -8% 分开）；国债/政金债（bond_codes）
+        不设止损——此前这三类代码都没有正确分流，默认落到股票的 -8%（已修正，
+        见 run 方法里 etf_stop_pct/etf_codes/bond_codes 的构造处注释）。
         止损在 exit_rules.hard_stop_enabled 为假时不触发。
         """
         from zstock.strategy_management.sleeve_combine import sleeve_of
@@ -1828,15 +1849,20 @@ class Backtester:
                 sleeve[sleeve_of(code)] += contrib
             return total, sleeve
 
-        if not enabled or holdings is None or holdings.empty or hard_stop_pct is None:
+        etf_set = etf_codes or set()
+        etf_stop = etf_stop_pct if etf_stop_pct is not None else 0.0
+        bond_set = bond_codes or set()
+        # 股票止损和 ETF/黄金/银行止损各自独立开关：任一边有生效的止损就要往下走，
+        # 不能因为股票止损关了（hard_stop_pct is None）就连 ETF 止损也一起跳过。
+        if not enabled or holdings is None or holdings.empty or (
+            hard_stop_pct is None and not (etf_stop < 0)
+        ):
             ret, sleeve = _held_day_return(holdings)
             return holdings, ret, 0.0, 0.0, last_prices, sleeve
         if "entry_price" not in holdings.columns:
             ret, sleeve = _held_day_return(holdings)
             return holdings, ret, 0.0, 0.0, last_prices, sleeve
 
-        ind_set = industry_codes or set()
-        ind_stop = industry_stop_pct if industry_stop_pct is not None else 0.0
         stamp = float(getattr(self, "stamp_tax", 0.0005))
 
         keep_rows = []
@@ -1855,9 +1881,12 @@ class Backtester:
             except (TypeError, ValueError):
                 ep_f = float("nan")
             close_ret = float(name_rets.get(code, 0.0))
-            stop = hard_stop_pct
-            if ind_stop < 0 and code in ind_set:
-                stop = ind_stop
+            if code in bond_set:
+                stop = None
+            elif code in etf_set:
+                stop = etf_stop if etf_stop < 0 else None
+            else:
+                stop = hard_stop_pct
 
             triggered = False
             stop_ret = close_ret

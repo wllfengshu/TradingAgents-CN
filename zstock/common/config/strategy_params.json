@@ -9,7 +9,8 @@
     "gold_ma_short": 20,
     "gold_ma_trend": 60,
     "attack_skip_neutral_on_green": true,
-    "industry_stop_loss_pct": -0.06,
+    "etf_hard_stop_enabled": true,
+    "etf_hard_stop_pct": -0.06,
     "industry_rel_index_gate": 0.0,
     "industry_exit_confirm_days": 2,
     "industry_min_positive_mom": 2,
@@ -162,8 +163,8 @@
     "max_sector_exposure": 0.4
   },
   "turnover_control": {
-    "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效；min_hold_days 暂维持 0，是否抬高留给后续单独验证。",
-    "buffer_threshold": 0.25,
+    "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效。buffer_threshold 从 0.25 调到 0.10：在 2024/2025/2026 三年（不是只在单一年份上调参，避免过拟合）分别测过 0/0.10/0.25，0.25 在 2025 这种快速轮动市场里挡掉太多合理换仓（毛收益从 19.71% 掉到 13.87%，回撤/成本几乎没变），0 在 2026 又明显最差；0.10 是三年里唯一没有在任何一年明显垫底的，按“跨周期稳健”而不是“单年最优”选的。min_hold_days 暂维持 0，是否抬高留给后续单独验证。",
+    "buffer_threshold": 0.10,
     "min_hold_days": 0,
     "fill_open_slots": false,
     "fee_free_codes": ["511260", "511010", "511090", "511520", "518880"]

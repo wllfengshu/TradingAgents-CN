@@ -169,6 +169,8 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
         "gold_ma_short": int(br.get("gold_ma_short", 20) or 20),
         "gold_ma_trend": int(br.get("gold_ma_trend", 60) or 60),
+        "etf_hard_stop_enabled": bool(br.get("etf_hard_stop_enabled", True)),
+        "etf_hard_stop_pct": float(br.get("etf_hard_stop_pct", -0.06) or -0.06),
         "rebalance_every_days": int(br.get("rebalance_every_days", 0) or 0),
     }
 
@@ -306,7 +308,7 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "max_sector_exposure": float(portfolio.get("max_sector_exposure", 0.4)),
         },
         "turnover_control": {
-            "buffer_threshold": float(tov.get("buffer_threshold", 0.25)),
+            "buffer_threshold": float(tov.get("buffer_threshold", 0.10)),
             "min_hold_days": int(tov.get("min_hold_days", 3)),
             "fee_rate": float(backtest.get("fee_rate", 0.0015)),
             "stamp_tax": float(

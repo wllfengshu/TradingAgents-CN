@@ -82,8 +82,15 @@ def industry_targets(
     closes: Dict[str, Sequence[float]],
     held: Optional[Iterable[str]] = None,
     params: Optional[dict] = None,
+    *,
+    exclude: Optional[Iterable[str]] = None,
 ) -> Dict[str, float]:
-    """行业 ETF 池子的动量权重。选不出或权重没用满都不额外补仓，原样返回。"""
+    """行业 ETF 池子的动量权重。选不出或权重没用满都不额外补仓，原样返回。
+
+    exclude：今天硬性排除的代码（比如刚触发止损），当天完全不参与排序，也不
+    会被 held 的排名容忍带carry住——和"已持有但排名下滑"是两种不同的退出，
+    不走 industry_exit_confirm_days 那条确认期。
+    """
     from zstock.strategy_management.market_book import (
         cap_weights,
         end_i,
@@ -95,7 +102,8 @@ def industry_targets(
     )
 
     cfg = resolve_book_cfg(params)
-    industry_etfs = cfg["industry_etfs"]
+    exclude_set = {normalize_code(str(c)) for c in (exclude or [])}
+    industry_etfs = tuple(c for c in cfg["industry_etfs"] if c not in exclude_set)
     mom_window = int(cfg["mom_window"])
     vol_window = int(cfg["vol_window"])
     top_n = int(cfg["top_n"])
@@ -223,11 +231,13 @@ class IndustryEtfStrategy:
         self,
         trade_date: Optional[str] = None,
         held: Optional[Iterable[str]] = None,
+        *,
+        exclude: Optional[Iterable[str]] = None,
     ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
         closes = await _load_closes(qs, list(BOOK_OHLCV_CODES), td)
-        return industry_targets(closes, held=held)
+        return industry_targets(closes, held=held, exclude=exclude)
 
 
 def _trade_day(trade_date: Optional[str]) -> str:
