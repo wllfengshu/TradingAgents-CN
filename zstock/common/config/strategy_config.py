@@ -140,8 +140,8 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "512480",
         "515220",
         "561170",
-        "562500",
         "561360",
+        "513500",
     ]
     return {
         "enabled": bool(br.get("enabled", False)),

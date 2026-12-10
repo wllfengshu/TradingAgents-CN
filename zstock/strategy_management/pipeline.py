@@ -958,12 +958,41 @@ class StrategyPipeline(SignalFunnelMixin):
             if code and sector:
                 self._sector_of[code] = sector
 
+    def _liquidity_floor(self) -> Optional[float]:
+        """新买入要求的最近 liquidity_window 日均成交额（元）。<=0 表示不启用。"""
+        rules = self.config.get("exit_rules") or {}
+        try:
+            floor = float(rules.get("min_avg_amount") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return floor if floor > 0 else None
+
+    def _liquidity_window(self) -> int:
+        rules = self.config.get("exit_rules") or {}
+        try:
+            window = int(rules.get("liquidity_window") or 20)
+        except (TypeError, ValueError):
+            window = 20
+        return max(window, 1)
+
     async def _drop_untradable_stocks(
         self, signals: Optional[pd.DataFrame], trade_date: str
     ) -> Optional[pd.DataFrame]:
-        """股价低于 5 元、或报价不是正数时，不新买。已持有的不在这里卖。"""
+        """股价低于 5 元、报价不是正数、或流动性不足时，不新买。已持有的不在这里卖。
+
+        2026-12-10 新增流动性筛选：之前从选股到下单全链路没有任何地方检查
+        候选股票的成交额，M3 龙头候选可能是日均成交额很薄的小票——回测按
+        开盘/收盘价直接成交的假设在实盘会失真（滑点大、甚至成交不掉）。
+        这里按最近 liquidity_window（默认 20）个交易日的平均成交额过滤，
+        不达标或历史不够都不新买（不能悄悄放行，和报价缺失同一个处理原则）。
+        只挡新买入：已经持有的不因为这条被强制卖出——强制卖一只流动性已经
+        变差的票本身就是另一个流动性风险，不该用这条机械触发。
+        """
         from zstock.strategy_management.sleeve_combine import is_stock
-        from zstock.strategy_management.strategy_section.rank_hold import last_bar_asof
+        from zstock.strategy_management.strategy_section.rank_hold import (
+            amounts_asof,
+            last_bar_asof,
+        )
 
         if signals is None or getattr(signals, "empty", True) or "code" not in signals.columns:
             return signals
@@ -976,13 +1005,20 @@ class StrategyPipeline(SignalFunnelMixin):
                 codes.append(code)
         if not codes:
             return signals
-        start = (datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+        liquidity_window = self._liquidity_window()
+        liquidity_floor = self._liquidity_floor()
+        # 20 个交易日大约对应 30 个日历日；再加一倍余量防节假日把窗口挤空。
+        lookback_days = max(10, liquidity_window * 2) if liquidity_floor else 10
+        start = (
+            datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=lookback_days)
+        ).strftime("%Y-%m-%d")
         try:
             batch = await self._query_service.get_ohlcv_batch(codes, start, trade_date[:10])
         except Exception as exc:
             logger.warning("报价检查失败，保留原信号: %s", exc)
             return signals
         bad = set()
+        illiquid = set()
         for code, frame in (batch or {}).items():
             if frame is None or getattr(frame, "empty", True) or "close" not in frame.columns:
                 continue
@@ -1001,10 +1037,27 @@ class StrategyPipeline(SignalFunnelMixin):
             floor = self._min_stock_price()
             if close != close or close < floor or (opened == opened and opened < 0):
                 bad.add(normalize_code(str(code)))
-        if not bad:
+                continue
+            if liquidity_floor is not None:
+                amounts = amounts_asof(frame, trade_date)
+                recent = amounts[-liquidity_window:]
+                if len(recent) < liquidity_window or (sum(recent) / len(recent)) < liquidity_floor:
+                    illiquid.add(normalize_code(str(code)))
+        # 这批里取不到任何行情的代码（batch 没返回），和报价缺失同样不能悄悄放行。
+        missing_quote = {c for c in codes if c not in (batch or {})}
+        if liquidity_floor is not None:
+            illiquid |= {c for c in missing_quote if c not in bad}
+        if not bad and not illiquid:
             return signals
-        logger.info("报价异常，不买入: %s", ",".join(sorted(bad)))
-        keep = signals["code"].map(lambda value: normalize_code(str(value)) not in bad)
+        if bad:
+            logger.info("报价异常，不买入: %s", ",".join(sorted(bad)))
+        if illiquid:
+            logger.info(
+                "近%s日均成交额低于%.0f万元（或历史不足），不买入: %s",
+                liquidity_window, (liquidity_floor or 0) / 1e4, ",".join(sorted(illiquid)),
+            )
+        excluded = bad | illiquid
+        keep = signals["code"].map(lambda value: normalize_code(str(value)) not in excluded)
         kept = signals.loc[keep].copy()
         kept.attrs = dict(getattr(signals, "attrs", {}))
         return kept
@@ -1489,6 +1542,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 low_vol_weights=low_vol_weights,
                 ma_gap=ma_gap,
                 index_mom20=index_mom20,
+                index_closes=index_closes,
             )
         finally:
             self._save_runtime_file()
@@ -1542,6 +1596,38 @@ class StrategyPipeline(SignalFunnelMixin):
         start = float(start_raw) if start_raw is not None else limit / 2.0
         return risk_scale_for_drawdown(drawdown, limit, start)
 
+    def _note_volatility_scale(
+        self, index_closes: Optional[List[float]], brake: Dict[str, Any]
+    ) -> float:
+        """沪深300波动率相对自己历史的分位，达到 start 分位开始线性缩风险仓，
+        到 limit 分位缩到 0。
+
+        和 _note_drawdown_scale 是同一种"算出 0~1 保留比例"的刹车，但输入是
+        波动率分位，不是净值回撤——领先信号：哪怕价格还在均线上方（绿灯，
+        equity_budget 给满仓预算），只要波动率本身已经异常放大，也能在价格
+        真的跌下来、回撤刹车触发之前先缩一部分仓位。2026-12-10 新增，默认
+        关闭（enabled=false）：没有跑过回测验证就默认打开，会重复我们刚纠正
+        过的"先调参再验证"的错误。
+        """
+        from zstock.strategy_management.market_book import vol_percentile
+        from zstock.strategy_management.sleeve_combine import risk_scale_for_drawdown
+
+        if not brake or not brake.get("enabled", False):
+            return 1.0
+        if not index_closes or len(index_closes) < 2:
+            return 1.0
+        vol_window = int(brake.get("vol_window", 20) or 20)
+        lookback = int(brake.get("lookback_days", 252) or 252)
+        percentile = vol_percentile(index_closes, vol_window=vol_window, lookback=lookback)
+        if percentile is None:
+            return 1.0
+        limit = float(brake.get("max_percentile", 0.90))
+        start_raw = brake.get("start_percentile")
+        start = float(start_raw) if start_raw is not None else limit - 0.20
+        # risk_scale_for_drawdown 内部对入参取反（回撤语义，传入负数）；
+        # percentile 是正数（0~1），要先取负号才能复用同一套线性插值。
+        return risk_scale_for_drawdown(-percentile, limit, start)
+
     async def _targets_by_light(
         self,
         trade_date: str,
@@ -1560,6 +1646,7 @@ class StrategyPipeline(SignalFunnelMixin):
         low_vol_weights: Optional[Dict[str, float]] = None,
         ma_gap: Optional[float] = None,
         index_mom20: Optional[float] = None,
+        index_closes: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         """三个策略都跑，再按灯和当前持仓合成目标仓。
 
@@ -1835,10 +1922,19 @@ class StrategyPipeline(SignalFunnelMixin):
         target = combine_by_light(grade, stocks, industry, low_vol)
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}
-        scale = self._note_drawdown_scale(trade_date, total_capital, brake)
+        dd_scale = self._note_drawdown_scale(trade_date, total_capital, brake)
+        vol_brake = (cfg.get("book_regime") or {}).get("volatility_brake") or {}
+        vol_scale = self._note_volatility_scale(index_closes, vol_brake)
+        # 两个刹车谁更严就听谁的（取 min，不是叠乘）：回撤刹车是滞后信号（净值
+        # 已经跌了才触发），波动率刹车是领先信号（价格还在均线上方、绿灯满仓
+        # 预算时，只要波动率本身已经异常放大就能提前缩仓）。叠乘会在两者都
+        # 部分触发时重复惩罚同一笔风险仓位。
+        scale = min(dd_scale, vol_scale)
         if scale < 1.0 - 1e-12:
             target = apply_drawdown_brake(target, low_vol, scale)
         results["position_scale"] = scale
+        results["drawdown_scale"] = dd_scale
+        results["volatility_scale"] = vol_scale
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}

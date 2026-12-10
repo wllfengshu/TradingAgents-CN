@@ -115,6 +115,41 @@ def annual_vol(returns: Sequence[float]) -> float:
     return math.sqrt(var) * math.sqrt(252.0)
 
 
+def vol_percentile(
+    closes: Sequence[float],
+    vol_window: int = 20,
+    lookback: int = 252,
+) -> Optional[float]:
+    """收盘序列最后一天的滚动年化波动，相对过去 lookback 天自己的波动历史的分位（0~1）。
+
+    每天用 vol_window 日收益算一次年化波动，再看最新这个值在过去 lookback 个
+    这样算出来的波动值里排第几分位——不是看价格的分位，是看"波动率本身"的
+    分位，这是账户层波动率刹车（pipeline.py::_note_volatility_scale）的输入。
+    历史不够（算不出至少 2 个波动值做比较）时返回 None，由调用方决定如何
+    对待（不能悄悄当作"分位很低、不用管"）。
+    """
+    n = len(closes)
+    need = vol_window + lookback
+    if n < vol_window + 2:
+        return None
+    start = max(0, n - need)
+    vols: List[float] = []
+    for end in range(start + vol_window, n + 1):
+        window = closes[end - vol_window : end]
+        rets = [
+            window[k] / window[k - 1] - 1.0
+            for k in range(1, len(window))
+            if window[k - 1] > 0
+        ]
+        if len(rets) >= 2:
+            vols.append(annual_vol(rets))
+    if len(vols) < 2:
+        return None
+    latest = vols[-1]
+    rank = sum(1 for v in vols if v <= latest)
+    return rank / float(len(vols))
+
+
 def portfolio_vol(series: Sequence[Sequence[float]], weights: Sequence[float]) -> float:
     n = len(weights)
     if n == 0:

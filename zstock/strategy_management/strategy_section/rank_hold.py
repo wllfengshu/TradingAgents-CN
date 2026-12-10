@@ -152,6 +152,29 @@ def closes_asof(
     return out
 
 
+def amounts_asof(
+    frame: Optional[pd.DataFrame],
+    trade_date: str,
+    start: Optional[str] = None,
+) -> List[float]:
+    """用到当天为止的成交额（元）。供流动性筛选用——用法和 closes_asof 一致。"""
+    if frame is None or getattr(frame, "empty", True) or "amount" not in frame.columns:
+        return []
+    view = _bars_through(frame, trade_date, start)
+    if view is None or view.empty:
+        return []
+    values = pd.to_numeric(view["amount"], errors="coerce").dropna()
+    out: List[float] = []
+    for value in values.tolist():
+        try:
+            amt = float(value)
+        except (TypeError, ValueError):
+            continue
+        if amt > 0:
+            out.append(amt)
+    return out
+
+
 def _sector_room(
     code: str,
     kept: list[str],

@@ -34,8 +34,8 @@
       "512480",
       "515220",
       "561170",
-      "562500",
-      "561360"
+      "561360",
+      "513500"
     ],
     "defense_policy_weight": 0.4,
     "defense_bank_weight": 0.3,
@@ -64,6 +64,14 @@
       "peak_lookback_days": 120,
       "start_drawdown": 0.12,
       "max_drawdown": 0.20
+    },
+    "volatility_brake": {
+      "_comment": "2026-12-10 新增：灯色只看趋势（沪深300相对120日均线），完全没有波动率输入——价格还在均线上方（绿灯，equity_budget 给满仓预算）时，哪怕波动率已经异常放大也不会提前降仓，只能等 drawdown_brake 这个滞后信号（净值真的跌了12%才触发）。这里按沪深300近 vol_window 日年化波动相对自己过去 lookback_days 天的历史分位，分位到 start_percentile 开始线性缩风险仓，到 max_percentile 缩到 0——和回撤刹车共用同一套 risk_scale_for_drawdown 插值，两个刹车取 min 不叠乘。默认关闭：还没有跑过回测验证这组阈值，不能先把参数定成默认生效再去验证（和 buffer_threshold 当初的教训一样）。",
+      "enabled": false,
+      "vol_window": 20,
+      "lookback_days": 252,
+      "start_percentile": 0.70,
+      "max_percentile": 0.90
     },
     "stock_sleeve_drawdown_lock": {
       "_comment": "2026-12-09 关闭：锁触发后把股票仓位清零，但解锁判断用的『股票sleeve自己的净值』正是用实际持仓权重算的——权重清零后这个净值永远冻结在触发那一刻，只能等灯色变化解锁，和市场是否真的回血无关。2026全年实测：完全不锁 年化9.40%/回撤-10.91%，锁着（任何回血阈值，因为上述漏洞根本不会触发）年化4.34%/回撤-13.46%，两个维度都更差，所以关掉。要重新启用，得先把『锁住期间的影子净值』这套机制做出来，不能只调 trigger_drawdown。",
@@ -178,7 +186,10 @@
     "consecutive_days_out_of_candidates": 3,
     "flat_after_bad_days": 5,
     "no_signal_action": "hold",
-    "no_signal_reduce_scale": 0.5
+    "no_signal_reduce_scale": 0.5,
+    "_comment_liquidity": "2026-12-10 新增：全链路（选股→下单）之前没有任何流动性筛选，M3 龙头候选可能是日均成交额很薄的小票，回测按开盘/收盘价直接成交的假设在实盘会失真（滑点大、甚至成交不掉）。min_avg_amount 是沿用之前筛 ETF 流动性时你自己定的'日均成交额≥2000万底线'框架，不是新发明的数字。只挡新买入，已经持有的不因为这条被强制卖出（强制卖一只流动性已经变差的票本身就是另一个流动性风险，不该用这条机械触发）。历史不够 liquidity_window 天的，和报价缺失同样处理：不能悄悄放行。",
+    "min_avg_amount": 20000000,
+    "liquidity_window": 20
   },
   "market_overlay": {
     "position_scale_yellow": 0.6,
@@ -406,8 +417,8 @@
       {"code": "512480", "name": "半导体", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "515220", "name": "煤炭", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "561170", "name": "绿色电力", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
-      {"code": "562500", "name": "机器人", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "561360", "name": "石油", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "513500", "name": "标普500", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "511260", "name": "十年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
       {"code": "511010", "name": "五年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
       {"code": "511090", "name": "三十年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},

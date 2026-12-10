@@ -2,9 +2,12 @@
   "suite": "night",
   "workers": 2,
   "n_experiments": 2,
-  "started_at": "2026-12-10T17:21:06",
+  "started_at": "2026-12-10T19:08:24",
   "ids": [
     "year_2025",
     "year_2026"
-  ]
+  ],
+  "finished_at": "2026-12-10T19:16:49",
+  "ok": 2,
+  "error": 0
 }
