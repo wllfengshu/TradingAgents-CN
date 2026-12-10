@@ -23,14 +23,14 @@ from zstock.strategy_management.market_book import (
     positions_to_weights_frame,
     weight_map,
 )
-from zstock.strategy_management.strategy_industry_etf import bond_code, industry_targets
+from zstock.strategy_management.strategy_etf import industry_targets
+from zstock.factor_management.factors_low import LowFactors
 
 
 def test_window_sma_trailing_slope_vol():
     assert mb.trailing_chunk([1, 2, 3], 1, 3) is None
     assert mb.trailing_chunk([1, 2, 0], 2, 3) is None
     assert mb.trailing_chunk([1.0, 2.0, 3.0], 2, 3) == [1.0, 2.0, 3.0]
-    assert mb.sma([1.0, 2.0, 3.0], 2, 3) == pytest.approx(2.0)
     assert mb._trailing_return([1.0, 1.1, 1.2], 2, 2) == pytest.approx(0.2)
     assert mb._trailing_return([1.0, 1.1], 0, 2) is None
     slope, r2 = mb._slope_r2([100.0, 101.0, 102.5, 104.0, 106.0])
@@ -56,16 +56,14 @@ def test_cap_pick_ready_bond_gold():
     closes = {BOND: [1.0] * 80, "FALL": [1.0] * 80}
     assert mb.is_ready(closes, BOND, 70)
     assert not mb.is_ready(closes, "MISSING", 10)
-    assert bond_code(closes, 70) == BOND
-    assert bond_code({}, 0) != BOND or bond_code({}, 0) == mb.BOND_FALLBACK
     # 上升趋势：close>MA20 且 MA20>MA60 → 允许黄金
     up = [100.0 + i * 0.5 for i in range(80)]
-    assert mb._gold_sleeve_ok(up, 79) is True
-    assert mb._gold_sleeve_ok([1.0] * 5, 2) is False
+    assert LowFactors.dual_ma_trend(up, 79, 20, 60) is True
+    assert LowFactors.dual_ma_trend([1.0] * 5, 2, 20, 60) is None
     # 下跌后反弹仅站上 MA20、MA20 仍低于 MA60 → 禁止黄金
     down = [200.0 - i * 0.8 for i in range(70)]
     bounce = down + [down[-1] * 1.02, down[-1] * 1.03, down[-1] * 1.04]
-    assert mb._gold_sleeve_ok(bounce, len(bounce) - 1) is False
+    assert LowFactors.dual_ma_trend(bounce, len(bounce) - 1, 20, 60) is False
 
 
 def test_industry_keeps_a_winner_whose_regression_slope_turned_down():
@@ -100,20 +98,54 @@ def test_industry_and_defense_edge(tmp_path):
     closes[INDUSTRY_ETFS[0]] = [
         100.0 * (1.002 ** i) * (1.0 + 0.008 * ((i % 5) - 2)) for i in range(n)
     ]
-    # 指数数据缺失时门槛整体不通过、全部转国债（strategy_industry_etf.py 的
+    # 指数数据缺失时门槛整体不通过、全部转国债（strategy_etf/rotation.py 的
     # 修复：无法验证"不输大盘"不能静默放行）。这里给一份持平的指数，让测试
     # 验证的是"ETF 真的跑赢大盘才入选"，不是依赖指数数据缺失的旧漏洞。
     closes[mb.INDEX_CODE] = [100.0] * n
     w = industry_targets(closes, held=[INDUSTRY_ETFS[0]])
-    assert abs(sum(w.values()) - 1.0) < 1e-6
     assert INDUSTRY_ETFS[0] in w
+    assert w[INDUSTRY_ETFS[0]] > 0
+    # 2026-12-10 起 industry_targets 不再把没用满的权重塞给国债——没选满的部分
+    # 原样留空，交给调用方（combine_by_light）填低波，所以这里权重和 < 1。
+    assert sum(w.values()) < 1.0 - 1e-6
 
-    # 指数历史远长于 ETF 时，不得把全部行业 ETF 踢掉退化成纯债
+    # 指数历史远长于 ETF 时，不得把全部行业 ETF 踢掉退化成空仓
     closes_long_idx = dict(closes)
     closes_long_idx[mb.INDEX_CODE] = [100.0] * (n + 200)
     w2 = industry_targets(closes_long_idx, held=[INDUSTRY_ETFS[0]])
     assert INDUSTRY_ETFS[0] in w2
-    assert abs(sum(w2.values()) - 1.0) < 1e-6
+    assert w2[INDUSTRY_ETFS[0]] > 0
+
+
+def test_industry_exit_needs_two_consecutive_failing_days():
+    """已持有的 ETF 动量/相对强度不达标：1 天在确认期内（继续持有），
+    连续 2 天（industry_exit_confirm_days 的生产默认值）才真退出。"""
+    flat = [100.0] * 100
+    other_codes = {
+        c: list(flat)
+        for c in INDUSTRY_ETFS
+        if c != "512480"
+    }
+
+    series = [100.0]
+    for _ in range(84):
+        series.append(series[-1] * 1.01)  # 持续上涨，动量/相对强度稳稳达标
+
+    # 场景一：最近只有 1 天动量转负（急跌一下）→ 还在确认期内，继续持有
+    one_day_fail = series + [series[-1] * 0.80]
+    closes_1 = {"512480": one_day_fail, mb.INDEX_CODE: list(flat), **other_codes}
+    w1 = industry_targets(closes_1, held=["512480"])
+    assert "512480" in w1
+
+    # 场景二：连续 2 天动量转负（急跌后又跌）→ 确认退出
+    two_day_fail = one_day_fail + [one_day_fail[-1] * 0.995]
+    closes_2 = {"512480": two_day_fail, mb.INDEX_CODE: list(flat), **other_codes}
+    w2 = industry_targets(closes_2, held=["512480"])
+    assert "512480" not in w2
+
+    # 新候选（没有持有）没有这个确认期：当天不达标直接淘汰，哪怕只失败 1 天
+    w3 = industry_targets(closes_1, held=[])
+    assert "512480" not in w3
 
 
 def test_holdings_and_trade_band():

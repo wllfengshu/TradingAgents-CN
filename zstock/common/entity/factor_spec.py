@@ -20,7 +20,7 @@ class FactorSpec:
     definition: str
     inputs: Tuple[str, ...]
     outputs: Tuple[str, ...]
-    layer: str  # sector | dragon | force | market
+    layer: str  # sector | dragon | force | market | etf | low
     default_polarity: str = "positive"  # positive | negative
     regimes: Tuple[str, ...] = ("momentum", "reversal")
     windows: Optional[Tuple[int, ...]] = None

@@ -257,7 +257,7 @@ class RealGridSearchOptimizer:
     ) -> Dict[str, Any]:
         from zstock.strategy_management.pipeline import StrategyPipeline
         from zstock.strategy_management.script.backtester import Backtester
-        from zstock.strategy_management.turnover_controller import TurnoverController
+        from zstock.strategy_management.strategy_section.turnover_controller import TurnoverController
 
         valid, err = self.validate_parameters(params)
         if not valid:

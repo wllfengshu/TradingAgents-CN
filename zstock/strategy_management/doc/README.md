@@ -267,9 +267,9 @@ flowchart LR
 | `sentiment.py` | 情绪红黄绿与风格判定 |
 | `market_book.py` | 跨日账户状态机 MarketBook / BookDecision；对外公开了一批配置解析 / 均线 / 波动率 / 权重封顶 / 选码的工具函数，供本包内其它模块复用 |
 | `sleeve_combine.py` | 三 sleeve（股票 / 行业 ETF / 低波）合成目标仓的纯函数集合 |
-| `strategy_industry_etf.py` | 行业 ETF 轮动 sleeve |
-| `strategy_low_volatility.py` | 低波（国债 / 政金债 / 黄金）sleeve |
-| `turnover_controller.py` | 换手缓冲 + 最短持有 + 成本估算 |
+| `strategy_etf/rotation.py` | 行业 ETF 轮动 sleeve（动量/相对强度/波动/均线位置这几个原始值来自 `factor_management.factors_etf`，本文件只做排名/缓冲/反波动加权） |
+| `strategy_low/allocation.py` | 低波（国债 / 政金债 / 黄金 / 银行）sleeve（双均线趋势确认这个原始值来自 `factor_management.factors_low`，本文件只做选哪个标的、配多少权重） |
+| `strategy_section/turnover_controller.py` | 换手缓冲 + 最短持有 + 成本估算；只对截面个股生效，是 `strategy_section` 的一部分，不是独立 sleeve |
 | `live_target.py` | 实盘当日目标仓的落盘/续读（买入确认天数、黄金冷却跨进程保留） |
 | `strategy_section/funnel.py` | 信号漏斗 M1→M5 共用编排 |
 | `strategy_section/selection.py` | 板块 / 龙头 / 合力门禁 / 最终合成打分 |

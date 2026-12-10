@@ -14,6 +14,7 @@
     "attack_skip_neutral_on_green": true,
     "industry_stop_loss_pct": -0.06,
     "industry_rel_index_gate": 0.0,
+    "industry_exit_confirm_days": 2,
     "industry_min_positive_mom": 2,
     "industry_narrow_max_weight": 0.3,
     "min_utilization": 0.9,
@@ -32,8 +33,11 @@
       "512880",
       "512660",
       "512400",
-      "512800",
-      "512480"
+      "512480",
+      "515220",
+      "561170",
+      "562500",
+      "561360"
     ],
     "defense_policy_weight": 0.4,
     "defense_bank_weight": 0.3,
@@ -161,9 +165,10 @@
     "max_sector_exposure": 0.4
   },
   "turnover_control": {
+    "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效；min_hold_days 暂维持 0，是否抬高留给后续单独验证。",
     "buffer_threshold": 0.25,
     "min_hold_days": 0,
-    "fill_open_slots": true,
+    "fill_open_slots": false,
     "fee_free_codes": ["511260", "511010", "511090", "511520", "518880"]
   },
   "exit_rules": {
@@ -401,6 +406,10 @@
       {"code": "512400", "name": "有色", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "512800", "name": "银行", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "512480", "name": "半导体", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "515220", "name": "煤炭", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "561170", "name": "绿色电力", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "562500", "name": "机器人", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
+      {"code": "561360", "name": "石油", "settle": "T1", "profit_activate_pct": 0.04, "profit_dd": 0.04, "limit_pct": 0.10},
       {"code": "511260", "name": "十年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
       {"code": "511010", "name": "五年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},
       {"code": "511090", "name": "三十年国债", "settle": "T0", "profit_activate_pct": 0.015, "profit_dd": 0.02, "limit_pct": 0.10},

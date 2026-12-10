@@ -69,13 +69,6 @@ def trailing_chunk(values: Sequence[float], i: int, length: int) -> Optional[Lis
     return [float(v) for v in chunk]
 
 
-def sma(values: Sequence[float], i: int, window: int) -> Optional[float]:
-    chunk = trailing_chunk(values, i, window)
-    if chunk is None:
-        return None
-    return sum(chunk) / float(len(chunk))
-
-
 def _trailing_return(values: Sequence[float], i: int, window: int) -> Optional[float]:
     if i - window < 0:
         return None
@@ -199,27 +192,6 @@ def is_ready(
     return trailing_chunk(series, i, int(cfg["min_history"])) is not None
 
 
-def _gold_sleeve_ok(
-    closes: Sequence[float],
-    i: int,
-    params: Optional[dict] = None,
-) -> bool:
-    """袖套趋势：收盘站上 MA_short，且 MA_short > MA_trend。黄金和银行 ETF 共用。"""
-    cfg = resolve_book_cfg(params)
-    short_n = int(cfg.get("gold_ma_short", 20) or 20)
-    trend_n = int(cfg.get("gold_ma_trend", 60) or 60)
-    if short_n <= 0 or trend_n <= short_n:
-        return False
-    if i < 0 or i >= len(closes):
-        return False
-    px = closes[i]
-    ma_short = sma(closes, i, short_n)
-    ma_trend = sma(closes, i, trend_n)
-    if px is None or ma_short is None or ma_trend is None:
-        return False
-    return float(px) > float(ma_short) and float(ma_short) > float(ma_trend)
-
-
 def trailing_ret(series: Sequence[float], i: int, window: int) -> Optional[float]:
     if i < window or i >= len(series):
         return None
@@ -234,20 +206,6 @@ def end_i(closes: Dict[str, Sequence[float]], code: str) -> int:
     """各标的用自己序列末索引，避免长短历史混用 max(len)-1 把短序列整段踢掉。"""
     series = closes.get(code) or []
     return len(series) - 1
-
-
-
-def defense_trend_ok(
-    closes: Dict[str, Sequence[float]],
-    code: str,
-    params: Optional[dict] = None,
-) -> bool:
-    """收盘站上 20 日均线，且 20 日均线高于 60 日均线。历史不够则不达标。"""
-    series = list(closes.get(code) or [])
-    i = len(series) - 1
-    if i < 0 or not is_ready(closes, code, i, params=params):
-        return False
-    return _gold_sleeve_ok(series, i, params=params)
 
 
 

@@ -12,7 +12,7 @@ export const LAYER_LABEL: Record<ScoringLayer, string> = {
   force: '合力',
 }
 
-export const LIBRARY_LAYERS = ['sector', 'dragon', 'force', 'market'] as const
+export const LIBRARY_LAYERS = ['sector', 'dragon', 'force', 'market', 'etf', 'low'] as const
 export type LibraryLayer = (typeof LIBRARY_LAYERS)[number]
 
 export const LIBRARY_LAYER_LABEL: Record<LibraryLayer, string> = {
@@ -20,6 +20,13 @@ export const LIBRARY_LAYER_LABEL: Record<LibraryLayer, string> = {
   dragon: '龙头',
   force: '合力',
   market: '市场',
+  etf: 'ETF',
+  low: '低波',
+}
+
+/** 横截面 IC 测评只覆盖板块 / 龙头 / 合力。市场、ETF、低波是序列算子。 */
+export function canCrossSectionEval(meta: { layer: string; eval?: boolean }) {
+  return meta.eval !== false && meta.layer !== 'market' && meta.layer !== 'etf' && meta.layer !== 'low'
 }
 
 /** 展平：同层取 momentum（缺则 reversal），按 field 去重 */
@@ -207,7 +214,7 @@ export default function FactorPicker({
                 ]}
                 style={{ width: 96 }}
               />
-              {onEval && meta.eval !== false && meta.layer !== 'market' && (
+              {onEval && canCrossSectionEval(meta) && (
                 <Button
                   size="small"
                   loading={evalBusyField === meta.field}

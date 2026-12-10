@@ -1,7 +1,18 @@
-"""换手与交易成本。
+"""换手与交易成本。只对截面个股生效——行业 ETF 轮动和低波都不走这里。
 
 新持仓要明显优于当前最弱的持仓才换入。未满最短持有天数的，不能因为调仓卖掉。
 另按佣金和印花税估算换手成本。国债、政金债、黄金免佣。
+
+2026-12-10 修复：此前生产配置 fill_open_slots=True + min_hold_days=0 的组合让
+上面两条规则都变成死代码——open_slots 恒等于新增候选数，直接全收，分数门槛从未
+触发；min_hold_days=0 时 _protected_holds 恒为空。已把 fill_open_slots 改回
+False（类默认值），让"新候选必须显著优于最弱持仓"真正生效；min_hold_days 暂时
+维持 0（未动，是否抬高留给后续单独验证）。同时修了一个此前没暴露但一旦打开
+min_hold_days 就会触发的隐患：_protected_holds 只认"今天还在不在新目标里"，
+不知道某只持仓是被硬止损/移动止盈强制卖出的（这发生在 rank_stock_weights 层，
+早于这里），如果调用方不把这些代码当作 force_exit_codes 传进来，min_hold 保护
+会把本该被风控强制平仓的名字保护回来——见 pipeline.py::_apply_turnover_buffer
+的 force_exit_codes=blocked|trailed。
 """
 
 from __future__ import annotations

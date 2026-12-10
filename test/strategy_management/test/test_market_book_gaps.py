@@ -18,7 +18,7 @@ from zstock.strategy_management.market_book import (
     load_book_market_inputs,
     positions_to_weights_frame,
 )
-from zstock.strategy_management.strategy_industry_etf import industry_targets
+from zstock.strategy_management.strategy_etf import industry_targets
 
 
 def test_market_book_snapshot_restore():
@@ -31,12 +31,12 @@ def test_market_book_snapshot_restore():
 
 
 def test_industry_targets_short_and_cap():
-    # insufficient history → mostly bond park
+    # 历史不够 min_history(60) → is_ready 全部不通过 → 空仓（不再塞给国债）
     short = {c: [100.0] * 10 for c in INDUSTRY_ETFS}
     short[BOND] = [100.0] * 10
     short[GOLD] = [100.0] * 10
     w = industry_targets(short, held=[])
-    assert abs(sum(w.values()) - 1.0) < 1e-6 or sum(w.values()) >= 0
+    assert w == {}
 
 
 def test_filter_date_helpers_and_build_edge():

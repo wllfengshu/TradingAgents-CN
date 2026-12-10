@@ -50,7 +50,7 @@ from zstock.strategy_management.market_book import (
 from zstock.strategy_management.strategy_section.funnel import SignalFunnelMixin
 from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
 from zstock.strategy_management.strategy_section import schema as signal_schema
-from .turnover_controller import TurnoverController
+from .strategy_section.turnover_controller import TurnoverController
 from zstock.strategy_management.sentiment import (
     detect_style,
     score_market_from_doc,
@@ -275,7 +275,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 min_hold_days=int(tov.get("min_hold_days", 3)),
                 fee_rate=float(tov.get("fee_rate", 0.0015)),
                 stamp_tax=float(tov.get("stamp_tax", 0.0005)),
-                fill_open_slots=bool(tov.get("fill_open_slots", True)),
+                fill_open_slots=bool(tov.get("fill_open_slots", False)),
                 fee_free_codes=tov.get("fee_free_codes"),
             )
         self._turnover_controller = turnover_controller
@@ -1533,8 +1533,8 @@ class StrategyPipeline(SignalFunnelMixin):
             is_stock,
             theme_key,
         )
-        from zstock.strategy_management.strategy_industry_etf import IndustryEtfStrategy
-        from zstock.strategy_management.strategy_low_volatility import LowVolatilityStrategy
+        from zstock.strategy_management.strategy_etf import IndustryEtfStrategy
+        from zstock.strategy_management.strategy_low import LowVolatilityStrategy
         from zstock.strategy_management.strategy_section.rank_hold import (
             intended_buys,
             rank_stock_weights,
@@ -1637,7 +1637,8 @@ class StrategyPipeline(SignalFunnelMixin):
                         budget = 0.0
             stocks = cap_stock_budget(stocks, budget)
             stocks = self._apply_turnover_buffer(
-                stocks, current_positions, signals_df, trade_date
+                stocks, current_positions, signals_df, trade_date,
+                force_exit_codes=blocked | trailed,
             )
             stocks = cap_stock_budget(stocks, budget)
         fresh_exit = {
@@ -1824,8 +1825,16 @@ class StrategyPipeline(SignalFunnelMixin):
         current_positions: Optional[pd.DataFrame],
         signals_df: Optional[pd.DataFrame],
         trade_date: str,
+        *,
+        force_exit_codes: Optional[set] = None,
     ) -> Dict[str, float]:
-        """换手缓冲和最短持有。实盘和回测都走这里。"""
+        """换手缓冲和最短持有。实盘和回测都走这里。
+
+        force_exit_codes：今天已经被硬止损/移动止盈强制卖出的代码（见调用方的
+        blocked | trailed）。必须传给 TurnoverController，否则一旦 min_hold_days>0，
+        _protected_holds 只看"今天还在不在新目标里"，不知道这只是被风控强制平
+        仓的，会把它保护回持仓——等于最短持有锁住了止损单。
+        """
         from zstock.strategy_management.sleeve_combine import is_stock
 
         tc = getattr(self, "_turnover_controller", None)
@@ -1860,12 +1869,19 @@ class StrategyPipeline(SignalFunnelMixin):
                 code = normalize_code(str(row["code"]))
                 if not is_stock(code):
                     continue
-                try:
-                    score = float(row.get("score"))
-                except (TypeError, ValueError):
-                    score = float("nan")
-                if score != score or score == 0.0:
-                    score = score_map.get(code, score)
+                # 分数优先用今天刚算出来的（score_map，来自当天 signals_df）：
+                # 持仓只要还在今天的候选宇宙里，就应该用它最新的排名分，不能让
+                # "明显优于当前最弱持仓"的比较拿一个可能是好几天前的旧分数当
+                # 基准。只有今天的候选宇宙里完全没有这只代码（比如它已经跌出
+                # 候选名单、但还靠 buffer/min_hold 留着）时，才退回它上一次留
+                # 下的分数——这种情况下没有更新的数据可用。
+                if code in score_map:
+                    score = score_map[code]
+                else:
+                    try:
+                        score = float(row.get("score"))
+                    except (TypeError, ValueError):
+                        score = float("nan")
                 cur_rows.append(
                     {
                         "code": code,
@@ -1875,7 +1891,9 @@ class StrategyPipeline(SignalFunnelMixin):
                     }
                 )
         cur_df = pd.DataFrame(cur_rows, columns=["code", "weight", "score", "entry_date"])
-        buffered = tc.apply_buffer_mechanism(new_df, cur_df, trade_date=trade_date)
+        buffered = tc.apply_buffer_mechanism(
+            new_df, cur_df, trade_date=trade_date, force_exit_codes=force_exit_codes
+        )
         if buffered is None or buffered.empty:
             return {}
         out: Dict[str, float] = {}

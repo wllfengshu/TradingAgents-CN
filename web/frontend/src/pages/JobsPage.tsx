@@ -162,6 +162,7 @@ const TRIGGER_META: Record<
 export default function JobsPage() {
   const init = defaultRange(15)
   const [nightly, setNightly] = useState<NightlyStatus | null>(null)
+  const [premarket, setPremarket] = useState<NightlyStatus | null>(null)
   const [jobs, setJobs] = useState<JobInfo[]>([])
   const [evals, setEvals] = useState<FactorEvalSummary[]>([])
   const [evalDetail, setEvalDetail] = useState<FactorEvalDoc | null>(null)
@@ -177,12 +178,14 @@ export default function JobsPage() {
   const refresh = useCallback(async () => {
     try {
       setError('')
-      const [n, j, e] = await Promise.all([
+      const [n, p, j, e] = await Promise.all([
         api.nightlyStatus(),
+        api.premarketStatus(),
         api.listJobs(),
         api.listFactorEvals().catch(() => ({ items: [] as FactorEvalSummary[] })),
       ])
       setNightly(n)
+      setPremarket(p)
       setJobs(j.items)
       setEvals(e.items)
     } catch (err) {
@@ -226,6 +229,29 @@ export default function JobsPage() {
         }
       } else {
         message.success(`夜跑调度：${action}`)
+      }
+      await refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function actPremarket(action: string) {
+    const key = `premarket-${action}`
+    setBusy(key)
+    try {
+      const res = await api.premarketAction(action)
+      if (action === 'run') {
+        if (res.accepted === false) {
+          message.warning(res.message || '盘前体检已在执行中')
+        } else {
+          message.success(res.message || '已提交后台执行，见下方执行结果')
+          setResultTab('jobs')
+        }
+      } else {
+        message.success(action === 'enable' ? '盘前体检已启用' : '盘前体检已禁用')
       }
       await refresh()
     } catch (e) {
@@ -329,6 +355,7 @@ export default function JobsPage() {
   const running = queuedCount + runningCount
   const failed = jobs.filter((j) => j.status === 'error').length
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
+  const premarketOk = premarket?.status && !/disabled|error|fail/i.test(String(premarket.status))
 
   const jobColumns: ColumnsType<JobInfo> = useMemo(
     () => [
@@ -604,7 +631,7 @@ export default function JobsPage() {
             任务与夜跑
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            管理每日定时夜跑，并手动触发同步 / 因子 / 研究任务；提交前先选区间，结果在下方查看。
+            API 进程里挂着两个闹钟：夜跑 {nightly?.schedule || '21:00'}、盘前体检 {premarket?.schedule || '08:20'}。下面也可以按区间手动触发同步和测评。
           </Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
@@ -617,14 +644,25 @@ export default function JobsPage() {
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={8}>
           <Card className="stat-card">
-            <Statistic
-              title="夜跑调度"
-              value={nightly?.status || '—'}
-              prefix={<Badge status={nightlyOk ? 'success' : 'warning'} />}
-              styles={{ content: { fontSize: 22 } }}
-            />
+            <Text type="secondary">定时任务</Text>
+            <div style={{ marginTop: 8 }}>
+              <div>
+                <Badge status={nightlyOk ? 'success' : 'warning'} />
+                <Text>
+                  {' '}
+                  夜跑 {nightly?.schedule || '21:00'} · {nightly?.status || '—'}
+                </Text>
+              </div>
+              <div>
+                <Badge status={premarketOk ? 'success' : 'warning'} />
+                <Text>
+                  {' '}
+                  盘前 {premarket?.schedule || '08:20'} · {premarket?.status || '—'}
+                </Text>
+              </div>
+            </div>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              计划 {nightly?.schedule || '—'} · 下次 {nightly?.next_run || '—'}
+              下次夜跑 {nightly?.next_run || '—'} · 下次盘前 {premarket?.next_run || '—'}
             </Text>
           </Card>
         </Col>
@@ -762,6 +800,89 @@ export default function JobsPage() {
                   children: (
                     <pre className="mono job-pre">
                       {(nightly?.logs || []).join('\n') || '暂无日志'}
+                    </pre>
+                  ),
+                },
+              ]}
+            />
+          </Col>
+        </Row>
+      </Card>
+
+      <Card
+        className="panel-card"
+        title={
+          <Space>
+            <ScheduleOutlined />
+            定时盘前体检（Python 调度）
+          </Space>
+        }
+      >
+        <Paragraph style={{ marginTop: 0 }}>
+          同样挂在 API 进程里，默认 {premarket?.schedule || '08:20'}（早于开盘集合竞价）。
+          到点收集调仓目标、系统日志和财经快讯，交给 AI 判断；风险达到阈值才发企微。
+          「立即跑盘前」不使用下方自选区间。
+        </Paragraph>
+        <Row gutter={[12, 12]}>
+          <Col xs={24} md={12}>
+            {[
+              { k: '状态', v: premarket?.status || '—' },
+              { k: '上次运行', v: premarket?.last_run || '—' },
+              { k: '上次结果', v: premarket?.last_status || '—' },
+              { k: '上次信息', v: premarket?.last_message || '—' },
+              { k: '下次运行', v: premarket?.next_run || '—' },
+            ].map((item) => (
+              <div className="kv-row" key={item.k}>
+                <Text type="secondary">{item.k}</Text>
+                <Text code style={{ maxWidth: '70%', textAlign: 'right' }}>
+                  {item.v}
+                </Text>
+              </div>
+            ))}
+            <Space wrap style={{ marginTop: 12 }}>
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                loading={busy === 'premarket-run'}
+                disabled={!!busy && busy !== 'premarket-run'}
+                onClick={() => {
+                  Modal.confirm({
+                    title: '立即跑盘前体检？',
+                    content: '与每天到点自动执行相同：会调用 AI，风险达到阈值会发企微。',
+                    okText: '开始执行',
+                    cancelText: '取消',
+                    onOk: () => actPremarket('run'),
+                  })
+                }}
+              >
+                立即跑盘前
+              </Button>
+              <Button
+                disabled={!!busy}
+                loading={busy === 'premarket-enable'}
+                onClick={() => void actPremarket('enable')}
+              >
+                启用
+              </Button>
+              <Button
+                disabled={!!busy}
+                loading={busy === 'premarket-disable'}
+                onClick={() => void actPremarket('disable')}
+              >
+                禁用
+              </Button>
+            </Space>
+          </Col>
+          <Col xs={24} md={12}>
+            <Collapse
+              size="small"
+              items={[
+                {
+                  key: 'report',
+                  label: '最近一份盘前报告',
+                  children: (
+                    <pre className="mono job-pre" style={{ maxHeight: 240 }}>
+                      {(premarket?.latest_report || '').trim() || '暂无报告'}
                     </pre>
                   ),
                 },

@@ -1,7 +1,23 @@
-"""行业 ETF 策略。自己向 query_service 要日线，输出要买的代码和权重。
+"""行业 ETF 轮动策略。自己向 query_service 要日线，输出要买的代码和权重。
 
-七只行业 ETF 里，近 20 日收益为正、且不低于指数的，按收益高低排序。
-两天回调不会把仍在上涨的品种打成 0 分。入选后按波动倒数加权。空出来的权重买国债。
+池子（`book_codes.INDUSTRY_ETFS`）里近 N 日收益为正、且不低于指数同窗口收益的，按收益高低排序。
+两天回调不会把仍在上涨的品种打成 0 分。入选后按波动倒数加权。选不出或没用满的权重，
+本策略不管——只返回实际选中的 ETF 权重（合计可以 < 1），空出来的仓位交给调用方
+（sleeve_combine.combine_by_light）填低波，不在这里兜底国债。
+
+买入没有宽限：新候选当天不达标（动量转负/跑输指数）就不能入选。已经持有的
+有 `industry_exit_confirm_days`（默认 2）天确认期：要连续不达标满这个天数才
+真退出，避免一天的噪音就被换出去又换回来，白出一笔手续费。这个确认期只看
+动量和相对强度，不影响 `industry_exit_below_ma20`（默认关闭）那条独立的
+均线检查。
+
+2026-12-10 删除了这里曾经算的"国债兜底"：调用方 combine_by_light 只认
+INDUSTRY_ETFS 这个集合里的代码，国债不在其中，之前这里算出的国债权重从来没
+被用过（已经在 README 里写明"合成时同样不拿这只国债，空余全部给低波"），是
+确认过的死代码，删掉后行为不变。
+
+动量/相对强度/波动/均线位置这几个原始值来自 factor_management.factors_etf
+（EtfFactors）；本文件只做排名、换仓缓冲、反波动加权、单票上限这些选择和组合决策。
 """
 
 from __future__ import annotations
@@ -13,22 +29,53 @@ from typing import Dict, Iterable, List, Optional, Sequence
 from zstock.common.book_codes import BOOK_OHLCV_CODES
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
+from zstock.factor_management.factors_etf import EtfFactors
 
 logger = logging.getLogger(__name__)
 
 
-def bond_code(
-    closes: Dict[str, Sequence[float]], i: int, params: Optional[dict] = None
-) -> str:
-    """行业仓剩余资金买哪只国债。十年国债日线够长用十年，否则用五年。"""
-    from zstock.strategy_management.market_book import is_ready, resolve_book_cfg
+def _mom_rel_gate_passed(
+    closes: Dict[str, Sequence[float]],
+    code: str,
+    i: int,
+    index_series: Sequence[float],
+    index_i: int,
+    mom_window: int,
+    rel_gate: float,
+) -> bool:
+    """动量 > 0 且不输指数（rel_gate）。任一端算不出就当没通过（不能悄悄放行）。"""
+    series = closes.get(code) or []
+    etf_ret = EtfFactors.etf_mom(series, i, mom_window)
+    if etf_ret is None or etf_ret <= 0:
+        return False
+    rel = EtfFactors.etf_rel_strength(series, index_series, i, index_i, mom_window)
+    return rel is not None and rel >= rel_gate
 
-    cfg = resolve_book_cfg(params)
-    bond = str(cfg["bond_code"])
-    fallback = str(cfg["bond_fallback"])
-    if is_ready(closes, bond, i, params=params):
-        return bond
-    return fallback
+
+def _gate_fail_streak(
+    closes: Dict[str, Sequence[float]],
+    code: str,
+    i: int,
+    index_series: Sequence[float],
+    index_i: int,
+    mom_window: int,
+    rel_gate: float,
+    max_check: int,
+) -> int:
+    """从 i（今天）往回数，这只 ETF 连续没通过动量/相对强度门槛多少天。
+
+    数到 max_check 天就停（够用了，不用算到比确认期还长）；某天算不出（历史不够）
+    按失败计，和 _mom_rel_gate_passed 的"不能悄悄放行"保持一致。
+    """
+    streak = 0
+    ci, cii = i, index_i
+    while streak < max_check and ci >= 0 and cii >= 0:
+        if _mom_rel_gate_passed(closes, code, ci, index_series, cii, mom_window, rel_gate):
+            break
+        streak += 1
+        ci -= 1
+        cii -= 1
+    return streak
 
 
 def industry_targets(
@@ -36,18 +83,15 @@ def industry_targets(
     held: Optional[Iterable[str]] = None,
     params: Optional[dict] = None,
 ) -> Dict[str, float]:
-    """七只行业 ETF 的动量权重，剩余买入国债。"""
+    """行业 ETF 池子的动量权重。选不出或权重没用满都不额外补仓，原样返回。"""
     from zstock.strategy_management.market_book import (
-        annual_vol,
         cap_weights,
         end_i,
         is_ready,
         pick_codes,
         portfolio_vol,
         resolve_book_cfg,
-        sma,
         trailing_chunk,
-        trailing_ret,
     )
 
     cfg = resolve_book_cfg(params)
@@ -59,29 +103,29 @@ def industry_targets(
     max_weight = float(cfg["max_weight"])
     vol_target = float(cfg["vol_target"])
     rel_gate = float(cfg.get("industry_rel_index_gate", 0.0) or 0.0)
+    exit_confirm_days = int(cfg.get("industry_exit_confirm_days", 0) or 0)
     min_pos = int(cfg.get("industry_min_positive_mom", 0) or 0)
     narrow_cap = float(cfg.get("industry_narrow_max_weight", 0.30) or 0.30)
     exit_ma20 = bool(cfg.get("industry_exit_below_ma20", False))
     index_code = str(cfg.get("index_code") or "399300")
     if not any(closes.get(code) for code in industry_etfs):
-        return {str(cfg["bond_code"]): 1.0}
+        return {}
     held_set = [code for code in (held or []) if code in industry_etfs]
     index_series = closes.get(index_code) or []
     index_i = end_i(closes, index_code)
     index_ret = (
-        trailing_ret(index_series, index_i, mom_window) if index_i >= 0 else None
+        EtfFactors.etf_mom(index_series, index_i, mom_window) if index_i >= 0 else None
     )
     if index_ret is None:
         # 指数数据缺失/历史不够：没法验证"不输大盘"这条核心准入条件，不能悄悄放行。
-        # 整个门槛当天不通过，全部转国债，而不是让 index_ret is not None 的判断静默跳过。
+        # 整个门槛当天不通过，当天不选任何行业ETF（调用方把空出来的仓位交给低波）。
         logger.warning(
             "行业ETF轮动：指数 %s 数据缺失或历史不足（mom_window=%s），"
-            "无法验证相对强度门槛，当天不选任何行业ETF，全部转国债",
+            "无法验证相对强度门槛，当天不选任何行业ETF",
             index_code,
             mom_window,
         )
-        bond = bond_code(closes, end_i(closes, str(cfg["bond_code"])), params=params)
-        return {bond: 1.0}
+        return {}
     ranked: List[tuple[float, str]] = []
     positive_n = 0
     for code in industry_etfs:
@@ -91,18 +135,29 @@ def industry_targets(
             continue
         if not is_ready(closes, code, i, params=params):
             continue
-        etf_ret = trailing_ret(series, i, mom_window)
+        etf_ret = EtfFactors.etf_mom(series, i, mom_window)
         score = float(etf_ret) if etf_ret is not None and etf_ret > 0 else 0.0
         if score > 0:
             positive_n += 1
-        if score <= 0:
-            continue
-        if etf_ret < index_ret + rel_gate:
+        rel = EtfFactors.etf_rel_strength(series, index_series, i, index_i, mom_window)
+        mom_rel_ok = score > 0 and rel is not None and rel >= rel_gate
+        if not mom_rel_ok:
+            # 动量转负或跑输指数：新候选当天直接淘汰；已经持有的给
+            # exit_confirm_days 天确认期，要连续失败满这个天数才真退出，避免
+            # 一天的噪音（比如大盘单日异动）就把换手成本打出去。确认期内按
+            # 最低分（0.0）留在候选里，靠 rank_buffer 的容忍带继续被 pick_codes
+            # carry 住，不参与和真正达标的候选竞争排名。
+            if code in held_set and exit_confirm_days > 0:
+                fail_streak = _gate_fail_streak(
+                    closes, code, i, index_series, index_i,
+                    mom_window, rel_gate, exit_confirm_days,
+                )
+                if fail_streak < exit_confirm_days:
+                    ranked.append((0.0, code))
             continue
         if exit_ma20:
-            ma = sma(series, i, 20)
-            px = series[i] if 0 <= i < len(series) else None
-            if ma is not None and px is not None and px < ma:
+            above = EtfFactors.etf_above_ma(series, i, 20)
+            if above is False:
                 continue
         ranked.append((score, code))
     ranked.sort(reverse=True)
@@ -114,15 +169,13 @@ def industry_targets(
         for code in chosen:
             series = closes.get(code) or []
             i = end_i(closes, code)
-            ma = sma(series, i, 20)
-            px = series[i] if 0 <= i < len(series) else None
-            if ma is not None and px is not None and px < ma:
+            above = EtfFactors.etf_above_ma(series, i, 20)
+            if above is False:
                 continue
             filtered.append(code)
         chosen = filtered
-    bond = bond_code(closes, end_i(closes, str(cfg["bond_code"])), params=params)
     if not chosen:
-        return {bond: 1.0}
+        return {}
 
     kept: List[str] = []
     vols: List[float] = []
@@ -133,14 +186,14 @@ def industry_targets(
         if prices is None:
             continue
         rets = [prices[k] / prices[k - 1] - 1.0 for k in range(1, len(prices))]
-        vol = annual_vol(rets)
-        if vol <= 1e-6:
+        vol = EtfFactors.etf_vol(closes[code], i, vol_window)
+        if vol is None or vol <= 1e-6:
             continue
         kept.append(code)
         vols.append(vol)
         series_ret.append(rets)
     if not kept:
-        return {bond: 1.0}
+        return {}
     inv = [1.0 / vol for vol in vols]
     total = sum(inv)
     raw = cap_weights(
@@ -157,8 +210,6 @@ def industry_targets(
         shrink = narrow_cap / used
         for code in list(targets):
             targets[code] *= shrink
-        used = narrow_cap
-    targets[bond] = targets.get(bond, 0.0) + max(0.0, 1.0 - used)
     return {code: weight for code, weight in targets.items() if weight > 1e-8}
 
 

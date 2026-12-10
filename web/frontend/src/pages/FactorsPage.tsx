@@ -29,6 +29,7 @@ import FactorPicker, {
   LIBRARY_LAYERS,
   LAYER_LABEL,
   LAYERS,
+  canCrossSectionEval,
   type LibraryLayer,
   type ScoringLayer,
   cloneActive,
@@ -300,7 +301,7 @@ export default function FactorsPage() {
               </Card>
             </Col>
             {LIBRARY_LAYERS.map((l) => (
-              <Col xs={12} sm={8} md={5} lg={5} key={l}>
+              <Col xs={12} sm={8} md={4} lg={3} key={l}>
                 <Card
                   className={`stat-card clickable${libLayer === l ? ' is-active' : ''}`}
                   onClick={() => setLibLayer(l)}
@@ -327,7 +328,7 @@ export default function FactorsPage() {
           >
             <div className="factor-lib-grid">
               {libraryRows.map((meta) => {
-                const canEval = meta.eval !== false && meta.layer !== 'market'
+                const canEval = canCrossSectionEval(meta)
                 return (
                   <Card key={`${meta.layer}.${meta.field}`} className="factor-lib-item" size="small" hoverable>
                     <Flex justify="space-between" gap={12} align="flex-start">

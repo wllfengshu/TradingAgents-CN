@@ -8,11 +8,15 @@ from __future__ import annotations
 
 from typing import Dict, Mapping
 
-from zstock.common.book_codes import INDEX_CODE, INDUSTRY_ETFS, T0_CODES
+from zstock.common.book_codes import BANK, INDEX_CODE, INDUSTRY_ETFS, T0_CODES
 from zstock.common.utils.common_utils import normalize_code
 
 _INDUSTRY = {normalize_code(c) for c in INDUSTRY_ETFS}
-_NOT_STOCK = _INDUSTRY | set(T0_CODES) | {INDEX_CODE}
+# BANK 显式列在这里：它 2026-12-10 退出了行业 ETF 轮动池（只留在低波 30% 档位），
+# 不能再靠"是否在 INDUSTRY_ETFS 里"顺带把它排除出"股票"分类——否则持有银行
+# ETF 时会被 is_stock() 误判成个股，混进换手缓冲/移动止盈/强制退出这些本该
+# 只处理截面个股的逻辑里（2026-12-10 复盘 2025/2026 回测年化双双下滑才发现）。
+_NOT_STOCK = _INDUSTRY | set(T0_CODES) | {normalize_code(BANK), INDEX_CODE}
 
 
 def is_stock(code: str) -> bool:
@@ -46,7 +50,11 @@ _ETF_SW2 = {
     "159928": {"食品加工", "白酒", "非白酒", "饮料乳品", "调味发酵品", "休闲食品", "农产品加工"},
     "512880": {"证券"},
     "512660": {"航天装备", "航空装备", "地面兵装", "军工电子"},
-    "512800": {"国有大型银行", "股份制银行", "城商行", "农商行"},
+    # 2026-12-10 池子扩容新增（银行已退出轮动池，不再需要这条屏蔽）：
+    "515220": {"煤炭开采"},
+    "561170": {"水力发电", "火力发电", "核力发电", "新能源发电", "电能综合服务"},
+    "562500": {"自动化设备", "专用设备", "通用设备", "软件开发"},
+    "561360": {"油气开采", "炼化及贸易"},
 }
 
 

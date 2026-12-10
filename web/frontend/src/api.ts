@@ -75,6 +75,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
+  premarketStatus: () => request<NightlyStatus>('/api/jobs/scheduler/premarket'),
+  premarketAction: (action: string) =>
+    request<{
+      ok?: boolean
+      message?: string
+      accepted?: boolean
+      status?: string
+      job_id?: string
+    }>('/api/jobs/scheduler/premarket', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
   listOrders: (q?: { code?: string; status?: string; env?: string; trade_date?: string }) => {
     const params = new URLSearchParams()
     if (q?.code) params.set('code', q.code)
@@ -314,7 +326,8 @@ export type NightlyStatus = {
   last_status?: string | null
   last_message?: string | null
   schedule?: string | null
-  logs: string[]
+  logs?: string[]
+  latest_report?: string
   raw?: string
 }
 

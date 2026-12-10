@@ -20,9 +20,9 @@ from zstock.strategy_management.market_book import (
     MarketBook,
     park_treasury,
 )
-from zstock.strategy_management.strategy_industry_etf import industry_targets
+from zstock.strategy_management.strategy_etf import industry_targets
 from zstock.strategy_management.script.backtester import Backtester
-from zstock.strategy_management.turnover_controller import TurnoverController
+from zstock.strategy_management.strategy_section.turnover_controller import TurnoverController
 from test.strategy_management.test.conftest import make_offline_pipeline
 
 
@@ -42,7 +42,10 @@ def test_industry_alignment_with_longer_index():
     closes[INDUSTRY_ETFS[1]] = closes[INDUSTRY_ETFS[1]][:50]
     w = industry_targets(closes, held=[INDUSTRY_ETFS[0]])
     assert INDUSTRY_ETFS[0] in w
-    assert abs(sum(w.values()) - 1.0) < 1e-6
+    assert w[INDUSTRY_ETFS[0]] > 0
+    # 2026-12-10 起 industry_targets 不再把没用满的权重塞给国债——没选满的部分
+    # 原样留空，交给调用方（combine_by_light）填低波，所以权重和 < 1。
+    assert sum(w.values()) < 1.0 - 1e-6
 
 
 def test_entry_price_fill_open_and_hard_stop_on_low():

@@ -73,10 +73,20 @@ def test_registry_loads_and_covers_legacy_catalog():
 
 def test_catalog_by_layer_keys():
     by_layer = catalog_by_layer(catalog_only=True)
-    assert set(by_layer) >= {"sector", "dragon", "force"}
+    assert set(by_layer) >= {"sector", "dragon", "force", "market", "etf", "low"}
     assert by_layer["sector"]
     assert by_layer["dragon"]
     assert by_layer["force"]
+
+
+def test_etf_and_low_visible_when_catalog_filter_off():
+    rows = list_factor_catalog(catalog_only=False)
+    fields = {r["field"] for r in rows}
+    assert {"etf_mom", "etf_rel_strength", "etf_vol", "etf_above_ma"} <= fields
+    assert "low_dual_ma_trend" in fields
+    by_layer = catalog_by_layer(catalog_only=False)
+    assert by_layer["etf"]
+    assert by_layer["low"]
 
 
 def test_eval_defaults_from_registry():

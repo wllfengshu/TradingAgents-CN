@@ -1,8 +1,11 @@
-"""低波策略。自己向 query_service 要日线，输出要买的代码和权重。
+"""低波防御策略。自己向 query_service 要日线，输出要买的代码和权重。
 
 合计 100%：30 年国债 35%，10 年国债 35%，其余 30% 只买一只。
 这 30% 先看黄金，趋势达标就买黄金；黄金不达标再看银行；银行也不达标就买政金债。
 趋势：收盘高于 20 日均线，且 20 日均线高于 60 日均线。
+
+双均线趋势确认这个原始值来自 factor_management.factors_low（LowFactors）；本
+文件只做"选哪个标的、配多少权重"这个决策。
 """
 
 from __future__ import annotations
@@ -10,14 +13,32 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence
 
-from zstock.common.book_codes import BOND, BOND30, GOLD, POLICY
+from zstock.common.book_codes import BANK, BOND, BOND30, GOLD, POLICY
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
+from zstock.factor_management.factors_low import LowFactors
 
-BANK = "512800"
 WEIGHT_30Y = 0.35
 WEIGHT_10Y = 0.35
 WEIGHT_SLEEVE = 0.30
+
+
+def _defense_trend_ok(
+    closes: Dict[str, Sequence[float]],
+    code: str,
+    params: Optional[dict] = None,
+) -> bool:
+    """收盘站上 20 日均线，且 20 日均线高于 60 日均线。历史不够则不达标。"""
+    from zstock.strategy_management.market_book import is_ready, resolve_book_cfg
+
+    series = list(closes.get(code) or [])
+    i = len(series) - 1
+    if i < 0 or not is_ready(closes, code, i, params=params):
+        return False
+    cfg = resolve_book_cfg(params)
+    short_n = int(cfg.get("gold_ma_short", 20) or 20)
+    trend_n = int(cfg.get("gold_ma_trend", 60) or 60)
+    return LowFactors.dual_ma_trend(series, i, short_n, trend_n) is True
 
 
 def low_volatility_targets(
@@ -27,8 +48,6 @@ def low_volatility_targets(
     allow_gold: bool = True,
     exclude: Optional[set] = None,
 ) -> Dict[str, float]:
-    from zstock.strategy_management.market_book import defense_trend_ok
-
     out: Dict[str, float] = {}
     excluded = {normalize_code(str(c)) for c in (exclude or set())}
 
@@ -44,9 +63,9 @@ def low_volatility_targets(
     gold_ok = (
         allow_gold
         and GOLD not in excluded
-        and defense_trend_ok(closes, GOLD, params=params)
+        and _defense_trend_ok(closes, GOLD, params=params)
     )
-    bank_ok = BANK not in excluded and defense_trend_ok(closes, BANK, params=params)
+    bank_ok = BANK not in excluded and _defense_trend_ok(closes, BANK, params=params)
     if gold_ok:
         add(GOLD, WEIGHT_SLEEVE)
     elif bank_ok:

@@ -24,12 +24,13 @@ factors_market.py   M1 市场层
 factors_sector.py   M2 板块层
 factors_dragon.py   M3 龙头层
 factors_force.py    M4 合力层
+factors_etf.py      ETF 轮动层（动量 / 相对强度 / 波动 / 均线）
+factors_low.py      低波防御层（双均线趋势）
 registry_bootstrap.py          触发 @factor 自注册，供 Web 因子目录读取
 script/precompute_factors.py   全市场预计算入库
 script/factor_evaluation.py    因子有效性测评 / 报告
 script/build_conditional_universe_and_eval.py   一次性研究脚本：复刻策略层打分/选股/
                                 主板过滤逻辑构造条件宇宙，不进生产流水线（见下方说明）
-script/run_eval_2025_2026.py   绕过 factor_evaluation.py -m 方式运行已知 bug 的包装层
 ```
 
 宇宙准入过滤见 `zstock.common.prefilters.PreFilters`；选股漏斗见 `strategy_management`。
@@ -321,7 +322,6 @@ flowchart TB
 | 脚本 | 作用 |
 |------|------|
 | `script/build_conditional_universe_and_eval.py` | 构造"条件宇宙"（按 M2 打分选 TopN 板块 ∩ 主板非ST）后跑因子测评。**复刻**了策略层 `factor_scoring.py::weighted_minmax_combine`、板块选择（等价 `score_sectors_from_raw`+`select_top_sectors`）、`PreFilters.apply_main_board_filter` 三段逻辑，供自身独立调用，不 import 原函数——目的是脚本自包含可审计，代价是策略层这三处逻辑如果改了公式，这里的复刻版本不会跟着变，需要人工同步。只读分析用途，不修改任何既有文件，也不在 `nightly_pipeline`/Web 任何地方被调用。 |
-| `script/run_eval_2025_2026.py` | 绕开 `factor_evaluation.py::async_main` 用 `-m` 方式运行时 `sys.modules` 查找失败的已知 bug，直接调 `FactorEvaluation.run_batch_years`；纯包装层，不含自己的业务逻辑。 |
 
 ### 7. `script.factor_evaluation.FactorEvaluation`
 

@@ -12,11 +12,13 @@ _FACTOR_MODULES = (
     "zstock.factor_management.factors_force",
     "zstock.factor_management.factors_market",
     "zstock.factor_management.factors_sector",
+    "zstock.factor_management.factors_etf",
+    "zstock.factor_management.factors_low",
 )
 
 
 def ensure_factors_loaded() -> None:
-    """导入四层门面以触发装饰器与模块级登记（幂等）。
+    """导入各层门面以触发装饰器与模块级登记（幂等）。
 
     ``FactorRegistry.clear()`` 后会 ``importlib.reload`` 各模块，
     以恢复模块级 ``FactorRegistry.register(...)``（非装饰器路径）。

@@ -1,0 +1,60 @@
+=== before_2025 ===
+  518880 黄金     days_held= 169  contrib_sum=10.958%
+  512480 半导体    days_held=  36  contrib_sum=2.029%
+  512400 有色     days_held=  54  contrib_sum=2.001%
+  159928 消费     days_held=  22  contrib_sum=0.953%
+  511260 10年国债  days_held= 243  contrib_sum=0.173%
+  512010 医药     days_held=  39  contrib_sum=-0.132%
+  511520 政金债    days_held=  69  contrib_sum=-0.173%
+  512880 证券     days_held=  12  contrib_sum=-0.205%
+  512660 军工     days_held=  33  contrib_sum=-0.266%
+  512800 银行     days_held=  43  contrib_sum=-0.502%
+  511090 30年国债  days_held= 243  contrib_sum=-1.069%
+
+=== after_2025 ===
+  518880 黄金     days_held= 169  contrib_sum=11.220%
+  512480 半导体    days_held=  30  contrib_sum=1.518%
+  512800 银行     days_held= 186  contrib_sum=1.211%
+  512400 有色     days_held=  36  contrib_sum=0.712%
+  562500 机器人    days_held=  29  contrib_sum=0.366%
+  159928 消费     days_held=   7  contrib_sum=0.320%
+  561170 绿色电力   days_held=   6  contrib_sum=0.271%
+  511260 10年国债  days_held= 243  contrib_sum=0.178%
+  512660 军工     days_held=  15  contrib_sum=0.074%
+  511520 政金债    days_held=  35  contrib_sum=0.002%
+  512880 证券     days_held=   6  contrib_sum=-0.163%
+  515220 煤炭     days_held=  20  contrib_sum=-0.299%
+  512010 医药     days_held=  24  contrib_sum=-0.336%
+  561360 石油     days_held=  16  contrib_sum=-0.979%
+  511090 30年国债  days_held= 243  contrib_sum=-1.057%
+
+=== before_2026 ===
+  518880 黄金     days_held=  48  contrib_sum=5.779%
+  512480 半导体    days_held=  46  contrib_sum=5.576%
+  511090 30年国债  days_held= 208  contrib_sum=1.936%
+  512010 医药     days_held=  18  contrib_sum=1.358%
+  512660 军工     days_held=  29  contrib_sum=1.135%
+  512400 有色     days_held=  22  contrib_sum=1.079%
+  511260 10年国债  days_held= 208  contrib_sum=1.039%
+  512880 证券     days_held=  24  contrib_sum=0.907%
+  512800 银行     days_held=  26  contrib_sum=0.883%
+  511520 政金债    days_held= 149  contrib_sum=0.704%
+  159928 消费     days_held=   6  contrib_sum=0.301%
+
+=== after_2026 ===
+  518880 黄金     days_held=  48  contrib_sum=5.778%
+  512800 银行     days_held= 130  contrib_sum=3.434%
+  512480 半导体    days_held=  43  contrib_sum=3.385%
+  511090 30年国债  days_held= 208  contrib_sum=1.920%
+  511260 10年国债  days_held= 208  contrib_sum=1.079%
+  512400 有色     days_held=  22  contrib_sum=0.911%
+  512660 军工     days_held=  23  contrib_sum=0.898%
+  562500 机器人    days_held=  29  contrib_sum=0.878%
+  512010 医药     days_held=  12  contrib_sum=0.645%
+  511520 政金债    days_held=  95  contrib_sum=0.519%
+  561170 绿色电力   days_held=  18  contrib_sum=0.457%
+  515220 煤炭     days_held=  23  contrib_sum=0.317%
+  159928 消费     days_held=   6  contrib_sum=0.293%
+  512880 证券     days_held=  15  contrib_sum=-0.145%
+  561360 石油     days_held=  13  contrib_sum=-0.499%
+

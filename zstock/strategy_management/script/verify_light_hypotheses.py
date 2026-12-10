@@ -22,8 +22,8 @@ from zstock.strategy_management.script.backtester import (
     make_ohlcv_provider_from_dict,
 )
 from zstock.strategy_management.market_book import weight_map
-from zstock.strategy_management.strategy_industry_etf import IndustryEtfStrategy
-from zstock.strategy_management.strategy_low_volatility import LowVolatilityStrategy
+from zstock.strategy_management.strategy_etf import IndustryEtfStrategy
+from zstock.strategy_management.strategy_low import LowVolatilityStrategy
 import zstock.strategy_management.sleeve_combine as sleeve_combine
 
 START = "2025-01-02"
@@ -31,8 +31,9 @@ END = "2026-11-13"
 OUT = Path(__file__).resolve().parent / "output" / "verify_light"
 INDUSTRY = {str(c).zfill(6) for c in INDUSTRY_ETFS}
 FREE = {str(c).zfill(6) for c in FEE_FREE_CODES}
-# 银行既是行业 ETF，也是低波 30% 袖套。上限是否生效，看其余六只行业。
-INDUSTRY_EX_BANK = INDUSTRY - {"512800"}
+# 2026-12-10 起银行(512800)退出行业 ETF 轮动池，只留在低波 30% 袖套里，
+# 不再和行业 ETF 共用同一只标的——_sleeve() 里 "bank" 分支因此始终走
+# 下面显式的 c == "512800" 判断，不会经过 INDUSTRY 这条路径。
 
 
 class _Ctx:
@@ -216,7 +217,7 @@ def _sleeve(code: str) -> str:
     c = str(code).zfill(6) if str(code).isdigit() else str(code)
     if c in FREE:
         return "lowvol"
-    if c in INDUSTRY_EX_BANK:
+    if c in INDUSTRY:
         return "sector"
     if c == "512800":
         return "bank"

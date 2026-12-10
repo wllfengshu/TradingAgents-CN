@@ -137,8 +137,11 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "512880",
         "512660",
         "512400",
-        "512800",
         "512480",
+        "515220",
+        "561170",
+        "562500",
+        "561360",
     ]
     return {
         "enabled": bool(br.get("enabled", False)),
@@ -154,12 +157,13 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "industry_etfs": tuple(str(x) for x in industry),
         "mom_window": int(br.get("mom_window", 20)),
         "vol_window": int(br.get("vol_window", 20)),
-        "top_n": int(br.get("top_n", 3)),
+        "top_n": int(br.get("top_n", 4)),
         "rank_buffer": int(br.get("rank_buffer", 2)),
         "max_weight": float(br.get("max_weight", 0.40)),
         "vol_target": float(br.get("vol_target", 0.25)),
         "min_history": int(br.get("min_history", 60)),
         "industry_rel_index_gate": float(br.get("industry_rel_index_gate", 0.0)),
+        "industry_exit_confirm_days": int(br.get("industry_exit_confirm_days", 2) or 0),
         "industry_min_positive_mom": int(br.get("industry_min_positive_mom", 2)),
         "industry_narrow_max_weight": float(br.get("industry_narrow_max_weight", 0.30)),
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
@@ -311,7 +315,7 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "stamp_tax": float(
                 tov.get("stamp_tax", backtest.get("stamp_tax", 0.0005))
             ),
-            "fill_open_slots": bool(tov.get("fill_open_slots", True)),
+            "fill_open_slots": bool(tov.get("fill_open_slots", False)),
             "fee_free_codes": tuple(
                 str(c)
                 for c in (

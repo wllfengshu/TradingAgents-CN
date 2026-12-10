@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from zstock.strategy_management.turnover_controller import TurnoverController
+from zstock.strategy_management.strategy_section.turnover_controller import TurnoverController
 
 
 def _optimize(signals, strategy_params, max_holdings=5):

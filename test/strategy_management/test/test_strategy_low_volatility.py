@@ -1,7 +1,7 @@
 """低波策略：国债各 35%，其余 30% 先黄金，再银行，都不达标则政金债。"""
 
 from zstock.common.book_codes import BOND, BOND30, GOLD, POLICY
-from zstock.strategy_management.strategy_low_volatility import (
+from zstock.strategy_management.strategy_low.allocation import (
     BANK,
     WEIGHT_10Y,
     WEIGHT_30Y,

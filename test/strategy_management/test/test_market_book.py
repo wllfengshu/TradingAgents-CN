@@ -16,7 +16,7 @@ from zstock.strategy_management.market_book import (
     needs_book_trade,
     park_treasury,
 )
-from zstock.strategy_management.strategy_industry_etf import industry_targets
+from zstock.strategy_management.strategy_etf import industry_targets
 
 
 def _flat(n: int, price: float = 100.0) -> list[float]:
@@ -46,23 +46,24 @@ def test_light_maps_straight_to_state():
     assert red.weights is None
 
 
-def test_industry_book_keeps_strong_etf_and_parks_bond():
+def test_industry_book_keeps_strong_etf_and_leaves_rest_for_caller():
     n = 80
     closes = {code: _growth(n, 0.999) for code in INDUSTRY_ETFS}
     closes["512480"] = _growth(n, 1.003)
     for code in (BOND, BOND30, GOLD, POLICY):
         closes[code] = _flat(n)
-    # 指数（399300）数据缺失时，门槛整体不通过、全部转国债（见
-    # strategy_industry_etf.py 的修复：无法验证"不输大盘"就不能静默放行）。
+    # 指数（399300）数据缺失时，门槛整体不通过、不选任何行业ETF（见
+    # strategy_etf/rotation.py 的修复：无法验证"不输大盘"就不能静默放行）。
     # 这里显式给一份明显弱于 512480 的指数走势，让测试验证的是
     # "ETF 真的跑赢大盘才入选"这个设计意图，而不是依赖指数数据缺失的旧漏洞。
     closes["399300"] = _flat(n)
     weights = industry_targets(closes, held=[])
-    assert abs(sum(weights.values()) - 1.0) < 1e-8
     assert "512480" in weights
     assert weights["512480"] <= 0.40 + 1e-8
-    assert BOND in weights
-    assert sum(weights.values()) > 0.90
+    # 2026-12-10 起 industry_targets 不再把没用满的权重塞给国债——没选满的部分
+    # 原样留空，交给调用方（combine_by_light）填低波。
+    assert BOND not in weights
+    assert sum(weights.values()) < 1.0 - 1e-6
 
 
 def test_park_treasury_fills_gap_and_band_ignores_bond():

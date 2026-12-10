@@ -11,7 +11,7 @@ zstock 策略管理
 """
 
 from .pipeline import StrategyPipeline
-from .turnover_controller import TurnoverController
+from .strategy_section.turnover_controller import TurnoverController
 from .strategy_section.universe import build_universe_by_date, normalize_universe_mode
 
 __all__ = [
