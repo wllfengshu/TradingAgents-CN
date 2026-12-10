@@ -1781,9 +1781,22 @@ class StrategyPipeline(SignalFunnelMixin):
                 # 强制清空，这个分支对它是空操作，不用额外判断排除。
                 industry_room = float(book.get("industry_empty_stock_cap", 0.8))
             else:
-                # 动态：ETF 轮动吃股票仓没用完的剩余空间，但不超过 industry_budget_cap
-                # （未配置时不封顶，维持历史行为）。
-                industry_room = max(0.0, stock_budget - sum(stocks.values()))
+                # 2026-12-10 改为独立缩放：ETF 预算用同一套 equity_budget(灯,
+                # 风格) 公式单独再算一次，不再是"stock_budget 减去股票已经
+                # 用掉的部分"。旧写法让股票和 ETF 共享同一个预算水池，ETF
+                # 只能吃股票的剩饭——实测过 2026-07-22~07-31：黄灯+反转风格
+                # 预算只有 20%，当天持有 3~4 只股票刚好把 20% 用满，ETF 轮动
+                # 当天明明选出 4 只强候选，也完全分不到仓位，和 ETF 自己的
+                # 信号质量无关。改成独立算之后，股票和 ETF 各自按同一套灯×
+                # 风格比例拿自己的预算，互不挤占——注意这会提高非绿灯时股票
+                # +ETF 的合计风险仓位上限（比如黄灯+反转从合计 20% 变成最多
+                # 股票 20%+ETF 20%=40%），是有意的仓位放宽，不是无意识放大
+                # 风险敞口。
+                industry_room = equity_budget(
+                    light_now,
+                    str(results.get("style_regime") or "neutral"),
+                    (cfg.get("book_regime") or {}).get("equity_scale"),
+                )
                 if room_cap is not None:
                     industry_room = min(industry_room, float(room_cap))
             refill_industry = True

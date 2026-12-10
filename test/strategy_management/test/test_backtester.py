@@ -107,8 +107,8 @@ def test_light_book_keeps_names_through_entry_stop():
         day,
         "2025-04-07",
         -0.08,
-        industry_stop_pct=-0.06,
-        industry_codes={"512800"},
+        etf_stop_pct=-0.06,
+        etf_codes={"512800"},
         enabled=False,
     )
     assert list(out["code"]) == ["512800"]
@@ -123,8 +123,8 @@ def test_light_book_keeps_names_through_entry_stop():
         day,
         "2025-04-07",
         -0.08,
-        industry_stop_pct=-0.06,
-        industry_codes={"512800"},
+        etf_stop_pct=-0.06,
+        etf_codes={"512800"},
         enabled=True,
     )
     assert sold.empty

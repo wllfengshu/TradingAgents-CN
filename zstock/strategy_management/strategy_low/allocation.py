@@ -1,7 +1,9 @@
 """低波防御策略。自己向 query_service 要日线，输出要买的代码和权重。
 
-合计 100%：30 年国债 35%，10 年国债 35%，其余 30% 只买一只。
-这 30% 先看黄金，趋势达标就买黄金；黄金不达标再看银行；银行也不达标就买政金债。
+合计 100%：30 年国债、10 年国债各 35%，其余 30% 只买一只：黄金趋势达标就买
+黄金；黄金不达标再看银行；银行也不达标——2026-12-10 起不再买政金债（波动
+太小，对低波整体收益没有实质贡献），平分给 30 年/10 年国债（各 +15%，变成
+50%/50%）。
 趋势：经典金叉/死叉双均线状态——20 日均线 > 60 日均线。不要求收盘同时站上
 20 日均线，只看两条均线谁在上面；20 日线从下方穿到上方那天开始算达标（金
 叉），直到 20 日线又跌回 60 日线下方（死叉）才不达标，不受收盘单日回落影响。
@@ -18,7 +20,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence
 
-from zstock.common.book_codes import BANK, BOND, BOND30, GOLD, POLICY
+from zstock.common.book_codes import BANK, BOND, BOND30, GOLD
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
 from zstock.factor_management.factors_low import LowFactors
@@ -76,7 +78,9 @@ def low_volatility_targets(
     elif bank_ok:
         add(BANK, WEIGHT_SLEEVE)
     else:
-        add(POLICY, WEIGHT_SLEEVE)
+        # 都不达标：不再买政金债，平分给 30 年/10 年国债（各 +一半，变成 50/50）。
+        add(BOND30, WEIGHT_SLEEVE / 2.0)
+        add(BOND, WEIGHT_SLEEVE / 2.0)
     return out
 
 
@@ -95,7 +99,7 @@ class LowVolatilityStrategy:
     ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
-        closes = await _load_closes(qs, [BOND30, BOND, BANK, GOLD, POLICY], td)
+        closes = await _load_closes(qs, [BOND30, BOND, BANK, GOLD], td)
         return low_volatility_targets(closes, allow_gold=allow_gold, exclude=exclude)
 
 

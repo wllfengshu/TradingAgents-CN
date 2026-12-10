@@ -1,6 +1,8 @@
-"""低波策略：国债各 35%，其余 30% 先黄金，再银行，都不达标则政金债。"""
+"""低波策略：国债各 35%，其余 30% 先黄金，再银行，都不达标则平分给 30 年/10 年国债。"""
 
-from zstock.common.book_codes import BOND, BOND30, GOLD, POLICY
+import pytest
+
+from zstock.common.book_codes import BOND, BOND30, GOLD
 from zstock.strategy_management.strategy_low.allocation import (
     BANK,
     WEIGHT_10Y,
@@ -20,7 +22,6 @@ def test_gold_takes_the_sleeve_when_both_trend():
     assert weights[BOND] == WEIGHT_10Y
     assert weights[GOLD] == WEIGHT_SLEEVE
     assert BANK not in weights
-    assert POLICY not in weights
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
@@ -28,7 +29,6 @@ def test_bank_takes_the_sleeve_when_gold_fails():
     weights = low_volatility_targets({BANK: _up(), GOLD: [1.0] * 10})
     assert weights[BANK] == WEIGHT_SLEEVE
     assert GOLD not in weights
-    assert POLICY not in weights
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
@@ -38,9 +38,12 @@ def test_gold_stop_skips_gold_even_when_it_trends():
     assert GOLD not in weights
 
 
-def test_policy_when_neither_trends():
+def test_bonds_split_the_sleeve_when_neither_gold_nor_bank_trends():
+    """2026-12-10 起不再买政金债：黄金/银行都不达标时，30% 平分给 30 年/10 年
+    国债（各 +一半，变成 50%/50%）。"""
     weights = low_volatility_targets({BANK: [1.0] * 5, GOLD: [1.0] * 5})
-    assert weights[POLICY] == WEIGHT_SLEEVE
+    assert weights[BOND30] == pytest.approx(WEIGHT_30Y + WEIGHT_SLEEVE / 2.0)
+    assert weights[BOND] == pytest.approx(WEIGHT_10Y + WEIGHT_SLEEVE / 2.0)
     assert BANK not in weights
     assert GOLD not in weights
     assert abs(sum(weights.values()) - 1.0) < 1e-8
