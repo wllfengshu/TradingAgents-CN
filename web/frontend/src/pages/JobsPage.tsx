@@ -805,11 +805,21 @@ export default function JobsPage() {
                 },
                 {
                   key: 'logs',
-                  label: '调度日志预览（100 行）',
+                  label: '调度日志预览（最近 100 行）',
                   children: (
-                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
-                      {(nightly?.logs || []).join('\n') || '暂无日志'}
-                    </pre>
+                    <>
+                      {nightly?.log_file && (
+                        <div style={{ marginBottom: 8 }}>
+                          <Text type="secondary">完整日志文件：</Text>
+                          <Text code copyable style={{ fontSize: 12 }}>
+                            {nightly.log_file}
+                          </Text>
+                        </div>
+                      )}
+                      <pre className="mono job-pre" style={{ maxHeight: 320 }}>
+                        {(nightly?.logs || []).join('\n') || '暂无日志'}
+                      </pre>
+                    </>
                   ),
                 },
               ]}
@@ -897,11 +907,21 @@ export default function JobsPage() {
                 },
                 {
                   key: 'logs',
-                  label: '调度日志预览（100 行）',
+                  label: '调度日志预览（最近 100 行）',
                   children: (
-                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
-                      {(premarket?.logs || []).join('\n') || '暂无日志'}
-                    </pre>
+                    <>
+                      {premarket?.log_file && (
+                        <div style={{ marginBottom: 8 }}>
+                          <Text type="secondary">完整日志文件：</Text>
+                          <Text code copyable style={{ fontSize: 12 }}>
+                            {premarket.log_file}
+                          </Text>
+                        </div>
+                      )}
+                      <pre className="mono job-pre" style={{ maxHeight: 320 }}>
+                        {(premarket?.logs || []).join('\n') || '暂无日志'}
+                      </pre>
+                    </>
                   ),
                 },
               ]}

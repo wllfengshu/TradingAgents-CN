@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -23,10 +24,41 @@ def logs_dir() -> Path:
 
 
 def default_log_path(script_name: str, *, stamped: bool = True) -> Path:
+    """``stamped=True``：``logs/<script_name>/<YYYY-MM-DD>.log``——按脚本
+    （也就是每个会被按钮/调度触发的任务）单开一个文件夹，文件夹里一天一个
+    文件，同一天内反复跑（反复点同一个按钮、反复调参）追加写
+    （``FileHandler`` 默认 append 模式），不再按每次调用生成一个带完整
+    时间戳的新文件。2026-12-10 之前是 ``<script>_<时间戳>.log`` 平铺在
+    ``logs/`` 根目录，跑几次回测、调几次参数就能堆出几十个同名前缀的文件，
+    目录本身不可读，也没法简单回答"这个脚本今天都跑了什么"。
+
+    ``stamped=False`` 的调用方（比如 ``web_backend``——要跨天连续一份文件
+    方便多天维度的 AI 日志分析）完全不受影响，还是原来的单文件语义，不进
+    子文件夹。
+    """
     safe = str(script_name).strip().replace(" ", "_") or "zstock"
     if stamped:
-        return logs_dir() / f"{safe}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        d = logs_dir() / safe
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{datetime.now().strftime('%Y-%m-%d')}.log"
     return logs_dir() / f"{safe}.log"
+
+
+def _write_run_banner(path: Path, script_name: str) -> None:
+    """按天分文件后，同一天可能被多次追加（反复点同一个按钮/反复跑同一个
+    脚本）。这里直接 open().write() 写一行分隔横线，不走 logging handler——
+    不管 root logger 级别或各 handler 的过滤规则怎么设，这行横线都一定会
+    写进去，方便人工在一份文件里认出"新的一次运行从这里开始"。
+    """
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(
+                f"\n{'=' * 20} {script_name} 启动 "
+                f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
+                f"pid={os.getpid()} {'=' * 20}\n"
+            )
+    except OSError:
+        pass
 
 
 def setup_logging(
@@ -39,7 +71,9 @@ def setup_logging(
     file_fmt: Optional[str] = None,
     console_fmt: Optional[str] = None,
 ) -> Path:
-    """配置 root logger：可选控制台 + 文件（默认 ``logs/<script>_时间戳.log``）。
+    """配置 root logger：可选控制台 + 文件（默认见 ``default_log_path``：
+    ``stamped=True`` 时 ``logs/<script>/<日期>.log``，``stamped=False`` 时
+    ``logs/<script>.log``）。
 
     ``log_file`` 显式传入时按该路径写（单测可用临时目录）。
 
@@ -88,6 +122,7 @@ def setup_logging(
     fh = logging.FileHandler(path, encoding="utf-8")
     fh.setFormatter(f_fmt)
     root.addHandler(fh)
+    _write_run_banner(path, script_name)
     return path
 
 
@@ -102,8 +137,8 @@ def attach_file_log(
     """给 root logger **追加**文件 handler，不拆除已有控制台/Web 落盘。
 
     Web API 进程里跑 nightly_pipeline 时用这个：既保留 ``logs/web_backend.log``，
-    又单独生成 ``logs/nightly_pipeline_*.log`` 供调度日志预览读取。
-    同一路径已挂过则复用，避免重复写。
+    又单独生成 ``logs/nightly_pipeline/<日期>.log`` 供调度日志预览读取。
+    同一路径已挂过则复用，避免重复写（也不会重复写启动横线）。
     """
     path = Path(log_file) if log_file is not None else default_log_path(
         script_name, stamped=stamped
@@ -130,4 +165,5 @@ def attach_file_log(
     fh.setFormatter(fmt)
     fh.setLevel(level)
     root.addHandler(fh)
+    _write_run_banner(path, script_name)
     return path

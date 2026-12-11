@@ -11,7 +11,11 @@ def test_tail_logs_prefers_pipeline_over_fresher_web_backend(tmp_path, monkeypat
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     old = log_dir / "nightly_scheduler.log"
-    new = log_dir / "nightly_pipeline_20261209_160000.log"
+    # 2026-12-10 起 nightly_pipeline 日志按天分文件夹存放
+    # （见 zstock/common/logging_setup.py::default_log_path）。
+    nightly_subdir = log_dir / "nightly_pipeline"
+    nightly_subdir.mkdir()
+    new = nightly_subdir / "2026-12-09.log"
     web = log_dir / "web_backend.log"
     old.write_text("OLD line 1\nmongo.test boom\nOLD end\n", encoding="utf-8")
     new.write_text("NEW start\n每晚流水线开始\nNEW end\n", encoding="utf-8")

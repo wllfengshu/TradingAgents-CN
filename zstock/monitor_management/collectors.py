@@ -105,8 +105,11 @@ def collect_system_health(lookback_hours: int = 16) -> Dict[str, Any]:
     cutoff = datetime.now() - timedelta(hours=lookback_hours)
     out: Dict[str, Any] = {
         "nightly_scheduler": _read_nightly_scheduler_state(),
+        # 2026-12-10 起 nightly_pipeline 日志按天分文件夹存放（见
+        # zstock/common/logging_setup.py::default_log_path），不再是
+        # logs/ 根目录下的 nightly_pipeline_<时间戳>.log 平铺文件。
         "nightly_log_errors": _tail_errors_in_latest(
-            LOGS_DIR, "nightly_pipeline_*.log", cutoff
+            LOGS_DIR / "nightly_pipeline", "*.log", cutoff
         ),
         "web_backend_errors": _tail_errors_in_file(WEB_BACKEND_LOG, cutoff),
         "qmt_bridge": _tail_bridge_errors(cutoff),
@@ -128,8 +131,9 @@ def _read_nightly_scheduler_state() -> Dict[str, Any]:
 def _tail_errors_in_latest(
     log_dir: Path, pattern: str, cutoff: datetime, max_lines: int = 50
 ) -> Dict[str, Any]:
-    """按文件名排序取最新一个日志文件（nightly_pipeline_<timestamp>.log 这种
-    一次一个文件的命名），抓里面的 ERROR/WARNING 行。"""
+    """按文件名排序取最新一个日志文件（子文件夹里 <YYYY-MM-DD>.log 这种
+    一天一个文件的命名，文件名本身按日期排序刚好是时间顺序），抓里面的
+    ERROR/WARNING 行。"""
     if not log_dir.is_dir():
         return {"available": False, "error": f"日志目录不存在: {log_dir}", "lines": []}
     files = sorted(log_dir.glob(pattern), key=lambda p: p.name)

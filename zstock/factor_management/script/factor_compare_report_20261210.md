@@ -1,7 +1,7 @@
 # 因子多口径对照测评报告（对齐 factor_ab_history）
 
-生成时间: 2026-12-10 18:43
-数据目录: `C:\Users\wllfe\AppData\Local\Temp\pytest-of-wllfe\pytest-292\test_style_compare_and_report0\c2`
+生成时间: 2026-12-10 20:51
+数据目录: `C:\Users\wllfe\AppData\Local\Temp\pytest-of-wllfe\pytest-301\test_style_compare_and_report0\c2`
 
 ## 测评模式
 

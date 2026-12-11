@@ -57,6 +57,13 @@ async def test_closed_market_refuses_submit(target_holdings, real_price_map, fak
     )
     assert out["status"] == "failed"
     assert "关闭" in out["error"] or "午休" in out["error"]
+    # 2026-12-10 修复：订单生成那一步已经把这批订单按 created 落库了；收市后
+    # 拒绝提交不能让它们永远停在 created——订单列表里会分不出"马上要提交"和
+    # "这批已经死了、今天不会再提交"。这里要落库成 rejected 并带上原因。
+    assert fake_db.store, "订单应该已经落库"
+    for doc in fake_db.store.values():
+        assert doc["status"] == "rejected"
+        assert "关闭" in doc.get("reject_reason", "") or "午休" in doc.get("reject_reason", "")
 
 
 @pytest.mark.asyncio
@@ -171,6 +178,102 @@ async def test_session_sells_on_profit_giveback_and_buys_back_at_close(
     assert buys
     assert buys[0]["reason"] == "尾盘买回"
     assert out["open"]["status"] == "no_orders"
+
+
+@pytest.mark.asyncio
+async def test_default_prices_at_covers_held_and_target_codes(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """2026-12-10 新增：run_session 不传 prices_at 时的默认行情源。之前这个
+    参数没有默认值，生产没有任何入口会手写一个取行情的回调喂给它，是
+    intraday.py 这套风控（浮盈保护/14:00重挂/14:50撤单买回）一直没接入
+    生产的直接原因。默认实现只覆盖当前持仓+今天目标代码（IntradayBook
+    真正用得到价格的范围），这里验证它返回的价格和券商行情一致、且不会
+    把没持有也不是目标的代码带进来。"""
+    held_code = str(target_holdings.iloc[0]["code"])
+    other_code = str(target_holdings.iloc[1]["code"]) if len(target_holdings) > 1 else held_code
+    px = real_price_map[held_code]
+    pipe = _pipe(
+        real_price_map,
+        fake_db,
+        positions=[make_position(held_code, 100, px)],
+        capital=initial_capital,
+    )
+    target = pd.DataFrame([{"code": held_code, "weight": 0.1}])
+    pipe._intraday = None
+    from zstock.order_management.intraday import IntradayBook
+
+    pipe._intraday = IntradayBook()
+    pipe._arm_intraday(target, real_price_map, "2024-01-02")
+
+    prices = pipe._default_prices_at(None)
+    assert prices.get(held_code) == pytest.approx(px)
+    # 没持有、也不在今天目标里的代码不应该出现在默认行情里。
+    if other_code != held_code:
+        assert other_code not in prices
+
+
+@pytest.mark.asyncio
+async def test_run_session_without_prices_at_uses_default_feed(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """run_session 省略 prices_at 时不报错，内部用 _default_prices_at 兜底
+    （否则生产那个唯一能启动 run_session 的入口，之前就是因为没人愿意手写
+    这个回调而一直空着）。"""
+    from datetime import datetime
+
+    row = target_holdings.iloc[0]
+    code = str(row["code"])
+    px = real_price_map[code]
+    pipe = _pipe(
+        real_price_map,
+        fake_db,
+        positions=[make_position(code, 100, px)],
+        capital=initial_capital,
+    )
+    target = pd.DataFrame([{"code": code, "weight": float(row["weight"])}])
+
+    async def _noop(_seconds):
+        return None
+
+    out = await pipe.run_session(
+        target,
+        current_positions=pd.DataFrame([{"stock_code": code, "volume": 100}]),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+        clocks=[datetime(2024, 1, 2, 9, 30), datetime(2024, 1, 2, 10, 0)],
+        sleeper=_noop,
+    )
+    assert out["status"] in {"success", "failed", "partial", "no_orders"}
+    assert "intraday" in out
+
+
+@pytest.mark.asyncio
+async def test_run_session_surfaces_open_failure_error_at_top_level(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """2026-12-10 修复：开盘下单失败（比如收市后点按钮，strategy=closed）时，
+    之前 run_session 顶层返回只有 status，没有 error——调用方（web 层把它包成
+    job.result.session）读不到具体原因，UI 上只显示"status=failed"，看不出
+    是市场关闭还是别的问题。实测过一次：20:44 收市后点"全天下单+风控"，日志
+    里明明写着"市场已关闭或午休，拒绝提交订单"，前端提示却是空的。"""
+    from datetime import datetime
+
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital)
+    out = await pipe.run_session(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="closed",
+        clocks=[datetime(2024, 1, 2, 20, 44)],
+    )
+    assert out["status"] == "failed"
+    assert out.get("error"), "顶层 result 必须带上失败原因，不能只有 status"
+    assert "关闭" in out["error"] or "午休" in out["error"]
 
 
 @pytest.mark.asyncio

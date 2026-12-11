@@ -286,6 +286,13 @@ class OrderManagementPipeline:
             current_strategy = strategy or self._execution_strategy.get_current_strategy()
             logger.info(f"   当前策略: {current_strategy}")
             if current_strategy == "closed":
+                # 这批订单在上面第一步已经按 created 落库了，真正提交前就在这里
+                # 拒绝——不标记的话它们会永远停在 created，和"马上要提交"的订单
+                # 在订单列表里分不出来（2026-12-10 实测过：收市后点下单按钮，
+                # 日志显示 failed，订单列表却多了几行，就是这批订单造成的）。
+                await self._order_generator.mark_orders_not_submitted(
+                    orders, "市场已关闭或午休，拒绝提交订单", self._database_service
+                )
                 return {
                     "status": "failed",
                     "error": "市场已关闭或午休，拒绝提交订单",
@@ -460,6 +467,14 @@ class OrderManagementPipeline:
             return opened
         day = str(trade_date or times[0].strftime("%Y-%m-%d"))[:10]
         self._arm_intraday(target_positions, price_map or {}, day)
+        # 2026-12-10 新增默认行情源：之前这里 prices_at 没有默认值，
+        # 调用方（测试/intraday_sim.py）必须自己喂行情；生产这条链路一直没有
+        # 入口调用 run_session，就是因为少这一步——没人愿意每次都手写一个取
+        # 行情的回调。现在默认用券商批量最新价，覆盖当前持仓 + 今天目标代码
+        # （这两者正是 IntradayBook 真正会用到价格的范围），调用方仍可以传
+        # 自己的 prices_at 覆盖这个默认值（测试就是这么做的，传固定价格表）。
+        if prices_at is None:
+            prices_at = self._default_prices_at
         applied: List[dict] = []
         for now in times[1:]:
             if now.time() >= time_obj(15, 0):
@@ -480,7 +495,18 @@ class OrderManagementPipeline:
             applied.extend(await self._dispatch_intraday(actions, day))
             if sleeper is not None:
                 await sleeper(0)
-        return {"status": opened.get("status"), "open": opened, "intraday": applied}
+        result: Dict[str, Any] = {"status": opened.get("status"), "open": opened, "intraday": applied}
+        if opened.get("status") == "failed":
+            # 2026-12-10 修复：开盘下单失败时（比如收市后点了这个按钮），之前
+            # 这里只把失败的 opened 原样塞进 "open" 字段，顶层 result 本身没有
+            # error——调用方（web/signal_service.py::run_order_session 包成
+            # job.result.session）如果只看 session.error（和 execute_orders
+            # 的 session.execution.error 是对称结构），永远读不到这条信息，
+            # UI 上只会显示"status=failed"，看不出具体原因。实测过一次：
+            # 20:44 收市后点按钮，日志里明明写着"市场已关闭或午休，拒绝提交
+            # 订单"，前端提示却是空的。
+            result["error"] = opened.get("error")
+        return result
 
     async def _live_clocks(self, sleeper) -> List:
         import asyncio
@@ -536,6 +562,24 @@ class OrderManagementPipeline:
                 cost,
             )
         self._intraday.on_open(prices, day)
+
+    def _default_prices_at(self, now) -> Dict[str, float]:
+        """run_session 没传 prices_at 时的默认行情源：当前持仓 + 今天目标代码
+        的券商批量最新价。只覆盖 IntradayBook 真正会用到价格的两类代码——
+        不拉全市场行情，调用成本随持仓/目标数量线性增长，不会随便放大。
+        单次取价失败（网络抖动等）记日志，返回空字典让这一拍的 tick 空转，
+        不中断整条 run_session 循环（下一拍 5 分钟后重试）。
+        """
+        if self._intraday is None:
+            return {}
+        codes = sorted(set(self._intraday.lots.keys()) | set(self._intraday.day_target))
+        if not codes:
+            return {}
+        try:
+            return self._xtquant_executor.get_price_map(codes)
+        except Exception:
+            logger.exception("run_session 默认行情源取价失败，本次 tick 空转")
+            return {}
 
     async def _open_order_rows(self) -> List[dict]:
         try:

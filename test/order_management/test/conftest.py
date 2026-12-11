@@ -164,6 +164,14 @@ class FakeDB:
                 arr.append(val)
         return 1
 
+    async def update_many(self, collection, query, update):
+        set_patch = update.get("$set") if isinstance(update, dict) else None
+        matched = [doc for doc in self.store.values() if _matches(doc, query or {})]
+        for doc in matched:
+            if set_patch:
+                doc.update(set_patch)
+        return len(matched)
+
 
 class FakeQMT:
     """纸面 QMT：账户资金用策略初始资金，行情用真实收盘价，持仓可注入。"""

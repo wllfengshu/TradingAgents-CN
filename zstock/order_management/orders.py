@@ -471,6 +471,42 @@ class OrderGenerator:
             logger.error(f"❌ 订单落库失败: {e}")
             return False
 
+    @staticmethod
+    async def mark_orders_not_submitted(
+        orders: List[Order], reason: str, database_service=None
+    ) -> None:
+        """2026-12-10 新增：订单已经按 created 落库（persist_orders），但管道在
+        真正调用 submit_order 之前就整体拒绝了（比如收市后点了下单按钮）——
+        这批订单永远不会走到 pending，之前就一直留在 created，和"马上要提交"
+        的订单在订单列表里完全看不出区别，列表会越攒越多这类死单。这里统一
+        标成 rejected 并记下原因，状态机变成
+        created → rejected（本函数）｜pending（真的提交了）→ filled/…
+        失败只记日志，不抛出——这是收尾动作，不能让它反过来打断调用方已经
+        要返回的失败结果。
+        """
+        if not orders:
+            return
+        db = database_service
+        if db is None:
+            from zstock.data_management.query_service import get_data_query_service
+
+            db = get_data_query_service()
+        order_ids = [o.order_id for o in orders]
+        try:
+            await db.update_many(
+                ORDER_COLLECTION_NAME,
+                {"order_id": {"$in": order_ids}, "status": "created"},
+                {
+                    "$set": {
+                        "status": "rejected",
+                        "reject_reason": reason,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                },
+            )
+        except Exception as e:
+            logger.error(f"❌ 标记未提交订单失败: {e}")
+
 
 class TradeSettlement:
     """

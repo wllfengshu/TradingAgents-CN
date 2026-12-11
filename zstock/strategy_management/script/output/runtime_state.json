@@ -2,8 +2,10 @@
   "entry_streak": {},
   "sector_of": {},
   "stock_scores": {},
-  "gold_left": 0,
-  "gold_breach": 0,
-  "gold_stop_date": "2026-12-09",
-  "exit_latch": []
+  "exit_latch": [],
+  "entry_dates": {
+    "511090": "2026-12-10",
+    "511260": "2026-12-10",
+    "511520": "2026-12-10"
+  }
 }

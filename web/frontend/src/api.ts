@@ -101,6 +101,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
+  runOrderSession: (body?: { trade_date?: string; prefer_precomputed?: boolean }) =>
+    request<{ job_id: string; status: string; trade_date: string }>('/api/orders/run_session', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
   monitorOverview: () => request<MonitorOverview>('/api/monitor/overview'),
   monitorEvents: (kind?: 'ai' | 'wecom') =>
     request<{ items: MonitorEvent[]; source_labels: Record<string, string> }>(
@@ -327,6 +332,7 @@ export type NightlyStatus = {
   last_message?: string | null
   schedule?: string | null
   logs?: string[]
+  log_file?: string | null
   latest_report?: string
   raw?: string
 }
