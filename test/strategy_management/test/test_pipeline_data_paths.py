@@ -19,7 +19,12 @@ async def test_load_real_data_mocked():
     pipe = make_offline_pipeline()
 
     class _QS:
-        async def get_all_stocks(self):
+        # 2026-12-11 修复：pipeline.py::load_real_data 现在调用
+        # qs.get_all_stocks(as_of=td) 做 PIT（point-in-time）过滤，这个假
+        # QS 之前只有 get_all_stocks(self)，没有 as_of 这个参数——
+        # TypeError 不是生产代码的 bug，是测试替身没跟上接口变化，这里的
+        # 假实现不需要真的做 PIT 过滤（夹具数据本身就是固定的两只票）。
+        async def get_all_stocks(self, as_of=None):
             return (
                 [
                     {"code": "600000", "name": "A", "is_st": False, "is_mainboard": True},

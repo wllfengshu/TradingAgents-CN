@@ -429,9 +429,17 @@ async def _sync_one_freq(
 async def main(argv: List[str] | None = None):
     from zstock.common.logging_setup import setup_logging
 
+    # 2026-12-11 去掉 stamped=False：之前这里和其它脚本（precompute_factors/
+    # factor_evaluation/run_style_detector 等）不一致，是唯一几个还在用
+    # "整个脚本一份连续日志，不分天"的旧约定，和 web 端点"立即下单"类按钮
+    # "所有任务日志都应该每天一个文件"的要求不符。另外这个脚本是 Web 路径
+    # 唯一一个直接把 CLI 的 main() 整体喂给 job_store（见
+    # web/backend/routers/data.py 的 ohlcv 系列 action），如果这里还是
+    # stamped=False，会在同一个 job 里叠出两个 FileHandler（web 层已经用
+    # stamped=True 的默认值 attach_file_log 了一次）。改成默认值（True）后
+    # 两边计算出同一个路径，attach_file_log 的去重判断才能真正命中。
     setup_logging(
         "sync_ohlcv",
-        stamped=False,
         file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
         console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
     )

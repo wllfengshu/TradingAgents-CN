@@ -11,8 +11,7 @@ React + Vite + **Ant Design** 前端，FastAPI 后端。策略 / 回测 / 订单
 .\.venv\Scripts\python.exe -m uvicorn web.backend.main:app --host 127.0.0.1 --port 18081
 
 # 2) 前端 :5173
-cd web\frontend
-npm run dev
+cd .\web\frontend\;npm run dev
 ```
 
 浏览器：http://127.0.0.1:5173  

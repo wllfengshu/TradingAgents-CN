@@ -77,6 +77,10 @@ class PremarketScheduler:
         self.last_message: str = ""
         self.next_run: Optional[str] = None
         self.running = False
+        # 2026-12-11 新增：同 nightly_scheduler.py 的 last_log_file——给
+        # web 层"立即跑盘前"/monitor:premarket_scheduler 试跑这两条触发
+        # 路径的 job.result 补上日志文件路径，不落盘，进程重启清空。
+        self.last_log_file: Optional[str] = None
         self._task: Optional[asyncio.Task] = None
         self._load()
 
@@ -173,8 +177,19 @@ class PremarketScheduler:
         self.last_message = "premarket_review 执行中"
         self._save()
         try:
+            from zstock.common.logging_setup import attach_file_log
             from zstock.monitor_management.script.premarket_review import run
 
+            # 2026-12-11 新增：premarket_review.run() 本身不落盘日志——只有
+            # 脚本的 main()（CLI 直接跑）才调 _setup_logging()，走这条 Web
+            # 调度路径（定点 21:00/手动「立即跑盘前」）之前完全没有专属日志
+            # 文件，Web 页面「调度日志预览」的完整路径只能指向旧的/不存在
+            # 的文件。和 nightly_scheduler._execute() 同一个模式：Web 进程内
+            # 不能 setup_logging（会拆掉 web_backend handler），用
+            # attach_file_log 追加一份 logs/premarket_review/<日期>.log。
+            log_path = attach_file_log("premarket_review")
+            self.last_log_file = str(log_path)
+            logger.info("盘前体检日志文件: %s", log_path)
             result = await asyncio.to_thread(run)
             risk = (result.get("analysis") or {}).get("risk_level")
             self.last_status = "ok"

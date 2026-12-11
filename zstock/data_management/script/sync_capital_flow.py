@@ -27,6 +27,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from zstock.common.utils.common_utils import WAN_TO_YUAN
 from zstock.data_management.query_service import COL_CAPITAL_FLOW, COL_OHLCV, PERIOD_L2_DAILY
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,14 @@ def _frames_to_df(
     frames: Dict[str, pd.DataFrame],
     amount_map: Optional[Dict[tuple, float]] = None,
 ) -> pd.DataFrame:
+    """合并 turnover，并在这里才真正算 main_net_pct/main_net_ratio/
+    xl_net_pct/xl_net_ratio——stockdb_utils.py::_local_flow_row 那一层拿不到
+    turnover（当日 OHLCV 成交额），只能占位成 NaN；这一层把同日 OHLCV.amount
+    并进来之后，才有分母可以真正算占比。2026-12-11 发现：之前这四个字段
+    从没在这里补算过，一直停在 _local_flow_row 里查一个不存在的 stockdb
+    字段算出来的假 0（见 _local_flow_row 的说明），用户直接浏览
+    zstock_capital_flow 才发现。
+    """
     parts: List[pd.DataFrame] = []
     amount_map = amount_map or {}
     for code, frame in frames.items():
@@ -118,11 +127,36 @@ def _frames_to_df(
         part["period"] = PERIOD_L2_DAILY
         if "turnover" not in part.columns:
             part["turnover"] = 0.0
-        turnovers = []
+        turnovers: List[float] = []
+        main_ratios: List[float] = []
+        main_pcts: List[float] = []
+        xl_ratios: List[float] = []
+        xl_pcts: List[float] = []
         for _, row in part.iterrows():
             key = (str(row["code"]).zfill(6), str(row.get("trade_date") or ""))
-            turnovers.append(float(amount_map.get(key, row.get("turnover") or 0.0) or 0.0))
+            turnover = float(amount_map.get(key, row.get("turnover") or 0.0) or 0.0)
+            turnovers.append(turnover)
+            # main_net/xl_net 落库单位是万元，换回元才能跟 turnover（OHLCV
+            # amount，元）同单位算占比。turnover<=0（停牌/当日无成交/取不到
+            # 对应 OHLCV）时占比本来就算不出来，用 NaN 不用 0.0——0.0 看起来
+            # 像"真的没有资金流入"，会跟"今天没法算"混在一起。
+            main_net_yuan = float(row.get("main_net") or 0.0) * WAN_TO_YUAN
+            xl_net_yuan = float(row.get("xl_net") or 0.0) * WAN_TO_YUAN
+            if turnover > 0:
+                main_ratio = main_net_yuan / turnover
+                xl_ratio = xl_net_yuan / turnover
+            else:
+                main_ratio = float("nan")
+                xl_ratio = float("nan")
+            main_ratios.append(main_ratio)
+            xl_ratios.append(xl_ratio)
+            main_pcts.append(main_ratio * 100.0 if main_ratio == main_ratio else float("nan"))
+            xl_pcts.append(xl_ratio * 100.0 if xl_ratio == xl_ratio else float("nan"))
         part["turnover"] = turnovers
+        part["main_net_ratio"] = main_ratios
+        part["main_net_pct"] = main_pcts
+        part["xl_net_ratio"] = xl_ratios
+        part["xl_net_pct"] = xl_pcts
         parts.append(part)
     if not parts:
         return pd.DataFrame()
@@ -215,9 +249,10 @@ async def sync_capital_flow_range(
 async def main(argv: Optional[List[str]] = None) -> int:
     from zstock.common.logging_setup import setup_logging
 
+    # 2026-12-11 去掉 stamped=False：和其它脚本（precompute_factors/
+    # factor_evaluation 等）保持一致，统一成"每天一个日志文件"的约定。
     setup_logging(
         "sync_capital_flow",
-        stamped=False,
         file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
         console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
     )

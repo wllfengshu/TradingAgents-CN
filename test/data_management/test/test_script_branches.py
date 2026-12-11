@@ -49,14 +49,63 @@ async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
 
     args = np._parse_args(["--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
     assert await np.run_nightly(args) == 1
+    # 2026-12-11 新增：调用方（nightly_scheduler/web 手动触发）之前只拿到
+    # 0/1，失败原因必须靠人去翻日志文件。现在 run_nightly 把 errors 列表
+    # 挂在 args 上，调用方自己拼成人能看懂的一行话（不是"退出码 1"）。
+    assert any("ohlcv" in e and "ohlcv down" in e for e in args.errors)
+    assert any("capital_flow" in e and "flow down" in e for e in args.errors)
 
     args2 = np._parse_args(
         ["--skip-ohlcv", "--skip-flow", "--skip-factors", "--log-dir", str(tmp_path)]
     )
     assert await np.run_nightly(args2) == 0
+    assert args2.errors == []
 
     log_path = np._setup_logging(tmp_path / "logs")
     assert log_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_nightly_pipeline_skips_completeness_when_aborted(monkeypatch, tmp_path):
+    """2026-12-11 新增：前 5 步各自内部都有批次级终止检查，终止后会在各自
+    下一批次边界 fail-fast；但最后一步（完整性抽查）是单次查询，不是循环，
+    之前完全没有检查点——这里验证终止标记存在时，这一步会被跳过，不会真的
+    去跑一次完整性审计查询。
+    """
+    from zstock.data_management.script import nightly_pipeline as np
+    import types
+
+    async def _ok_sync(start, end):
+        return {"ok": True}
+
+    async def _ok_capital(start, end):
+        return 0
+
+    completeness_called = {"n": 0}
+
+    async def _completeness_should_not_run(trade_date, **kwargs):
+        completeness_called["n"] += 1
+        return {"ok": True, "window": {}}
+
+    monkeypatch.setattr(np, "_run_ohlcv_sync", _ok_sync)
+    monkeypatch.setattr(np, "_run_capital_flow_sync", _ok_capital)
+    monkeypatch.setattr(np, "_run_lhb_sync", lambda start, end: {"written": 0, "total": 0})
+    monkeypatch.setattr(np, "_run_precompute", lambda start, end, lookback: {})
+    monkeypatch.setattr(np, "_run_shadow", lambda: {"trade_date": "2024-01-02"})
+    monkeypatch.setattr(
+        "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
+        _completeness_should_not_run,
+    )
+
+    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module.check_job_aborted = lambda: (_ for _ in ()).throw(RuntimeError("已手动终止"))
+    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+
+    args = np._parse_args(["--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
+    code = await np.run_nightly(args)
+    assert code == 1
+    assert completeness_called["n"] == 0
+    assert any("completeness" in e and "已手动终止" in e for e in args.errors)
 
 
 def test_capital_flow_frames_and_parse():
@@ -65,8 +114,8 @@ def test_capital_flow_frames_and_parse():
     frames = {
         "000060": pd.DataFrame(
             [
-                {"trade_date": "2024-01-02", "main_net": 1.0},
-                {"trade_date": "2024-01-03", "main_net": 2.0},
+                {"trade_date": "2024-01-02", "main_net": 1.0, "xl_net": 0.5},
+                {"trade_date": "2024-01-03", "main_net": 2.0, "xl_net": 1.0},
             ]
         ),
         "603201": pd.DataFrame(),
@@ -77,6 +126,21 @@ def test_capital_flow_frames_and_parse():
     row = df[df["trade_date"] == "2024-01-02"].iloc[0]
     assert float(row["turnover"]) == 1_000_000.0
     assert row["period"] == PERIOD_L2_DAILY
+    # 2026-12-11 新增：main_net_pct/main_net_ratio/xl_net_pct/xl_net_ratio
+    # 之前从来没在这里（turnover 真正并进来之后）补算过，一直停在
+    # stockdb_utils.py::_local_flow_row 里查一个不存在的 stockdb 字段算出
+    # 来的假 0——main_net=1.0 万元 = 10000 元，/turnover 1,000,000 元 = 1%。
+    assert float(row["main_net_ratio"]) == pytest.approx(0.01)
+    assert float(row["main_net_pct"]) == pytest.approx(1.0)
+    assert float(row["xl_net_ratio"]) == pytest.approx(0.005)
+    assert float(row["xl_net_pct"]) == pytest.approx(0.5)
+    # 2024-01-03 这天 amount_map 里没有对应条目、frame 本身也没有 turnover
+    # 列，turnover 落到 0——占比算不出来，必须是 NaN，不能悄悄给 0.0
+    # （0.0 看起来像"真的没有资金流入"）。
+    row2 = df[df["trade_date"] == "2024-01-03"].iloc[0]
+    assert float(row2["turnover"]) == 0.0
+    assert pd.isna(row2["main_net_ratio"])
+    assert pd.isna(row2["main_net_pct"])
     assert scf._frames_to_df({}).empty
 
     args = scf._parse_args(["--start", "2024-01-01", "--end", "2024-01-02", "--code-batch", "10"])
@@ -157,6 +221,14 @@ async def test_persist_ohlcv_and_empty(monkeypatch, stock_ohlcv_docs):
 
     class Mgr:
         mongo_db = fake
+        # 2026-12-11 修复：get_database() 现在先检查
+        # db_manager.mongo_client is None 来判断"真的已经连上"（防止用一个
+        # mongo_db 已设但 client 其实没连的半初始化 db_manager），这个假
+        # Mgr 之前完全没有 mongo_client 这个属性，访问直接 AttributeError，
+        # 不是预期的 RuntimeError("未初始化")。随便给个非 None 的占位值
+        # 模拟"已连接"状态——这里要测的是 _persist_ohlcv 本身的写入逻辑，
+        # 不是连接检查这一步。
+        mongo_client = object()
 
         async def init_mongodb(self):
             self.mongo_db = fake

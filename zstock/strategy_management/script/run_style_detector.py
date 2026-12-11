@@ -47,9 +47,9 @@ _DEFAULT_INDEX = "399300"  # 沪深300
 
 # 风格颜色映射
 _REGIME_COLORS = {
-    "momentum": "#e74c3c",   # 红色：动量
-    "reversal": "#2ecc71",   # 绿色：反转
-    "neutral": "#95a5a6",    # 灰色：中性
+    "momentum": "#2ecc71",   # 绿色：动量
+    "neutral": "#f1c40f",    # 黄色：中性
+    "reversal": "#e74c3c",   # 红色：反转
 }
 
 
@@ -67,6 +67,7 @@ async def _run_detection(
     index_code: str = _DEFAULT_INDEX,
 ) -> Tuple[pd.DataFrame, List[dict]]:
     """逐日运行风格检测"""
+    from zstock.common.config.strategy_config import get_style_detector_config
     from zstock.data_management.query_service import get_data_query_service
     from zstock.strategy_management.sentiment import detect_style
 
@@ -75,7 +76,20 @@ async def _run_detection(
     # 加载全部指数数据（一次性加载，性能更好）
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
-    load_start = (start_dt - timedelta(days=120)).strftime("%Y-%m-%d")
+    # 2026-12-11 修复：之前固定回看 120 自然日，但 detect_style 用的
+    # base_window（默认 120）是交易日，不是自然日——120 个交易日要垫上
+    # 周末/节假日换算成自然日大约是 170 天，之前这里差了快 30%。不够的
+    # 区间会让 _style_gap 的成交额基准序列长度不够 base_window，直接判定
+    # "数据不足"返回 NaN，detect_style 再把 NaN 兜底成 neutral——结果是
+    # 任何 start_date 起点不够靠后的查询，查出来的风格全部是假的 neutral，
+    # 实测过一次：2026-11-27~2026-12-11 这段查出来 11 天全 neutral，但直接
+    # 拿真实数据重放 detect_style（给够 base_window 要的历史）算出来这几天
+    # 全部是 reversal——这是本来该生效的真实结果，不是"现在确实是中性"。
+    mc = get_style_detector_config()
+    base_window = int(mc.get("base_window", 120))
+    confirm_days = int(mc.get("confirm_days", 5))
+    lookback_calendar_days = int(base_window * 1.6) + confirm_days + 30
+    load_start = (start_dt - timedelta(days=lookback_calendar_days)).strftime("%Y-%m-%d")
 
     logger.info(f"加载指数 {index_code} 数据: {load_start} ~ {end_date}")
     df, source = await qs.get_ohlcv(index_code, load_start, end_date, period="daily")
@@ -86,7 +100,16 @@ async def _run_detection(
 
     results = []
 
+    def _abort_checkpoint() -> None:
+        try:
+            from web.backend.job_store import check_job_aborted
+
+            check_job_aborted()
+        except ImportError:
+            return
+
     for i, td in enumerate(trading_dates):
+        _abort_checkpoint()
         result = detect_style(df, td)
         result["trade_date"] = td
         results.append(result)
@@ -158,10 +181,19 @@ def _plot_results(results: List[dict], output_dir: Path) -> Path:
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(16, 10), sharex=True)
 
     # 上图：自相关系数走势
-    colors = [_REGIME_COLORS.get(r, "#95a5a6") for r in regimes]
+    neutral_color = _REGIME_COLORS.get("neutral", "#95a5a6")
+    colors = [_REGIME_COLORS.get(r, neutral_color) for r in regimes]
     ax1.bar(range(len(dates)), gaps, color=colors, width=1.0, alpha=0.8)
-    ax1.axhline(y=0.10, color="#e74c3c", linestyle="--", alpha=0.5, label="momentum (+0.10)")
-    ax1.axhline(y=-0.10, color="#2ecc71", linestyle="--", alpha=0.5, label="reversal (-0.10)")
+    # 阈值线颜色跟着 _REGIME_COLORS 走，不写死十六进制——否则改配色时
+    # 这两条线会悄悄留着旧颜色，和下面柱状图/图例的颜色对不上。
+    ax1.axhline(
+        y=0.10, color=_REGIME_COLORS["momentum"], linestyle="--", alpha=0.5,
+        label="momentum (+0.10)",
+    )
+    ax1.axhline(
+        y=-0.10, color=_REGIME_COLORS["reversal"], linestyle="--", alpha=0.5,
+        label="reversal (-0.10)",
+    )
     ax1.axhline(y=0, color="black", linestyle="-", alpha=0.3)
     ax1.set_ylabel("Volume gap")
     ax1.set_title("Market style: 20-day amount versus 120-day amount")
@@ -171,8 +203,10 @@ def _plot_results(results: List[dict], output_dir: Path) -> Path:
     # 下图：风格分类堆叠
     regime_map = {"momentum": 1, "neutral": 0, "reversal": -1}
     regime_vals = [regime_map.get(r, 0) for r in regimes]
-    regime_colors = [_REGIME_COLORS.get(r, "#95a5a6") for r in regimes]
-    ax2.fill_between(range(len(dates)), 0, regime_vals, color="#e74c3c", alpha=0.3)
+    regime_colors = [_REGIME_COLORS.get(r, neutral_color) for r in regimes]
+    ax2.fill_between(
+        range(len(dates)), 0, regime_vals, color=_REGIME_COLORS["momentum"], alpha=0.3
+    )
     for i, (rv, c) in enumerate(zip(regime_vals, regime_colors)):
         ax2.bar(i, rv, color=c, width=1.0, alpha=0.8)
     ax2.set_ylabel("Regime (1=momentum, -1=reversal)")

@@ -35,6 +35,11 @@ def test_tail_logs_prefers_pipeline_over_fresher_web_backend(tmp_path, monkeypat
     monkeypatch.setattr(jobs_router, "NIGHTLY_LOG_DIRS", [log_dir, Path("/nope")])
     lines = jobs_router._tail_logs(40)
     text = "\n".join(lines)
-    assert lines[0].startswith("── nightly_pipeline")
+    # 2026-12-11 修复：按天分文件夹后，文件名本身就是日期（比如
+    # "2026-12-09.log"），不再带 "nightly_pipeline_" 前缀——这里之前断言的
+    # 还是旧的平铺文件名前缀，这条测试从写完就没真的跑过验证过
+    # （test/web 下的测试需要 fastapi，只在 .venv 里才能跑），直到现在才
+    # 发现断言本身已经和 2026-12-10 的改动不匹配。
+    assert lines[0].startswith("── 2026-12-09.log")
     assert "NEW start" in text
     assert "different loop" not in text

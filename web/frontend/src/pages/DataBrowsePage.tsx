@@ -25,6 +25,10 @@ import { loadMongoBrowseCache, saveMongoBrowseCache } from '../mongoBrowseCache'
 
 const { Title, Paragraph, Text } = Typography
 
+// 和后端 /api/mongo/query 的默认 page_size 保持一致（见
+// web/backend/routers/mongo_browser.py::query_collection）。
+const PAGE_SIZE = 10
+
 function formatCell(v: unknown): string {
   if (v == null) return ''
   if (typeof v === 'object') return JSON.stringify(v)
@@ -157,7 +161,7 @@ export default function DataBrowsePage() {
         end: end || undefined,
         filter: filterJson.trim() || undefined,
         page: nextPage,
-        page_size: 50,
+        page_size: PAGE_SIZE,
       })
       setRows(res.items)
       setFields(res.fields)
@@ -412,7 +416,7 @@ export default function DataBrowsePage() {
               <Button disabled={busy || page <= 1} onClick={() => void query(page - 1)}>
                 上一页
               </Button>
-              <Button disabled={busy || page * 50 >= total} onClick={() => void query(page + 1)}>
+              <Button disabled={busy || page * PAGE_SIZE >= total} onClick={() => void query(page + 1)}>
                 下一页
               </Button>
             </Space>

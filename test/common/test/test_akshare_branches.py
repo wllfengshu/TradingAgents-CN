@@ -67,30 +67,22 @@ def test_sector_stocks_industry_and_fallbacks(monkeypatch):
         def stock_board_concept_cons_em(self, symbol):
             return pd.DataFrame()
 
-        def stock_board_concept_info_ths(self, symbol):
-            raise RuntimeError("ths down")
-
-        def stock_board_industry_info_ths(self, symbol):
-            return pd.DataFrame({"code": ["000060"]})
-
     monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk())
     monkeypatch.setattr(aku, "_em_call", _ok)
     assert "603201" in aku.fetch_sector_stocks(
         "BK0481", sector_name="汽车零部件", sector_type="industry"
     )
-    assert "000060" in aku.fetch_sector_stocks("汽车零部件", sector_type="industry")
+    # 2026-12-11 修复：按名称查成分股（不带 BK 代码）之前会先试
+    # stock_board_concept_info_ths/stock_board_industry_info_ths——这两个
+    # 实测返回的是板块级汇总统计（列是"项目/值"），不是成分股列表，那条
+    # THS 分支从写出来就不可能成功，已经删掉；现在按名称查直接走 EM。
+    assert "603201" in aku.fetch_sector_stocks("汽车零部件", sector_type="industry")
     # 无列可提取
     class EmptyCols:
         def stock_board_concept_cons_em(self, symbol):
             return pd.DataFrame({"名称": ["x"]})
 
         def stock_board_industry_cons_em(self, symbol):
-            return pd.DataFrame({"名称": ["x"]})
-
-        def stock_board_concept_info_ths(self, symbol):
-            return pd.DataFrame({"名称": ["x"]})
-
-        def stock_board_industry_info_ths(self, symbol):
             return pd.DataFrame({"名称": ["x"]})
 
     monkeypatch.setattr(aku, "_get_ak", lambda: EmptyCols())

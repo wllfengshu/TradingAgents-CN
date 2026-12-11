@@ -582,7 +582,25 @@ def _num_field(row: dict, *keys: str) -> float:
 
 
 def _local_flow_row(code: str, row: dict) -> dict:
-    """本地 rd.get(\"资金流\") 单条 → Mongo 约定字段（净额万元）。"""
+    """本地 rd.get(\"资金流\") 单条 → Mongo 约定字段（净额万元）。
+
+    2026-12-11 发现并修复：本地 ``rd.get("资金流", code, day)`` 的真实返回
+    里压根没有百分比/占比字段——实测过一次真实返回，只有
+    main_net/jumbo_net/big_net/mid_net/small_net/main_in/main_out/
+    retail_in/retail_out，没有 main_net_pct/net_pct_main 这类 key。之前这里
+    用 ``_num_field(row, "main_net_pct", "net_pct_main")`` 去查一个不存在的
+    key，``_num_field`` 永远落到默认值 0.0——main_net_pct/main_net_ratio/
+    xl_net_pct/xl_net_ratio 这四个字段在 Mongo 里从落库那一刻起就是假的 0，
+    用户直接浏览 ``zstock_capital_flow`` 才注意到。
+    这四个字段需要用 main_net/turnover 算占比，但 turnover（当日 OHLCV
+    成交额）在这一层根本拿不到——它是 sync_capital_flow.py::_frames_to_df
+    合并进来的，这里只能先占位成 NaN，交给那一层算完 turnover 之后再补上
+    真实值（不用 0.0 占位：0.0 看起来像"真的没有资金流入"，会和"这里还
+    没法算"混在一起，让人误以为是真实数据）。
+    （策略侧 fcoop1_main_net_ratio 等合力因子一直是直接拿 main_net/turnover
+    现算的，从没读过这四个字段，所以这个 bug 不影响选股结果，只影响浏览到
+    的原始数据本身是假的。）
+    """
     # 文档单位为元；因子侧约定万元。
     yuan_to_wan = 1.0 / WAN_TO_YUAN
     main_net = _num_field(row, "main_net") * yuan_to_wan
@@ -590,8 +608,6 @@ def _local_flow_row(code: str, row: dict) -> dict:
     l_net = _num_field(row, "big_net") * yuan_to_wan
     m_net = _num_field(row, "mid_net") * yuan_to_wan
     s_net = _num_field(row, "small_net") * yuan_to_wan
-    main_pct = _num_field(row, "main_net_pct", "net_pct_main")
-    xl_pct = _num_field(row, "xl_net_pct", "net_pct_xl")
     trade_date = row.get("date") or row.get("trade_date") or ""
     return {
         "code": code,
@@ -601,10 +617,10 @@ def _local_flow_row(code: str, row: dict) -> dict:
         "l_net": l_net,
         "m_net": m_net,
         "s_net": s_net,
-        "main_net_pct": main_pct,
-        "xl_net_pct": xl_pct,
-        "main_net_ratio": main_pct / 100.0 if main_pct else 0.0,
-        "xl_net_ratio": xl_pct / 100.0 if xl_pct else 0.0,
+        "main_net_pct": float("nan"),
+        "xl_net_pct": float("nan"),
+        "main_net_ratio": float("nan"),
+        "xl_net_ratio": float("nan"),
     }
 
 

@@ -645,9 +645,28 @@ class FactorPrecomputeService:
 
         results: List[Tuple[str, Optional[Dict[str, int]], Optional[BaseException]]] = []
         # 按批提交，避免一次挂上全部日期后进程池一崩全军覆没。
+        #
+        # 2026-12-11 新增 _abort_checkpoint：之前这个循环完全不检查
+        # web/backend/job_store.py 的 abort_requested——一个大区间（比如
+        # overnight_backtest 跑全年 228 个交易日）一旦提交，用户点"终止"后
+        # 看到"终止中，等待当前批次结束后停止（非强杀）"，但其实没有任何
+        # 代码会在批次结束后真的停下来，会一直跑到全部 228 天算完才返回，
+        # 实测可能是几十分钟。这里在每批提交前检查一次——和 sync_ohlcv.py /
+        # sync_capital_flow.py / sync_lhb.py 同一个"批次间隙检查"的established
+        # 模式（_abort_checkpoint 延迟 import，CLI 直接跑脚本、没有 web 进程
+        # 时 ImportError 直接放行，不影响离线用法）。
+        def _abort_checkpoint() -> None:
+            try:
+                from web.backend.job_store import check_job_aborted
+
+                check_job_aborted()
+            except ImportError:
+                return
+
         try:
             i = 0
             while i < len(trade_dates):
+                _abort_checkpoint()
                 step = max(pool_workers * 2, 4)
                 batch = trade_dates[i : i + step]
                 i += len(batch)
@@ -677,6 +696,7 @@ class FactorPrecomputeService:
             still_failed: List[str] = []
             try:
                 for td in failed_dates:
+                    _abort_checkpoint()
                     try:
                         t0 = perf_counter()
                         fund_provider = await self._fundamental_for_date(td)

@@ -42,6 +42,20 @@ if str(PROJECT_ROOT) not in sys.path:
 
 logger = logging.getLogger(__name__)
 
+
+def _abort_checkpoint() -> None:
+    """2026-12-11 新增：测评按 (layer, field) 逐个跑（可能跨多年、几十个
+    字段），之前完全不检查 web/backend/job_store 的终止标记。和其它脚本
+    同一个模式：延迟 import，离线跑（没有 web 进程）时 ImportError 直接
+    放行。"""
+    try:
+        from web.backend.job_store import check_job_aborted
+
+        check_job_aborted()
+    except ImportError:
+        return
+
+
 # 全量因子字段（MongoDB 数值因子；与策略 active_factors 无关）
 def _default_factors_by_layer() -> Dict[str, List[str]]:
     """测评默认字段：从 FactorRegistry 展开（含 catalog=False 的测评字段）。"""
@@ -907,6 +921,7 @@ class FactorEvaluation:
 
         async def _run_job(layer: str, field: str) -> Dict:
             async with sem:
+                _abort_checkpoint()
                 row = await self._eval_one(layer, field, plot_lock=plot_lock)
                 async with progress_lock:
                     rows_acc.append(row)

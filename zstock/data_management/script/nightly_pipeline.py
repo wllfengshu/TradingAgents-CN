@@ -261,26 +261,50 @@ async def run_nightly(args: argparse.Namespace) -> int:
         summary["steps"]["shadow"] = "skipped"
         logger.info("[5/6] 影子账跳过：前置关键步骤失败")
 
-    logger.info("[6/6] 完整性抽查（最近 10 天全市场日线覆盖率）")
+    # 2026-12-11 新增：前 5 步各自内部都有批次级终止检查（sync_ohlcv.py /
+    # sync_capital_flow.py / sync_lhb.py / precompute_factors.py），终止后
+    # 会在各自下一批次边界 fail-fast，这里上层 try/except 会接住那个异常
+    # 记成 errors 然后继续走下一步——但下一步一进自己的循环也会立刻再次
+    # 检查到同一个终止标记、同样 fail-fast，不会真的把整段剩余工作跑完。
+    # 唯一没有任何检查点的是这最后一步（完整性抽查，单次查询不是循环），
+    # 这里补一次，跳过这一步，不让它在终止之后还去跑一次完整的审计查询。
+    # 不往外 raise——和上面五步同一个约定（记进 errors，照常走到函数末尾
+    # 做清理/返回），job_store 自己会在协程正常返回后再检查
+    # job.abort_requested 并覆盖成"已手动终止"，不需要这里额外抛异常。
+    aborted = False
     try:
-        from zstock.data_management.script.audit_db_completeness import quick_completeness_check
+        from web.backend.job_store import check_job_aborted
 
-        check = await quick_completeness_check(end)
-        summary["steps"]["completeness"] = check
-        if not check.get("ok"):
-            # 完整审计脚本本身能发现重复键/日期缺口，但从来没有接入任何自动化
-            # 流程——写得再好也没人会在它之外发现"今晚数据其实不全"。这里只
-            # 接一个最小子集（覆盖率），覆盖率不达标就算这一步失败，和其它
-            # 步骤一样推进 errors，触发调度层的失败告警（见 nightly_scheduler）。
-            errors.append(
-                f"completeness: 最近 10 天全市场日线覆盖率 "
-                f"{check.get('calendar_coverage_pct')}% 低于阈值"
-            )
-            logger.error("完整性抽查未达标: %s", check)
+        check_job_aborted()
+    except ImportError:
+        pass
     except Exception as e:
+        aborted = True
         errors.append(f"completeness: {e}")
-        summary["steps"]["completeness"] = f"fail: {e}"
-        logger.error("完整性抽查异常: %s\n%s", e, traceback.format_exc())
+        summary["steps"]["completeness"] = "skipped: 已手动终止"
+        logger.warning("完整性抽查跳过：%s", e)
+
+    if not aborted:
+        logger.info("[6/6] 完整性抽查（最近 10 天全市场日线覆盖率）")
+        try:
+            from zstock.data_management.script.audit_db_completeness import quick_completeness_check
+
+            check = await quick_completeness_check(end)
+            summary["steps"]["completeness"] = check
+            if not check.get("ok"):
+                # 完整审计脚本本身能发现重复键/日期缺口，但从来没有接入任何自动化
+                # 流程——写得再好也没人会在它之外发现"今晚数据其实不全"。这里只
+                # 接一个最小子集（覆盖率），覆盖率不达标就算这一步失败，和其它
+                # 步骤一样推进 errors，触发调度层的失败告警（见 nightly_scheduler）。
+                errors.append(
+                    f"completeness: 最近 10 天全市场日线覆盖率 "
+                    f"{check.get('calendar_coverage_pct')}% 低于阈值"
+                )
+                logger.error("完整性抽查未达标: %s", check)
+        except Exception as e:
+            errors.append(f"completeness: {e}")
+            summary["steps"]["completeness"] = f"fail: {e}"
+            logger.error("完整性抽查异常: %s\n%s", e, traceback.format_exc())
 
     elapsed = (datetime.now() - t0).total_seconds()
     summary["elapsed_sec"] = round(elapsed, 1)
@@ -289,6 +313,17 @@ async def run_nightly(args: argparse.Namespace) -> int:
     logger.info("每晚流水线结束  ok=%s  耗时 %.1fs  errors=%s", summary["ok"], elapsed, errors or "无")
     logger.info("摘要: %s", summary)
     logger.info("=" * 60)
+
+    # 2026-12-11 新增：之前调用方（nightly_scheduler._execute()/web 手动触发）
+    # 只拿到这个函数最终的 0/1 退出码，六步具体哪一步、为什么失败全部留在
+    # 这份函数内部的 errors 列表里，调度状态和 Job 结果里永远只能看到
+    # "退出码 1"——用户点"立即跑夜跑"遇到失败，必须靠人（我）去翻当天完整
+    # 日志文件才能找到真正原因（这次就是完整性抽查没过，不是同步/因子算崩了）。
+    # 不改返回类型（CLI main() 仍然要这里是纯 int 退出码，一堆现有测试也在
+    # 断言 int），而是把 errors 挂到 args 这个本来就是调用方传进来、可写的
+    # 对象上——调用方 await 完之后自己读 getattr(args, "errors", None)，
+    # 不用的调用方（CLI/现有测试）完全不受影响。
+    args.errors = list(errors)
 
     try:
         from zstock.common.utils import db_utils as db_module

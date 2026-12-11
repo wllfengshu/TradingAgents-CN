@@ -181,6 +181,56 @@ async def test_session_sells_on_profit_giveback_and_buys_back_at_close(
 
 
 @pytest.mark.asyncio
+async def test_run_session_checks_abort_between_ticks(
+    monkeypatch, target_holdings, real_price_map, fake_db, initial_capital
+):
+    """2026-12-11 新增：run_session 的 tick 循环会一直跑到 15:00（真实下单
+    场景下是几个小时），之前完全不检查 web/backend/job_store 的终止标记——
+    点"终止"只会弹出"终止中，等待当前批次结束后停止"，但没有任何代码会真的
+    停下来。这里用一个假的 check_job_aborted，在第 2 次被调用时抛出，验证
+    循环确实在第 2 个 tick 就停了，不会把全部 clocks 跑完。"""
+    import types
+    from datetime import datetime
+
+    row = target_holdings.iloc[0]
+    code = str(row["code"])
+    target = pd.DataFrame([{"code": code, "weight": float(row["weight"])}])
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital)
+
+    async def _noop(_seconds):
+        return None
+
+    calls = {"n": 0}
+
+    def _fake_check_job_aborted():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("已手动终止")
+
+    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module.check_job_aborted = _fake_check_job_aborted
+    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+
+    with pytest.raises(RuntimeError, match="已手动终止"):
+        await pipe.run_session(
+            target,
+            current_positions=pd.DataFrame(),
+            trade_date="2024-01-02",
+            price_map=real_price_map,
+            total_capital=initial_capital,
+            strategy="closed",
+            clocks=[
+                datetime(2024, 1, 2, 9, 30),
+                datetime(2024, 1, 2, 9, 35),
+                datetime(2024, 1, 2, 9, 40),
+                datetime(2024, 1, 2, 9, 45),
+            ],
+            sleeper=_noop,
+        )
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
 async def test_default_prices_at_covers_held_and_target_codes(
     target_holdings, real_price_map, fake_db, initial_capital
 ):

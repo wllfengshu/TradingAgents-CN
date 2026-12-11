@@ -208,6 +208,65 @@ async def test_precompute_service_paths(strategy_params, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_precompute_date_range_stops_at_batch_boundary_when_aborted(
+    strategy_params, monkeypatch
+):
+    """2026-12-11 新增：precompute_date_range 要在每批提交前检查
+    web/backend/job_store.check_job_aborted()，否则像 overnight_backtest 这种
+    跑一整年（228 个交易日）的任务，用户点"终止"后看到"等待当前批次结束后
+    停止"，但实际没有任何代码会在批次边界真的停下来，会一直跑到全部交易日
+    算完才返回。这里用 compute_workers=1（批大小 step=4）喂 5 个交易日，
+    强制产生 2 个批次，在第 2 批提交前让 check_job_aborted 抛出，验证
+    precompute_date_range 确实在那个边界停了，不会去跑第 2 批。"""
+    svc, members, ohlcv, flow, idx, infos, ds = _svc_from_live(strategy_params)
+
+    template = dict(idx.iloc[-1]) if "trade_date" in idx.columns else {}
+    td = "2024-01-02"
+    docs = []
+    for i in range(1000):
+        doc = dict(template)
+        doc["code"] = f"{i:06d}"
+        doc["trade_date"] = td
+        doc["period"] = "D"
+        docs.append(doc)
+    ds.db[COL_OHLCV].docs = docs
+    ds.db[COL_CAPITAL_FLOW].docs = [
+        {"code": "603201", "trade_date": td, "period": PERIOD_L2_DAILY}
+    ]
+    monkeypatch.setattr(
+        "zstock.factor_management.script.precompute_factors.ProcessPoolExecutor",
+        _InlinePool,
+    )
+
+    # step = max(compute_workers*2, 4) = 4（svc.compute_workers=1）；
+    # 5 个交易日会被拆成 2 批（4 + 1），正好跨过一次批次边界。
+    fake_dates = [td, "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
+
+    async def _dates(_s, _e):
+        return fake_dates
+
+    svc._gen_trade_dates = _dates
+
+    calls = {"n": 0}
+
+    def _check_job_aborted():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("已手动终止")
+
+    monkeypatch.setattr(
+        "web.backend.job_store.check_job_aborted", _check_job_aborted
+    )
+
+    with pytest.raises(RuntimeError, match="已手动终止"):
+        await svc.precompute_date_range("2024-01-02", "2024-01-02", lookback_days=90)
+    # 第 1 批提交前检查一次（放行），第 2 批提交前检查第二次（抛出）——
+    # 不多不少，确认真的是"批次边界"这个粒度在生效，不是每天都检查
+    # （那样 5 个交易日至少要触发 5 次，和这里的预期不一致）。
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
 async def test_precompute_init_and_main(strategy_params, monkeypatch):
     members, ohlcv, flow, idx = _live_payload()
     ds = FakeDatabaseService({COL_STOCK_INFO: [{"code": "603201", "name": "常润股份"}]})

@@ -26,6 +26,43 @@ def test_get_trading_dates_filters_and_missing_col():
 
 
 @pytest.mark.asyncio
+async def test_run_detection_preload_window_covers_base_window_trading_days(monkeypatch):
+    """2026-12-11 修复的回归测试：之前这里固定回看 120 自然日，但
+    detect_style 的 base_window（默认 120）是交易日，不是自然日——120 个
+    交易日垫上周末/节假日要将近 170 自然日，差了快 30%。不够的话
+    _style_gap 的成交额基准序列长度不足 base_window，直接判定"数据不足"
+    返回 NaN，detect_style 再把 NaN 兜底成 neutral——结果是任何起点不够
+    靠后的查询，查出来的风格全部是假的 neutral。这里只断言预加载窗口本身
+    够宽（不止 120 自然日），不重新断言具体风格值（那是 detect_style 自己
+    的职责，这里只管"喂给它的历史够不够长"）。"""
+    from datetime import datetime, timedelta
+
+    captured = {}
+
+    class _QS:
+        async def get_ohlcv(self, code, start, end, period="daily"):
+            captured["start"] = start
+            captured["end"] = end
+            return pd.DataFrame({"trade_date": [], "close": []}), "fixture"
+
+    monkeypatch.setattr(
+        "zstock.data_management.query_service.get_data_query_service",
+        lambda: _QS(),
+    )
+
+    start_date = "2026-11-27"
+    await rsd._run_detection(start_date, "2026-12-11", "399300")
+
+    gap_days = (
+        datetime.strptime(start_date, "%Y-%m-%d")
+        - datetime.strptime(captured["start"], "%Y-%m-%d")
+    ).days
+    # 120 个交易日换算成自然日（含周末/节假日）明显超过 120，旧 bug 正好是
+    # 固定传 120，这里要求显著更宽，不能回退到旧值。
+    assert gap_days > 150
+
+
+@pytest.mark.asyncio
 async def test_run_detection_mocks_query_and_style(monkeypatch):
     dates = pd.date_range("2023-10-01", periods=80, freq="B")
     df = pd.DataFrame(
@@ -63,6 +100,54 @@ async def test_run_detection_mocks_query_and_style(monkeypatch):
     assert len(results) >= 1
     assert "trade_date" in results[0]
     assert results[0]["regime"] == "neutral"
+
+
+@pytest.mark.asyncio
+async def test_run_detection_checks_abort_between_days(monkeypatch):
+    """2026-12-11 新增：这个脚本一次可能要跑一两年的交易日，之前完全不检查
+    web/backend/job_store 的终止标记。这里用一个假的 check_job_aborted，在
+    第 2 次被调用（第 2 个交易日）时抛出，验证循环确实在那里停了，不会把
+    这段区间的交易日全跑完。"""
+    import types
+
+    dates = pd.date_range("2023-10-01", periods=80, freq="B")
+    df = pd.DataFrame(
+        {
+            "trade_date": [d.strftime("%Y-%m-%d") for d in dates],
+            "close": range(len(dates)),
+        }
+    )
+
+    class _QS:
+        async def get_ohlcv(self, code, start, end, period="daily"):
+            return df, "fixture"
+
+    monkeypatch.setattr(
+        "zstock.data_management.query_service.get_data_query_service",
+        lambda: _QS(),
+    )
+    monkeypatch.setattr(
+        "zstock.strategy_management.sentiment.detect_style",
+        lambda ohlcv, td: {
+            "regime": "neutral", "volume_gap": 0.0, "strength": 0.0,
+            "momentum_weight": 0.5, "reversal_weight": 0.5,
+        },
+    )
+
+    calls = {"n": 0}
+
+    def _fake_check_job_aborted():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("已手动终止")
+
+    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module.check_job_aborted = _fake_check_job_aborted
+    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+
+    with pytest.raises(RuntimeError, match="已手动终止"):
+        await rsd._run_detection("2024-01-02", "2024-01-05", "399300")
+    assert calls["n"] == 2
 
 
 def test_save_and_plot_results(tmp_path):

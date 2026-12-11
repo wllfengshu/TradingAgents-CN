@@ -53,7 +53,13 @@ def test_market_and_style_configs(strategy_params):
     assert cached is mf
 
     style = sc.get_style_detector_config()
-    assert style["lookback"] == int(strategy_params["style_detector"]["lookback"])
+    # 2026-12-11 修复：真实 strategy_params.json 的 style_detector 段从来
+    # 没有过 "lookback" 这个字段（get_style_detector_config 实际派生的是
+    # short_window/base_window 这两个窗口参数），这条断言测的是一个不存在
+    # 的字段，连 strategy_params["style_detector"]["lookback"] 本身都会
+    # KeyError——改成校验真实存在、SSOT 真正会用到的两个窗口字段。
+    assert style["short_window"] == int(strategy_params["style_detector"]["short_window"])
+    assert style["base_window"] == int(strategy_params["style_detector"]["base_window"])
     assert style["momentum_threshold"] == pytest.approx(
         float(strategy_params["style_detector"]["momentum_threshold"])
     )

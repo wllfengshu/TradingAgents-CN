@@ -23,7 +23,9 @@ async def test_load_real_data_mocked(monkeypatch):
     pipe = StrategyPipeline(config_override={"universe_mode": "full"})
 
     class QS:
-        async def get_all_stocks(self):
+        # 2026-12-11 修复：load_real_data 现在调 get_all_stocks(as_of=td)
+        # 做 PIT 过滤，这个假 QS 没跟上接口变化——不是生产代码的 bug。
+        async def get_all_stocks(self, as_of=None):
             return (
                 [
                     {"code": "600000", "name": "A", "is_st": False, "is_mainboard": True},

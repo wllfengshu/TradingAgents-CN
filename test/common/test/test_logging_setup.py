@@ -1,0 +1,100 @@
+"""logging_setup：按天分文件夹落盘、同名同天去重不产生重复 handler。
+
+2026-12-11：sync_ohlcv.py 之前在自己的 CLI main() 里用 stamped=False（整个
+脚本一份连续日志），和 web/backend/routers/data.py 包装器统一改成默认
+stamped=True 后计算出的路径不一致——如果两边路径不同，attach_file_log 的
+去重判断（按完整路径匹配）就不会命中，会在同一个 job 里叠出两个
+FileHandler，同一条日志被写两份。这里直接验证"同名同天调用两次 attach_
+file_log，只产生一个 FileHandler"这个关键不变量，防止以后又有脚本悄悄加回
+stamped=False 而破坏这个假设。
+"""
+
+from __future__ import annotations
+
+import logging
+
+import pytest
+
+from zstock.common.logging_setup import (
+    attach_file_log,
+    default_log_path,
+    setup_logging,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_logs_dir(tmp_path, monkeypatch):
+    """重定向 project_root，不碰真实项目 logs/ 目录；每个测试用例结束后
+    恢复 root logger 的 handler 列表，避免互相污染。"""
+    import zstock.common.logging_setup as ls
+
+    monkeypatch.setattr(ls, "project_root", lambda: tmp_path)
+    root = logging.getLogger()
+    saved = list(root.handlers)
+    saved_level = root.level
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    yield tmp_path
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    for h in saved:
+        root.addHandler(h)
+    root.setLevel(saved_level)
+
+
+def test_default_log_path_stamped_is_per_day_folder(_isolate_logs_dir):
+    path = default_log_path("demo_script")
+    assert path.parent.name == "demo_script"
+    assert path.name.count("-") == 2  # YYYY-MM-DD.log
+    flat = default_log_path("demo_script", stamped=False)
+    assert flat.name == "demo_script.log"
+    assert flat.parent != path.parent
+
+
+def test_attach_file_log_same_name_same_day_dedups_to_one_handler(_isolate_logs_dir):
+    """2026-12-11 新增：这是防 sync_ohlcv.py 那类 bug 复发的回归测试——
+    同一个脚本名、同一天，不管调用 attach_file_log 多少次，root logger 上
+    只应该有一个对应的 FileHandler，不能每次调用都叠加一个。"""
+    p1 = attach_file_log("demo_script")
+    n1 = sum(1 for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler))
+    p2 = attach_file_log("demo_script")
+    n2 = sum(1 for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler))
+    assert str(p1) == str(p2)
+    assert n1 == 1
+    assert n2 == 1
+
+
+def test_setup_logging_without_stamped_false_matches_attach_file_log_path(_isolate_logs_dir):
+    """模拟 web/backend/routers/data.py 的包装器先 attach_file_log("sync_
+    ohlcv")，再由 sync_ohlcv.main() 自己的 setup_logging("sync_ohlcv", ...)
+    （去掉 stamped=False 之后）接棒——两边必须算出完全相同的路径，且
+    只产生一个 FileHandler，否则同一条日志会被写两份。"""
+    import web.backend.job_store as job_store_mod
+
+    token = job_store_mod._current_job_id.set("fake-job-id")
+    try:
+        job_store_mod.ensure_job_log_handler()
+        p1 = attach_file_log("sync_ohlcv")
+        n1 = sum(1 for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler))
+        # 不传 stamped（默认 True），和 sync_ohlcv.py 修复后的调用方式一致。
+        p2 = setup_logging(
+            "sync_ohlcv",
+            file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+            console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+        )
+        n2 = sum(1 for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler))
+        assert str(p1) == str(p2)
+        assert n1 == n2
+    finally:
+        job_store_mod._current_job_id.reset(token)
+
+
+def test_write_run_banner_appends_without_duplicating_on_second_attach(_isolate_logs_dir):
+    """同一天反复调用 attach_file_log 不应该每次都重复写一条启动横线——
+    第二次调用因为去重命中直接 return，不会走到 _write_run_banner。"""
+    path = attach_file_log("demo_script")
+    text1 = path.read_text(encoding="utf-8")
+    assert "demo_script 启动" in text1
+    attach_file_log("demo_script")
+    text2 = path.read_text(encoding="utf-8")
+    assert text1 == text2

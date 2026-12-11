@@ -55,6 +55,20 @@ _BASE_PARAMS_PATH = (
 )
 
 
+def _abort_checkpoint() -> None:
+    """2026-12-11 新增：这是一次网格搜索内部每组参数之间的检查点——80 组
+    参数每组都要跑一次完整区间回测，外层 overnight_backtest.py 的
+    steps.next() 只在"进这一步网格搜索"和"下一步"两处检查，80 组中间这一
+    段完全没有机会响应终止。和其它脚本同一个模式：延迟 import，离线跑
+    （没有 web 进程）时 ImportError 直接放行。"""
+    try:
+        from web.backend.job_store import check_job_aborted
+
+        check_job_aborted()
+    except ImportError:
+        return
+
+
 def _quiet_loggers() -> None:
     for name in (
         "zstock",
@@ -433,6 +447,7 @@ class RealGridSearchOptimizer:
         if workers <= 1 or ohlcv_data is None:
             self.results = []
             for job in jobs:
+                _abort_checkpoint()
                 i, params = job["combination_id"], job["params"]
                 logger.info("── 组合 %d/%d ── %s", i, len(jobs), params)
                 row = await self.run_one(
@@ -452,6 +467,7 @@ class RealGridSearchOptimizer:
                 )
                 self.results = []
                 for job in jobs:
+                    _abort_checkpoint()
                     i, params = job["combination_id"], job["params"]
                     logger.info("── 组合 %d/%d ── %s", i, len(jobs), params)
                     row = await self.run_one(
@@ -507,6 +523,15 @@ class RealGridSearchOptimizer:
                 }
                 done_n = 0
                 for fut in as_completed(future_map):
+                    # 注意：这条路径所有 job 在进这个循环前就已经一次性全部
+                    # submit 给进程池了（见上面 future_map 的构造），所以这里
+                    # 检查到终止只能让函数尽快 raise、不再继续等/处理剩下的
+                    # 结果——已经在跑的那些子进程不会被打断，`with pool:`
+                    # 退出时默认 shutdown(wait=True) 还是会等它们跑完。真正
+                    # 做到提交就能撤的话，需要改成分批提交（像
+                    # precompute_factors.py 那样批次间检查），这里先给出
+                    # "尽快停止排队等待"这一层，不改动提交方式本身。
+                    _abort_checkpoint()
                     job = future_map[fut]
                     done_n += 1
                     try:

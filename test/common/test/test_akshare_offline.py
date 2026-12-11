@@ -41,7 +41,13 @@ def test_fetch_ohlcv_index_and_stock(hs300_ohlcv, stock_ohlcv_by_code, monkeypat
             assert "399300" in symbol
             return idx
 
-        def stock_zh_a_daily(self, symbol, start_date, end_date, adjust):
+        # 2026-12-11：akshare 1.20.46 起 stock_zh_a_daily 重命名为
+        # stock_zh_a_hist_sina（多了一个 period 参数），fetch_ohlcv 已经
+        # 跟着改名调用，这里的假 ak 也要用新名字，否则 AttributeError 会被
+        # fetch_ohlcv 自己的 try/except 吞掉，返回空 DataFrame 让这条测试
+        # 看起来像是"数据没取到"，而不是"假对象函数名过时"。
+        def stock_zh_a_hist_sina(self, symbol, period, start_date, end_date, adjust):
+            assert period == "daily"
             assert "603201" in symbol or "sh603201" == symbol
             return stock_ak
 
@@ -57,7 +63,7 @@ def test_fetch_ohlcv_index_and_stock(hs300_ohlcv, stock_ohlcv_by_code, monkeypat
 
     # 000001 无前缀按股票路径（不是指数）
     class FakeAk2(FakeAk):
-        def stock_zh_a_daily(self, symbol, start_date, end_date, adjust):
+        def stock_zh_a_hist_sina(self, symbol, period, start_date, end_date, adjust):
             return stock_ak
 
         def stock_zh_index_daily(self, symbol):
@@ -79,7 +85,7 @@ def test_fetch_ohlcv_batch_and_empty(hs300_ohlcv, monkeypatch):
         def stock_zh_index_daily(self, symbol):
             return idx
 
-        def stock_zh_a_daily(self, symbol, start_date, end_date, adjust):
+        def stock_zh_a_hist_sina(self, symbol, period, start_date, end_date, adjust):
             return idx.rename(columns={"date": "date"})
 
     monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk())

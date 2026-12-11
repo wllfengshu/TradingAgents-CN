@@ -1,10 +1,12 @@
 """QMT 桥客户端与 stockdb 工具的离线测试。不连接真桥、不连接 stockdb。"""
 
 import json
+import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 
 import pandas as pd
+import pytest
 
 from zstock.common.utils.stockdb_utils import StockDbClient
 from zstock.common.utils.qmt_util import QMTUtil, to_qmt_code
@@ -113,6 +115,17 @@ def test_qmt_util_talks_to_bridge(monkeypatch):
         QMTUtil._instance = None
 
 
+class _RdCall:
+    """``rd.get(资源, code, day)`` 返回这个，``.do()`` 才真正取数——照抄
+    真实 stockdb SDK 的调用方式（见 stockdb_utils.py::get_money_flow）。"""
+
+    def __init__(self, result):
+        self._result = result
+
+    def do(self):
+        return self._result
+
+
 class _Sdk:
     def __init__(self):
         self.rd = self
@@ -130,16 +143,27 @@ class _Sdk:
             "000001": [{"trade_date": "2026-01-05", "close": 12}],
         }
 
-    def get_money_flow(self, security_list, start_date, end_date):
-        assert start_date == "2026-01-01"
-        return [{
-            "sec_code": "600000",
-            "date": "2026-01-05",
-            "net_amount_main": 123.5,
-            "net_pct_main": 1.5,
-            "net_amount_xl": 80.0,
-            "net_pct_xl": 0.8,
-        }]
+    def get(self, resource, code, day):
+        # 2026-12-11 修复：之前这个 fixture 只有 get_money_flow(...) 这个
+        # 整段区间批量接口，和生产实际调用的 rd.get("资金流", code, day)
+        # （单日单代码）完全不是同一个方法，这条测试从没真正跑过生产路径
+        # ——client.get_money_flow() 内部调 rd.get(...) 时 _Sdk 压根没有
+        # get 方法，AttributeError，是这次会话一直追踪的 15 个历史遗留
+        # 失败之一。这里按真实 stockdb 返回的原始字段名改（实测过一次真
+        # 实返回：main_net/jumbo_net/big_net/mid_net/small_net/main_in/
+        # main_out/retail_in/retail_out，没有任何百分比/占比字段）。
+        assert resource == "资金流"
+        assert code == "600000"
+        assert day == "20260105"
+        return _RdCall({
+            "code": code,
+            "date": int(day),
+            "main_net": 1235000.0,
+            "jumbo_net": 800000.0,
+            "big_net": -300000.0,
+            "mid_net": -400000.0,
+            "small_net": -100000.0,
+        })
 
 
 def test_stockdb_bars_and_money_flow_units():
@@ -149,9 +173,19 @@ def test_stockdb_bars_and_money_flow_units():
     bars = client.get_bars(["600000", "000001"], "2026-01-01", "2026-01-05")
     assert list(bars["600000"]["close"]) == [10.5]
     assert bars["600000"]["trade_date"].iloc[0] == "2026-01-05"
-    flow = client.get_money_flow(["600000"], "2026-01-01", "2026-01-05")
+    flow = client.get_money_flow(["600000"], "2026-01-05", "2026-01-05")
     row = flow["600000"].iloc[0]
-    assert row["main_net"] == 123.5
-    assert row["main_net_pct"] == 1.5
-    assert row["main_net_ratio"] == pd.Series([0.015]).iloc[0]
-    assert abs(row["xl_net_ratio"] - 0.008) < 1e-12
+    # main_net 落库单位万元：1,235,000 元 → 123.5 万元。
+    assert row["main_net"] == pytest.approx(123.5)
+    assert row["xl_net"] == pytest.approx(80.0)
+    # 2026-12-11 修复：main_net_pct/main_net_ratio/xl_net_pct/xl_net_ratio
+    # 这四个字段需要 turnover（当日 OHLCV 成交额）才能算占比，但 turnover
+    # 在这一层（单日单代码的 rd.get 调用）根本拿不到——sync_capital_flow.py
+    # ::_frames_to_df 才会把同日 OHLCV.amount 并进来再真正算。这里只能是
+    # NaN 占位，不能是 0.0（0.0 看起来像"真的没有资金流入"）。之前这里查
+    # 一个不存在的 stockdb key（main_net_pct/net_pct_main），_num_field
+    # 永远落到默认值 0.0，这正是用户在 Mongo 里看到的假数据的根源。
+    assert math.isnan(row["main_net_pct"])
+    assert math.isnan(row["main_net_ratio"])
+    assert math.isnan(row["xl_net_pct"])
+    assert math.isnan(row["xl_net_ratio"])

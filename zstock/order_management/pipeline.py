@@ -476,9 +476,26 @@ class OrderManagementPipeline:
         if prices_at is None:
             prices_at = self._default_prices_at
         applied: List[dict] = []
+
+        # 2026-12-11 新增：这个循环会一直跑到 15:00（真实下单场景下是几个
+        # 小时），之前完全不检查 web/backend/job_store 的终止标记——点"终止"
+        # 只会弹出"终止中，等待当前批次结束后停止"，但没有任何代码会真的
+        # 停下来，只能等到 15:00 自然收尾。这里和其它长任务同一个模式：
+        # 延迟 import，CLI/测试直接跑（没有 web 进程）时 ImportError 直接
+        # 放行。检查到终止直接让异常往上抛——不补做尾盘撤单/买回，终止请求
+        # 之后的真实状态要靠人去 QMT 客户端核对，不能假装"安全收尾"。
+        def _abort_checkpoint() -> None:
+            try:
+                from web.backend.job_store import check_job_aborted
+
+                check_job_aborted()
+            except ImportError:
+                return
+
         for now in times[1:]:
             if now.time() >= time_obj(15, 0):
                 break
+            _abort_checkpoint()
             prices = dict(price_map or {})
             if prices_at is not None:
                 prices.update(prices_at(now) or {})

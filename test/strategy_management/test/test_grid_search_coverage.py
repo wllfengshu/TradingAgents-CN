@@ -188,6 +188,53 @@ async def test_run_grid_search_sequential_mocked(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_run_grid_search_sequential_checks_abort(tmp_path, monkeypatch):
+    """2026-12-11 新增：这是一次网格搜索内部每组参数之间的检查点——80 组
+    参数每组都要跑一次完整区间回测，外层 overnight_backtest.py 的
+    steps.next() 只在"进这一步网格搜索"和"下一步"两处检查，中间完全没有
+    机会响应终止。这里采样 2 组参数，让假的 check_job_aborted 在第 2 次
+    被调用（也就是第 2 组参数开始前）时抛出，验证序列路径确实在第 2 组
+    之前就停了，不会把 2 组全跑完。"""
+    import types
+
+    opt = RealGridSearchOptimizer(output_dir=tmp_path)
+
+    async def _fake_one(params, *a, **k):
+        return {**params, "status": "success", "objective": 1.0, "total_return": 0.1,
+                "annualized_return": 0.08, "sharpe": 1.0, "calmar": 0.5,
+                "max_drawdown": -0.05, "annualized_vol": 0.1, "avg_turnover": 0.1,
+                "total_cost": 0.01, "rebalance_count": 1}
+
+    monkeypatch.setattr(opt, "run_one", _fake_one)
+    base = RealGridSearchOptimizer.baseline_params()
+    monkeypatch.setattr(opt, "sample_combinations", lambda *a, **k: [dict(base), dict(base)])
+
+    calls = {"n": 0}
+
+    def _fake_check_job_aborted():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("已手动终止")
+
+    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module.check_job_aborted = _fake_check_job_aborted
+    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+
+    with pytest.raises(RuntimeError, match="已手动终止"):
+        await opt.run_grid_search(
+            ohlcv_provider=lambda td: {},
+            start="2024-01-02",
+            end="2024-01-10",
+            capital=1e6,
+            fee=0.001,
+            max_combinations=2,
+            space_name="core",
+            workers=1,
+        )
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
 async def test_run_grid_parallel_fallback(tmp_path, monkeypatch):
     opt = RealGridSearchOptimizer(output_dir=tmp_path)
 

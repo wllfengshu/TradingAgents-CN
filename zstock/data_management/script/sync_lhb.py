@@ -190,9 +190,10 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 async def main(argv: Optional[List[str]] = None) -> int:
     from zstock.common.logging_setup import setup_logging
 
+    # 2026-12-11 去掉 stamped=False：和其它脚本保持一致，统一成"每天一个
+    # 日志文件"的约定。
     setup_logging(
         "sync_lhb",
-        stamped=False,
         file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
         console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
     )

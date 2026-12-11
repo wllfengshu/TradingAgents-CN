@@ -20,7 +20,9 @@ def test_fetch_ohlcv_failures(monkeypatch):
         def stock_zh_index_daily(self, symbol):
             raise RuntimeError("index down")
 
-        def stock_zh_a_daily(self, **kwargs):
+        # 2026-12-11：akshare 1.20.46 起改名为 stock_zh_a_hist_sina，
+        # fetch_ohlcv 已经跟着改名调用。
+        def stock_zh_a_hist_sina(self, **kwargs):
             raise RuntimeError("stock down")
 
     monkeypatch.setattr(aku, "_get_ak", lambda: Boom())
@@ -37,19 +39,13 @@ def test_fetch_all_stocks_empty(monkeypatch):
     assert aku.fetch_all_stocks() == []
 
 
-def test_sector_stocks_em_and_ths(monkeypatch):
+def test_sector_stocks_em_and_name_lookup(monkeypatch):
     class FakeAk:
         def stock_board_concept_cons_em(self, symbol):
             return pd.DataFrame({"代码": ["603201", "000060"]})
 
-        def stock_board_concept_info_ths(self, symbol):
-            return pd.DataFrame({"代码": ["601107"]})
-
         def stock_board_industry_cons_em(self, symbol):
             return pd.DataFrame({"代码": ["603201"]})
-
-        def stock_board_industry_info_ths(self, symbol):
-            return pd.DataFrame()
 
     monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk())
 
@@ -61,8 +57,12 @@ def test_sector_stocks_em_and_ths(monkeypatch):
         "BK1184", sector_name="贵金属", sector_type="concept"
     )
     assert "603201" in cons and "000060" in cons
-    ths = aku.fetch_sector_stocks("贵金属", sector_type="concept")
-    assert "601107" in ths
+    # 2026-12-11 修复：按名称查成分股之前会先试 stock_board_concept_info_ths/
+    # stock_board_industry_info_ths——这两个实测返回的是板块级汇总统计
+    # （列是"项目/值"），不是成分股列表，那条 THS 分支从写出来就不可能成功，
+    # 已经删掉；现在按名称查直接走 EM，和上面带 BK 代码那条路径殊途同归。
+    by_name = aku.fetch_sector_stocks("贵金属", sector_type="concept")
+    assert "603201" in by_name and "000060" in by_name
 
 
 def test_spot_cache_ttl(monkeypatch):

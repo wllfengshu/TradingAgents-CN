@@ -64,6 +64,12 @@ class NightlyScheduler:
         self.last_message: str = ""
         self.next_run: Optional[str] = None
         self.running = False
+        # 2026-12-11 新增：上次 _execute() 落盘的日志文件完整路径，不落盘
+        # （进程重启后清空，这只是给 web 层"立即跑夜跑"那次 Job 详情用的，
+        # 不是持久状态）。/api/jobs/scheduler/nightly 本身已经有独立的
+        # _pick_nightly_log_path() 扫盘逻辑，这里是给 job_store.run() 的
+        # job.result 补上同一份路径，不用再去翻日志文件才知道路径在哪。
+        self.last_log_file: Optional[str] = None
         self._task: Optional[asyncio.Task] = None
         self._load()
 
@@ -227,11 +233,21 @@ class NightlyScheduler:
 
             # Web 进程内不能 setup_logging（会拆掉 web_backend handler）；追加专用文件
             log_path = attach_file_log("nightly_pipeline")
+            self.last_log_file = str(log_path)
             logger.info("夜跑日志文件: %s", log_path)
             args = _parse_args([])
             code = await run_nightly(args)
             self.last_status = "ok" if code == 0 else "error"
-            self.last_message = "完成" if code == 0 else f"退出码 {code}"
+            if code == 0:
+                self.last_message = "完成"
+            else:
+                # 2026-12-11 新增：之前失败只留"退出码 1"，看不出六步里具体
+                # 哪一步、为什么——必须去翻当天完整日志文件才知道。run_nightly
+                # 现在把失败原因挂在 args.errors 上（见 nightly_pipeline.py），
+                # 这里拼成一行人能看懂的话。errors 为空（比如异常发生在
+                # run_nightly 返回之后的收尾代码）时才退回旧的"退出码 N"。
+                detail = "；".join(getattr(args, "errors", None) or [])
+                self.last_message = detail or f"退出码 {code}"
         except Exception as e:
             self.last_status = "error"
             self.last_message = str(e)[:240]

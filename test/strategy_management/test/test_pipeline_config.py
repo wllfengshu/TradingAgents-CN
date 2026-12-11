@@ -28,6 +28,16 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
                 "top_k": 5,
                 "weights": {"sector": 0.5},
                 "by_regime": {"reversal": {"top_k": 2}},
+                # 2026-12-11 修复：_apply_config_override 是和真实
+                # strategy_params.json 深合并，不是整段替换——这里不显式给
+                # candidate_n 的话，会悄悄继承真实配置当前的 candidate_n=4
+                # （真实生产已经从"预留一个远大于 top_k 的退出候选池"简化成
+                # "退出候选池和 top_k 同一个量级"），让下面 _exit_universe_n
+                # 的断言实际测的是生产配置的当前值，不是这里显式设置的值，
+                # 配置一变这条断言就会跟着漂移。显式给一个和 top_k 明显不同
+                # 的值，断言才是真的在测 _exit_universe_n 的 max(candidate_n,
+                # top_k) 公式本身，不依赖外部配置这一刻是多少。
+                "candidate_n": 30,
             },
             "sector_layer": {"top_sectors": 6, "gates": []},
             "dragon_layer": {"top_per_sector": 4},
@@ -48,7 +58,8 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
     assert pipe._cfg_top_per_sector() == 4
     assert pipe._cfg_top_k("reversal") == 2
     assert pipe._cfg_top_k("momentum") == 5
-    assert pipe._exit_universe_n("reversal") >= 20
+    # candidate_n=30 > top_k("reversal")=2，_exit_universe_n 应该取较大值。
+    assert pipe._exit_universe_n("reversal") == 30
     assert pipe._cfg_final_weights()["sector"] == 0.5
     assert pipe._cfg_layer_gates("sector_layer") == []
     assert pipe._cfg_layer_gates("missing_layer") is None

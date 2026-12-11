@@ -16,6 +16,17 @@ def scheduler(tmp_path, monkeypatch):
     state = tmp_path / "scheduler_state.json"
     monkeypatch.setattr(ns, "STATE_DIR", tmp_path)
     monkeypatch.setattr(ns, "STATE_PATH", state)
+    # 2026-12-11 新增：run_now()/_execute() 内部会调用真实的
+    # logging_setup.attach_file_log("nightly_pipeline")，这个函数没有被
+    # monkeypatch 过（只 patch 了 run_nightly/_parse_args），之前会直接往
+    # 项目真实的 logs/nightly_pipeline/<今天日期>.log 里写——这份文件是
+    # 「调度日志预览」在生产环境真正读取展示给用户的那份，被测试的
+    # "pipeline boom" 等假报错污染了，用户会在页面上看到这些测试产物。
+    # 把 project_root 重定向到 tmp_path，attach_file_log 落到
+    # tmp_path/logs/nightly_pipeline/ 下，不碰真实项目目录。
+    import zstock.common.logging_setup as logging_setup
+
+    monkeypatch.setattr(logging_setup, "project_root", lambda: tmp_path)
     # 重新构造，避免污染模块单例
     sched = ns.NightlyScheduler()
     return sched
@@ -62,6 +73,12 @@ async def test_run_now_ok_and_busy(scheduler, monkeypatch):
     out = await scheduler.run_now()
     assert out["last_status"] == "ok"
     assert out.get("accepted") is True
+    # 2026-12-11 新增：_execute() 落盘日志文件后要把路径记在
+    # scheduler.last_log_file 上，供 web/backend/routers/jobs.py 的
+    # scheduler:nightly job 把它塞进 job.result——之前点"详情"只能看到
+    # job.logs 里一行"夜跑日志文件: ..."，没有结构化字段。
+    assert scheduler.last_log_file
+    assert "nightly_pipeline" in scheduler.last_log_file
 
     scheduler.running = True
     busy = await scheduler.run_now()
@@ -99,6 +116,55 @@ async def test_run_now_background_returns_immediately(scheduler, monkeypatch):
     await asyncio.sleep(0.05)
     assert scheduler.running is False
     assert scheduler.last_status == "ok"
+
+
+@pytest.mark.asyncio
+async def test_run_now_failure_detail_surfaces_args_errors(scheduler, monkeypatch):
+    """2026-12-11 新增：run_nightly 返回非 0 退出码（没有抛异常）时，之前
+    last_message 永远是"退出码 N"，看不出六步里具体哪一步、为什么失败。
+    现在 run_nightly 把失败原因挂在 args.errors 上（见
+    nightly_pipeline.py::run_nightly），_execute() 要把它拼成人能看懂的
+    一行话，不是重新退回"退出码 N"。"""
+
+    async def _failed_without_raising(args):
+        args.errors = ["completeness: 最近 10 天全市场日线覆盖率 88.89% 低于阈值"]
+        return 1
+
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline.run_nightly",
+        _failed_without_raising,
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline._parse_args",
+        lambda argv=None: __import__("argparse").Namespace(),
+    )
+    out = await scheduler.run_now()
+    assert out["last_status"] == "error"
+    assert "退出码" not in out["last_message"]
+    assert "完整性抽查" in out["last_message"] or "覆盖率" in out["last_message"]
+
+
+@pytest.mark.asyncio
+async def test_run_now_failure_without_errors_falls_back_to_exit_code(scheduler, monkeypatch):
+    """args.errors 为空（比如 run_nightly 收尾代码本身炸了，还没来得及
+    append 到 errors）时，退回旧的"退出码 N"兜底，不能因为取不到 errors
+    就什么都不显示。"""
+
+    async def _failed_no_detail(args):
+        args.errors = []
+        return 1
+
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline.run_nightly",
+        _failed_no_detail,
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline._parse_args",
+        lambda argv=None: __import__("argparse").Namespace(),
+    )
+    out = await scheduler.run_now()
+    assert out["last_status"] == "error"
+    assert "退出码 1" in out["last_message"]
 
 
 @pytest.mark.asyncio

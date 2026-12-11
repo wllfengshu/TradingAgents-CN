@@ -53,7 +53,12 @@ def test_position_scale_overlay(strategy_params):
     assert red == 0.0 or red >= 0.0
 
     pipe = make_offline_pipeline(strategy_params)
-    assert pipe._cfg_top_k("reversal") == 3
+    # 2026-12-11 修复：真实 strategy_params.json 的 final_score 段现在是
+    # 扁平的 top_k=4，没有 by_regime 分 regime 覆盖这件事了（历史上曾经按
+    # regime 分过 3/5 两档，后来简化掉了）——"reversal" 没有专属覆盖时应该
+    # 和 "momentum" 一样落回同一个扁平 top_k，不该假设一个已经不存在的
+    # 分档值 3。
+    assert pipe._cfg_top_k("reversal") == int(strategy_params["final_score"]["top_k"])
     assert pipe._cfg_top_k("momentum") == int(strategy_params["final_score"]["top_k"])
     assert pipe._cfg_top_sectors() == int(strategy_params["sector_layer"]["top_sectors"])
     assert pipe._cfg_top_per_sector() == int(strategy_params["dragon_layer"]["top_per_sector"])
@@ -100,7 +105,10 @@ def test_empty_and_ranked_signals_schema(strategy_params):
     assert list(df["code"]) == ["603201", "000060"]
     assert df.iloc[0]["signal_type"] == "buy"
     assert df.attrs["regime"] == "momentum"
-    assert df.attrs["top_k"] == 5
+    # 2026-12-11 修复：硬编码的旧值 5 对应的是已经不存在的 by_regime 分档
+    # 配置；这里传进去的 top_k 本来就是 pipe._cfg_top_k("momentum")（上面
+    # 第 99 行），断言要跟同一个来源对比，不是另编一个固定数字。
+    assert df.attrs["top_k"] == pipe._cfg_top_k("momentum")
 
 
 class _FakeQS:

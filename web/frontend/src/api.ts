@@ -56,6 +56,7 @@ export const api = {
       body: JSON.stringify({ action, ...(extra || {}) }),
     }),
   latestStyleRun: () => request<StyleRunResult>('/api/data/style-runs/latest'),
+  latestLightRun: () => request<LightRunResult>('/api/data/light-runs/latest'),
   getJob: (id: string) => request<JobInfo>(`/api/jobs/${id}`),
   abortJob: (id: string) =>
     request<JobInfo>(`/api/jobs/${encodeURIComponent(id)}/abort`, { method: 'POST' }),
@@ -142,7 +143,7 @@ export const api = {
     if (q.end) params.set('end', q.end)
     if (q.filter) params.set('filter', q.filter)
     params.set('page', String(q.page || 1))
-    params.set('page_size', String(q.page_size || 50))
+    params.set('page_size', String(q.page_size || 10))
     return request<MongoQueryResult>(`/api/mongo/query?${params.toString()}`)
   },
 }
@@ -293,6 +294,20 @@ export type StyleRunResult = {
   plot_name?: string | null
   total_days?: number
   regime_counts?: Record<string, number>
+  latest?: Record<string, unknown>
+  preview?: Record<string, unknown>[]
+}
+
+export type LightRunResult = {
+  ok?: boolean
+  kind?: string
+  run_id: string
+  start?: string
+  end?: string
+  csv_name?: string
+  plot_name?: string | null
+  total_days?: number
+  grade_counts?: Record<string, number>
   latest?: Record<string, unknown>
   preview?: Record<string, unknown>[]
 }

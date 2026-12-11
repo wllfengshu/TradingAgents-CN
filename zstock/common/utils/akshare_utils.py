@@ -152,8 +152,17 @@ def fetch_ohlcv(
     full_code = f"{market}{code}"
 
     try:
-        df = ak.stock_zh_a_daily(
+        # 2026-12-11：akshare 1.20.46 起把 stock_zh_a_daily 重命名为
+        # stock_zh_a_hist_sina（旧名调用时只打印警告，返回空 DataFrame，
+        # 不抛异常——之前这里一直在用已经不存在的接口，真实抓取从没成功
+        # 过）。已用真实数据核实过新接口参数：symbol/start_date/end_date/
+        # adjust 同名同形状，只多了一个 period 参数（固定传 "daily"，这个
+        # 函数本身只做日线）；返回列名 date/open/high/low/close/volume/
+        # amount（没有 preClose，下面已有 shift(1) 兜底在算），和旧实现
+        # 预期的列完全兼容。
+        df = ak.stock_zh_a_hist_sina(
             symbol=full_code,
+            period="daily",
             start_date=st,
             end_date=et,
             adjust=adjust,
@@ -376,13 +385,6 @@ def fetch_sector_stocks(
             return [ak.stock_board_industry_cons_em]
         return [ak.stock_board_concept_cons_em, ak.stock_board_industry_cons_em]
 
-    def _ths_funcs():
-        if sector_type == 'concept':
-            return [ak.stock_board_concept_info_ths]
-        if sector_type == 'industry':
-            return [ak.stock_board_industry_info_ths]
-        return [ak.stock_board_concept_info_ths, ak.stock_board_industry_info_ths]
-
     # EM 路径（BK 代码）
     if _is_em_code(sector_code):
         query_name = sector_name or sector_code
@@ -399,17 +401,12 @@ def fetch_sector_stocks(
         logger.warning(f"fetch_sector_stocks({sector_code}, name={sector_name}) EM接口失败")
         return []
 
-    # THS 路径（中文名称）
-    for ths_func in _ths_funcs():
-        try:
-            df = ths_func(symbol=sector_code)
-            codes = _extract_codes(df)
-            if codes:
-                return codes
-        except Exception:
-            pass
-
-    # THS 也失败，尝试 EM
+    # 中文名称：akshare 当前版本没有"同花顺板块成分股"接口——之前这里调用
+    # 的 stock_board_concept_info_ths/stock_board_industry_info_ths 实测
+    # 返回的是板块级汇总统计（列是「项目/值」，比如涨跌幅/总市值这类指标），
+    # 不是成分股列表，_extract_codes 找不到「代码/code」列必然返回空，这个
+    # THS 分支从写出来就不可能成功，只会白跑一次网络请求、留一堆没用的
+    # WARNING 日志。成分股（按名称查）目前只有 EM 一条真正能用的路径。
     for em_func in _em_funcs():
         try:
             df = _em_call(em_func, symbol=sector_code, retries=1, delay=3.0)

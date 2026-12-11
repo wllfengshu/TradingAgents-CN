@@ -94,6 +94,21 @@ def _elapsed_str(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def _abort_checkpoint() -> None:
+    """2026-12-11 新增：之前这整个脚本（预检→预计算→IC测评→多年回测→
+    基准对比→三年网格→敏感性→汇总报告，实测过一次就是跑了 20 分钟才算完
+    228 个交易日里的 6 天）没有一处检查 web/backend/job_store 的终止标记，
+    点"终止"完全没用，只能等脚本自己跑完或崩溃。和 sync_ohlcv.py 等脚本
+    同一个模式：延迟 import，CLI 直接跑（没有 web 进程）时 ImportError
+    直接放行，不影响离线用法。"""
+    try:
+        from web.backend.job_store import check_job_aborted
+
+        check_job_aborted()
+    except ImportError:
+        return
+
+
 class _StepCounter:
     def __init__(self, total: int):
         self.total = total
@@ -101,6 +116,11 @@ class _StepCounter:
         self.t0 = time.time()
 
     def next(self, title: str) -> None:
+        # next() 是全脚本唯一一个在"预检/预计算/IC测评/每年每季度回测/
+        # 基准/三年网格每组/每个 OOS/敏感性每组/汇总报告"这些边界上都会被
+        # 调用的函数——放在这里检查一次终止标记，覆盖的粒度比挨个在十几处
+        # for 循环里分别加判断更全，也更不容易漏。
+        _abort_checkpoint()
         self.current += 1
         logger.info("")
         logger.info("=" * 70)
@@ -917,6 +937,10 @@ async def async_main(args: argparse.Namespace) -> int:
                 steps.next("因子 IC 测评: " + " / ".join(w[0] for w in windows))
                 eval_summaries: Dict[str, str] = {}
                 for label, estart, eend in windows:
+                    # steps.next() 只在这个循环开始前调用过一次（一句话带过
+                    # 全部窗口），循环本身不会像回测/网格那样每轮都过
+                    # steps.next()，这里单独补一次检查。
+                    _abort_checkpoint()
                     sp = await run_factor_eval(estart, eend, output_dir, label, plot=args.plot_eval, period=args.eval_period)
                     if sp:
                         eval_summaries[label] = sp

@@ -34,6 +34,7 @@ import {
   type FactorEvalDoc,
   type FactorEvalSummary,
   type JobInfo,
+  type LightRunResult,
   type NightlyStatus,
   type StyleRunResult,
 } from '../api'
@@ -82,6 +83,7 @@ function kindLabel(kind: string) {
     'data:factor_eval': '因子测评',
     'data:overnight_backtest': '隔夜回测',
     'data:style_detector': '市场风格检测',
+    'data:light_detector': '灯色检测',
     'scheduler:premarket': '立即跑盘前体检',
     backtest: '策略回测',
   }
@@ -102,11 +104,61 @@ function styleArtifactUrl(runId: string, filename: string) {
   return `/api/data/style-runs/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`
 }
 
+function lightArtifactUrl(runId: string, filename: string) {
+  return `/api/data/light-runs/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`
+}
+
 function regimeLabel(regime: string) {
   if (regime === 'momentum') return '动量'
   if (regime === 'reversal') return '反转'
   if (regime === 'neutral') return '中性'
   return regime
+}
+
+function gradeLabel(grade: string) {
+  if (grade === 'green') return '绿灯'
+  if (grade === 'yellow') return '黄灯'
+  if (grade === 'red') return '红灯'
+  return grade
+}
+
+function gradeTagColor(grade: string) {
+  if (grade === 'green') return 'success'
+  if (grade === 'yellow') return 'warning'
+  if (grade === 'red') return 'error'
+  return 'default'
+}
+
+// 「状态」字段把 Running/Disabled/Ready 糅在一起，容易被当成"正在跑/没在跑"
+// 而看不出"启用/禁用"这个独立维度（Ready 同样表示已启用，只是当前没在跑）。
+// 这里单独给一个只回答"定时任务本身开着还是关着"的 Tag，和下面的执行状态
+// Tag 分开摆，不用去猜「状态」那一行到底说的是哪件事。
+function enabledTag(enabled: boolean | undefined) {
+  if (enabled === undefined) return <Tag>未知</Tag>
+  return enabled ? <Tag color="success">已启用</Tag> : <Tag color="default">已禁用</Tag>
+}
+
+// 2026-12-11 新增：所有异步任务（data:*/scheduler:*/monitor:*/backtest）的
+// "详情"抽屉之前只展示 job.logs（受 /api/jobs/{id} 的条数上限约束），没有
+// 任何地方指出完整记录落在哪个文件——后端这些任务现在统一把完整路径塞进
+// job.result.log_file（见 web/backend/routers/data.py 等），这里优先读那个
+// 字段；没有的话（比如任务失败在拿到 log_file 之前就抛了异常）退回扫一遍
+// job.logs 里那行"日志文件: ..."，和 OrdersPage.tsx::logFileOf 同一个兜底
+// 思路。
+function jobLogFileOf(job: JobInfo): string | null {
+  const direct = asRecord(job.result).log_file
+  if (typeof direct === 'string' && direct) return direct
+  const line = (job.logs || []).find((l) => l.includes('日志文件:'))
+  if (!line) return null
+  const idx = line.indexOf('日志文件:')
+  return line.slice(idx + '日志文件:'.length).trim() || null
+}
+
+function schedulerExecTag(status: string | null | undefined) {
+  const s = status || 'Ready'
+  if (s === 'Running') return <Tag color="processing">执行中</Tag>
+  if (s === 'Disabled') return <Tag color="default">未启用</Tag>
+  return <Tag color="success">待命</Tag>
 }
 
 type TriggerKind =
@@ -120,10 +172,23 @@ type TriggerKind =
   | 'factor_eval'
   | 'overnight_backtest'
   | 'style_detector'
+  | 'light_detector'
 
 const TRIGGER_META: Record<
   TriggerKind,
-  { title: string; blurb: string; needsUniverse?: boolean; needsYearHint?: boolean }
+  {
+    title: string
+    blurb: string
+    needsUniverse?: boolean
+    needsYearHint?: boolean
+    // 2026-12-11 新增：隔夜回测的后端只用「结束日」和它所在的年份，上面
+    // 选的「开始日」从来没被传给它——选"近 2 日"实际会重新同步/预计算/
+    // 测评结束日所在整年（从 1 月 1 日算起）的数据，这是它比预期慢得多的
+    // 真正原因。这个字段标记哪些 kind 存在这种"选的区间不等于实际计算
+    // 区间"的情况，confirmTrigger 据此多弹一条 Alert 提前说明，不让用户
+    // 凭直觉以为选了几天就只算几天。
+    ignoresRangeStart?: boolean
+  }
 > = {
   ohlcv: { title: '同步日线', blurb: '从 stockdb 拉取日线 OHLCV 写入 Mongo。' },
   ohlcv_5m: { title: '同步 5 分钟', blurb: '从 stockdb 拉取 5 分钟 K 线写入 Mongo。' },
@@ -150,12 +215,19 @@ const TRIGGER_META: Record<
   },
   overnight_backtest: {
     title: '隔夜回测',
-    blurb: '按结束日跑隔夜研究脚本（可跳过网格）；偏研究流水线，不是单策略详情回测。',
+    blurb:
+      '只认「结束日」，默认会重新同步/预计算/测评结束日所在整年（从 1 月 1 日起）的数据，和上面选的开始日、天数无关——这是它比预期慢的主要原因，不是你选的区间变慢了。偏研究流水线，不是单策略详情回测。',
     needsYearHint: true,
+    ignoresRangeStart: true,
   },
   style_detector: {
     title: '市场风格检测',
-    blurb: '检测区间内市场风格/灯色，可出图。',
+    blurb: '检测区间内市场风格（动量/反转/中性），可出图。',
+  },
+  light_detector: {
+    title: '灯颜色检测',
+    blurb:
+      '逐日重放红/黄/绿灯状态机（和生产 sentiment.py 同一套沪深300收盘相对120日均线+连续确认天数的逻辑），可出图。',
   },
 }
 
@@ -168,6 +240,7 @@ export default function JobsPage() {
   const [evalDetail, setEvalDetail] = useState<FactorEvalDoc | null>(null)
   const [jobDetail, setJobDetail] = useState<JobInfo | null>(null)
   const [styleFallback, setStyleFallback] = useState<StyleRunResult | null>(null)
+  const [lightFallback, setLightFallback] = useState<LightRunResult | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [start, setStart] = useState(init.start)
@@ -279,7 +352,7 @@ export default function JobsPage() {
       base.skip_eval = false
       base.eval_year = Number(rangeEnd.slice(0, 4)) || new Date().getFullYear()
     }
-    if (kind === 'style_detector') {
+    if (kind === 'style_detector' || kind === 'light_detector') {
       base.plot = true
     }
     return base
@@ -299,6 +372,9 @@ export default function JobsPage() {
       Math.round((Date.parse(rangeEnd) - Date.parse(rangeStart)) / 86400000) + 1
     const modeLabel =
       UNIVERSE_OPTIONS.find((o) => o.value === universeMode)?.label || universeMode
+    // 结束日所在年份的 1 月 1 日——overnight_backtest 真正会用到的起点，
+    // 和上面选的开始日无关（见 TRIGGER_META.ignoresRangeStart 的说明）。
+    const actualYearStart = `${rangeEnd.slice(0, 4)}-01-01`
     Modal.confirm({
       title: `确认提交：${meta.title}`,
       width: 480,
@@ -306,7 +382,7 @@ export default function JobsPage() {
         <Space orientation="vertical" size={8} style={{ width: '100%', marginTop: 8 }}>
           <Text type="secondary">{meta.blurb}</Text>
           <div className="kv-row">
-            <Text type="secondary">区间</Text>
+            <Text type="secondary">{meta.ignoresRangeStart ? '你选的区间（不会被实际使用）' : '区间'}</Text>
             <Text>
               <Text code>
                 {rangeStart} ~ {rangeEnd}
@@ -316,6 +392,24 @@ export default function JobsPage() {
               </Text>
             </Text>
           </div>
+          {meta.ignoresRangeStart && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ margin: '4px 0' }}
+              title="实际计算区间与上面选的开始日无关"
+              description={
+                <>
+                  这个任务只用「结束日」，会按它所在的年份重新同步 OHLCV、预计算因子、跑
+                  IC 测评，实际区间是{' '}
+                  <Text code>
+                    {actualYearStart} ~ {rangeEnd}
+                  </Text>
+                  。选"近 2 日"不会只算 2 天，耗时取决于这个整年区间的长度。
+                </>
+              }
+            />
+          )}
           {meta.needsUniverse && (
             <div className="kv-row">
               <Text type="secondary">宇宙</Text>
@@ -391,8 +485,11 @@ export default function JobsPage() {
           const backtestId =
             typeof result.backtest_id === 'string' ? result.backtest_id : ''
           const runId = typeof result.run_id === 'string' ? result.run_id : ''
-          const counts = asRecord(result.regime_counts)
+          const isLight = j.kind === 'data:light_detector'
+          const counts = asRecord(isLight ? result.grade_counts : result.regime_counts)
           const latest = asRecord(result.latest)
+          const hasDetectorRunId =
+            j.kind === 'data:style_detector' || j.kind === 'data:light_detector'
           if (
             !evalId &&
             !backtestId &&
@@ -419,7 +516,23 @@ export default function JobsPage() {
                   回测 {backtestId.slice(0, 8)}…
                 </Link>
               )}
-              {runId && (
+              {runId && isLight && (
+                <>
+                  <Text style={{ fontSize: 12 }}>
+                    绿灯 {Number(counts.green) || 0} · 黄灯 {Number(counts.yellow) || 0} · 红灯{' '}
+                    {Number(counts.red) || 0}
+                  </Text>
+                  {typeof latest.grade === 'string' && (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      末日 {String(latest.trade_date || '')} · {gradeLabel(latest.grade)}
+                    </Text>
+                  )}
+                  <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setJobDetail(j)}>
+                    查看图表 / CSV
+                  </Button>
+                </>
+              )}
+              {runId && !isLight && (
                 <>
                   <Text style={{ fontSize: 12 }}>
                     动量 {Number(counts.momentum) || 0} · 反转 {Number(counts.reversal) || 0} · 中性{' '}
@@ -438,7 +551,7 @@ export default function JobsPage() {
               {!evalId &&
                 !backtestId &&
                 !runId &&
-                j.kind === 'data:style_detector' &&
+                hasDetectorRunId &&
                 (j.status === 'ok' || j.status === 'done') && (
                   <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setJobDetail(j)}>
                     查看最近产物
@@ -447,7 +560,7 @@ export default function JobsPage() {
               {!evalId &&
                 !backtestId &&
                 !runId &&
-                j.kind !== 'data:style_detector' &&
+                !hasDetectorRunId &&
                 (j.status === 'ok' || j.status === 'done') && (
                   <Text type="secondary">已完成</Text>
                 )}
@@ -583,25 +696,48 @@ export default function JobsPage() {
   ]
 
   const jobResult = asRecord(jobDetail?.result)
+  const isStyleJob = jobDetail?.kind === 'data:style_detector'
+  const isLightJob = jobDetail?.kind === 'data:light_detector'
+  // 2026-12-11 新增灯色检测后发现：styleRunId 之前只看 jobResult.run_id
+  // 存不存在，不管当前打开的是哪种任务——灯色检测的结果里也有 run_id，
+  // 打开一个灯色任务的详情会被这段误判成风格检测，拿 regime_counts（当然
+  // 取不到）去渲染，还会去请求根本不存在的 style_detection.csv/png（灯色
+  // 任务目录下只有 light_detection.csv/png）。这里按 jobDetail.kind 显式
+  // 分开两套，不再靠"有没有 run_id"这个两边都满足的弱信号区分。
   const styleMerged = {
     ...asRecord(styleFallback),
     ...jobResult,
   }
-  const styleRunId =
-    (typeof jobResult.run_id === 'string' && jobResult.run_id) ||
-    (typeof styleFallback?.run_id === 'string' ? styleFallback.run_id : '')
+  const styleRunId = isStyleJob
+    ? (typeof jobResult.run_id === 'string' && jobResult.run_id) ||
+      (typeof styleFallback?.run_id === 'string' ? styleFallback.run_id : '')
+    : ''
   const styleCounts = asRecord(styleMerged.regime_counts)
   const styleLatest = asRecord(styleMerged.latest)
   const stylePreview = Array.isArray(styleMerged.preview)
     ? (styleMerged.preview as Record<string, unknown>[])
     : []
 
+  const lightMerged = {
+    ...asRecord(lightFallback),
+    ...jobResult,
+  }
+  const lightRunId = isLightJob
+    ? (typeof jobResult.run_id === 'string' && jobResult.run_id) ||
+      (typeof lightFallback?.run_id === 'string' ? lightFallback.run_id : '')
+    : ''
+  const lightCounts = asRecord(lightMerged.grade_counts)
+  const lightLatest = asRecord(lightMerged.latest)
+  const lightPreview = Array.isArray(lightMerged.preview)
+    ? (lightMerged.preview as Record<string, unknown>[])
+    : []
+
   useEffect(() => {
-    if (!jobDetail || jobDetail.kind !== 'data:style_detector') {
+    if (!isStyleJob) {
       setStyleFallback(null)
       return
     }
-    const result = asRecord(jobDetail.result)
+    const result = asRecord(jobDetail?.result)
     if (typeof result.run_id === 'string' && result.run_id) {
       setStyleFallback(null)
       return
@@ -618,7 +754,31 @@ export default function JobsPage() {
     return () => {
       alive = false
     }
-  }, [jobDetail])
+  }, [jobDetail, isStyleJob])
+
+  useEffect(() => {
+    if (!isLightJob) {
+      setLightFallback(null)
+      return
+    }
+    const result = asRecord(jobDetail?.result)
+    if (typeof result.run_id === 'string' && result.run_id) {
+      setLightFallback(null)
+      return
+    }
+    let alive = true
+    void (async () => {
+      try {
+        const latest = await api.latestLightRun()
+        if (alive) setLightFallback(latest)
+      } catch {
+        if (alive) setLightFallback(null)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [jobDetail, isLightJob])
 
   return (
     <div className="page-stack">
@@ -698,10 +858,18 @@ export default function JobsPage() {
           到点后自动执行下面的「夜跑流水线」步骤。启用/禁用只管会不会每天自动响；
           「立即跑夜跑」= 现在按调度器默认回看天数跑一遍（不使用下方自选区间）。
         </Paragraph>
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary" style={{ marginRight: 8 }}>
+            当前定时任务状态：
+          </Text>
+          <Space size={6}>
+            {enabledTag(nightly?.enabled)}
+            {schedulerExecTag(nightly?.status)}
+          </Space>
+        </div>
         <Row gutter={[12, 12]}>
           <Col xs={24} md={12}>
             {[
-              { k: '状态', v: nightly?.status || '—' },
               { k: '上次运行', v: nightly?.last_run || '—' },
               { k: '上次结果', v: nightly?.last_status || '—' },
               { k: '上次信息', v: nightly?.last_message || '—' },
@@ -782,10 +950,18 @@ export default function JobsPage() {
               >
                 立即跑夜跑
               </Button>
-              <Button disabled={!!busy} onClick={() => void actNightly('enable')}>
+              <Button
+                disabled={!!busy}
+                loading={busy === 'enable'}
+                onClick={() => void actNightly('enable')}
+              >
                 启用
               </Button>
-              <Button disabled={!!busy} onClick={() => void actNightly('disable')}>
+              <Button
+                disabled={!!busy}
+                loading={busy === 'disable'}
+                onClick={() => void actNightly('disable')}
+              >
                 禁用
               </Button>
             </Space>
@@ -842,10 +1018,18 @@ export default function JobsPage() {
           到点收集调仓目标、系统日志和财经快讯，交给 AI 判断；风险达到阈值才发企微。
           「立即跑盘前」不使用下方自选区间。
         </Paragraph>
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary" style={{ marginRight: 8 }}>
+            当前定时任务状态：
+          </Text>
+          <Space size={6}>
+            {enabledTag(premarket?.enabled)}
+            {schedulerExecTag(premarket?.status)}
+          </Space>
+        </div>
         <Row gutter={[12, 12]}>
           <Col xs={24} md={12}>
             {[
-              { k: '状态', v: premarket?.status || '—' },
               { k: '上次运行', v: premarket?.last_run || '—' },
               { k: '上次结果', v: premarket?.last_status || '—' },
               { k: '上次信息', v: premarket?.last_message || '—' },
@@ -865,9 +1049,50 @@ export default function JobsPage() {
                 loading={busy === 'premarket-run'}
                 disabled={!!busy && busy !== 'premarket-run'}
                 onClick={() => {
+                  // 与 strategy_params.json::premarket_review 的默认值一致
+                  // （premarket_review.py::_load_config 的 setdefault）。
+                  const logLookbackHours = 16
+                  const newsLimit = 20
+                  const riskAlertThreshold = 'medium'
                   Modal.confirm({
                     title: '立即跑盘前体检？',
-                    content: '与每天到点自动执行相同：会调用 AI，风险达到阈值会发企微。',
+                    width: 520,
+                    content: (
+                      <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+                        <Text>
+                          用当前时刻立刻收集调仓目标 / 系统日志 / 财经快讯，交给 AI 判断，
+                          会调用真实的 AI 接口；风险达到阈值会发真实企微。本地报告无论如何都会写一份。
+                        </Text>
+                        <div>
+                          <Text strong>参数</Text>
+                          <div className="kv-row">
+                            <Text type="secondary">系统日志回看窗口</Text>
+                            <Text code>近 {logLookbackHours} 小时</Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">财经快讯条数</Text>
+                            <Text code>{newsLimit} 条</Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">企微推送阈值</Text>
+                            <Text code>risk_level ≥ {riskAlertThreshold}</Text>
+                          </div>
+                        </div>
+                        <div>
+                          <Text strong>将依次执行</Text>
+                          <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                            <li>收集最近一次调仓目标（影子账）</li>
+                            <li>收集系统日志（夜跑调度 / web_backend / QMT 桥错误）</li>
+                            <li>收集财经快讯</li>
+                            <li>交给 AI 分析，判定风险等级</li>
+                            <li>风险达到阈值才推送企微；本地报告始终写一份</li>
+                          </ol>
+                        </div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          提交后会出现在下方「执行结果」；本卡「调度日志」跟最新落盘文件。
+                        </Text>
+                      </Space>
+                    ),
                     okText: '开始执行',
                     cancelText: '取消',
                     onOk: () => actPremarket('run'),
@@ -1073,6 +1298,9 @@ export default function JobsPage() {
                 </Button>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('style_detector')}>
                   市场风格检测
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('light_detector')}>
+                  灯颜色检测
                 </Button>
               </Space>
             </Card>
@@ -1355,8 +1583,113 @@ export default function JobsPage() {
               </>
             )}
 
+            {lightRunId && (
+              <>
+                <Divider style={{ margin: '12px 0' }} />
+                <Text strong>灯色检测结果</Text>
+                {!jobResult.run_id && lightFallback?.run_id && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ margin: '8px 0' }}
+                    title="该任务未回传产物路径，已加载磁盘上最近一次灯色检测结果。"
+                  />
+                )}
+                <div className="kv-row">
+                  <Text type="secondary">区间</Text>
+                  <Text code>
+                    {String(lightMerged.start || '—')} ~ {String(lightMerged.end || '—')}
+                  </Text>
+                </div>
+                <div className="kv-row">
+                  <Text type="secondary">统计</Text>
+                  <Text>
+                    绿灯 {Number(lightCounts.green) || 0} · 黄灯{' '}
+                    {Number(lightCounts.yellow) || 0} · 红灯 {Number(lightCounts.red) || 0}（共{' '}
+                    {Number(lightMerged.total_days) || 0} 天）
+                  </Text>
+                </div>
+                {typeof lightLatest.grade === 'string' && (
+                  <div className="kv-row">
+                    <Text type="secondary">末日灯色</Text>
+                    <Text>
+                      {String(lightLatest.trade_date || '')} ·{' '}
+                      <Tag color={gradeTagColor(String(lightLatest.grade))} style={{ marginLeft: 4 }}>
+                        {gradeLabel(String(lightLatest.grade))}
+                      </Tag>
+                    </Text>
+                  </div>
+                )}
+                <Space wrap style={{ margin: '8px 0 12px' }}>
+                  <Button href={lightArtifactUrl(lightRunId, 'light_detection.csv')} target="_blank">
+                    下载 CSV
+                  </Button>
+                  {lightMerged.plot_name && (
+                    <Button
+                      type="primary"
+                      href={lightArtifactUrl(lightRunId, 'light_detection.png')}
+                      target="_blank"
+                    >
+                      打开图表
+                    </Button>
+                  )}
+                </Space>
+                {lightMerged.plot_name && (
+                  <img
+                    src={lightArtifactUrl(lightRunId, 'light_detection.png')}
+                    alt="light detection"
+                    style={{
+                      width: '100%',
+                      borderRadius: 8,
+                      border: '1px solid #eef2f7',
+                      background: '#fff',
+                    }}
+                  />
+                )}
+                {lightPreview.length > 0 && (
+                  <Table
+                    size="small"
+                    style={{ marginTop: 12 }}
+                    rowKey={(row) => String(row.trade_date)}
+                    pagination={false}
+                    dataSource={lightPreview}
+                    columns={[
+                      { title: '日期', dataIndex: 'trade_date', width: 120 },
+                      {
+                        title: '灯色',
+                        dataIndex: 'grade',
+                        render: (v: string) => (
+                          <Tag color={gradeTagColor(String(v || ''))}>{gradeLabel(String(v || ''))}</Tag>
+                        ),
+                      },
+                      {
+                        title: 'trend_gap',
+                        dataIndex: 'trend_gap',
+                        render: (v) => <Text code>{fmtCell(v)}</Text>,
+                      },
+                      {
+                        title: 'score',
+                        dataIndex: 'score',
+                        render: (v) => <Text code>{fmtCell(v)}</Text>,
+                      },
+                    ]}
+                  />
+                )}
+              </>
+            )}
+
             <Divider style={{ margin: '12px 0' }} />
-            <Text type="secondary">日志</Text>
+            {jobLogFileOf(jobDetail) && (
+              <div style={{ marginBottom: 8 }}>
+                <Text type="secondary">完整日志文件：</Text>
+                <Text code copyable style={{ fontSize: 12 }}>
+                  {jobLogFileOf(jobDetail)}
+                </Text>
+              </div>
+            )}
+            <Text type="secondary">
+              日志{jobDetail.logs?.length ? `（最近 ${Math.min(120, jobDetail.logs.length)} 条，共 ${jobDetail.logs.length} 条）` : ''}
+            </Text>
             <pre className="mono job-pre" style={{ marginTop: 8 }}>
               {(jobDetail.logs || []).slice(-120).join('\n') || '暂无日志'}
             </pre>

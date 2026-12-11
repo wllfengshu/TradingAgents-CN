@@ -897,7 +897,22 @@ class Backtester:
 
         self._warmup_book_history(index_rows, asset_hist, trade_dates[0])
 
+        # 2026-12-11 新增：这是回测的核心逐日循环（单次"策略回测"任务、
+        # overnight_backtest.py 里每一年/半年/季度的全量回测都走这里），之前
+        # 一天都不检查 web/backend/job_store 的终止标记——跑一整年要穿过
+        # 两三百个交易日，之前点"终止"只能等它自己跑完才会停。和
+        # sync_ohlcv.py/precompute_factors.py 同一个模式：延迟 import，
+        # 离线跑（没有 web 进程）时 ImportError 直接放行。
+        def _abort_checkpoint() -> None:
+            try:
+                from web.backend.job_store import check_job_aborted
+
+                check_job_aborted()
+            except ImportError:
+                return
+
         for i, td in enumerate(trade_dates):
+            _abort_checkpoint()
             self.strategy._hard_stop_block = set()
             day_ohlcv = ohlcv_provider(td) or {}
             nav_for_book = equity

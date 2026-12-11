@@ -123,7 +123,9 @@ async def test_score_signals_live_with_prebuilt(live_bundle, hs300_ohlcv, strate
     assert isinstance(df, pd.DataFrame)
 
     class _LoadQS:
-        async def get_all_stocks(self):
+        # 2026-12-11 修复：load_real_data 现在调 get_all_stocks(as_of=td)
+        # 做 PIT 过滤，这个假 QS 没跟上接口变化——不是生产代码的 bug。
+        async def get_all_stocks(self, as_of=None):
             docs = [{"code": c, "name": c, "is_st": False, "is_mainboard": True} for c in ohlcv]
             return docs, "fixture"
 

@@ -1,0 +1,17 @@
+{
+  "completed_steps": [
+    "preflight"
+  ],
+  "results": {
+    "preflight": {
+      "ok": false,
+      "issues": [
+        "MongoDB ping 失败: Task <Task pending name='Task-5638' coro=<JobStore._run_isolated_async() running at E:\\TradingAgents-CN\\web\\backend\\job_store.py:235> cb=[_run_until_complete_cb() at D:\\Python314\\Lib\\asyncio\\base_events.py:181]> got Future <Future pending cb=[_chain_future.<locals>._call_check_cancel() at D:\\Python314\\Lib\\asyncio\\futures.py:393]> attached to a different loop",
+        "stock_info 检查失败: Task <Task pending name='Task-5638' coro=<JobStore._run_isolated_async() running at E:\\TradingAgents-CN\\web\\backend\\job_store.py:235> cb=[_run_until_complete_cb() at D:\\Python314\\Lib\\asyncio\\base_events.py:181]> got Future <Future pending cb=[_chain_future.<locals>._call_check_cancel() at D:\\Python314\\Lib\\asyncio\\futures.py:393]> attached to a different loop"
+      ],
+      "strategy_params_exists": true
+    }
+  },
+  "output_dir": "E:\\TradingAgents-CN\\zstock\\strategy_management\\script\\output\\overnight_20261211_155259",
+  "updated_at": "2026-12-11T15:52:59.048987"
+}

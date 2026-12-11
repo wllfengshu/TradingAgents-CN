@@ -344,7 +344,14 @@ async def test_run_jan_window_with_exported_signals(
     assert len(result.equity_curve) >= 5
     assert result.equity_curve.iloc[0] > 0
     assert "total_return" in result.metrics
-    assert result.config_snapshot["rebalance_freq"] == 5
+    # 2026-12-11 修复：这里本来就是用 strategy_params["backtest"]["rebalance_freq"]
+    # 喂给 bt.run() 的（上面那行），但这条断言却硬编码了旧值 5——真实配置
+    # 早就改成了 10（这次会话一直在验证的换手/再平衡调参），喂进去的值和
+    # 断言的值不一致导致测试失败。改成和上面同一个来源，配置以后再变也不会
+    # 需要跟着改这条断言。
+    assert result.config_snapshot["rebalance_freq"] == int(
+        strategy_params["backtest"]["rebalance_freq"]
+    )
 
 
 @pytest.mark.asyncio
@@ -374,6 +381,40 @@ async def test_empty_trade_dates_raises():
             ohlcv_provider=lambda td: {},
             verbose=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_run_checks_abort_between_trading_days(monkeypatch, ohlcv_by_code, strategy_params):
+    """2026-12-11 新增：Backtester.run() 的逐日循环之前完全不检查
+    web/backend/job_store 的终止标记——单次策略回测、以及
+    overnight_backtest.py 里每一年/半年/季度的全量回测都走这个循环，跑一整
+    年要穿过两三百个交易日，之前点"终止"只能等它自己跑完才会停。这里用
+    一个假的 check_job_aborted，在第 2 次被调用时抛出，验证循环确实在
+    第 2 个交易日就停了，不会把 2024-01-02~2024-01-05 这几天全跑完。"""
+    import types
+
+    calls = {"n": 0}
+
+    def _fake_check_job_aborted():
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("已手动终止")
+
+    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module.check_job_aborted = _fake_check_job_aborted
+    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+
+    bt = Backtester(strategy_pipeline=make_offline_pipeline())
+    with pytest.raises(RuntimeError, match="已手动终止"):
+        await bt.run(
+            start_date="2024-01-02",
+            end_date="2024-01-05",
+            ohlcv_provider=make_ohlcv_provider_from_dict(ohlcv_by_code),
+            rebalance_freq=1,
+            verbose=False,
+            use_precomputed_factors=False,
+        )
+    assert calls["n"] == 2
 
 
 @pytest.mark.asyncio
