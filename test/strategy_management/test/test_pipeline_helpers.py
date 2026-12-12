@@ -23,11 +23,6 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
         "market_selection": {
             "strategy_blocks_new_on_red": True,
             "stops_on_red": True,
-            "position_scale_applied_in": "strategy",
-        },
-        "market_overlay": {
-            "by_regime": {"neutral": {"position_scale_yellow": 0.4}},
-            "position_scale_green": 0.9,
         },
         "dragon_layer": {"top_per_sector": 1, "gates": [{"name": "x"}]},
     }
@@ -48,11 +43,10 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
     assert pipe._factor_stops_on_red() is True
     assert pipe._allow_new_open_in_signals("green") is True
     assert pipe._allow_new_open_in_signals("red") is False
-    assert pipe._output_position_scale("yellow", 0.5, "neutral") == 1.0
-    pipe.config["market_selection"]["position_scale_applied_in"] = "factor"
-    assert pipe._output_position_scale("yellow", 0.5, "neutral") == 0.4
-    assert pipe._resolve_position_scale("green", 0.3, "momentum") == 0.9
-    assert pipe._resolve_position_scale("blue", 0.33) == 0.33
+    # 2026-12-12：market_overlay/position_scale_applied_in="factor" 分支和
+    # _output_position_scale/_resolve_position_scale 方法都已删除（生产一直
+    # 是 "strategy"，那条分支从未真正生效过）。funnel.py 现在直接写死
+    # `scale = 1.0`，没有方法可测，这两条断言随之删除。
 
     pipe.config["market_selection"] = {"strategy_blocks_new_on_red": False, "stops_on_red": False}
     assert pipe._allow_new_open_in_signals("red") is True

@@ -215,7 +215,11 @@ def _load_strategy_summary() -> List[str]:
         f"  rebalance: {cfg.get('backtest', {}).get('rebalance_freq', '?')} 天",
         f"  max_weight: {cfg.get('portfolio', {}).get('max_weight_per_stock', '?')}",
         f"  coop: {cfg.get('cooperative_force', {}).get('threshold_pct', '?')}",
-        f"  yellow_scale: {(cfg.get('market_overlay') or {}).get('position_scale_yellow', 'default')}",
+        # 2026-12-12：market_overlay 已删除（从未在生产里真正生效，见
+        # strategy_params.json 里的 _comment_market_overlay_removed）；
+        # 改成打印真正生效的 book_regime.equity_scale.style 黄灯仓位系数。
+        f"  neutral_yellow_scale: {(cfg.get('book_regime', {}).get('equity_scale', {}).get('light') or {}).get('yellow', '?')}"
+        f"×{(cfg.get('book_regime', {}).get('equity_scale', {}).get('style') or {}).get('neutral', '?')}",
     ]
 
 

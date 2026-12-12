@@ -52,10 +52,9 @@ class _Host(SignalFunnelMixin):
     def _factor_stops_on_red(self) -> bool:
         return bool((self.config.get("market_selection") or {}).get("factor_stop_on_red", True))
 
-    def _output_position_scale(self, grade: str, m1_scale: float, regime: str = "neutral") -> float:
-        if grade == "red":
-            return 0.0
-        return float(m1_scale)
+    # 2026-12-12 删除：_output_position_scale 这个鸭子类型 stub——funnel.py
+    # 的 _run_funnel 已经改成直接写死 `scale = 1.0`，不再调用
+    # self._output_position_scale(...)，这个 stub 已经没有任何调用方。
 
     def _universe_mode(self) -> str:
         return str(self.config.get("universe_mode") or "funnel")

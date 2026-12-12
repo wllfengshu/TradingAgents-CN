@@ -11,7 +11,8 @@
     "attack_skip_neutral_on_green": true,
     "etf_hard_stop_enabled": true,
     "etf_hard_stop_pct": -0.06,
-    "industry_rel_index_gate": 0.0,
+    "_comment_industry_rel_index_gate": "2026-12-12 从 0.0 改为 0.01：ETF 轮动准入门槛从'不输大盘即可'提高到'至少跑赢1个百分点'。7 年（2020-2026）回测验证过：均值年化从 6.25% 提升到 6.97%，5 年改善（2021/2025 提升明显）、2 年变差（2020/2024，温和上涨但动量不够强的年份）。采纳前已明确接受这个权衡，详见 docs/decisions.md。",
+    "industry_rel_index_gate": 0.01,
     "industry_exit_confirm_days": 2,
     "industry_min_positive_mom": 2,
     "industry_narrow_max_weight": 0.3,
@@ -37,12 +38,13 @@
       "561360",
       "513500"
     ],
-    "defense_policy_weight": 0.4,
-    "defense_bank_weight": 0.3,
-    "defense_gold_weight": 0.3,
+    "_comment_low_vol_weights": "2026-12-12 新增：低波防御 sleeve 的权重，之前硬编码在 strategy_low/allocation.py 的模块常量里（JSON 配置改了不会有任何效果）。low_vol_bond30_weight/low_vol_bond10_weight 是固定档（各默认 35%），low_vol_sleeve_weight 是黄金/银行二选一那档（默认 30%，都不达标时平分给两只国债）。原来这里还有 defense_policy_weight/defense_bank_weight/defense_gold_weight 三个键，核实过从未被任何代码读取（纯摆设），已删除。",
+    "low_vol_bond30_weight": 0.35,
+    "low_vol_bond10_weight": 0.35,
+    "low_vol_sleeve_weight": 0.3,
     "equity_scale": {
       "light": {"green": 1.0, "yellow": 0.5, "red": 0.0},
-      "style": {"momentum": 1.0, "neutral": 0.7, "reversal": 0.4},
+      "style": {"momentum": 1.0, "neutral": 0.5, "reversal": 0.2},
       "cap": 0.4
     },
     "industry_budget": null,
@@ -73,17 +75,11 @@
       "start_percentile": 0.70,
       "max_percentile": 0.90
     },
-    "stock_sleeve_drawdown_lock": {
-      "_comment": "2026-12-09 关闭：锁触发后把股票仓位清零，但解锁判断用的『股票sleeve自己的净值』正是用实际持仓权重算的——权重清零后这个净值永远冻结在触发那一刻，只能等灯色变化解锁，和市场是否真的回血无关。2026全年实测：完全不锁 年化9.40%/回撤-10.91%，锁着（任何回血阈值，因为上述漏洞根本不会触发）年化4.34%/回撤-13.46%，两个维度都更差，所以关掉。要重新启用，得先把『锁住期间的影子净值』这套机制做出来，不能只调 trigger_drawdown。",
-      "enabled": false,
-      "peak_lookback_days": 120,
-      "trigger_drawdown": -0.08
-    }
+    "_comment_stock_sleeve_drawdown_lock_removed": "2026-12-12 删除：stock_sleeve_drawdown_lock 这个配置块核实过在 zstock/strategy_management/*.py 里完全没有任何代码读取——2026-12-09 关闭时留下的注释说『解锁判断用的股票 sleeve 净值在权重清零后永远冻结』这个设计缺陷，看起来对应的实现代码后来被整段移除了，只留下这个配置块和注释，是真正的死代码，不是『实现了但关闭』。要重新做这个机制，需要先重新设计解锁判断（不能只读这个块的注释）。"
   },
   "market_selection": {
     "stops_on_red": false,
-    "strategy_blocks_new_on_red": true,
-    "position_scale_applied_in": "strategy"
+    "strategy_blocks_new_on_red": true
   },
   "style_switching": true,
   "backtest": {
@@ -167,8 +163,7 @@
     "entry_confirm_days": 1
   },
   "portfolio": {
-    "max_weight_per_stock": 0.1,
-    "max_sector_exposure": 0.4
+    "max_weight_per_stock": 0.1
   },
   "turnover_control": {
     "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效。buffer_threshold 从 0.25 调到 0.10：在 2024/2025/2026 三年（不是只在单一年份上调参，避免过拟合）分别测过 0/0.10/0.25，0.25 在 2025 这种快速轮动市场里挡掉太多合理换仓（毛收益从 19.71% 掉到 13.87%，回撤/成本几乎没变），0 在 2026 又明显最差；0.10 是三年里唯一没有在任何一年明显垫底的，按“跨周期稳健”而不是“单年最优”选的。min_hold_days 暂维持 0，是否抬高留给后续单独验证。",
@@ -183,24 +178,12 @@
     "min_stock_price": 5,
     "trend_trail_pct": -0.05,
     "rank_percentile_threshold": 0.85,
-    "consecutive_days_out_of_candidates": 3,
-    "flat_after_bad_days": 5,
-    "no_signal_action": "hold",
-    "no_signal_reduce_scale": 0.5,
+    "_comment_no_signal_mechanism_removed": "2026-12-12 删除：flat_after_bad_days/no_signal_action/no_signal_reduce_scale 这三个键驱动的'连续N天无信号就减仓/清仓'机制，核实过在 backtester.py 里判断用的 rebalance_status=='no_signals' 这个状态值从未被真正产生过（book_result() 无条件返回 status='success'），是永远不可能触发的死代码；且就算触发，清空的是股票+ETF+低波合在一起的完整账本，会把不该动的防御仓位也清掉，是真实设计缺陷。backtester.py 对应的 _handle_no_signal_exit 方法和调用分支已一并删除。",
     "_comment_liquidity": "2026-12-10 新增：全链路（选股→下单）之前没有任何流动性筛选，M3 龙头候选可能是日均成交额很薄的小票，回测按开盘/收盘价直接成交的假设在实盘会失真（滑点大、甚至成交不掉）。min_avg_amount 是沿用之前筛 ETF 流动性时你自己定的'日均成交额≥2000万底线'框架，不是新发明的数字。只挡新买入，已经持有的不因为这条被强制卖出（强制卖一只流动性已经变差的票本身就是另一个流动性风险，不该用这条机械触发）。历史不够 liquidity_window 天的，和报价缺失同样处理：不能悄悄放行。",
     "min_avg_amount": 20000000,
     "liquidity_window": 20
   },
-  "market_overlay": {
-    "position_scale_yellow": 0.6,
-    "position_scale_green": 1.0,
-    "by_regime": {
-      "momentum": {
-        "position_scale_yellow": 0.85,
-        "position_scale_green": 1.0
-      }
-    }
-  },
+  "_comment_market_overlay_removed": "2026-12-12 删除：market_overlay 配置段只有在 market_selection.position_scale_applied_in=\"factor\" 时才会被读取（pipeline.py::_resolve_position_scale），但生产配置一直是 \"strategy\"，这个分支从未在生产/回测里真正走到过。对应的 _resolve_position_scale 方法和这个配置段已一并删除，_output_position_scale 现在始终返回 1.0。",
   "target_equity": {
     "enabled": false,
     "by_context": {
@@ -395,8 +378,7 @@
     }
   },
   "portfolio_optimization": {
-    "fill_weights_to_position_scale": true,
-    "max_single_stock_cap": 0.1
+    "fill_weights_to_position_scale": true
   },
   "intraday_risk": {
     "_comment": "2026-12-08 起只做浮盈保护：浮盈超过 profit_activate_pct 才跟踪当日峰值，回撤 profit_dd 就卖。删掉了之前的 position_dd/intraday_dd 无差别止损（回测证明净拖累收益、不防回撤）。阈值按百分比不按金额，不随账户规模变化。",

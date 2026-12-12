@@ -1,0 +1,24 @@
+{
+  "id": "year_2020_relgate01",
+  "status": "ok",
+  "started_at": "2026-12-12T13:36:06",
+  "book_regime": {
+    "industry_rel_index_gate": 0.01
+  },
+  "exit_rules": {},
+  "elapsed_sec": 451.4,
+  "total_return": 0.030490227818243065,
+  "annualized_return": 0.031637176789462096,
+  "max_drawdown": -0.16847729296890812,
+  "sharpe": 0.3244179221836218,
+  "rebalance_count": 243,
+  "total_cost": 0.039113891566216544,
+  "total_return_gross": 0.07160501337256608,
+  "avg_turnover": 0.0778541924346884,
+  "output_dir": "output/night_bt/year_2020_relgate01",
+  "2020_ret": 0.030490227818243287,
+  "2020_ann": 0.03163717678946232,
+  "2020_sharpe": 0.3244179221836218,
+  "2020_mdd": -0.16847729296890768,
+  "2020_days": 243.0
+}

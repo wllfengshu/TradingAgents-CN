@@ -63,10 +63,16 @@ class SignalFunnelMixin:
         """M1→M5 共用漏斗。返回 early_exit / ranked_all / funnel，由入口转 DataFrame 或 list。"""
         td = trade_date
         grade = str(sentiment.get("market_risk_level") or "yellow")
-        m1_scale = float(sentiment.get("position_scale_factor", 1.0))
 
         if grade == "red" and self._factor_stops_on_red():
-            scale = self._output_position_scale(grade, m1_scale, regime="neutral")
+            # 2026-12-12 删除：这里原来调用 self._output_position_scale(grade,
+            # m1_scale, regime=...)，但那个方法已经确认是恒返回 1.0 的死代码
+            # （position_scale_applied_in="factor" 分支从未在生产里生效），
+            # m1_scale（M1 因子层自己算的仓位系数）传进去也完全被忽略——
+            # 直接写死 1.0，不再假装这是一个可配置的计算结果。真正的仓位
+            # 缩放在组合层（book_regime.equity_scale，见
+            # sleeve_combine.equity_budget）。
+            scale = 1.0
             logger.info(f"🔴 {td} 市场红灯，因子链终止")
             return {
                 "early_exit": True,
@@ -82,7 +88,8 @@ class SignalFunnelMixin:
 
         style_info = await self._detect_style(td, index_df)
         regime = str(style_info.get("regime") or "neutral")
-        scale = self._output_position_scale(grade, m1_scale, regime=regime)
+        # 见上面红灯分支的同一条注释：_output_position_scale 已删除，固定 1.0。
+        scale = 1.0
         rank_grade = grade
         if (
             str(grade).lower() == "yellow"

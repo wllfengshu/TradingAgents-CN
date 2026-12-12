@@ -173,19 +173,11 @@ def test_backtester_scale_helpers_and_stops():
     )
     assert len(h2) == 1
 
-    new, reason = bt._handle_no_signal_exit(
-        holdings, bad_streak=1, flat_after_bad_days=5, action="reduce", reduce_scale=0.5
-    )
-    assert reason == "reduce_no_signals"
-    assert float(new["weight"].sum()) == pytest.approx(0.25)
-    flat, reason2 = bt._handle_no_signal_exit(
-        holdings, bad_streak=1, flat_after_bad_days=5, action="flat", reduce_scale=0.5
-    )
-    assert flat.empty and reason2 == "flat_no_signals"
-    empty, reason3 = bt._handle_no_signal_exit(
-        holdings, bad_streak=5, flat_after_bad_days=3, action="hold", reduce_scale=0.5
-    )
-    assert empty.empty and reason3 == "flat_after_bad_days"
+    # 2026-12-12 删除：这里原来还测 Backtester._handle_no_signal_exit 的
+    # reduce/flat/flat_after_bad_days 三种分支，这个方法已经删除——核实过
+    # 调用它的唯一分支（run() 里 `if rebalance_status == "no_signals":`）
+    # 判断的状态值从未被真正产生过，是永远不可能触发的死代码，详见
+    # backtester.py run() 对应位置的注释。
 
 
 def test_append_book_bars_nan_and_nonpositive():

@@ -177,6 +177,13 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         # 排名组合，样本外 IC 检验更稳健，见 strategy_etf/rotation.py 顶部
         # 注释）。只影响 gate 通过之后的排序，不改变 gate 本身。
         "industry_rank_score": str(br.get("industry_rank_score", "momentum") or "momentum"),
+        # 2026-12-12 新增：低波防御 sleeve 的三档权重，之前硬编码在
+        # strategy_low/allocation.py 的模块常量里（WEIGHT_30Y/WEIGHT_10Y/
+        # WEIGHT_SLEEVE），JSON 配置改了不会有任何效果。默认值和原硬编码值
+        # 完全一致，不改变现有行为，只是现在可以通过配置覆盖。
+        "low_vol_bond30_weight": float(br.get("low_vol_bond30_weight", 0.35) or 0.35),
+        "low_vol_bond10_weight": float(br.get("low_vol_bond10_weight", 0.35) or 0.35),
+        "low_vol_sleeve_weight": float(br.get("low_vol_sleeve_weight", 0.30) or 0.30),
     }
 
 

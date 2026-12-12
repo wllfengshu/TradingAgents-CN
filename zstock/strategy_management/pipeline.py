@@ -402,18 +402,15 @@ class StrategyPipeline(SignalFunnelMixin):
             return False
         return not self._factor_stops_on_red()
 
-    def _output_position_scale(
-        self, grade: str, m1_scale: float, regime: str = "neutral"
-    ) -> float:
-        """因子层仓位系数。
-
-        策略层还有 target_equity 与红灯强制 0。此处在
-        position_scale_applied_in=strategy 时输出 1.0，把仓位交给组合层。
-        """
-        ms = self._market_selection()
-        if str(ms.get("position_scale_applied_in", "factor")).strip().lower() == "strategy":
-            return 1.0
-        return self._resolve_position_scale(grade, m1_scale, regime)
+    # 2026-12-12 删除：_output_position_scale/_resolve_position_scale。
+    # 原来 _output_position_scale(grade, m1_scale, regime) 在
+    # position_scale_applied_in="strategy"（生产一直用这个值）时无条件
+    # 返回 1.0，三个参数全部被忽略；核实过"factor"分支（会读 m1_scale 和
+    # market_overlay 配置）从未在生产/回测里真正走到过。保留一个"参数
+    # 都在、逻辑不在"的方法只会误导后来人以为改 m1_scale 或配置能影响
+    # 结果——两个调用点（funnel.py）已经改成直接写 `scale = 1.0`，仓位
+    # 缩放交给组合层（book_regime.equity_scale，见
+    # sleeve_combine.equity_budget）。
 
     def _resolve_m4_gate_settings(
         self,
@@ -422,30 +419,6 @@ class StrategyPipeline(SignalFunnelMixin):
         grade: str,
     ) -> Tuple[float, str, int]:
         return resolve_force_gate_settings(coop_cfg, regime, grade)
-
-    def _resolve_position_scale(
-        self, grade: str, scale: float, regime: str = "neutral"
-    ) -> float:
-        """market_overlay 覆盖 M1 默认黄/绿灯仓位；支持 by_regime。"""
-        overlay = self.config.get("market_overlay") or {}
-        by_regime = overlay.get("by_regime") or {}
-        sub = by_regime.get(regime) or by_regime.get(str(regime))
-        if isinstance(sub, dict):
-            key = {
-                "green": "position_scale_green",
-                "yellow": "position_scale_yellow",
-                "red": "position_scale_red",
-            }.get(str(grade), "")
-            if key and sub.get(key) is not None:
-                return float(sub[key])
-        key = {
-            "green": "position_scale_green",
-            "yellow": "position_scale_yellow",
-            "red": "position_scale_red",
-        }.get(str(grade), "")
-        if key and overlay.get(key) is not None:
-            return float(overlay[key])
-        return float(scale)
 
     def _get_active_factors(
         self, regime: str = "neutral", grade: Optional[str] = None

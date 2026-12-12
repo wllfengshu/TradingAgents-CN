@@ -199,6 +199,46 @@ def _night_experiments() -> List[Dict[str, Any]]:
             "end": END_DEFAULT,
             "book_regime": {"industry_rank_score": "combo"},
         },
+        # —— 2026-12-12 临时验证用：三个参数敏感性，全部覆盖 2020-2026 共 7 年
+        # （不只测调参常用的 2025/2026，避免又一次只在重度调参年份上验证）：
+        #   1) drawdown_brake.start_drawdown 12%→10%
+        #   2) industry_rel_index_gate 0.0→0.01（ETF 轮动准入门槛从"不输大盘"
+        #      提高到"至少跑赢1个百分点"）
+        #   3) vol_target 25%→20%（ETF 轮动子组合目标年化波动收紧）
+        # 跑完对比后视结果决定是否采纳为新默认值，这组实验本身用完即可删除。
+        *[
+            {
+                "id": f"year_{y}_dd10",
+                "start": f"{y}-01-01",
+                "end": (f"{y}-12-31" if y < 2026 else END_DEFAULT),
+                "book_regime": {
+                    "drawdown_brake": {
+                        "enabled": True,
+                        "start_drawdown": 0.10,
+                        "max_drawdown": 0.20,
+                    }
+                },
+            }
+            for y in range(2020, 2027)
+        ],
+        *[
+            {
+                "id": f"year_{y}_relgate01",
+                "start": f"{y}-01-01",
+                "end": (f"{y}-12-31" if y < 2026 else END_DEFAULT),
+                "book_regime": {"industry_rel_index_gate": 0.01},
+            }
+            for y in range(2020, 2027)
+        ],
+        *[
+            {
+                "id": f"year_{y}_vol20",
+                "start": f"{y}-01-01",
+                "end": (f"{y}-12-31" if y < 2026 else END_DEFAULT),
+                "book_regime": {"vol_target": 0.20},
+            }
+            for y in range(2020, 2027)
+        ],
         # —— 2025/2026 回撤刹车敏感性（drawdown_brake 是实际生效的键；只用 2025/2026 数据，不碰 2020-2024）——
         {
             "id": "cold25_brake_default",

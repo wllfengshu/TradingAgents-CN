@@ -46,12 +46,11 @@ async def test_detect_style_query_failure_is_neutral(strategy_params):
 
 
 def test_position_scale_overlay(strategy_params):
-    pipe = make_offline_pipeline(strategy_params)
-    yellow = pipe._resolve_position_scale("yellow", 0.4, regime="momentum")
-    assert 0.0 <= yellow <= 1.0
-    red = pipe._resolve_position_scale("red", 0.0, regime="reversal")
-    assert red == 0.0 or red >= 0.0
-
+    # 2026-12-12：_output_position_scale/_resolve_position_scale/
+    # market_overlay 都已删除（生产 position_scale_applied_in 一直是
+    # "strategy"，那个分支从未真正生效过）；funnel.py 现在直接写死
+    # `scale = 1.0`，没有方法可测，这个函数名保留只是为了不打乱下面
+    # 仍然有效的 top_k 断言。
     pipe = make_offline_pipeline(strategy_params)
     # 2026-12-11 修复：真实 strategy_params.json 的 final_score 段现在是
     # 扁平的 top_k=4，没有 by_regime 分 regime 覆盖这件事了（历史上曾经按

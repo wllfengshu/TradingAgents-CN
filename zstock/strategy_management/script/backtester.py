@@ -824,12 +824,7 @@ class Backtester:
                 (cfg_runtime.get("risk_management") or {}).get("hard_stop_loss_pct", -0.08),
             )
         )
-        flat_after_bad_days = int(exit_cfg.get("flat_after_bad_days", 5))
-        no_signal_action = str(exit_cfg.get("no_signal_action", "hold"))
-        no_signal_reduce_scale = float(exit_cfg.get("no_signal_reduce_scale", 0.5))
         hard_stops_enabled = bool(exit_cfg.get("hard_stop_enabled", True))
-
-        bad_streak = 0  # 连续无信号天数
 
         adaptive_cfg = cfg_runtime.get("adaptive_rebalance") or {}
         use_adaptive = bool(adaptive_cfg.get("enabled"))
@@ -1150,75 +1145,19 @@ class Backtester:
                 elif book_on:
                     days_since_rebalance += 1
 
-                # ── 无信号：减仓或继续持有 ──
-                if rebalance_status == "no_signals":
-                    bad_streak += 1
-                    new_holdings, exit_reason = self._handle_no_signal_exit(
-                        last_holdings,
-                        bad_streak=bad_streak,
-                        flat_after_bad_days=flat_after_bad_days,
-                        action=no_signal_action,
-                        reduce_scale=no_signal_reduce_scale,
-                        force_exit_codes=None,
-                    )
-                    costs = self.strategy._turnover_controller.estimate_trading_costs(
-                        current_holdings=last_holdings,
-                        new_holdings=new_holdings,
-                        total_capital=equity,
-                    )
-                    reb_turnover = float(costs.get("turnover", 0.0))
-                    reb_cost = float(costs.get("cost_pct", 0.0))
-                    day_turnover += reb_turnover
-                    day_cost += reb_cost
-                    equity *= (1.0 - reb_cost)
-                    new_holdings = self._attach_entry_meta(
-                        new_holdings, last_holdings, last_prices, day_ohlcv, td
-                    )
-                    last_holdings, last_prices = self._commit_holdings(
-                        new_holdings, last_prices, day_ohlcv, td
-                    )
-                    n_holdings_today = (
-                        len(last_holdings) if last_holdings is not None else 0
-                    )
-                    trades.append({
-                        "trade_date": td,
-                        "turnover": day_turnover,
-                        "cost_pct": day_cost,
-                        "cost_amount": costs.get("cost_amount", 0.0),
-                        "n_holdings": n_holdings_today,
-                        "top_holding": None,
-                        "top_weight": 0.0,
-                        "risk_status": exit_reason,
-                        "risk_issues": f"bad_streak={bad_streak};grade={market_grade}",
-                        "position_scale": 0.0,
-                        "book_state": decision.state if decision is not None else "",
-                        "market_grade": market_grade,
-                        "regime": last_regime,
-                        "stock_day_ret": day_sleeve_returns["stock"],
-                        "etf_day_ret": day_sleeve_returns["industry_etf"],
-                        "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],
-                    })
-                    holdings_log.append({
-                        "trade_date": td,
-                        "n_holdings": n_holdings_today,
-                        "turnover": day_turnover,
-                        "cost_pct": day_cost,
-                        "holdings": (
-                            last_holdings.to_dict(orient="records")
-                            if last_holdings is not None and not last_holdings.empty
-                            else []
-                        ),
-                    })
-                    if verbose:
-                        logger.info(
-                            f"  🚪 {td} 无信号退出: {exit_reason} "
-                            f"streak={bad_streak} grade={market_grade} "
-                            f"持仓={n_holdings_today}"
-                        )
-                    rebalance_status = exit_reason
-
-                elif rebalance_status == 'success':
-                    bad_streak = 0 if market_grade != "red" else bad_streak + 1
+                # 2026-12-12 删除：这里原来有一个 `if rebalance_status ==
+                # "no_signals":` 分支（bad_streak 计数 + flat_after_bad_days
+                # 清仓），核实过"no_signals"这个状态值在整个代码库里从未被
+                # 真正赋值过——book_result()（market_book.py）无条件返回
+                # "status": "success"，不管股票候选是不是空的、是不是红灯，
+                # 这个分支在数学上永远不可能触发。而且就算触发，传入
+                # _handle_no_signal_exit 的 last_holdings 是合并后的完整
+                # 账本（股票+ETF+低波都在一起），会把本不该动的防御仓位也
+                # 一起清空，是真实的设计缺陷。两个问题加在一起，整套机制
+                # （bad_streak/flat_after_bad_days/no_signal_action/
+                # no_signal_reduce_scale，连同 exit_rules 里对应的三个 JSON
+                # 键）已删除，不是"降低优先级"，是删掉死代码。
+                if rebalance_status == 'success':
                     new_holdings = summary['results']['final_holdings'].copy() if 'final_holdings' in summary['results'] else pd.DataFrame()
                     new_holdings = self._enforce_t1(last_holdings, new_holdings, td)
                     costs = summary['results'].get('trading_costs', {})
@@ -1448,47 +1387,11 @@ class Backtester:
                 new_state[code] = int(state.get(code, 0)) + 1
         return new_state
 
-    def _handle_no_signal_exit(
-        self,
-        last_holdings: Optional[pd.DataFrame],
-        bad_streak: int,
-        flat_after_bad_days: int,
-        action: str,
-        reduce_scale: float,
-        force_exit_codes: Optional[set] = None,
-    ) -> tuple:
-        """
-        无信号日的仓位处理。
-        Returns: (new_holdings, reason)
-        """
-        force_exit_codes = set(force_exit_codes or set())
-        empty = pd.DataFrame(columns=["code", "weight", "score"])
-        if last_holdings is None or last_holdings.empty:
-            return empty, "flat_no_position"
-
-        df = last_holdings.copy()
-        if force_exit_codes:
-            df = df[~df["code"].isin(force_exit_codes)].copy()
-
-        if bad_streak >= max(int(flat_after_bad_days), 1):
-            return empty, "flat_after_bad_days"
-
-        if action == "flat":
-            return empty, "flat_no_signals"
-
-        if action == "hold":
-            if df.empty:
-                return empty, "flat_force_exit"
-            return self._clip_weights(df), "hold_no_signals"
-
-        # reduce_then_flat：未达清仓阈值前按比例减仓
-        scale = float(np.clip(reduce_scale, 0.0, 1.0))
-        if df.empty:
-            return empty, "flat_force_exit"
-        df = df.copy()
-        df["weight"] = df["weight"].astype(float) * scale
-        # 不归一化回 1，保留现金
-        return df.reset_index(drop=True), "reduce_no_signals"
+    # 2026-12-12 删除：_handle_no_signal_exit（无信号日减仓/清仓处理）——
+    # 调用它的唯一分支 `if rebalance_status == "no_signals":` 已经在 run()
+    # 里删除（确认过"no_signals"这个状态值从未被真正产生过，是永远不可能
+    # 触发的死代码，详见 run() 里对应位置的注释）。_clip_weights 仍保留，
+    # 是通用的权重归一化工具，不是这套死代码专属的。
 
     @staticmethod
     def _clip_weights(df: pd.DataFrame) -> pd.DataFrame:

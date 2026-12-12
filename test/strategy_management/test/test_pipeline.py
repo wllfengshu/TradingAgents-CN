@@ -31,7 +31,8 @@ def test_default_config_matches_ssot(strategy_params):
     assert cfg["exit_rules"]["min_stock_price"] == float(
         strategy_params["exit_rules"]["min_stock_price"]
     )
-    assert cfg["exit_rules"]["no_signal_action"] == "hold"
+    # 2026-12-12 删除：no_signal_action 这个键已经从 strategy_params.json
+    # 移除（驱动它的 backtester.py 死代码已删除，见 run() 里的注释）。
     for key in (
         "adaptive_rebalance",
         "market_selection",

@@ -44,11 +44,6 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
             "market_selection": {
                 "stops_on_red": False,
                 "strategy_blocks_new_on_red": True,
-                "position_scale_applied_in": "strategy",
-            },
-            "market_overlay": {
-                "position_scale_yellow": 0.4,
-                "by_regime": {"momentum": {"position_scale_green": 0.95}},
             },
             "style_switching": False,
         }
@@ -66,10 +61,10 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
     assert pipe._factor_stops_on_red() is False
     assert pipe._allow_new_open_in_signals("yellow") is True
     assert pipe._allow_new_open_in_signals("red") is False
-    assert pipe._output_position_scale("yellow", 0.7) == 1.0  # strategy 模式
-    pipe.config["market_selection"]["position_scale_applied_in"] = "factor"
-    assert pipe._resolve_position_scale("yellow", 0.7) == 0.4
-    assert pipe._resolve_position_scale("green", 1.0, regime="momentum") == 0.95
+    # 2026-12-12：market_overlay/position_scale_applied_in="factor" 分支和
+    # _output_position_scale/_resolve_position_scale 方法都已删除（生产一直
+    # 是 "strategy"，那条分支从未真正生效过）。funnel.py 现在直接写死
+    # `scale = 1.0`，没有方法可测，这条断言随之删除。
 
 
 @pytest.mark.asyncio

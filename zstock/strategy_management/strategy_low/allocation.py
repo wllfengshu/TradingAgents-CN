@@ -13,6 +13,12 @@
 
 2026-12-10 去掉了黄金止损+买回冷却——没有任何回测依据支撑这条规则，黄金现在
 完全只看上面的双均线状态。
+
+2026-12-12：三档权重改为可配置（`book_regime.low_vol_bond30_weight` /
+`low_vol_bond10_weight` / `low_vol_sleeve_weight`），之前硬编码在下面这三个
+模块常量里，改 JSON 不会有任何效果。常量本身保留，作为 `params=None`（没传
+配置，比如老调用方/单测）时的默认值，且数值和原硬编码值完全一致，不改变
+默认行为。
 """
 
 from __future__ import annotations
@@ -28,6 +34,17 @@ from zstock.factor_management.factors_low import LowFactors
 WEIGHT_30Y = 0.35
 WEIGHT_10Y = 0.35
 WEIGHT_SLEEVE = 0.30
+
+
+def _resolve_weights(params: Optional[dict]) -> tuple[float, float, float]:
+    from zstock.strategy_management.market_book import resolve_book_cfg
+
+    cfg = resolve_book_cfg(params)
+    return (
+        float(cfg.get("low_vol_bond30_weight", WEIGHT_30Y) or WEIGHT_30Y),
+        float(cfg.get("low_vol_bond10_weight", WEIGHT_10Y) or WEIGHT_10Y),
+        float(cfg.get("low_vol_sleeve_weight", WEIGHT_SLEEVE) or WEIGHT_SLEEVE),
+    )
 
 
 def _defense_trend_ok(
@@ -48,6 +65,22 @@ def _defense_trend_ok(
     return LowFactors.dual_ma_trend(series, i, short_n, trend_n) is True
 
 
+def _has_price_history(closes: Dict[str, Sequence[float]], code: str) -> bool:
+    """标的是否有任何真实行情（不要求达到 min_history，只要求"存在"）。
+
+    2026-12-12 修复：之前 BOND30（三十年国债 ETF，511090）不管有没有数据都
+    会被无条件分配权重——这只 ETF 真实数据从 2023-06-13 才开始，2020~2023
+    年中之前完全不存在。回测对没有当日行情的持仓按 name_rets=0.0 处理（见
+    backtester.py::_mark_to_market_and_fill_entries），结果是低波 sleeve 里
+    一部分资金（样本实测单日最高过 50%）长期"押"在一个不存在的标的上，
+    每天收益被强制记成 0%，悄悄拉低了 2020~2023 年中这段历史的真实低波
+    sleeve 表现，且不报错、不产生任何异常日志——比直接报错更危险。这里给
+    BOND30（以及理论上同样可能缺数据的 BOND）加上和黄金/银行同等级别的
+    "有没有数据"检查，没有就把权重让给确认有数据的那一个。
+    """
+    return bool(closes.get(code))
+
+
 def low_volatility_targets(
     closes: Dict[str, Sequence[float]],
     params: Optional[dict] = None,
@@ -62,8 +95,24 @@ def low_volatility_targets(
         if weight > 1e-8:
             out[code] = out.get(code, 0.0) + weight
 
-    add(BOND30, WEIGHT_30Y)
-    add(BOND, WEIGHT_10Y)
+    weight_30y, weight_10y, weight_sleeve = _resolve_weights(params)
+    bond30_ok = _has_price_history(closes, BOND30)
+    bond10_ok = _has_price_history(closes, BOND)
+
+    def add_bond_pair(total_weight: float) -> None:
+        """30 年/10 年国债各占一半；任一缺数据时，全部给另一个；两个都缺数据
+        时这部分权重彻底放弃（不能凭空造一个标的接住它）。"""
+        half = total_weight / 2.0
+        if bond30_ok and bond10_ok:
+            add(BOND30, half)
+            add(BOND, half)
+        elif bond10_ok:
+            add(BOND, total_weight)
+        elif bond30_ok:
+            add(BOND30, total_weight)
+        # 两者都没有数据：这部分权重不分配，不是本函数能兜底的场景。
+
+    add_bond_pair(weight_30y + weight_10y)
     # 黄金/银行这档 30%：不选 ETF 轮动当天已经持有的那只，避免同一只标的被
     # 两个 sleeve 各自独立选中、实际敞口被悄悄叠加。exclude 没传时（比如老
     # 调用方/单测）行为和之前完全一样。
@@ -74,13 +123,12 @@ def low_volatility_targets(
     )
     bank_ok = BANK not in excluded and _defense_trend_ok(closes, BANK, params=params)
     if gold_ok:
-        add(GOLD, WEIGHT_SLEEVE)
+        add(GOLD, weight_sleeve)
     elif bank_ok:
-        add(BANK, WEIGHT_SLEEVE)
+        add(BANK, weight_sleeve)
     else:
         # 都不达标：不再买政金债，平分给 30 年/10 年国债（各 +一半，变成 50/50）。
-        add(BOND30, WEIGHT_SLEEVE / 2.0)
-        add(BOND, WEIGHT_SLEEVE / 2.0)
+        add_bond_pair(weight_sleeve)
     return out
 
 

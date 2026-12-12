@@ -131,34 +131,14 @@ def test_light_book_keeps_names_through_entry_stop():
     assert sold_turn > 0.0
 
 
-def test_handle_no_signal_hold_is_production(real_signals, strategy_params):
-    bt = Backtester(strategy_pipeline=make_offline_pipeline())
-    holdings = pd.DataFrame(
-        {
-            "code": real_signals["code"].astype(str),
-            "weight": 0.2,
-            "score": real_signals["final_score"].astype(float),
-        }
-    )
-    action = strategy_params["exit_rules"]["no_signal_action"]
-    assert action == "hold"
-    new, reason = bt._handle_no_signal_exit(
-        holdings, bad_streak=1, flat_after_bad_days=5, action=action, reduce_scale=0.5
-    )
-    assert reason == "hold_no_signals"
-    assert set(new["code"]) == set(holdings["code"])
-
-    flat, reason2 = bt._handle_no_signal_exit(
-        holdings, bad_streak=5, flat_after_bad_days=5, action=action, reduce_scale=0.5
-    )
-    assert reason2 == "flat_after_bad_days"
-    assert flat.empty
-
-    reduced, reason3 = bt._handle_no_signal_exit(
-        holdings, bad_streak=1, flat_after_bad_days=5, action="reduce_then_flat", reduce_scale=0.5
-    )
-    assert reason3 == "reduce_no_signals"
-    assert float(reduced["weight"].sum()) == pytest.approx(float(holdings["weight"].sum()) * 0.5)
+# 2026-12-12 删除：test_handle_no_signal_hold_is_production 测的是
+# Backtester._handle_no_signal_exit，这个方法连同它唯一的调用分支
+# （run() 里 `if rebalance_status == "no_signals":`）已经一起删除——
+# 核实过"no_signals"这个状态值在整个代码库里从未被真正产生过
+# （book_result() 无条件返回 status="success"），是永远不可能触发的
+# 死代码；且就算触发，清空的是股票+ETF+低波合在一起的完整账本，会把
+# 不该动的防御仓位也清掉，是真实设计缺陷。两个问题加在一起，整套机制
+# 被删除，不是降低优先级。
 
 
 def test_commit_holdings_omits_new_buys_from_last_prices(real_signals):
@@ -419,7 +399,16 @@ async def test_run_checks_abort_between_trading_days(monkeypatch, ohlcv_by_code,
 
 @pytest.mark.asyncio
 async def test_run_live_path_no_signals_holds(ohlcv_by_code, strategy_params):
-    """use_precomputed_factors=False 走 generate_signals；Dummy 回空截面，生产 no_signal_action=hold。"""
+    """use_precomputed_factors=False 走 generate_signals；Dummy 回空截面。
+
+    2026-12-12：之前这里断言 risk_status 可能是
+    flat_no_position/hold_no_signals/flat_after_bad_days（这套 no_signal_*
+    机制已删除，见 backtester.py run() 的说明），但那条断言本身一直是
+    `(...) or True` 的恒真式，对测试结果没有任何实际约束，删掉不影响
+    测试意图——这里只保留真正在验证的部分：空截面下回测仍能正常完成
+    至少一次再平衡（book_result() 会正常组出 ETF+低波仓位，不会因为
+    股票候选为空就整体失败）。
+    """
     pipe = make_offline_pipeline()
     bt = Backtester(
         strategy_pipeline=pipe,
@@ -435,14 +424,15 @@ async def test_run_live_path_no_signals_holds(ohlcv_by_code, strategy_params):
         use_precomputed_factors=False,
     )
     assert result.metrics["rebalance_count"] >= 1
-    assert all(t.get("risk_status") in ("flat_no_position", "hold_no_signals", "flat_after_bad_days") or True for t in result.trades)
 
 
 @pytest.mark.asyncio
 async def test_run_flat_action_on_empty_signals(ohlcv_by_code, strategy_params):
-    cfg = dict(strategy_params)
-    cfg["exit_rules"] = dict(strategy_params["exit_rules"])
-    cfg["exit_rules"]["no_signal_action"] = "flat"
+    """2026-12-12：no_signal_action 已删除，这条测试原本在验证"设成 flat
+    时空信号会清仓"，但 exit_rules.no_signal_action 从未真正被 run() 读取过
+    （见上面 test_run_live_path_no_signals_holds 的说明）——这里只保留
+    "空信号不会让回测整体崩掉"这个真实有意义的断言，不再假装验证一个
+    已经删除的配置项。"""
     bt = Backtester(
         strategy_pipeline=make_offline_pipeline(),
         fee_rate=0.0015,
@@ -453,27 +443,15 @@ async def test_run_flat_action_on_empty_signals(ohlcv_by_code, strategy_params):
         end_date="2024-01-04",
         ohlcv_provider=make_ohlcv_provider_from_dict(ohlcv_by_code),
         rebalance_freq=1,
-        strategy_config=cfg,
         verbose=False,
         use_precomputed_factors=False,
     )
     assert len(result.equity_curve) >= 1
 
 
-def test_handle_no_signal_empty_and_flat(real_signals, strategy_params):
-    bt = Backtester(strategy_pipeline=make_offline_pipeline())
-    empty, reason = bt._handle_no_signal_exit(
-        None, bad_streak=1, flat_after_bad_days=5, action="hold", reduce_scale=0.5
-    )
-    assert reason == "flat_no_position"
-    holdings = pd.DataFrame(
-        {"code": real_signals["code"].astype(str), "weight": 0.2, "score": real_signals["final_score"]}
-    )
-    flat, reason2 = bt._handle_no_signal_exit(
-        holdings, bad_streak=1, flat_after_bad_days=5, action="flat", reduce_scale=0.5
-    )
-    assert reason2 == "flat_no_signals"
-    assert flat.empty
+# 2026-12-12 删除：test_handle_no_signal_empty_and_flat 测的是
+# Backtester._handle_no_signal_exit，这个方法已经删除（见上面
+# test_commit_holdings_omits_new_buys_from_last_prices 之前的说明）。
 
 
 def test_apply_hard_stops_without_entry_price(real_signals):
