@@ -1817,6 +1817,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 industry = await IndustryEtfStrategy(query_service=qs).select(
                     trade_date,
                     held=held_etf,
+                    params=cfg,
                     exclude=etf_stop_codes & industry_codes,
                 )
         else:
@@ -1839,6 +1840,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 # 立刻换个 sleeve 的名义买回来，等于没止损。
                 low_vol = await LowVolatilityStrategy(query_service=qs).select(
                     trade_date,
+                    params=cfg,
                     exclude={normalize_code(c) for c in industry}
                     | (etf_stop_codes & {normalize_code(GOLD), normalize_code(BANK)}),
                 )

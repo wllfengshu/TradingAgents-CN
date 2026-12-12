@@ -170,6 +170,35 @@ def _night_experiments() -> List[Dict[str, Any]]:
         {"id": "year_2024", "start": "2024-01-01", "end": "2024-12-31", "book_regime": {}},
         {"id": "year_2025", "start": "2025-01-01", "end": "2025-12-31", "book_regime": {}},
         {"id": "year_2026", "start": "2026-01-01", "end": END_DEFAULT, "book_regime": {}},
+        # —— 2026-12-12 临时验证用：ETF 轮动排序分改用 combo（纯动量+风险
+        # 调整动量+趋势稳定度等权排名），样本外 IC 检验显示能在坏年份把
+        # 显著负 IC 降到接近噪音、好年份不受损。跑完四年对比验证后，视
+        # 结果决定是否保留/删除这组实验（不是默认生产行为，book_regime 里
+        # 显式传了 industry_rank_score="combo" 才生效）——
+        {
+            "id": "year_2023_combo",
+            "start": "2023-01-01",
+            "end": "2023-12-31",
+            "book_regime": {"industry_rank_score": "combo"},
+        },
+        {
+            "id": "year_2024_combo",
+            "start": "2024-01-01",
+            "end": "2024-12-31",
+            "book_regime": {"industry_rank_score": "combo"},
+        },
+        {
+            "id": "year_2025_combo",
+            "start": "2025-01-01",
+            "end": "2025-12-31",
+            "book_regime": {"industry_rank_score": "combo"},
+        },
+        {
+            "id": "year_2026_combo",
+            "start": "2026-01-01",
+            "end": END_DEFAULT,
+            "book_regime": {"industry_rank_score": "combo"},
+        },
         # —— 2025/2026 回撤刹车敏感性（drawdown_brake 是实际生效的键；只用 2025/2026 数据，不碰 2020-2024）——
         {
             "id": "cold25_brake_default",

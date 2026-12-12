@@ -159,6 +159,49 @@ async def test_stops_from_positions_stock_path_unaffected_by_etf_codes():
     assert blocked == {"600000"}
 
 
+def test_industry_targets_combo_rank_score_prefers_steady_over_jumpy():
+    """2026-12-12 新增：industry_rank_score="combo" 时排序分换成"纯动量+
+    风险调整动量+趋势稳定度"三者当天横截面百分位排名的等权均值，默认仍是
+    "momentum"（纯动量），不改变现有生产行为。
+
+    构造两只 ETF：A 平稳上涨（波动小、全程上涨），B 大部分时间平淡、靠
+    窗口末尾单日跳涨把 20 日动量拉得比 A 高，但波动大、上涨天数占比低。
+    默认模式（纯动量）应该选 B；combo 模式应该选 A——这正是样本外 IC
+    检验（research_etf_rotation_ic.py）显示能在 2023/2024 两个坏年份把
+    "显著为负"的 IC 降到接近噪音水平的那个排序分。"""
+    n = 80
+    a: list[float] = []
+    px = 100.0
+    for i in range(n):
+        wobble = 1.002 if i % 3 == 0 else 0.9995
+        px *= 1.003 * wobble
+        a.append(px)
+    b: list[float] = []
+    px = 100.0
+    for i in range(n):
+        if i == n - 3:
+            px *= 1.20
+        else:
+            wobble = 1.004 if i % 2 == 0 else 0.996
+            px *= wobble
+        b.append(px)
+
+    closes = {code: [100.0] * n for code in INDUSTRY_ETFS}
+    closes[INDUSTRY_ETFS[0]] = list(a)
+    closes[INDUSTRY_ETFS[1]] = list(b)
+    closes["399300"] = [100.0] * n
+
+    only_one = {"top_n": 1, "rank_buffer": 0}
+    default_pick = industry_targets(closes, params={"book_regime": only_one})
+    assert INDUSTRY_ETFS[1] in default_pick and INDUSTRY_ETFS[0] not in default_pick
+
+    combo_pick = industry_targets(
+        closes,
+        params={"book_regime": {**only_one, "industry_rank_score": "combo"}},
+    )
+    assert INDUSTRY_ETFS[0] in combo_pick and INDUSTRY_ETFS[1] not in combo_pick
+
+
 def test_industry_targets_exclude_hard_removes_even_when_held():
     """exclude 里的代码即使在 held 里也不会被 rank_buffer 容忍带留住。"""
     n = 80

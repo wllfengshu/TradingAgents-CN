@@ -85,7 +85,15 @@ def low_volatility_targets(
 
 
 class LowVolatilityStrategy:
-    """不接收行情入参。select 自己查日线，返回 {代码: 权重}。"""
+    """不接收行情入参。select 自己查日线，返回 {代码: 权重}。
+
+    2026-12-12 修复：`select` 之前不接收 `params`，`low_volatility_targets`
+    收到 `params=None` 后 `_defense_trend_ok`/`resolve_book_cfg` 会直接读
+    磁盘上的 `strategy_params.json`，完全绕过 `StrategyPipeline
+    (config_override=...)` 传入的覆盖值——`gold_ma_short`/`gold_ma_trend`
+    这类参数只靠 config_override 设置时，在真实回测里不会生效（和
+    strategy_etf/rotation.py 里 IndustryEtfStrategy 的同一个 bug）。
+    """
 
     def __init__(self, query_service=None):
         self._query_service = query_service
@@ -94,13 +102,16 @@ class LowVolatilityStrategy:
         self,
         trade_date: Optional[str] = None,
         *,
+        params: Optional[dict] = None,
         allow_gold: bool = True,
         exclude: Optional[set] = None,
     ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
         closes = await _load_closes(qs, [BOND30, BOND, BANK, GOLD], td)
-        return low_volatility_targets(closes, allow_gold=allow_gold, exclude=exclude)
+        return low_volatility_targets(
+            closes, params=params, allow_gold=allow_gold, exclude=exclude
+        )
 
 
 def _trade_day(trade_date: Optional[str]) -> str:

@@ -172,6 +172,11 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "etf_hard_stop_enabled": bool(br.get("etf_hard_stop_enabled", True)),
         "etf_hard_stop_pct": float(br.get("etf_hard_stop_pct", -0.06) or -0.06),
         "rebalance_every_days": int(br.get("rebalance_every_days", 0) or 0),
+        # 2026-12-12 新增：行业 ETF 轮动排序分来源，"momentum"（默认，纯动量，
+        # 和改动前完全一致）或 "combo"（纯动量+风险调整动量+趋势稳定度等权
+        # 排名组合，样本外 IC 检验更稳健，见 strategy_etf/rotation.py 顶部
+        # 注释）。只影响 gate 通过之后的排序，不改变 gate 本身。
+        "industry_rank_score": str(br.get("industry_rank_score", "momentum") or "momentum"),
     }
 
 
