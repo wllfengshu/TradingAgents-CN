@@ -282,6 +282,7 @@ flowchart LR
 | `script/run_style_detector.py` | 单独跑风格检测 |
 | `script/run_night_backtests.py` | 过夜对照回测，`--suite book\|night\|xs_bull` 选择跑哪一组（原本是三个几乎同构的脚本，只有实验列表不同，已合并） |
 | `script/intraday_backtest.py` / `intraday_grid.py` | 日内风控参数（执行层 `order_management.intraday`）的离线回测与网格搜索，不是生产流水线的一部分 |
-| `script/analyze_holdings_vs_benchmark.py` / `rankic_live_fields.py` / `run_cross_section_dd.py` / `run_opt_search.py` / `verify_light_hypotheses.py` | 只读诊断 / 参数探索脚本，不进生产流水线，结果落在 `script/output/` 下 |
+| `script/analyze_holdings_vs_benchmark.py` / `rankic_live_fields.py` / `run_cross_section_dd.py` / `verify_light_hypotheses.py` | 只读诊断 / 参数探索脚本，不进生产流水线，结果落在 `script/output/` 下 |
+| ~~`script/run_opt_search.py`~~ | 2026-12-12 删除：全部 8 组实验都用了 `stock_sleeve_lock`/`drawdown_brake`/`yellow_same_rank`，这三个机制已经整段删除（代码不读、配置里也没有这几个键），每组跑出来都和 baseline 完全一样，不是在真的测方案——不是降低优先级，是确认过的死脚本。|
 
 因子公式与预计算落库在 `factor_management`；本包**只消费 raw**，不重复定义因子。

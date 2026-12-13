@@ -71,23 +71,23 @@ def test_market_and_style_configs(strategy_params):
     assert neutral["reversal_weight"] == 0.5
 
 
-def test_build_runtime_and_risk_limits(strategy_params):
+def test_build_runtime_config(strategy_params):
+    # 2026-12-12：原来这里还测 build_risk_limits 和
+    # runtime["portfolio_optimization"]——两者都已经删除。build_risk_limits
+    # 确认过全仓库零调用；portfolio_optimization 段里除了 max_weight_per_
+    # stock（现在直接读 runtime["portfolio"]，不用再单独派生一份）之外的
+    # 键（min_holdings/max_holdings/weighting/...）全部零读取。
     runtime = sc.build_runtime_config(strategy_params)
     top_k = int(strategy_params["final_score"]["top_k"])
-    portfolio = strategy_params.get("portfolio") or {}
-    expected_max = int(portfolio.get("max_holdings", top_k))
-    assert runtime["portfolio_optimization"]["max_holdings"] == expected_max
     assert runtime["final_score"]["top_k"] == top_k
+    assert runtime["portfolio"]["max_weight_per_stock"] == pytest.approx(
+        float(strategy_params["portfolio"]["max_weight_per_stock"])
+    )
     assert "adaptive_rebalance" in runtime
     assert "book_regime" in runtime
     assert runtime["turnover_control"]["min_hold_days"] == int(
         strategy_params["turnover_control"]["min_hold_days"]
     )
-
-    limits = sc.build_risk_limits(strategy_params)
-    assert limits["top_k"] == top_k
-    assert limits["max_holdings"] == expected_max * 2
-    assert limits["allow_cash"] is True
 
 
 def test_resolve_active_factors_profile_and_decay(strategy_params):
@@ -121,8 +121,9 @@ def test_resolve_active_factors_profile_and_decay(strategy_params):
 
 
 def test_resolve_runtime_config_paths(strategy_params):
+    # 2026-12-12：portfolio_optimization 派生段已删除（确认过零读取）。
     base = sc.resolve_runtime_config()
-    assert "portfolio_optimization" in base
+    assert "portfolio" in base
     full = sc.resolve_runtime_config(strategy_params)
     assert full["final_score"]["top_k"] == strategy_params["final_score"]["top_k"]
     partial = sc.resolve_runtime_config(
@@ -141,13 +142,38 @@ def test_resolve_runtime_config_paths(strategy_params):
     assert sc.get_book_regime_config(strategy_params)["bond_code"]
 
 
+def test_get_book_regime_config_keeps_explicit_zero_low_vol_weights(strategy_params):
+    """2026-12-12 回归：原来写成 `float(br.get(key, default) or default)`，
+    `0.0 or default` 会把显式配成 0 的权重悄悄改回旧默认值。"""
+    params = json.loads(json.dumps(strategy_params))
+    params["book_regime"]["low_vol_bond30_weight"] = 0.0
+    params["book_regime"]["low_vol_bond10_weight"] = 0.0
+    params["book_regime"]["low_vol_sleeve_weight"] = 0.0
+    cfg = sc.get_book_regime_config(params)
+    assert cfg["low_vol_bond30_weight"] == 0.0
+    assert cfg["low_vol_bond10_weight"] == 0.0
+    assert cfg["low_vol_sleeve_weight"] == 0.0
+    # 缺失时仍然落回默认值
+    params2 = json.loads(json.dumps(strategy_params))
+    params2["book_regime"].pop("low_vol_bond30_weight", None)
+    cfg2 = sc.get_book_regime_config(params2)
+    assert cfg2["low_vol_bond30_weight"] == pytest.approx(0.35)
+
+
+def test_get_book_regime_config_keeps_explicit_zero_industry_narrow_max_weight(strategy_params):
+    params = json.loads(json.dumps(strategy_params))
+    params["book_regime"]["industry_narrow_max_weight"] = 0.0
+    cfg = sc.get_book_regime_config(params)
+    assert cfg["industry_narrow_max_weight"] == 0.0
+
+
 def test_package_exports():
     import zstock.common as common
 
     assert callable(common.load_strategy_params)
     assert callable(common.build_runtime_config)
     assert callable(common.resolve_runtime_config)
-    assert callable(common.build_risk_limits)
+    assert not hasattr(common, "build_risk_limits")  # 2026-12-12 删除：确认过零调用
     assert common.PreFilters is not None
 
 

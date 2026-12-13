@@ -127,6 +127,16 @@ class SignalFunnelMixin:
                 stock_data=stock_ohlcv or {},
                 apply_main_board=True,
                 apply_bollinger=False,
+                # 2026-12-12 修复：漏掉 as_of 会让 live=True 恒成立（见
+                # prefilters.apply_main_board_filter），导致回测对每个历史交易日都用
+                # “今天”的 ST/退市名称去筛——历史上健康、后来才变 ST 的股票会被整段历史
+                # 一起清掉，是用未来信息筛过去（生存者偏差）。传 as_of=td 后，历史日期
+                # （ref < today）落回 live=False，不做 ST 名称过滤，只按上市/退市日期
+                # 截断——这不是“获得了历史 ST 点对点数据”（stock_infos 本身就是当前
+                # 静态快照，没有这个数据源），只是不再用现在的 ST 状态倒着筛历史，偏差
+                # 方向从“虚高”变回“未知但不再系统性偏向乐观”。和 universe.py::
+                # _build_prefilter_universe 的既有写法一致。
+                as_of=td,
             )
             filtered_stocks = set(universe_res["stocks"])
             filtered_sectors = universe_res["sectors"]

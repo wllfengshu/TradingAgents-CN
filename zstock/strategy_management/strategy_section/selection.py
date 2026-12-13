@@ -536,17 +536,29 @@ def pick_one_force_per_sector(
     ranked: List[Dict],
     sector_order: List[str],
 ) -> List[Dict]:
-    """每个板块只留过了合力门槛、合力分最高的一只。没过门槛的板块当天不选。"""
+    """每个板块只留过了合力门槛、合力分最高的一只。没过门槛的板块当天不选。
+
+    返回按 final_score 从高到低排序。2026-12-12 修复：原来直接按
+    sector_order（M2 板块名次）的顺序返回，不是按 final_score——和 README
+    第6节"按 final_score 从高到低得到 rank"的约定不一致，下游
+    ranked_to_signals_df 的 rank 赋值、rank_hold.py 的入场排序都依赖这个
+    顺序。当前生产 top_sectors=4、每板块最多留1只，候选数通常不超过
+    final_score.top_k，买哪几只不受影响；但 rank 数值本身是错的——一旦
+    top_k 比过门槛的板块数更小，会优先买板块名次靠前但 final_score 很低的
+    票，漏掉板块名次靠后但 final_score 更高的票。sector_order 仍然用来做
+    合法性过滤（只认当天 top_sectors 范围内的板块），只是不再决定输出顺序。
+    """
+    allowed = set(sector_order)
     best: Dict[str, Dict] = {}
     for row in ranked:
         if not row.get("force_passed"):
             continue
         sector = str(row.get("sector_code") or "")
-        if not sector:
+        if not sector or sector not in allowed:
             continue
         score = float(row.get("force_composite_score", 0.0) or 0.0)
         prev = best.get(sector)
         prev_score = float(prev.get("force_composite_score", 0.0) or 0.0) if prev else -1.0
         if prev is None or score > prev_score:
             best[sector] = row
-    return [best[sector] for sector in sector_order if sector in best]
+    return sorted(best.values(), key=lambda row: float(row.get("final_score", 0.0) or 0.0), reverse=True)

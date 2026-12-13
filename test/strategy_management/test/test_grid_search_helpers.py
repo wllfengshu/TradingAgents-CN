@@ -61,7 +61,9 @@ def test_validate_and_build_config(tmp_path: Path):
     from zstock.common.config.strategy_config import build_runtime_config
 
     rt = build_runtime_config(cfg)
-    assert rt["portfolio_optimization"]["max_holdings"] == 5
+    # 2026-12-12：portfolio_optimization 派生段（含 max_holdings）已删除，
+    # 确认过全仓库零读取——真正决定持仓数量的是 final_score.top_k。
+    assert rt["final_score"]["top_k"] == 5
 
 
 def test_objective_penalties():

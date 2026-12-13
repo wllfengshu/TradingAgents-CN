@@ -22,11 +22,132 @@ ORDER_COLLECTION_NAME = "zstock_orders"
 class OrderGenerator:
     """订单黑盒：generate_orders / lots_from_positions / persist_orders。"""
 
+    # 2026-12-12 新增：下单前最后一道硬性风控上限，独立于策略层自己的权重计算
+    # （max_weight_per_stock / industry_budget_cap 等都在 strategy_management 里，
+    # 一旦那边的计算出 bug——比如本该 20% 却算成 60%，但仍 ≤100% 总资金，
+    # _cap_buys_to_cash 这种"不超过总资产"的检查挡不住——这里再兜底砍一次。
+    # 阈值按用户要求写死在这里：单股票 10%、单行业 ETF 20%。注意这比策略层自己
+    # 设计的上限更紧（README 第 7/8 节：个股正常上限 20%、单只行业 ETF 上限 40%），
+    # 所以不只是"异常才触发的安全阀"，正常运行时也会实际砍掉策略算出来的目标权重——
+    # 这是故意的（用户要求），但意味着回测用的 20%/40% 上限和实盘实际能跑到的权重
+    # 不是同一回事，解读实盘表现时要记得这一层。
+    _HARD_STOCK_WEIGHT_CAP = 0.10
+    _HARD_INDUSTRY_ETF_WEIGHT_CAP = 0.20
+
     def __init__(self):
         self.orders: Dict[str, Order] = {}
         self.trade_date: Optional[str] = None
         self.order_sequence = 0
         logger.info("✅ OrderGenerator 初始化完成")
+
+    @staticmethod
+    def _classify_code(stock_code: str) -> str:
+        """stock / industry_etf / other（债券、黄金、银行、指数——不做硬顶，低波
+        sleeve 本来就是防御/分散用的，不是这次风控要管的集中度风险）。"""
+        from zstock.common.book_codes import (
+            BANK,
+            BOND,
+            BOND_FALLBACK,
+            BOND30,
+            GOLD,
+            INDEX_CODE,
+            INDUSTRY_ETFS,
+            POLICY,
+        )
+
+        code = normalize_code(stock_code)
+        if code in INDUSTRY_ETFS:
+            return "industry_etf"
+        if code in {BOND, BOND_FALLBACK, BOND30, GOLD, POLICY, BANK, INDEX_CODE}:
+            return "other"
+        return "stock"
+
+    @classmethod
+    def _apply_hard_weight_caps(
+        cls,
+        target_positions: pd.DataFrame,
+        price_map: Dict[str, float],
+        total_capital: Optional[float],
+        stock_cap: Optional[float] = None,
+        industry_etf_cap: Optional[float] = None,
+    ) -> pd.DataFrame:
+        """下单前最后一道硬顶：单股票 ≤10%、单行业 ETF ≤20%。
+
+        只砍超限部分，砍掉的权重不重新分配给别的标的——安全阀该做的是减少风险
+        暴露，不该自己决定把省下来的钱挪去哪（那是策略层的职责，不该在执行层
+        重新发明一套分配逻辑）。有 `weight` 列的行直接按权重砍；只有
+        `target_shares` 的行，只在能用 price_map + total_capital 换算出权重时才
+        检查——换算不出来时保持原值不动，不能因为"看不懂"就动它（缺价本身已经在
+        `_row_to_volume` 里处理：跳过该标的，不当成 0 去清仓）。
+        """
+        if target_positions is None or target_positions.empty:
+            return target_positions
+        has_weight = "weight" in target_positions.columns
+        has_shares = "target_shares" in target_positions.columns
+        if not has_weight and not has_shares:
+            return target_positions
+
+        stock_cap = cls._HARD_STOCK_WEIGHT_CAP if stock_cap is None else float(stock_cap)
+        industry_etf_cap = (
+            cls._HARD_INDUSTRY_ETF_WEIGHT_CAP
+            if industry_etf_cap is None
+            else float(industry_etf_cap)
+        )
+        cap_total = float(total_capital) if total_capital and float(total_capital) > 0 else None
+
+        df = target_positions.copy()
+        for idx, row in df.iterrows():
+            code = row.get("stock_code")
+            if not code:
+                continue
+            kind = cls._classify_code(str(code))
+            if kind == "other":
+                continue
+            cap = industry_etf_cap if kind == "industry_etf" else stock_cap
+
+            # target_shares 优先于 weight（和 _row_to_volume 的既有取值顺序一致：
+            # 两列都在时按 target_shares 算股数，weight 列被忽略）——这里的检查/
+            # 改写也要按同一顺序，否则一行两列都填了的数据会被按 weight 误判。
+            row_has_shares = has_shares and not pd.isna(row.get("target_shares"))
+            row_has_weight = has_weight and not pd.isna(row.get("weight"))
+
+            if row_has_shares:
+                if not cap_total:
+                    continue
+                price = float(price_map.get(str(code), 0.0) or 0.0)
+                if price <= 0:
+                    continue  # 缺价，换算不出权重，保持原值不动
+                try:
+                    shares = float(row["target_shares"])
+                except (TypeError, ValueError):
+                    continue
+                weight = (shares * price) / cap_total
+                if weight <= cap + 1e-9:
+                    continue
+                logger.error(
+                    "🛑 硬风控：%s(%s) 目标权重 %.2f%% 超过执行层硬顶 %.0f%%，"
+                    "砍到上限后不重新分配给其他标的",
+                    code, kind, weight * 100, cap * 100,
+                )
+                df.at[idx, "target_shares"] = buy_shares(
+                    str(code), int((cap_total * cap) / price)
+                )
+                continue
+
+            if row_has_weight:
+                try:
+                    weight = float(row["weight"])
+                except (TypeError, ValueError):
+                    continue
+                if weight <= cap + 1e-9:
+                    continue
+                logger.error(
+                    "🛑 硬风控：%s(%s) 目标权重 %.2f%% 超过执行层硬顶 %.0f%%，"
+                    "砍到上限后不重新分配给其他标的",
+                    code, kind, weight * 100, cap * 100,
+                )
+                df.at[idx, "weight"] = cap
+        return df
 
     @staticmethod
     def _position_code_column(df: pd.DataFrame) -> str:
@@ -99,6 +220,13 @@ class OrderGenerator:
                 continue
             if px > 0:
                 price_map[normalize_code(k)] = px
+
+        # 2026-12-12 新增：下单前最后一道硬性风控上限（单股票 10% / 单行业 ETF
+        # 20%），独立于策略层自己算出来的目标权重——在这里砍，而不是在策略层，
+        # 是为了就算策略层的权重计算真出 bug，这道检查也不会跟着被绕过。
+        target_positions = self._apply_hard_weight_caps(
+            target_positions, price_map, total_capital
+        )
 
         try:
             current_map: Dict[str, int] = {}

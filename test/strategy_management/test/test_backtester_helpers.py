@@ -21,12 +21,14 @@ from zstock.strategy_management.market_book import BOOK_OHLCV_CODES, INDEX_CODE
 
 
 def test_load_runtime_config_paths(strategy_params):
+    # 2026-12-12：portfolio_optimization 派生段已删除（确认过全仓库零读取，
+    # 唯一真实有效的 max_weight_per_stock 直接读 portfolio 段本身）。
     base = load_runtime_config()
-    assert "portfolio_optimization" in base
+    assert "portfolio" in base
     partial = load_runtime_config({"turnover_control": {"buffer_threshold": 0.99}})
     assert partial["turnover_control"]["buffer_threshold"] == 0.99
     full = load_runtime_config(strategy_params)
-    assert "portfolio" in full or "portfolio_optimization" in full
+    assert "portfolio" in full
 
 
 def test_backtest_result_summary_export_plot(tmp_path):
@@ -157,3 +159,39 @@ def test_load_runtime_config_matches_ssot_resolve(strategy_params):
     assert load_runtime_config(strategy_params) == resolve_runtime_config(strategy_params)
     partial = {"turnover_control": {"buffer_threshold": 0.5}}
     assert load_runtime_config(partial)["turnover_control"]["buffer_threshold"] == 0.5
+
+
+def test_backtester_defaults_read_split_fee_rates_from_config(strategy_params):
+    """2026-12-12 新增：完全不传费率时，股票/ETF 从 strategy_params.json
+    读两个独立的真实值，不是同一个数。"""
+    from test.strategy_management.test.conftest import make_offline_pipeline
+
+    bt = Backtester(strategy_pipeline=make_offline_pipeline())
+    assert bt.fee_rate == pytest.approx(float(strategy_params["backtest"]["fee_rate"]))
+    assert bt.etf_fee_rate == pytest.approx(float(strategy_params["backtest"]["etf_fee_rate"]))
+    assert bt.fee_rate != pytest.approx(bt.etf_fee_rate)
+    # 同步给 TurnoverController，不是只停在 Backtester 自己身上
+    tc = bt.strategy._turnover_controller
+    assert tc.fee_rate == pytest.approx(bt.fee_rate)
+    assert tc.etf_fee_rate == pytest.approx(bt.etf_fee_rate)
+
+
+def test_backtester_explicit_fee_rate_keeps_etf_uniform_for_sensitivity_sweeps():
+    """2026-12-12 新增：显式传 fee_rate（网格搜索/敏感性测试脚本的典型用法）
+    但不传 etf_fee_rate 时，ETF 跟着这同一个值走，不会被悄悄换成配置里的
+    真实 ETF 费率——否则敏感性测试会测不到 ETF 这部分的变化。"""
+    from test.strategy_management.test.conftest import make_offline_pipeline
+
+    bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.002)
+    assert bt.fee_rate == pytest.approx(0.002)
+    assert bt.etf_fee_rate == pytest.approx(0.002)
+
+
+def test_backtester_explicit_etf_fee_rate_overrides_fallback():
+    from test.strategy_management.test.conftest import make_offline_pipeline
+
+    bt = Backtester(
+        strategy_pipeline=make_offline_pipeline(), fee_rate=0.002, etf_fee_rate=0.0001
+    )
+    assert bt.fee_rate == pytest.approx(0.002)
+    assert bt.etf_fee_rate == pytest.approx(0.0001)

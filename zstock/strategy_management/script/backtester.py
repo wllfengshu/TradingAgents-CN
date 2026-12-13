@@ -114,10 +114,14 @@ class BacktestResult:
             f"  最终净值        : {self.equity_curve.iloc[-1]:.4f}",
             f"  最终资金        : {cfg.get('initial_capital', 0) * float(self.equity_curve.iloc[-1]):,.2f}",
             f"  再平衡频率      : 每 {cfg.get('rebalance_freq', 1)} 个交易日",
-            f"  单边费率        : {cfg.get('fee_rate', 0.0):.4%}",
-            f"  最少 / 最大持仓 : {cfg.get('min_holdings', '?')} / {cfg.get('max_holdings', '?')}",
+            f"  股票单边佣金    : {cfg.get('fee_rate', 0.0):.4%}",
+            f"  ETF单边佣金     : {cfg.get('etf_fee_rate', cfg.get('fee_rate', 0.0)):.4%}",
+            # 2026-12-12 删除：原来这里还展示 min_holdings/max_holdings/
+            # weighting——核实过这三个值从未真正驱动过持仓数量或权重分配
+            # 方式（真正决定买几只的是 final_score.top_k，权重分配永远是
+            # rank_stock_weights 的 min(cap, 1/n)，没有"分配方式"这个开关），
+            # 展示它们只会让人误以为这是生效的参数。
             f"  单股权重上限    : {cfg.get('max_weight_per_stock', '?')}",
-            f"  权重分配方式    : {cfg.get('weighting', '?')}",
             f"  Buffer 阈值     : {cfg.get('buffer_threshold', '?')}",
             "── 收益指标 ──",
             f"  累计收益        : {m.get('total_return', 0.0):>10.4%}",
@@ -300,6 +304,7 @@ class Backtester:
         fee_rate: Optional[float] = None,
         initial_capital: Optional[float] = None,
         signal_pipeline=None,
+        etf_fee_rate: Optional[float] = None,
     ):
         if strategy_pipeline is not None:
             self.strategy = strategy_pipeline
@@ -319,21 +324,32 @@ class Backtester:
             self.strategy = p
             self.signal_pipeline = p
         bt_cfg = (load_strategy_params() or {}).get("backtest") or {}
+        # 2026-12-12：区分"调用方显式传了 fee_rate"和"用的是默认值"——
+        # grid_search_real.py 这类敏感性测试脚本会显式传一个统一的 fee_rate
+        # 去测试费率本身的影响，这种情况下 etf_fee_rate 不传就该跟着这同一个
+        # 值走（旧行为：两者统一），不能被这里悄悄换成配置里的真实 ETF 费率，
+        # 否则测的就不是同一件事了。只有调用方完全没传 fee_rate（真的只是
+        # 想要"生产环境真实费率"）时，etf_fee_rate 才去读配置里独立的真实值。
+        fee_rate_explicit = fee_rate is not None
         if fee_rate is None or initial_capital is None:
-            fee_rate = fee_rate if fee_rate is not None else float(bt_cfg.get("fee_rate", 0.0015))
+            fee_rate = fee_rate if fee_rate is not None else float(bt_cfg.get("fee_rate", 0.000085))
             initial_capital = (
                 initial_capital
                 if initial_capital is not None
                 else float(bt_cfg.get("initial_capital", 1e7))
             )
+        if etf_fee_rate is None:
+            etf_fee_rate = fee_rate if fee_rate_explicit else float(bt_cfg.get("etf_fee_rate", fee_rate))
         self.fee_rate = fee_rate
+        self.etf_fee_rate = etf_fee_rate
         self.stamp_tax = float(bt_cfg.get("stamp_tax", 0.0005))
         self.initial_capital = initial_capital
         self.strategy._turnover_controller.fee_rate = fee_rate
+        self.strategy._turnover_controller.etf_fee_rate = etf_fee_rate
         self.strategy._turnover_controller.stamp_tax = self.stamp_tax
         logger.info(
-            f"✅ Backtester 初始化完成: fee={fee_rate} stamp={self.stamp_tax} "
-            f"init_capital={initial_capital}"
+            f"✅ Backtester 初始化完成: fee={fee_rate} etf_fee={etf_fee_rate} "
+            f"stamp={self.stamp_tax} init_capital={initial_capital}"
         )
 
     # ============================== 真实数据 / CLI ==============================
@@ -375,87 +391,12 @@ class Backtester:
         hi = int(cfg.get("max_freq", 8))
         return max(lo, min(hi, freq))
 
-    @staticmethod
-    def _compute_drawdown_scale(
-        equity_series: List[float],
-        cfg: Optional[Dict[str, Any]],
-    ) -> float:
-        """根据窗口内峰值回撤计算仓位乘数。
-
-        单档：drawdown_threshold + scale_factor。
-        多档：tiers=[{drawdown_threshold, scale_factor}, ...]，命中最深档（scale 取最小）。
-        lookback_days<=0 表示用全部净值序列当峰值窗口。
-        """
-        root = cfg or {}
-        if not root.get("enabled", False):
-            return 1.0
-        dt = root.get("drawdown_throttle") or {}
-        if not dt.get("enabled", False):
-            return 1.0
-        if not equity_series:
-            return 1.0
-
-        lookback = int(dt.get("lookback_days", 20))
-        window = equity_series[-lookback:] if lookback > 0 else equity_series
-        peak = max(window)
-        current = equity_series[-1]
-        if peak <= 0:
-            return 1.0
-        dd = current / peak - 1.0
-
-        tiers = dt.get("tiers") or []
-        if tiers:
-            scale = 1.0
-            hit = False
-            for tier in tiers:
-                threshold = abs(float(tier.get("drawdown_threshold", 0.0)))
-                if threshold <= 0:
-                    continue
-                if dd <= -threshold:
-                    hit = True
-                    scale = min(scale, float(tier.get("scale_factor", 1.0)))
-            if hit:
-                return max(0.0, min(1.0, scale))
-            return 1.0
-
-        threshold = abs(float(dt.get("drawdown_threshold", 0.10)))
-        scale = float(dt.get("scale_factor", 0.7))
-        if dd <= -threshold:
-            return max(0.0, min(1.0, scale))
-        return 1.0
-
-    @staticmethod
-    def _compute_vol_scale(
-        equity_series: List[float],
-        cfg: Optional[Dict[str, Any]],
-    ) -> float:
-        """按实现波动缩放仓位：scale=clip(target/realized, floor, cap)。
-
-        地板默认 0.25，不会因波动目标空仓。样本不足或波动近 0 时返回 1.0。
-        """
-        vt = (cfg or {}).get("vol_target") or {}
-        if not vt.get("enabled", False):
-            return 1.0
-        if len(equity_series) < 3:
-            return 1.0
-        lookback = int(vt.get("lookback_days", 40))
-        target = float(vt.get("target_vol", 0.12))
-        floor = float(vt.get("scale_floor", 0.25))
-        ceiling = min(1.0, float(vt.get("scale_cap", 1.0)))
-        min_obs = int(vt.get("min_obs", 20))
-        rets: List[float] = []
-        for i in range(1, len(equity_series)):
-            prev = float(equity_series[i - 1])
-            if prev > 0:
-                rets.append(float(equity_series[i]) / prev - 1.0)
-        window = rets[-lookback:] if lookback > 0 else rets
-        if len(window) < min_obs:
-            return 1.0
-        std = float(np.std(window, ddof=1)) if len(window) > 1 else 0.0
-        realized = std * float(np.sqrt(252))
-        if realized <= 1e-8 or target <= 0:
-            return 1.0
-        return max(floor, min(ceiling, target / realized))
+    # 2026-12-12 删除：_compute_drawdown_scale / _compute_vol_scale 两个
+    # 静态方法。核实过它们从未被回测主循环（run()/run_real_data()）调用过，
+    # 只在单测里被直接调用验证——是一段孤立的、从未真正接入生产流程的遗留
+    # 脚手架（形状刚好对应已删除的 weak_regime_protection.drawdown_throttle
+    # 配置，但那个配置段本身也从未被任何真正的仓位决策代码读取）。随同
+    # weak_regime_protection 一起清理，不是"接入了但关闭"。
 
     @staticmethod
     def _configure_cli_logging() -> None:
@@ -483,8 +424,15 @@ class Backtester:
         parser.add_argument(
             "--fee",
             type=float,
-            default=float(bt_cfg.get("fee_rate", 0.0015)),
-            help="单边费率（默认读 strategy_params.json backtest.fee_rate）",
+            default=float(bt_cfg.get("fee_rate", 0.000085)),
+            help="股票单边佣金率（默认读 strategy_params.json backtest.fee_rate）",
+        )
+        parser.add_argument(
+            "--etf-fee",
+            type=float,
+            default=None,
+            help="ETF 单边佣金率（默认读 strategy_params.json backtest.etf_fee_rate，"
+            "不传则回落到 --fee 的值）",
         )
         parser.add_argument(
             "--rebalance",
@@ -531,7 +479,8 @@ class Backtester:
             logger.info(f"   区间: {start_date} → {end_date}")
             logger.info(
                 f"   资金: ¥{self.initial_capital:,.0f}  "
-                f"费率: {self.fee_rate:.4%}  再平衡: 每{rebalance_freq}天"
+                f"股票佣金: {self.fee_rate:.4%}  ETF佣金: {self.etf_fee_rate:.4%}  "
+                f"再平衡: 每{rebalance_freq}天"
             )
             logger.info("=" * 70)
 
@@ -704,6 +653,7 @@ class Backtester:
             bt = cls(
                 strategy_pipeline=StrategyPipeline(config_path=args.params) if args.params else None,
                 fee_rate=args.fee,
+                etf_fee_rate=getattr(args, "etf_fee", None),
                 initial_capital=args.capital,
             )
             result = await bt.run_real_data(
@@ -771,6 +721,7 @@ class Backtester:
             tc.set_trading_calendar(trade_dates)
         if tc is not None:
             tc.fee_rate = self.fee_rate
+            tc.etf_fee_rate = float(getattr(self, "etf_fee_rate", self.fee_rate))
             tc.stamp_tax = float(getattr(self, "stamp_tax", getattr(tc, "stamp_tax", 0.0005)))
 
         # 显式 strategy_config 时同步进 pipeline，避免信号读 A、执行读 B
@@ -786,7 +737,11 @@ class Backtester:
         # 与 strategy 实例同源：未显式传入时用 pipeline.config 派生
         pipe_params = getattr(self.strategy, "config", None) or None
         cfg_runtime = load_runtime_config(strategy_config, base_params=pipe_params)
-        opt_cfg = (cfg_runtime.get('portfolio_optimization') or {})
+        # 2026-12-12：单股权重上限直接读 portfolio 段（SSOT 本身），不再经过
+        # 已删除的 portfolio_optimization 派生段——那个派生段唯一真实有效
+        # 的键也是从这里抄过去的，派生两份容易让人以为可以从
+        # portfolio_optimization 单独覆盖，实际上不能。
+        portfolio_cfg = (cfg_runtime.get('portfolio') or {})
         tov_cfg = (cfg_runtime.get('turnover_control') or {})
         _adaptive_banner = bool((cfg_runtime.get("adaptive_rebalance") or {}).get("enabled"))
         if verbose:
@@ -797,10 +752,9 @@ class Backtester:
             logger.info(f"  初始资金    : {self.initial_capital:,.2f}")
             logger.info(f"  再平衡频率  : 每 {rebalance_freq} 个交易日"
                         + (" (自适应)" if _adaptive_banner else ""))
-            logger.info(f"  单边费率    : {self.fee_rate:.4%}")
-            logger.info(f"  持仓区间    : [{opt_cfg.get('min_holdings', '?')}, {opt_cfg.get('max_holdings', '?')}]")
-            logger.info(f"  单股权重上限: {opt_cfg.get('max_weight_per_stock', '?')}")
-            logger.info(f"  权重分配    : {opt_cfg.get('weighting', 'score')}")
+            logger.info(f"  股票单边佣金: {self.fee_rate:.4%}")
+            logger.info(f"  ETF单边佣金 : {self.etf_fee_rate:.4%}")
+            logger.info(f"  单股权重上限: {portfolio_cfg.get('max_weight_per_stock', '?')}")
             logger.info(f"  Buffer 阈值 : {tov_cfg.get('buffer_threshold', 0.15)}")
             logger.info(f"  板块限定    : {sectors or '全市场'}")
             logger.info(f"  最大股票数  : {max_stocks or '不限'}")
@@ -818,12 +772,10 @@ class Backtester:
         turnover_records: List[float] = []
         cost_records: List[float] = []
         exit_cfg = cfg_runtime.get("exit_rules") or {}
-        hard_stop_pct = float(
-            exit_cfg.get(
-                "hard_stop_loss_pct",
-                (cfg_runtime.get("risk_management") or {}).get("hard_stop_loss_pct", -0.08),
-            )
-        )
+        # 2026-12-12：risk_management 段已删除——它的 hard_stop_loss_pct
+        # 只是 exit_rules 里同名键的重复拷贝，且 exit_rules 里那份
+        # build_runtime_config 永远会填上默认值，这个兜底从未真正生效过。
+        hard_stop_pct = float(exit_cfg.get("hard_stop_loss_pct", -0.08))
         hard_stops_enabled = bool(exit_cfg.get("hard_stop_enabled", True))
 
         adaptive_cfg = cfg_runtime.get("adaptive_rebalance") or {}
@@ -864,31 +816,15 @@ class Backtester:
         index_rows: List[dict] = []
         asset_hist: Dict[str, List[float]] = {}
         prev_book_state: Optional[str] = None
-        sleeve_lock_grade: Optional[str] = None
-        self.strategy._sleeve_locked = False
-        # 股票 sleeve 自己的累计净值（只用 stock_day_ret 复利，不受 ETF/低波
-        # 稀释），配合 stock_sleeve_drawdown_lock 捕捉"慢跌"：指数相对 MA120
-        # 的灯色要连续多日确认才转红，账户层 drawdown_brake 也是整个账户的
-        # 净值（债券/低波部分通常跌不动，会把股票部分的真实跌幅摊薄），两
-        # 层都可能在股票 sleeve 已经跌穿两位数的时候还没反应过来（2026-06
-        # 到 08 实测过：灯真正转红在 08-03，但股票 sleeve 自己的回撤 06-18
-        # 就已经穿了 -8%，早了一个半月）。这里单独再记一条股票 sleeve 自己
-        # 的净值序列，和单日版 stock_sleeve_lock 并存、互不影响，任一触发
-        # 都会锁仓（见下面 stock_sleeve_drawdown_lock 的判断）。
-        #
-        # 2026-12-09：strategy_params.json 里把这个锁关掉了（enabled: false）。
-        # 2026 全年实测：完全不锁 年化 9.40%/回撤 -10.91%，锁着 年化 4.34%/
-        # 回撤 -13.46%，两个维度都更差。原因不是触发阈值不对：锁一旦触发，
-        # pipeline 会把股票仓位权重清零，而这里恰恰是用实际持仓权重乘以当天
-        # 涨跌幅算 sleeve 自己的净值——权重清零后这个净值永远冻结在触发那一刻，
-        # 不管市场后面怎么涨都不会变，所以"等 sleeve 自己回血就解锁"这类思路
-        # 根本没有信号可用，只能死等灯色变化解锁（曾经试过加一个
-        # unlock_recovery_pct 独立解锁线，6 档阈值测出来的结果和不加时位位
-        # 相同，验证过确实是这个原因，不是阈值设得不合适）。要重新启用这个
-        # 锁，得先做一套"锁住期间仍按锁住前的权重虚拟追踪 sleeve 净值"的影子
-        # 计算，不能只调 trigger_drawdown。
-        stock_sleeve_nav = 1.0
-        stock_sleeve_nav_history: List[float] = []
+        # 2026-12-12 删除：stock_sleeve_lock（单日跌幅版）/
+        # stock_sleeve_drawdown_lock（多日回撤版）这两套"按股票 sleeve 自己
+        # 的盈亏历史锁仓"的机制，连同 self.strategy._sleeve_locked 状态。
+        # 两个配置键当前都不在 strategy_params.json 里，锁仓代码此前已经是
+        # 死代码；backtester.py 自己的注释记录过验证结果更差（2026全年：不锁
+        # 年化9.40%/回撤-10.91%，锁着年化4.34%/回撤-13.46%），且多日回撤版
+        # 有已知设计缺陷（锁仓后权重清零，用来判断解锁的 sleeve 净值因此永远
+        # 冻结，只能死等灯色变化才能解锁）。随账户净值回撤刹车 drawdown_brake
+        # 一起删除，是同一类"看账户/sleeve自己盈亏历史做判断"的逻辑。
 
         self._warmup_book_history(index_rows, asset_hist, trade_dates[0])
 
@@ -925,6 +861,15 @@ class Backtester:
             day_sleeve_returns: Dict[str, float] = {
                 "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
             }
+            # 2026-12-12 新增：同一套诊断，拆的是换手和成本（止损腿 +
+            # 调仓腿两段相加），不是收益——供分腿记账算每个 sleeve 自己的
+            # 成本占比，同样不参与任何仓位/交易决策。
+            day_sleeve_turnover: Dict[str, float] = {
+                "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
+            }
+            day_sleeve_cost: Dict[str, float] = {
+                "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
+            }
             if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
                 for _, row in last_holdings.iterrows():
                     start_weights[normalize_code(str(row["code"]))] = float(row.get("weight") or 0.0)
@@ -941,6 +886,7 @@ class Backtester:
                     stop_cost,
                     last_prices,
                     day_sleeve_returns,
+                    day_stop_breakdown,
                 ) = self._apply_hard_stops(
                     last_holdings,
                     last_prices,
@@ -967,6 +913,13 @@ class Backtester:
                 if stop_cost > 0:
                     day_cost += stop_cost
                     day_turnover += stop_turnover
+                # 2026-12-12 新增：分腿记账——止损换手/成本按 sleeve 累加到当天
+                # 的 sleeve_turnover/sleeve_cost（下面调仓阶段还会再累加一次
+                # estimate_trading_costs 的 sleeve_breakdown），两段相加才是
+                # 这一天每个 sleeve 真正承担的换手和成本。
+                for sl in ("stock", "industry_etf", "low_vol_or_bond_or_gold"):
+                    day_sleeve_turnover[sl] += day_stop_breakdown["turnover"][sl]
+                    day_sleeve_cost[sl] += day_stop_breakdown["cost"][sl]
 
             equity = equity * (1.0 + day_return)
             if day_cost > 0:
@@ -1003,35 +956,10 @@ class Backtester:
                     asset_closes=asset_hist,
                     held=held_codes,
                     nav=nav_for_book,
-                    confirm_green_days=int(book_cfg.get("confirm_green_days", 2)),
                 )
                 light_state = _state_for_grade(decision.grade)
                 state_changed = light_state != prev_book_state
                 prev_book_state = light_state
-                grade_now = str(decision.grade or "yellow").lower()
-                if sleeve_lock_grade and grade_now != sleeve_lock_grade:
-                    sleeve_lock_grade = None
-                stock_day = _stock_sleeve_return(start_weights, name_rets)
-                if bool(book_cfg.get("stock_sleeve_lock")):
-                    lock_pct = float(book_cfg.get("stock_sleeve_lock_pct", -0.08))
-                    if stock_day <= lock_pct + 1e-12:
-                        sleeve_lock_grade = grade_now
-                sleeve_dd_cfg = book_cfg.get("stock_sleeve_drawdown_lock") or {}
-                if bool(sleeve_dd_cfg.get("enabled")):
-                    stock_sleeve_nav *= 1.0 + stock_day
-                    stock_sleeve_nav_history.append(stock_sleeve_nav)
-                    lookback = int(sleeve_dd_cfg.get("peak_lookback_days", 120) or 120)
-                    window = (
-                        stock_sleeve_nav_history[-lookback:]
-                        if lookback > 0
-                        else stock_sleeve_nav_history
-                    )
-                    peak = max(window) if window else stock_sleeve_nav
-                    sleeve_dd = (stock_sleeve_nav / peak - 1.0) if peak > 0 else 0.0
-                    trigger = float(sleeve_dd_cfg.get("trigger_drawdown", -0.08))
-                    if sleeve_dd <= trigger + 1e-12:
-                        sleeve_lock_grade = grade_now
-                self.strategy._sleeve_locked = bool(sleeve_lock_grade)
                 every = int(book_cfg.get("rebalance_every_days") or 0)
                 do_rebalance = book_should_rebalance(i, every, state_changed)
                 refresh_satellites = True
@@ -1171,6 +1099,13 @@ class Backtester:
                     reb_cost = float(costs.get('cost_pct', 0.0))
                     day_turnover += reb_turnover
                     day_cost += reb_cost
+                    # 调仓腿的 sleeve 拆分，和上面止损腿的拆分（day_stop_breakdown）
+                    # 两段相加才是当天每个 sleeve 的完整换手/成本。
+                    reb_breakdown = costs.get('sleeve_breakdown') or {}
+                    for sl in ("stock", "industry_etf", "low_vol_or_bond_or_gold"):
+                        part = reb_breakdown.get(sl) or {}
+                        day_sleeve_turnover[sl] += float(part.get("turnover", 0.0) or 0.0)
+                        day_sleeve_cost[sl] += float(part.get("cost_pct", 0.0) or 0.0)
                     equity *= (1.0 - reb_cost)
 
                     new_holdings = self._attach_entry_meta(
@@ -1195,6 +1130,12 @@ class Backtester:
                         'stock_day_ret': day_sleeve_returns["stock"],
                         'etf_day_ret': day_sleeve_returns["industry_etf"],
                         'lowvol_day_ret': day_sleeve_returns["low_vol_or_bond_or_gold"],
+                        'stock_turnover': day_sleeve_turnover["stock"],
+                        'etf_turnover': day_sleeve_turnover["industry_etf"],
+                        'lowvol_turnover': day_sleeve_turnover["low_vol_or_bond_or_gold"],
+                        'stock_cost_pct': day_sleeve_cost["stock"],
+                        'etf_cost_pct': day_sleeve_cost["industry_etf"],
+                        'lowvol_cost_pct': day_sleeve_cost["low_vol_or_bond_or_gold"],
                     })
                     holdings_log.append({
                         'trade_date': td,
@@ -1246,6 +1187,12 @@ class Backtester:
                         "stock_day_ret": day_sleeve_returns["stock"],
                         "etf_day_ret": day_sleeve_returns["industry_etf"],
                         "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],
+                        "stock_turnover": day_sleeve_turnover["stock"],
+                        "etf_turnover": day_sleeve_turnover["industry_etf"],
+                        "lowvol_turnover": day_sleeve_turnover["low_vol_or_bond_or_gold"],
+                        "stock_cost_pct": day_sleeve_cost["stock"],
+                        "etf_cost_pct": day_sleeve_cost["industry_etf"],
+                        "lowvol_cost_pct": day_sleeve_cost["low_vol_or_bond_or_gold"],
                     })
                     holdings_log.append({
                         "trade_date": td,
@@ -1308,12 +1255,10 @@ class Backtester:
         config_snapshot = {
             'initial_capital': self.initial_capital,
             'fee_rate': self.fee_rate,
+            'etf_fee_rate': self.etf_fee_rate,
             'rebalance_freq': rebalance_freq,
             'adaptive_rebalance': use_adaptive,
-            'min_holdings': opt_cfg.get('min_holdings'),
-            'max_holdings': opt_cfg.get('max_holdings'),
-            'max_weight_per_stock': opt_cfg.get('max_weight_per_stock'),
-            'weighting': opt_cfg.get('weighting', 'score'),
+            'max_weight_per_stock': portfolio_cfg.get('max_weight_per_stock'),
             'buffer_threshold': tov_cfg.get('buffer_threshold', 0.15),
             'sectors': sectors,
             'max_stocks': max_stocks,
@@ -1742,10 +1687,15 @@ class Backtester:
     ) -> tuple:
         """相对入场价止损（按当日 low 触发）。
 
-        返回 (新持仓, day_return, 止损换手, 止损成本占比, last_prices, sleeve_returns)。
+        返回 (新持仓, day_return, 止损换手, 止损成本占比, last_prices, sleeve_returns,
+        stop_breakdown)。
         sleeve_returns 是 {"stock"/"industry_etf"/"low_vol_or_bond_or_gold": 当日贡献}，
         纯诊断用（sleeve_combine.sleeve_of 分类，和止损触发后的实际成交价/止损价对齐，
         不是简单的收盘价近似），不参与任何交易决策，只用于回测报告里的归因分析。
+        stop_breakdown 是 2026-12-12 新增的同类诊断字段：
+        {"turnover": {sleeve: ...}, "cost": {sleeve: ...}}，把 stop_turnover/
+        stop_cost 这两个总量按同一套 sleeve_of 分类再拆开，三类之和恒等于对应
+        的总量，供分腿记账区分"止损触发的换手/成本"属于哪个 sleeve。
         跳空低开则按开盘价成交，否则按止损价。
         股票按 exit_rules.hard_stop_loss_pct；行业ETF/黄金/银行按 etf_stop_pct
         （2026-12-10 统一为 -6%，和股票的 -8% 分开）；国债/政金债（bond_codes）
@@ -1754,6 +1704,12 @@ class Backtester:
         止损在 exit_rules.hard_stop_enabled 为假时不触发。
         """
         from zstock.strategy_management.sleeve_combine import sleeve_of
+
+        def _empty_breakdown() -> Dict[str, Dict[str, float]]:
+            return {
+                "turnover": {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0},
+                "cost": {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0},
+            }
 
         def _held_day_return(frame: Optional[pd.DataFrame]) -> tuple:
             sleeve = {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0}
@@ -1776,10 +1732,10 @@ class Backtester:
             hard_stop_pct is None and not (etf_stop < 0)
         ):
             ret, sleeve = _held_day_return(holdings)
-            return holdings, ret, 0.0, 0.0, last_prices, sleeve
+            return holdings, ret, 0.0, 0.0, last_prices, sleeve, _empty_breakdown()
         if "entry_price" not in holdings.columns:
             ret, sleeve = _held_day_return(holdings)
-            return holdings, ret, 0.0, 0.0, last_prices, sleeve
+            return holdings, ret, 0.0, 0.0, last_prices, sleeve, _empty_breakdown()
 
         stamp = float(getattr(self, "stamp_tax", 0.0005))
 
@@ -1788,6 +1744,7 @@ class Backtester:
         stop_cost = 0.0
         day_return = 0.0
         sleeve_returns = {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0}
+        stop_breakdown = _empty_breakdown()
         prices = dict(last_prices)
         tc = getattr(self.strategy, "_turnover_controller", None)
         for _, row in holdings.iterrows():
@@ -1858,16 +1815,26 @@ class Backtester:
             if same_day or sealed_down:
                 triggered = False
             free = bool(tc is not None and tc.is_fee_free(code))
+            # 2026-12-12：ETF 止损卖出用 self.etf_fee_rate，不再和股票共用
+            # self.fee_rate——和 TurnoverController.estimate_trading_costs
+            # 保持同一套费率来源。
+            etf_rate = float(getattr(self, "etf_fee_rate", self.fee_rate))
             sell_rate = 0.0 if free else (
-                self.fee_rate if is_equity_etf(code) else self.fee_rate + stamp
+                etf_rate if is_equity_etf(code) else self.fee_rate + stamp
             )
 
             if triggered:
                 sold_w += weight
                 day_return += weight * stop_ret
-                sleeve_returns[sleeve_of(code)] += weight * stop_ret
+                sl = sleeve_of(code)
+                sleeve_returns[sl] += weight * stop_ret
                 prices.pop(code, None)
-                stop_cost += weight * sell_rate
+                code_stop_cost = weight * sell_rate
+                stop_cost += code_stop_cost
+                # 止损卖出是单边（只卖不买），换手口径（0.5*Σ|Δw|）里这一笔只
+                # 贡献卖出腿，和 estimate_trading_costs 的 0.5 系数保持一致。
+                stop_breakdown["turnover"][sl] += 0.5 * weight
+                stop_breakdown["cost"][sl] += code_stop_cost
                 logger.info(
                     f"🛑 {trade_date} 硬止损 {code}: stop={stop:.2%} "
                     f"day_ret={stop_ret:.2%} (替代收盘 {close_ret:.2%})"
@@ -1878,7 +1845,7 @@ class Backtester:
             keep_rows.append(row)
 
         if sold_w <= 0:
-            return holdings, day_return, 0.0, 0.0, last_prices, sleeve_returns
+            return holdings, day_return, 0.0, 0.0, last_prices, sleeve_returns, _empty_breakdown()
 
         stop_turnover = 0.5 * sold_w
         if not keep_rows:
@@ -1889,9 +1856,10 @@ class Backtester:
                 stop_cost,
                 prices,
                 sleeve_returns,
+                stop_breakdown,
             )
         out = pd.DataFrame(keep_rows).reset_index(drop=True)
-        return out, day_return, stop_turnover, stop_cost, prices, sleeve_returns
+        return out, day_return, stop_turnover, stop_cost, prices, sleeve_returns, stop_breakdown
 
     def _min_stock_price(self) -> float:
         cfg = getattr(self.strategy, "config", None) or {}
@@ -2105,16 +2073,6 @@ class Backtester:
 
 
 # ============================== 便捷数据 provider ==============================
-
-def _stock_sleeve_return(weights: Dict[str, float], name_rets: Dict[str, float]) -> float:
-    """开盘前股票权重乘以当天各股收益。行业 ETF 和低波不算在内。"""
-    total = 0.0
-    for code, weight in (weights or {}).items():
-        if not is_stock(code):
-            continue
-        total += float(weight) * float(name_rets.get(code, 0.0))
-    return total
-
 
 def _positive(value: Any) -> Optional[float]:
     try:

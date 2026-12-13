@@ -68,7 +68,8 @@ def test_apply_config_override_and_merge():
     assert pipe.config["a"]["z"]["n"] == 1
     assert pipe.config["a"]["z"]["m"] == 2
     assert pipe.config["c"] == 3
-    assert "portfolio_optimization" in pipe.runtime
+    # 2026-12-12：portfolio_optimization 派生段已删除（确认过零读取）。
+    assert "portfolio" in pipe.runtime
     merged = pipe._resolve_exec_config({"portfolio": {"max_holdings": 9}, "extra": 1})
     assert merged["portfolio"]["max_holdings"] == 9
     assert merged["extra"] == 1
@@ -200,3 +201,61 @@ async def test_score_signals_live_with_prebuilt(monkeypatch):
         },
     )
     assert isinstance(df, pd.DataFrame)
+
+
+def test_etf_min_hold_protected_disabled_by_default():
+    """2026-12-12 新增：min_hold_days<=0 时直接返回空集，不管持仓怎样——
+    新增机制默认关闭，不改变现有行为。"""
+    positions = pd.DataFrame(
+        [{"code": "512010", "weight": 0.2, "entry_date": "2024-06-05"}]
+    )
+    out = StrategyPipeline._etf_min_hold_protected(
+        positions, "2024-06-05", 0, {"512010"}
+    )
+    assert out == set()
+
+
+def test_etf_min_hold_protected_within_window():
+    """同一天买入（entry_date==trade_date）：持有 0 天，min_hold_days=2 时
+    必须保护。"""
+    positions = pd.DataFrame(
+        [{"code": "512010", "weight": 0.2, "entry_date": "2024-06-05"}]
+    )
+    out = StrategyPipeline._etf_min_hold_protected(
+        positions, "2024-06-05", 2, {"512010"}
+    )
+    assert out == {"512010"}
+
+
+def test_etf_min_hold_protected_past_window():
+    """持有已经超过 min_hold_days：不再保护，交给正常的门槛/排名判断。"""
+    positions = pd.DataFrame(
+        [{"code": "512010", "weight": 0.2, "entry_date": "2024-06-01"}]
+    )
+    out = StrategyPipeline._etf_min_hold_protected(
+        positions, "2024-06-05", 2, {"512010"}
+    )
+    assert out == set()
+
+
+def test_etf_min_hold_protected_ignores_non_industry_codes_and_zero_weight():
+    positions = pd.DataFrame(
+        [
+            {"code": "511260", "weight": 0.3, "entry_date": "2024-06-05"},  # 不是行业ETF，不保护
+            {"code": "512010", "weight": 0.0, "entry_date": "2024-06-05"},  # 权重为0（已清仓），不保护
+        ]
+    )
+    out = StrategyPipeline._etf_min_hold_protected(
+        positions, "2024-06-05", 2, {"512010"}
+    )
+    assert out == set()
+
+
+def test_etf_min_hold_protected_missing_entry_date_is_skipped():
+    """entry_date 缺失（理论上不该发生，_track_entry_dates 已经补全过）时
+    不崩，也不误判为需要保护。"""
+    positions = pd.DataFrame([{"code": "512010", "weight": 0.2, "entry_date": None}])
+    out = StrategyPipeline._etf_min_hold_protected(
+        positions, "2024-06-05", 2, {"512010"}
+    )
+    assert out == set()

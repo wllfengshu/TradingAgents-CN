@@ -83,10 +83,36 @@ def test_compose_final_force_raw_and_missing_active():
 
 def test_one_force_name_per_sector_skips_a_sector_that_failed_the_gate():
     rows = [
-        {"code": "600001", "sector_code": "A", "force_passed": True, "force_composite_score": 80},
-        {"code": "600002", "sector_code": "A", "force_passed": True, "force_composite_score": 60},
-        {"code": "600003", "sector_code": "B", "force_passed": False, "force_composite_score": 90},
-        {"code": "600004", "sector_code": "C", "force_passed": True, "force_composite_score": 70},
+        {"code": "600001", "sector_code": "A", "force_passed": True, "force_composite_score": 80, "final_score": 90},
+        {"code": "600002", "sector_code": "A", "force_passed": True, "force_composite_score": 60, "final_score": 10},
+        {"code": "600003", "sector_code": "B", "force_passed": False, "force_composite_score": 90, "final_score": 99},
+        {"code": "600004", "sector_code": "C", "force_passed": True, "force_composite_score": 70, "final_score": 85},
     ]
     picked = pick_one_force_per_sector(rows, ["A", "B", "C"])
     assert [row["code"] for row in picked] == ["600001", "600004"]
+
+
+def test_one_force_name_per_sector_orders_by_final_score_not_sector_rank():
+    """2026-12-12 回归：修复前这里按 sector_order（板块名次）排序，不是按
+    final_score。板块 Z 在 sector_order 里排最后（M2 名次最差），但它选出的
+    这只股票 final_score 最高，修复后必须排在第一位，不能因为板块名次靠后
+    就把它排到后面——下游 rank_to_signals_df 的 rank 赋值依赖这个顺序。"""
+    rows = [
+        {"code": "A1", "sector_code": "X", "force_passed": True, "force_composite_score": 50, "final_score": 20},
+        {"code": "B1", "sector_code": "Y", "force_passed": True, "force_composite_score": 50, "final_score": 50},
+        {"code": "Z1", "sector_code": "Z", "force_passed": True, "force_composite_score": 50, "final_score": 95},
+    ]
+    # sector_order 按 M2 板块名次排列：X 第一名，Y 第二名，Z 最后一名
+    picked = pick_one_force_per_sector(rows, ["X", "Y", "Z"])
+    assert [row["code"] for row in picked] == ["Z1", "B1", "A1"]
+
+
+def test_one_force_name_per_sector_filters_sector_outside_order():
+    """没有出现在 sector_order 里的板块（理论上不该发生，但做防御性过滤）
+    不会被选中，即便它的 final_score 更高。"""
+    rows = [
+        {"code": "A1", "sector_code": "X", "force_passed": True, "force_composite_score": 50, "final_score": 20},
+        {"code": "W1", "sector_code": "W", "force_passed": True, "force_composite_score": 50, "final_score": 999},
+    ]
+    picked = pick_one_force_per_sector(rows, ["X"])
+    assert [row["code"] for row in picked] == ["A1"]

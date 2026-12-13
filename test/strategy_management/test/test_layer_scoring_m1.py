@@ -27,7 +27,9 @@ def test_insufficient_bars_is_neutral():
     assert out["market_risk_level"] == "yellow"
     assert out["market_composite_score"] == 50.0
     assert out["allow_new_open"] is True
-    assert out["position_scale_factor"] == 0.4
+    # 2026-12-12 起 position_scale_factor 固定为 1.0（market_factors.scale_*
+    # 已删除，这个字段从不参与仓位合成，只是历史诊断字段）。
+    assert out["position_scale_factor"] == 1.0
     assert out["detail"]["reason"] == "data_insufficient"
 
 
@@ -57,7 +59,7 @@ def test_flat_market_is_yellow():
     assert out["trend_gap"] == pytest.approx(0.0)
     assert out["market_risk_level"] == "yellow"
     assert out["market_composite_score"] == pytest.approx(50.0)
-    assert out["position_scale_factor"] == 0.4
+    assert out["position_scale_factor"] == 1.0
 
 
 def test_decline_is_red():
@@ -67,7 +69,7 @@ def test_decline_is_red():
     assert out["trend_gap"] < -0.03
     assert out["market_risk_level"] == "red"
     assert out["allow_new_open"] is False
-    assert out["position_scale_factor"] == 0.0
+    assert out["position_scale_factor"] == 1.0
 
 
 def test_gap_band_edges():
@@ -115,9 +117,6 @@ FAST = {
         "trend_band_green": 0.0,
         "trend_release": 0.0,
         "confirm_days": 1,
-        "scale_green": 1.0,
-        "scale_yellow": 0.4,
-        "scale_red": 0.0,
     }
 }
 
@@ -251,7 +250,7 @@ def test_calculate_market_sentiment_on_hs300(hs300_ohlcv):
         return
     assert out["market_risk_level"] in {"green", "yellow", "red"}
     assert 0.0 <= out["market_composite_score"] <= 100.0
-    assert out["position_scale_factor"] in {0.0, 0.4, 1.0}
+    assert out["position_scale_factor"] == 1.0
     assert out["allow_new_open"] == (out["market_risk_level"] != "red")
 
 

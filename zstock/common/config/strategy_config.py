@@ -71,15 +71,16 @@ def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
 
     src = params if params is not None else load_strategy_params()
     cfg = (src or {}).get("market_factors") or {}
+    # 2026-12-12 删除 scale_green/scale_yellow/scale_red：这三个数从未被
+    # sleeve_combine.py/pipeline.py 的仓位合成逻辑读取过（只会流进
+    # sentiment.py 的 position_scale_factor 诊断字段，现在那里固定返回
+    # 1.0），不是真正生效的仓位缩放，删掉避免误导。
     out = {
         "ma_window": int(cfg.get("ma_window", 120)),
         "trend_band": float(cfg.get("trend_band", 0.03)),
         "trend_band_green": float(cfg.get("trend_band_green", cfg.get("trend_band", 0.03))),
         "trend_release": float(cfg.get("trend_release", 0.0)),
         "confirm_days": int(cfg.get("confirm_days", 5)),
-        "scale_green": float(cfg.get("scale_green", 1.0)),
-        "scale_yellow": float(cfg.get("scale_yellow", 0.4)),
-        "scale_red": float(cfg.get("scale_red", 0.0)),
     }
     if params is None:
         _market_factors_cfg_cache = out
@@ -131,6 +132,9 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
     """账户层（红黄绿）完整阈值：JSON book_regime 覆盖，缺省与历史代码常量对齐。"""
     src = params if params is not None else load_strategy_params()
     br = (src or {}).get("book_regime") or {}
+    # 2026-12-13：默认值和 strategy_params.json 的 book_regime.industry_etfs
+    # 保持同步（标普500换成银行，见 book_codes.py 的改动说明）——这个默认值
+    # 只在 JSON 没有这个键时才会用到，正常情况下读的是 JSON 里的真实列表。
     industry = br.get("industry_etfs") or [
         "159928",
         "512010",
@@ -141,7 +145,7 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "515220",
         "561170",
         "561360",
-        "513500",
+        "512800",
     ]
     return {
         "enabled": bool(br.get("enabled", False)),
@@ -164,6 +168,16 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "min_history": int(br.get("min_history", 60)),
         "industry_rel_index_gate": float(br.get("industry_rel_index_gate", 0.0)),
         "industry_exit_confirm_days": int(br.get("industry_exit_confirm_days", 2) or 0),
+        # 2026-12-12 新增：行业ETF最短持有天数（交易日）。之前完全没有这个
+        # 机制——已持有的ETF只有两种退出路径：①动量/相对强度门槛失败，给
+        # exit_confirm_days（默认2天）宽限，但宽限期内仍可能被排名挤出前
+        # top_n+rank_buffer名额，宽限不是硬保证；②门槛仍通过但被排名挤出，
+        # 0天保护，当天立刻卖。用2024/2025两年真实持仓核实过：73笔持有期
+        # 低于10个交易日的仓位里，21%属于②（门槛没失败，纯粹被挤出排名），
+        # 其余79%属于①但宽限期也常被排名提前截断。默认0表示不启用（新增
+        # 机制默认关闭，不改变现有行为，和仓库里其它新开关一致）；生产值见
+        # strategy_params.json。
+        "industry_min_hold_days": int(br.get("industry_min_hold_days", 0) or 0),
         "industry_min_positive_mom": int(br.get("industry_min_positive_mom", 2)),
         "industry_narrow_max_weight": float(br.get("industry_narrow_max_weight", 0.30)),
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
@@ -181,9 +195,15 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         # strategy_low/allocation.py 的模块常量里（WEIGHT_30Y/WEIGHT_10Y/
         # WEIGHT_SLEEVE），JSON 配置改了不会有任何效果。默认值和原硬编码值
         # 完全一致，不改变现有行为，只是现在可以通过配置覆盖。
-        "low_vol_bond30_weight": float(br.get("low_vol_bond30_weight", 0.35) or 0.35),
-        "low_vol_bond10_weight": float(br.get("low_vol_bond10_weight", 0.35) or 0.35),
-        "low_vol_sleeve_weight": float(br.get("low_vol_sleeve_weight", 0.30) or 0.30),
+        # 2026-12-12 修复：原来写成 `float(br.get(key, default) or default)`，
+        # `0.0 or default` 在 Python 里会返回 default——如果有人故意把某一档
+        # 配成 0%（比如想把 30 年国债这档权重完全让给另外两档），这个 `or`
+        # 会把显式的 0 悄悄改回旧默认值，和配置本身的意图相反。改成不带
+        # `or` 的写法，和本函数其余键（如 rebalance_band）的处理方式一致：
+        # 只有键缺失时才落回默认值，键存在时（哪怕是 0）原样使用。
+        "low_vol_bond30_weight": float(br.get("low_vol_bond30_weight", 0.35)),
+        "low_vol_bond10_weight": float(br.get("low_vol_bond10_weight", 0.35)),
+        "low_vol_sleeve_weight": float(br.get("low_vol_sleeve_weight", 0.30)),
     }
 
 
@@ -291,34 +311,45 @@ def _deep_merge_dicts(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[st
 def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Dict]:
     """由原始 JSON 派生 pipeline / 回测 / API 共用的运行态配置。
 
-    派生段（portfolio_optimization 等）与透传段（weak_regime_protection 等）
-    必须同包返回，避免「带完整 JSON 的回测」和「只拿 runtime 的隔夜/API」行为分叉。
+    派生段与透传段（book_regime 等）必须同包返回，避免「带完整 JSON 的回测」
+    和「只拿 runtime 的隔夜/API」行为分叉。
+
+    2026-12-12 删除的死派生，逐一核实过零读取（不是降低优先级,是确认过的
+    死代码）：
+    - `portfolio_optimization` 整个段：`min_holdings`/`max_holdings`/
+      `weighting` 只在 backtester.py 的日志横幅和 config_snapshot 里展示，
+      从未真正驱动过持仓数量或权重分配方式（真正决定买几只的是
+      `final_score.top_k`，`rank_stock_weights` 压根没有"权重分配模式"这个
+      参数，`weighting` 配成什么都没有效果）——展示这几个数字反而会让人
+      误以为它们是生效的，不展示比展示错误印象更诚实。`fill_weights_to_
+      position_scale`/`fill_weights_min_names`/`max_single_stock_cap`/
+      `single_stock_cap_by_grade`/`single_stock_cap_by_regime` 全代码库
+      零读取。唯一真正有效的 `max_weight_per_stock` 不需要单独在这个段里
+      派生一份——它本来就是 `portfolio.max_weight_per_stock`，`cfg
+      ["portfolio"]` 这个透传段（见下面 _copy_section）已经原样带着这个
+      值，直接读那边即可，不用在 portfolio_optimization 下再放一份容易
+      被误认为"可以从 portfolio_optimization 这边单独覆盖"的影子键
+      （之前 pipeline.py 的 cap 解析就是先读这个影子键、读不到才回退到
+      portfolio 段，这个顺序本身就是在暗示两个键都能独立生效，但实际上
+      只有 portfolio.max_weight_per_stock 这一个会被这段代码写入）。
+    - `risk_management` 整个段：`hard_stop_loss_pct` 只是 `exit_rules.
+      hard_stop_loss_pct` 的重复拷贝，且因为 exit_rules 那份永远存在,这份
+      拷贝在 backtester.py 里从未真正作为兜底生效过；`max_sector_exposure`
+      全代码库零读取（真正生效的板块限制是按"只数"算的
+      `sector_name_cap`/`theme_name_cap`，不是按权重）。
+    - `exit_rules` 里的 `flat_after_bad_days`/`no_signal_action`/
+      `no_signal_reduce_scale`：对应的"连续N天无信号就减仓"机制和
+      backtester.py::_handle_no_signal_exit 已经在更早一次清理里删除
+      （strategy_params.json 的 `_comment_no_signal_mechanism_removed`
+      有记录），但这三个键的派生代码当时漏删了，现在一并删除。
     """
     params = params if params is not None else load_strategy_params()
 
-    portfolio = params.get("portfolio", {}) or {}
-    po_cfg = params.get("portfolio_optimization", {}) or {}
     tov = params.get("turnover_control", {})
     exit_rules = params.get("exit_rules", {})
     backtest = params.get("backtest", {})
-    top_k = int(params.get("final_score", {}).get("top_k", 5))
 
     return {
-        "portfolio_optimization": {
-            "min_holdings": int(portfolio.get("min_holdings", max(1, top_k - 2))),
-            "max_holdings": int(portfolio.get("max_holdings", top_k)),
-            "max_weight_per_stock": float(portfolio.get("max_weight_per_stock", 0.2)),
-            "weighting": str(po_cfg.get("weighting", "score")),
-            "fill_weights_to_position_scale": bool(po_cfg.get("fill_weights_to_position_scale", True)),
-            "fill_weights_min_names": int(po_cfg.get("fill_weights_min_names", 0) or 0),
-            "max_single_stock_cap": float(po_cfg.get("max_single_stock_cap", 0.40)),
-            "single_stock_cap_by_grade": dict(po_cfg.get("single_stock_cap_by_grade") or {}),
-            "single_stock_cap_by_regime": dict(po_cfg.get("single_stock_cap_by_regime") or {}),
-        },
-        "risk_management": {
-            "hard_stop_loss_pct": float(exit_rules.get("hard_stop_loss_pct", -0.08)),
-            "max_sector_exposure": float(portfolio.get("max_sector_exposure", 0.4)),
-        },
         "turnover_control": {
             "buffer_threshold": float(tov.get("buffer_threshold", 0.10)),
             "min_hold_days": int(tov.get("min_hold_days", 3)),
@@ -340,9 +371,6 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "hard_stop_enabled": bool(exit_rules.get("hard_stop_enabled", True)),
             "min_stock_price": float(exit_rules.get("min_stock_price", 5)),
             "trend_trail_pct": float(exit_rules.get("trend_trail_pct", -0.05)),
-            "flat_after_bad_days": int(exit_rules.get("flat_after_bad_days", 5)),
-            "no_signal_action": str(exit_rules.get("no_signal_action", "hold")),
-            "no_signal_reduce_scale": float(exit_rules.get("no_signal_reduce_scale", 0.5)),
         },
         "final_score": _copy_section(params, "final_score"),
         "portfolio": _copy_section(params, "portfolio"),
@@ -376,21 +404,6 @@ def resolve_runtime_config(
     return _deep_merge_dicts(base, override)
 
 
-def build_risk_limits(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """由原始 JSON 派生风控检查所需的 limits 结构。"""
-    params = params if params is not None else load_strategy_params()
-
-    portfolio = params.get("portfolio", {})
-    top_k = int(params.get("final_score", {}).get("top_k", 5))
-    max_holdings = int(portfolio.get("max_holdings", top_k))
-
-    return {
-        "top_k": top_k,
-        "min_holdings": int(portfolio.get("min_holdings", max(1, top_k - 2))),
-        "max_holdings": max_holdings * 2,  # 允许调仓过渡期持仓上限
-        "max_weight_per_stock": float(portfolio.get("max_weight_per_stock", 0.2)),
-        "max_top5_concentration": 1.0,  # top_k=5 时不做 top5 集中度额外惩罚
-        "max_sector_exposure": float(portfolio.get("max_sector_exposure", 0.4)),
-        "weight_sum_tolerance": 1e-3,
-        "allow_cash": True,
-    }
+# 2026-12-12 删除：build_risk_limits。确认过全仓库零调用（只在它自己的
+# 单测里被直接调用验证），没有任何风控检查代码真正用这个结构做过限幅——
+# 是一段从未接入过生产流程的死代码。

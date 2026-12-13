@@ -1,9 +1,11 @@
 """低波防御策略。自己向 query_service 要日线，输出要买的代码和权重。
 
 合计 100%：30 年国债、10 年国债各 35%，其余 30% 只买一只：黄金趋势达标就买
-黄金；黄金不达标再看银行；银行也不达标——2026-12-10 起不再买政金债（波动
-太小，对低波整体收益没有实质贡献），平分给 30 年/10 年国债（各 +15%，变成
-50%/50%）。
+黄金；黄金不达标——2026-12-13 起不再看银行（银行已经移进行业 ETF 轮动池，
+走和另外9只标的一样的"动量>0且跑赢指数"主动判断，不再是低波这边被动的
+双均线防御选项，见 book_codes.py 的改动说明）；2026-12-10 起也不再买政金债
+（波动太小，对低波整体收益没有实质贡献）——黄金不达标，直接平分给 30 年/
+10 年国债（各 +15%，变成 50%/50%）。
 趋势：经典金叉/死叉双均线状态——20 日均线 > 60 日均线。不要求收盘同时站上
 20 日均线，只看两条均线谁在上面；20 日线从下方穿到上方那天开始算达标（金
 叉），直到 20 日线又跌回 60 日线下方（死叉）才不达标，不受收盘单日回落影响。
@@ -26,7 +28,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Sequence
 
-from zstock.common.book_codes import BANK, BOND, BOND30, GOLD
+from zstock.common.book_codes import BOND, BOND30, GOLD
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
 from zstock.factor_management.factors_low import LowFactors
@@ -40,10 +42,16 @@ def _resolve_weights(params: Optional[dict]) -> tuple[float, float, float]:
     from zstock.strategy_management.market_book import resolve_book_cfg
 
     cfg = resolve_book_cfg(params)
+    # 2026-12-12 修复：同一个 falsy-zero 问题在这里被独立重犯了一次——
+    # resolve_book_cfg 已经把缺失的键填成默认值，这里的 `or WEIGHT_30Y`
+    # 只会在结果恰好是显式配置的 0.0 时把它改回默认值,不是在处理"键缺失"
+    # （那种情况 resolve_book_cfg 早就填好了默认值）,纯粹是多余且有害的
+    # 第二次兜底。去掉 `or`,和 strategy_config.py::get_book_regime_config
+    # 修复后的写法保持一致。
     return (
-        float(cfg.get("low_vol_bond30_weight", WEIGHT_30Y) or WEIGHT_30Y),
-        float(cfg.get("low_vol_bond10_weight", WEIGHT_10Y) or WEIGHT_10Y),
-        float(cfg.get("low_vol_sleeve_weight", WEIGHT_SLEEVE) or WEIGHT_SLEEVE),
+        float(cfg.get("low_vol_bond30_weight", WEIGHT_30Y)),
+        float(cfg.get("low_vol_bond10_weight", WEIGHT_10Y)),
+        float(cfg.get("low_vol_sleeve_weight", WEIGHT_SLEEVE)),
     )
 
 
@@ -113,21 +121,21 @@ def low_volatility_targets(
         # 两者都没有数据：这部分权重不分配，不是本函数能兜底的场景。
 
     add_bond_pair(weight_30y + weight_10y)
-    # 黄金/银行这档 30%：不选 ETF 轮动当天已经持有的那只，避免同一只标的被
+    # 这档 30% 只看黄金：不选 ETF 轮动当天已经持有的黄金，避免同一只标的被
     # 两个 sleeve 各自独立选中、实际敞口被悄悄叠加。exclude 没传时（比如老
     # 调用方/单测）行为和之前完全一样。
+    # 2026-12-13（用户确认）：银行（512800）不再作为这档的备选——它已经移进
+    # 行业 ETF 轮动池（见 book_codes.py 的改动说明），低波这边黄金不达标时
+    # 不再退而求其次看银行的双均线状态，直接平分给两只国债。
     gold_ok = (
         allow_gold
         and GOLD not in excluded
         and _defense_trend_ok(closes, GOLD, params=params)
     )
-    bank_ok = BANK not in excluded and _defense_trend_ok(closes, BANK, params=params)
     if gold_ok:
         add(GOLD, weight_sleeve)
-    elif bank_ok:
-        add(BANK, weight_sleeve)
     else:
-        # 都不达标：不再买政金债，平分给 30 年/10 年国债（各 +一半，变成 50/50）。
+        # 不达标：不再买政金债，平分给 30 年/10 年国债（各 +一半，变成 50/50）。
         add_bond_pair(weight_sleeve)
     return out
 
@@ -156,7 +164,9 @@ class LowVolatilityStrategy:
     ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
-        closes = await _load_closes(qs, [BOND30, BOND, BANK, GOLD], td)
+        # 2026-12-13：不再查 BANK——这个 sleeve 已经不会选中它（见
+        # low_volatility_targets 的改动说明），少查一只标的。
+        closes = await _load_closes(qs, [BOND30, BOND, GOLD], td)
         return low_volatility_targets(
             closes, params=params, allow_gold=allow_gold, exclude=exclude
         )

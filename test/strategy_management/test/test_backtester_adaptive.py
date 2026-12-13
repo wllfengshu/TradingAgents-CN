@@ -1,9 +1,8 @@
-"""Backtester：自适应再平衡频率与回撤降仓分支。"""
+"""Backtester：自适应再平衡频率分支。"""
 
 from __future__ import annotations
 
 import pandas as pd
-import pytest
 
 from zstock.strategy_management.strategy_section.schema import extract_market_grade
 from zstock.strategy_management.pipeline import StrategyPipeline
@@ -41,41 +40,6 @@ def test_resolve_rebalance_freq_branches():
     ) == 5
 
 
-def test_compute_drawdown_scale_branches():
-    assert Backtester._compute_drawdown_scale([], None) == 1.0
-    assert Backtester._compute_drawdown_scale([1.0, 1.1], {"enabled": False}) == 1.0
-    assert (
-        Backtester._compute_drawdown_scale(
-            [1.0, 1.1], {"enabled": True, "drawdown_throttle": {"enabled": False}}
-        )
-        == 1.0
-    )
-
-    # 单档：回撤超过阈值
-    equity = [1.0, 1.1, 1.2, 1.0]  # peak 1.2 → dd ~ -16.7%
-    cfg = {
-        "enabled": True,
-        "drawdown_throttle": {
-            "enabled": True,
-            "lookback_days": 0,
-            "drawdown_threshold": -0.10,
-            "scale_factor": 0.5,
-        },
-    }
-    scale = Backtester._compute_drawdown_scale(equity, cfg)
-    assert scale == pytest.approx(0.5)
-
-    # 多档
-    cfg2 = {
-        "enabled": True,
-        "drawdown_throttle": {
-            "enabled": True,
-            "lookback_days": 10,
-            "tiers": [
-                {"drawdown_threshold": -0.05, "scale_factor": 0.8},
-                {"drawdown_threshold": -0.15, "scale_factor": 0.4},
-            ],
-        },
-    }
-    scale2 = Backtester._compute_drawdown_scale(equity, cfg2)
-    assert 0 < scale2 <= 0.8
+# 2026-12-12 删除：test_compute_drawdown_scale_branches 测的
+# Backtester._compute_drawdown_scale 已经删除——核实过从未被回测主循环
+# 调用，是孤立的遗留脚手架，随 weak_regime_protection 配置一起清理。

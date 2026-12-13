@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pandas as pd
-import pytest
 
 from zstock.strategy_management.script.backtester import Backtester, _append_book_bars
 from zstock.strategy_management.market_book import INDEX_CODE
@@ -11,79 +10,9 @@ from test.strategy_management.test.conftest import make_offline_pipeline
 
 
 def test_backtester_scale_helpers_and_stops():
-    assert Backtester._compute_drawdown_scale([], {"enabled": False}) == 1.0
-    assert Backtester._compute_drawdown_scale([1.0], {"enabled": True}) == 1.0
-    assert (
-        Backtester._compute_drawdown_scale(
-            [1.0, 1.1],
-            {"enabled": True, "drawdown_throttle": {"enabled": False}},
-        )
-        == 1.0
-    )
-    scale = Backtester._compute_drawdown_scale(
-        [1.0, 1.2, 0.9],
-        {
-            "enabled": True,
-            "drawdown_throttle": {
-                "enabled": True,
-                "lookback_days": 10,
-                "tiers": [
-                    {"drawdown_threshold": 0.05, "scale_factor": 0.5},
-                    {"drawdown_threshold": 0.0, "scale_factor": 0.1},
-                ],
-            },
-        },
-    )
-    assert 0.0 <= scale <= 1.0
-    scale2 = Backtester._compute_drawdown_scale(
-        [1.0, 1.1, 1.05],
-        {
-            "enabled": True,
-            "drawdown_throttle": {
-                "enabled": True,
-                "lookback_days": 10,
-                "drawdown_threshold": 0.5,
-                "scale_factor": 0.6,
-            },
-        },
-    )
-    assert scale2 == 1.0
-    # hit non-tier threshold
-    scale3 = Backtester._compute_drawdown_scale(
-        [1.0, 1.2, 0.9],
-        {
-            "enabled": True,
-            "drawdown_throttle": {
-                "enabled": True,
-                "lookback_days": 10,
-                "drawdown_threshold": 0.1,
-                "scale_factor": 0.4,
-            },
-        },
-    )
-    assert scale3 == pytest.approx(0.4)
-
-    assert Backtester._compute_vol_scale([1.0], {"vol_target": {"enabled": True}}) == 1.0
-    assert Backtester._compute_vol_scale([1.0, 1.01, 1.02], {}) == 1.0
-    # build enough equity points for vol
-    eq = [1.0]
-    for i in range(30):
-        eq.append(eq[-1] * (1.01 if i % 2 == 0 else 0.99))
-    vs = Backtester._compute_vol_scale(
-        eq,
-        {
-            "vol_target": {
-                "enabled": True,
-                "lookback_days": 40,
-                "target_vol": 0.12,
-                "scale_floor": 0.25,
-                "scale_cap": 1.25,
-                "min_obs": 10,
-            }
-        },
-    )
-    assert 0.25 <= vs <= 1.25
-
+    # 2026-12-12：原来这里测的 Backtester._compute_drawdown_scale /
+    # _compute_vol_scale 两个静态方法已经删除——核实过从未被回测主循环调用，
+    # 是孤立的遗留脚手架，随 weak_regime_protection 配置一起清理。
     bt = Backtester(strategy_pipeline=make_offline_pipeline())
     # resolve rebalance
     assert Backtester._resolve_rebalance_freq(None, default_freq=5) == 5
@@ -148,7 +77,7 @@ def test_backtester_scale_helpers_and_stops():
             ]
         )
     }
-    stopped, _day_ret, tov, cost, _px, _sleeve = bt._apply_hard_stops(
+    stopped, _day_ret, tov, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
         holdings,
         last_prices={"A": 8.0},
         name_rets={"A": -0.2},

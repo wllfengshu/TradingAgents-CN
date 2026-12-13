@@ -35,15 +35,21 @@ class TurnoverController:
     def __init__(
         self,
         buffer_threshold: float = 0.25,
-        fee_rate: float = 0.0015,
+        fee_rate: float = 0.000085,
         min_hold_days: int = 3,
         fill_open_slots: bool = False,
         trading_calendar: Optional[Sequence[str]] = None,
         stamp_tax: float = 0.0005,
         fee_free_codes: Optional[Iterable[str]] = None,
+        etf_fee_rate: Optional[float] = None,
     ):
         self.buffer_threshold = buffer_threshold
-        self.fee_rate = fee_rate  # 单边佣金/滑点近似（买卖对称）
+        self.fee_rate = fee_rate  # 股票单边佣金（不含印花税）
+        # 2026-12-12 新增：ETF 佣金率独立于股票——真实券商费率里两者本来就
+        # 不一样（用户给的实际费率：股票万0.85、ETF万0.5），之前一直共用
+        # 同一个 fee_rate 会系统性高估 ETF 这部分的换手成本。没有显式传入
+        # 时落回 fee_rate，保持老调用方（没升级传参的脚本/单测）行为不变。
+        self.etf_fee_rate = float(etf_fee_rate) if etf_fee_rate is not None else float(fee_rate)
         self.stamp_tax = float(stamp_tax)  # A 股卖出印花税（只加在卖出腿）
         self.min_hold_days = int(min_hold_days)
         self.fill_open_slots = bool(fill_open_slots)
@@ -56,8 +62,9 @@ class TurnoverController:
         }
         logger.info(
             f"✅ TurnoverController 初始化完成: buffer={buffer_threshold} "
-            f"fee={fee_rate} stamp={self.stamp_tax} min_hold={self.min_hold_days} "
-            f"fill_open_slots={self.fill_open_slots} fee_free={len(self.fee_free_codes)}"
+            f"fee={fee_rate} etf_fee={self.etf_fee_rate} stamp={self.stamp_tax} "
+            f"min_hold={self.min_hold_days} fill_open_slots={self.fill_open_slots} "
+            f"fee_free={len(self.fee_free_codes)}"
         )
 
     def set_trading_calendar(self, dates: Optional[Sequence[str]]) -> None:
@@ -290,7 +297,16 @@ class TurnoverController:
 
         turnover = 0.5 * Σ|Δw|（单边换手口径）；
         成本按标的分别计：fee_free_codes（债基/黄金等）买卖均为 0；
-        其余 = 买入权重 * fee_rate + 卖出权重 * (fee_rate + stamp_tax)。
+        股票 = 买入权重 * fee_rate + 卖出权重 * (fee_rate + stamp_tax)；
+        ETF（is_equity_etf）= 买入权重 * etf_fee_rate + 卖出权重 * etf_fee_rate
+        （ETF 不收印花税，且 2026-12-12 起用独立于股票的 etf_fee_rate，不再
+        共用同一个费率）。
+
+        2026-12-12 新增 `sleeve_breakdown`：同一笔 merged 遍历里，按
+        `sleeve_combine.sleeve_of` 把 turnover/cost_pct 再分到
+        stock / industry_etf / low_vol_or_bond_or_gold 三类，供分腿记账
+        用。只是把已经算出来的总量拆开看，不改变 turnover/cost_pct 这两个
+        总量字段本身的计算方式或数值——旧调用方（忽略这个新键）行为不变。
         """
         cur = current_holdings if current_holdings is not None and not current_holdings.empty else pd.DataFrame(columns=['code', 'weight'])
         new = new_holdings if new_holdings is not None and not new_holdings.empty else pd.DataFrame(columns=['code', 'weight'])
@@ -314,31 +330,49 @@ class TurnoverController:
         turnover = 0.5 * float(delta.abs().sum())
 
         from zstock.common.utils.common_utils import is_equity_etf
+        from zstock.strategy_management.sleeve_combine import sleeve_of
 
         cost_pct = 0.0
         charged_buy = 0.0
         charged_sell = 0.0
+        sleeve_breakdown: Dict[str, Dict[str, float]] = {
+            "stock": {"turnover": 0.0, "cost_pct": 0.0},
+            "industry_etf": {"turnover": 0.0, "cost_pct": 0.0},
+            "low_vol_or_bond_or_gold": {"turnover": 0.0, "cost_pct": 0.0},
+        }
         for _, row in merged.iterrows():
             code = str(row["code"])
+            change = float(row["w_new"] - row["w_old"])
+            sleeve = sleeve_breakdown[sleeve_of(code)]
+            sleeve["turnover"] += 0.5 * abs(change)
             if self.is_fee_free(code):
                 continue
-            change = float(row["w_new"] - row["w_old"])
-            # 场内 ETF 收佣金，不收股票印花税
-            sell_rate = self.fee_rate if is_equity_etf(code) else self.fee_rate + self.stamp_tax
+            # 2026-12-12：ETF 用自己的佣金率（etf_fee_rate），不再和股票共用
+            # 同一个 fee_rate——两者买卖都不一样。印花税只有股票卖出才收，
+            # ETF 不收。
+            is_etf = is_equity_etf(code)
+            buy_rate = self.etf_fee_rate if is_etf else self.fee_rate
+            sell_rate = self.etf_fee_rate if is_etf else self.fee_rate + self.stamp_tax
             if change > 0:
                 charged_buy += change
-                cost_pct += change * self.fee_rate
+                c = change * buy_rate
+                cost_pct += c
+                sleeve["cost_pct"] += c
             elif change < 0:
                 charged_sell += -change
-                cost_pct += (-change) * sell_rate
+                c = (-change) * sell_rate
+                cost_pct += c
+                sleeve["cost_pct"] += c
         return {
             'turnover': turnover,
             'cost_pct': cost_pct,
             'cost_amount': cost_pct * total_capital,
             'fee_rate': self.fee_rate,
+            'etf_fee_rate': self.etf_fee_rate,
             'stamp_tax': self.stamp_tax,
             'buy_weight': buy_w,
             'sell_weight': sell_w,
             'charged_buy_weight': charged_buy,
             'charged_sell_weight': charged_sell,
+            'sleeve_breakdown': sleeve_breakdown,
         }

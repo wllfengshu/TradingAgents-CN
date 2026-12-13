@@ -61,7 +61,11 @@ _MANIFEST_FILE = "run_manifest.json"
 logger = logging.getLogger(__name__)
 
 CAPITAL_DEFAULT = 1_000_000.0
-FEE_DEFAULT = 0.0015
+# 2026-12-12 核实修正：之前是 0.0015（股票/ETF共用），和真实券商佣金
+# （股票万0.85、ETF万0.5）差了17~30倍。这个脚本把 --fee 统一传给股票和
+# ETF（混合用途：既做生产准确性回测也做费率敏感性网格搜索），改成读股票
+# 真实费率作为默认值，想测费率敏感性时用 --fee 显式覆盖即可。
+FEE_DEFAULT = 0.000085
 GRID_WORKERS_DEFAULT = 1 if sys.platform == "win32" else 4
 IS_2024_START = "2024-01-01"
 IS_2024_END = "2024-09-30"

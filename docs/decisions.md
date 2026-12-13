@@ -601,3 +601,408 @@ ETF 在 2023 年之前是没有的，其他 ETF 有没有同样问题"。逐个�
 3. 如果要认真解决"历史窗口不统一"这个数据质量问题（f41 的 120→400 天
    切换），需要先盘点清楚还有没有其它因子字段存在类似的"定义中途改过"
    问题，这是一项独立的数据审计工作，本次会话未执行。
+
+## 2026-12-12（Claude Code 上线前复审）：`exit_rules.hard_stop_enabled` 文档/配置矛盾——确认保留现状（true），修文档不改代码
+
+### 背景
+
+README 第 12 节用 2025/2026 两年的止损记录（53 次止损 31 次卖得比收盘差，
+合计拖累约 75 个点）论证"这个规则在放大回撤，所以关掉了"，但生产配置
+`strategy_params.json::exit_rules.hard_stop_enabled` 一直是 `true`。git
+blame：`f148146d`（2026-12-02）改成 `false`，`34d4fcbd`（2026-12-07，提交
+信息是占位符"444"）又改回 `true`，这之间和之后都没有任何决策记录说明
+为什么翻回去。
+
+### 用户决定
+
+生产配置和回测用的是同一份 `strategy_params.json`（已核实：
+`live_target.py`/`backtester.py`/web 下单入口都经过
+`StrategyPipeline.execute_full_pipeline`，读同一份配置），不是两套各自
+维护、可能不一致的参数。用户确认按当前代码（`true`，止损开着）为准，
+不改配置，只修 README 让文档和代码一致——即接受 README 自己给出的那组
+"2025/2026 年止损常卖在当日最低价、合计拖累约 75 个点"的已知成本，视为
+一次主动做出的权衡，不是遗留的技术债。
+
+### 后续
+
+以后如果再要动这个开关，必须在这里写一条新记录说明理由，不能只改 JSON
+不留痕——这正是这次"翻回去却没人知道为什么"的教训。
+
+## 2026-12-12（Claude Code 复审）：龙头层 `f31b_rps_percentile`/`f35_bollinger_trend` 极性反了——已修复为 positive
+
+### 发现
+
+`strategy_params.json::active_factors.dragon`（momentum/reversal 两档）里这两个因子的
+`polarity` 一直是 `"negative"`，但 `factor_management/factors_dragon.py` 里这两个
+因子自己注册的 `default_polarity` 都是 `"positive"`，README 第 5 节也写"越高越好"。
+`weighted_minmax_combine`（`common/utils/factor_scoring.py`）对 `polarity="negative"`
+的字段做 `100-归一化分` 的翻转——这意味着 M3 龙头层实际在用的排序，是"板块内相对
+强度最低、布林趋势最不稳"的股票，而不是最强的。
+
+git 历史里这两个值反复翻过（positive/negative 来回切换），没有一次提交信息说明
+原因，也没有任何测试验证过真实配置下这两个因子的打分方向（现有单测
+`test_layer_scoring.py`/`test_selection_aliases.py` 用的都是自己构造的
+`active_factors`，不是读生产 `strategy_params.json`）。
+
+### 处理
+
+改回 `"positive"`，和因子自身注册的 `default_polarity`、README 描述保持一致。
+这个改动会直接改变 M3 龙头层的候选排序，进而影响整个策略的历史回测可比性——
+之前跑出的所有回测数字（包括 `docs/decisions.md` 前面几条记录里引用的 2020-2026
+各年收益）都是在极性反着的情况下跑出来的，修复后需要重新评估真实水平。
+
+## 2026-12-12（用户直接决定）：删除账户净值回撤刹车 drawdown_brake，打开波动率刹车 volatility_brake，删除三处名字像仓位缩放但实际不生效的配置
+
+### 背景
+
+上一轮复审列出了当前生产里所有"根据账户/市场自身状态缩放仓位"的机制：
+`book_regime.equity_scale`（灯×风格，决定正常预算）、`drawdown_brake`（账户
+净值相对120日高点回撤）、`volatility_brake`（沪深300波动率分位，默认关闭）。
+用户的决定：
+
+1. **删除 `drawdown_brake`**：不根据账户自己的盈亏历史做仓位判断，只靠每个
+   标的自己管好自己（个股硬止损/移动止盈、ETF/黄金/银行各自的止损）。
+2. **打开 `volatility_brake`**（`enabled: false → true`）。这组阈值
+   （start_percentile=0.70/max_percentile=0.90）仍然没有专门跑回测验证过，
+   打开是用户的明确指示，不是先补验证再默认开——这是一次用户知情接受的
+   例外，不符合仓库里其它参数"先验证再上线"的一贯做法，上线后需要观察
+   实际触发频率和效果。
+3. **删除三处"名字像仓位缩放、实际不生效"的配置**：
+   - `market_factors.scale_green/scale_yellow/scale_red` + 对应的
+     `position_scale_factor` 计算逻辑——只写进信号表的诊断字段，从不参与
+     `sleeve_combine.py`/`pipeline.py` 的仓位合成。`sentiment.py` 里
+     `_light_result`/`_neutral_market_result` 现在对这个字段固定返回 1.0。
+   - `target_equity`（enabled:false）——核实过没有任何代码读取，纯摆设。
+   - `weak_regime_protection`（enabled:false）——核实过没有任何代码读取。
+
+### 复审时发现的两个连带问题
+
+**`stock_sleeve_drawdown_lock_removed` 注释本身是错的**：之前有一条注释
+说这个配置块对应的实现代码"已经整段移除"，实际核实发现 `backtester.py`
+约1030~1051行仍然在读取 `stock_sleeve_lock`/`stock_sleeve_drawdown_lock`
+两个键、仍然会设置 `self.strategy._sleeve_locked` 触发锁仓——只是当前
+`strategy_params.json` 里没有这两个键，`book_cfg.get(...)` 落回
+None/False，等价于关闭，不是代码被删。这两个机制和刚删除的
+`drawdown_brake` 是同一类"看账户/sleeve自己盈亏历史做判断"的逻辑，
+`backtester.py` 自己的注释已经记录过验证结果更差（2026全年：不锁年化
+9.40%/回撤-10.91%，锁着年化4.34%/回撤-13.46%）、且 `stock_sleeve_drawdown_
+lock` 有"锁住后净值冻结、无法合理解锁"的已知设计缺陷。本次会话只纠正了
+注释的错误说法，没有删除这部分代码——用户没有明确要求，留给下一步决定。
+
+**发现两个孤立的死方法**：`Backtester._compute_drawdown_scale`/
+`_compute_vol_scale`，形状刚好匹配 `weak_regime_protection.drawdown_
+throttle` 的子键，但从未被回测主循环调用过，只在单测里被直接调用验证——
+是一段从未真正接入生产流程的遗留脚手架。随 `weak_regime_protection`
+一起删除，连同只测这两个方法的测试断言。
+
+### 改动范围
+
+`strategy_params.json`（删除/修改上述配置键）、`pipeline.py`
+（删除 `_note_drawdown_scale`、`self._account_navs`，简化刹车合成只剩
+`volatility_scale`）、`sleeve_combine.py`（`risk_scale_for_drawdown`/
+`apply_drawdown_brake` 的文档更新为"现在只服务于波动率刹车"，函数本身
+保留不删，因为是共享的通用插值工具）、`sentiment.py`（`position_scale_
+factor` 固定 1.0）、`strategy_config.py`（`get_market_factors_config`
+删除 scale_* 三个字段）、`backtester.py`（删除两个孤立死方法）、对应
+测试文件更新。全量回归通过（478 passed）。
+
+### 后续
+
+分腿记账（`sleeve_ledger.py`）和边际贡献/基准对比（`marginal_
+contribution.py`）两个回测已经用修改前的配置跑过一次，这次改动后已重新
+跑一遍以反映当前真实生产行为，结果见对应输出目录。
+
+## 2026-12-12（用户确认）：删除 stock_sleeve_lock / stock_sleeve_drawdown_lock 代码，并完整清点删除其余死配置
+
+### stock_sleeve_lock / stock_sleeve_drawdown_lock
+
+用户确认：这两个"按股票 sleeve 自己盈亏历史锁仓"的机制，没用到就删掉。
+已从 `backtester.py` 整段删除（`sleeve_lock_grade`/`stock_sleeve_nav`/
+`stock_sleeve_nav_history` 状态、每日判断逻辑、`self.strategy._sleeve_
+locked` 赋值，以及只被它调用的 `_stock_sleeve_return` 函数），
+`pipeline.py` 里两处读 `_sleeve_locked` 的分支也一并去掉（其中一处是
+if/else 的 else 分支占了原函数一大段逻辑，已原样保留分支内容、只去掉外层
+判断并改正了缩进）。全量回归通过（661 passed）。`strategy_params.json`
+里之前那条说"代码已经整段移除"的错误注释，这次是真的改成"代码已删除"，
+不再是错误陈述。
+
+### 控制仓位缩放的逻辑，删完之后还剩什么
+
+删掉 `drawdown_brake`、`stock_sleeve_lock`、`stock_sleeve_drawdown_lock`
+之后，当前生产里实际决定"目标仓位该多大"的逻辑只剩两层：
+
+1. **`book_regime.equity_scale`**（灯×风格表 + `cap` 总顶）——决定"正常
+   情况下"股票/行业ETF 预算该是多少，是唯二的"正常状态"输入（灯：沪深300
+   收盘相对120日均线；风格：近20日成交额/价格特征），不读账户自己的盈亏。
+2. **`book_regime.volatility_brake`**（沪深300波动率分位，现在默认开启）——
+   唯一剩下的"事后调整"机制，输入是指数自己的波动率，不是账户的盈亏，
+   触发时在 `equity_scale` 算出的预算上再打一次折扣。
+
+再往下是个股/ETF层面的止损（硬止损-8%/-6%、移动止盈-5%），这些管的是
+"要不要卖这一只"，不是"整体仓位该多大"，和上面两层是不同的决策维度。
+
+`portfolio.max_weight_per_stock`（10%）、`book_regime.max_weight`（ETF单只
+40%）、执行层硬顶（单股票10%/单ETF 20%）是集中度上限，限制的是"单个标的
+最多能占多少"，不是"整体风险敞口该多大"，也是不同维度，不计入这张清单。
+
+### 死配置完整清点（本次新发现，已删除）
+
+用同一方法（在 `zstock/**/*.py` 里搜索每个配置键的真实读取点，排除
+`run_night_backtests.py`/`run_opt_search.py` 等研究脚本的实验覆盖，那些
+不是生产路径）逐一核实了 `strategy_params.json` 里全部叶子键，新发现并
+删除：
+
+- `book_regime.gold_ma_confirm_days`、`book_regime.attack_skip_neutral_
+  on_green`——只在 `run_night_backtests.py` 的实验配置里出现过，生产代码
+  （含 `get_book_regime_config` 派生出的字典）从未读取。
+- `book_regime.regime_ma`、`book_regime.regime_confirm`——全代码库零读取，
+  疑似 `market_factors.ma_window`/`confirm_days` 的旧命名遗留。
+- `book_regime.attack_idle`——配置值（字符串"industry"）零读取；唯一表面
+  相关的代码是 `market_book.py::book_result` 里的
+  `"attack_idle": bool(results.get("attack_idle", False))`，但读的是
+  运行时 `results` 字典里的同名键，而**没有任何代码会把这个键设成非默认
+  值**——这个输出字段因此永远是 `False`，本身也是死的，但它被写进了
+  `web/backend/signal_service.py` 的下单摘要输出、还有一个测试断言过它
+  （用一个总为真的 `or` 绕过了这个事实）。这次只删了不再被任何代码读取的
+  **配置键**，没有动这个输出字段和它在 web 层的管线——那个改动会牵涉
+  下单接口的返回结构，风险超出这次"清理配置"的范围，留给用户决定要不要
+  再单独处理。
+- `exit_rules.rank_percentile_threshold`——全代码库零读取。
+- `backtest.benchmark`（纯字符串"沪深300"）——全代码库零读取，纯描述性
+  摆设。
+
+删除前逐一核实过没有任何测试依赖这些键的具体数值。全量回归通过
+（661 passed）。
+
+## 2026-12-12（用户确认，第四轮代码大扫除）：四路并行代码审查 + 9 处修复，彻底清理 portfolio_optimization/risk_management 两个派生段
+
+### 背景
+
+用户要求按"外层框架（灯/风格/波动率刹车）+ 3 个独立子策略（股票截面/ETF
+轮动/国债低波）"这个架构模型，再审一遍还有哪些死代码、重复逻辑、设计问题、
+bug——"不确定的都列出来给我分析"。分四路并行审查：股票截面
+（funnel/selection/rank_hold/turnover_controller/universe/schema/
+prefilters）、ETF轮动+低波（rotation/allocation/book_codes）、外层框架
+（sentiment/market_book/sleeve_combine）、编排+配置层（pipeline.py/
+strategy_config.py，最核心、单独跑高强度审查）。
+
+### 用户决定修复的 9 项（按用户原始编号）
+
+1. **`pick_one_force_per_sector` 按板块名次排序,不按 final_score**——
+   `selection.py`。修复为按 `final_score` 降序返回,`sector_order` 只做
+   合法性过滤,不再决定输出顺序。当前 `top_sectors=4` 且每板块最多1只,
+   候选数≤top_k,买哪几只不受影响(只是rank数值本身错了),但这是一个一旦
+   `top_k` 比过门槛的板块数更小就会买错股票的定时炸弹。新增 3 个回归测试
+   （test_selection_gates.py）。
+
+2. **`confirm_green_days` 是什么**——更早一版设计的残留(MarketBook 自己
+   维护 green_streak,要求绿灯连续出现够这么多天才真正进场),现在的
+   `MarketBook.step` 第一行就把这个参数 `del` 掉,从未真正影响过任何判断。
+   灯色确认天数现在统一由 `market_factors.confirm_days`(5日确认)负责。
+   确认是死参数后一并删除(配置键、三层调用链、相关实验脚本条目)。
+
+3. **影子盘从未真正触发硬止损(entry_price 缺失)**——`live_target.py`
+   的 `_load_previous_shadow_positions` 只存 code/weight,`entry_price`
+   从未被回填。2026-12-10 那次修复(`_track_entry_dates`)只管了
+   entry_date(算不算当天买的),没管 `_price_stop_block` 真正要用的数值
+   entry_price。新增 `pipeline.py::_track_entry_prices`:缺失但有
+   entry_date 时,查 entry_date 当天的开盘价(缺开盘用收盘,和回测新开仓
+   按开盘成交口径一致)回填,跨日缓存,持久化进 runtime_state.json(和
+   entry_date 同等级别)。新增 9 个单测(test_etf_and_entry_price_fixes.py)。
+
+4. **低波三档权重 + `industry_narrow_max_weight` 的 falsy-zero bug**——
+   `float(cfg.get(key, default) or default)` 这个写法会把显式配成 0 的值
+   悄悄换回默认值,在 `strategy_config.py`(两处)、`allocation.py`
+   `_resolve_weights`、`rotation.py` 的 `narrow_cap` 四个地方独立重犯同
+   一个错误。全部改成不带 `or` 的写法。新增回归测试验证显式 0 不被清。
+
+5. **两个过夜实验脚本在跟自己比**——`run_opt_search.py` 全部 8 组实验
+   用的都是已删除的 `stock_sleeve_lock`/`drawdown_brake`/
+   `yellow_same_rank`,整个文件删除。`run_night_backtests.py` 的
+   `_book_experiments`/`_night_experiments`/`_xs_bull_experiments` 里
+   删掉所有引用 `confirm_green_days`/`regime_confirm`/
+   `attack_skip_neutral_on_green`/`gold_ma_confirm_days`/`drawdown_brake`
+   /`book_regime.stock_budget`(新发现的另一个死键,xs_bull 套件的
+   budget45)的实验条目,保留仍读取真实生效配置键的实验(D/F组、
+   industry_rel_index_gate/vol_target 七年敏感性、cold25_hardstop系列)。
+
+6. **`market_book.py` 模块顶部文档过时**——描述的是更早一版"账户层自己
+   维护均线锁/回撤锁"的设计,和现在"灯色直接对应账户状态"的实际行为
+   矛盾(红灯防守配比、黄灯是否开新仓、绿灯中性/反转是否清零股票仓,
+   三条都写错了)。已更新为准确描述,并说明三类标的止损是-6%(和股票
+   -8%分开)。
+
+7. **README 6 处核实修正**：§4 板块层"没有门槛"是错的(有 f41 拥挤度门槛,
+   NaN 当未通过而非跳过);§4 板块因子表(3因子/0.45+0.35+0.20)和实际
+   配置(5因子/0.3+0.2+0.15+0.2+0.15,含两个负极性因子)不一致;§8 ETF
+   单只上限写40%(代码默认值)但实际部署是20%;§9 "512800同时是行业ETF"
+   在12-10银行退出轮动池后已经过时;§11"黄金止损当天一定重算"没有找到
+   专门机制支持;§11"黄灯或红灯清掉股票不受10%限制"——代码只对红灯和
+   预算算成0两种情况强制跳过限制,黄灯本身不在强制范围内(多数情况下会
+   被通用偏离检查顺带抓到,但不是结构性保证)。
+
+8. **`f21_rps`/`f28_consistency` 的 `FactorSpec.default_polarity` 标反了**——
+   两个因子自己注册的元数据是 negative,但生产配置(`active_factors.
+   sector`)用的是 positive(且这样才对,数值本身已经是越高越强)。
+   `factor_evaluation.py` 做 IC 检验时会读这个元数据决定要不要反转符号,
+   标反会导致这两个因子的 IC 报告方向和生产方向相反,可能误导未来的因子
+   评估决策。已改回 positive。
+
+9. **`portfolio_optimization.max_weight_per_stock` 命名陷阱**——
+   `pipeline.py` 原来先读 `cfg["portfolio_optimization"]["max_weight_
+   per_stock"]`,读不到才回退到 `cfg["portfolio"]`,但 `build_runtime_
+   config` 从来不会往前者写任何配置值,这个"优先读取"的分支永远读不到
+   东西,容易让人误以为可以从 portfolio_optimization 单独覆盖。连带删除
+   了 `build_runtime_config` 里整个 `portfolio_optimization`/
+   `risk_management` 两个派生段(min_holdings/max_holdings/weighting/
+   fill_weights_*/max_single_stock_cap/single_stock_cap_by_*/
+   max_sector_exposure 等全部确认零读取)、`build_risk_limits` 函数(同样
+   零调用,只在自己的单测里被直接调用)及其在 `zstock/common/__init__.py`
+   的导出。`pipeline.py` 的 cap 解析简化为直接读
+   `cfg["portfolio"]["max_weight_per_stock"]` 这一个真实来源。
+
+### 用户决定不处理的部分（"三、都不需要处理"）
+
+四路审查里标注为"设计关注点/不确定项"的部分（f41门禁NaN处理在极端冷启动
+场景的潜在风险、M4门禁对缺失vs格式错误字段的不对称静默处理、ETF/指数
+序列按索引对齐的隐含假设在数据缺口场景下的风险、`_load_closes`静默丢弃
+坏价格点无日志、`fit_industry_beside_stocks`→单ETF封顶顺序的边界情况、
+`book_codes.INDUSTRY_ETFS`静态集合和`cfg["industry_etfs"]`可配置列表的
+耦合陷阱，以及`stock_sleeve_lock`/`stock_sleeve_drawdown_lock`两处确认
+有效但未被这次明确要求删除的历史锁仓机制），本次会话不处理，留作已知、
+已记录的观察项。
+
+### 验证
+
+全部改动跑了全量回归：719 passed（排除因 fastapi 缺失和 akshare 限流
+这两个环境问题、与本次改动无关的若干测试文件）。
+
+## 2026-12-12（用户确认）：股票/ETF佣金拆分为真实费率，行业ETF新增最短持有期2天
+
+### 背景
+
+用户问"回测里手续费是不是高达14%，比收益还高"。查实：之前股票和ETF
+一直共用同一个佣金率（`backtest.fee_rate = 0.0015`，单边0.15%），和用户
+给的真实券商费率（股票万0.85=0.000085、ETF万0.5=0.00005）差了17~30倍，
+系统性高估了换手成本，尤其是换手更频繁的ETF轮动sleeve。
+
+### 修复：股票/ETF独立佣金率
+
+`strategy_params.json` 的 `backtest` 段拆成 `fee_rate`（专指股票，改为
+0.000085）+ 新增 `etf_fee_rate`（0.00005）。`TurnoverController`/
+`Backtester` 全部改成分别读取：`estimate_trading_costs` 对ETF用
+`etf_fee_rate`，股票用 `fee_rate`+印花税（印花税不变，是法定税率不是
+佣金）；`_apply_hard_stops` 里ETF止损卖出同样改用 `etf_fee_rate`。
+`Backtester.__init__` 新增 `etf_fee_rate` 参数，规则：显式传了 `fee_rate`
+（敏感性测试脚本的典型用法）但没传 `etf_fee_rate` 时，两者统一用同一个
+显式值，不会被悄悄换成配置里的真实ETF费率（否则敏感性测试测不到ETF的
+变化）；完全不传时，才各自从配置读真实的独立值。`sleeve_ledger.py`/
+`marginal_contribution.py` 两个分析脚本的 `--fee` 命令行默认值之前硬编码
+着旧的0.0015，这次也改成不传时自动读配置真实值（之前两次用这两个脚本
+重跑的结果，实际上还在用旧费率，没有真正测到任何费率修复）。
+
+**用新费率重跑4年（2023-2026）的结果**：年化收益13.86%→17.83%，夏普
+1.26→1.58，4年累计成本14.04%→1.31%（降了近11倍）。证实"手续费吃掉收益"
+主要是旧费率假设造成的假象，真实费率下成本完全在合理范围内，不是问题。
+
+### 修复：行业ETF新增最短持有期（industry_min_hold_days=2）
+
+用户追问"ETF平均持有7.5天是不是太短"，用2024/2025两年真实持仓数据逐笔
+核实了73个短持仓（<10个交易日）的真实退出原因：
+
+| 退出原因 | 数量 | 占比 |
+|---|---|---|
+| 门槛真失败了（动量转负或跑输指数） | 58 | 79% |
+| 门槛仍通过，纯粹被排名挤出 top_n+rank_buffer | 15 | 21% |
+
+发现之前完全没有"最短持有"这个机制：已持有ETF只有两种退出路径——①门槛
+失败给 `industry_exit_confirm_days`（默认2天）宽限，但宽限期内仍可能被
+排名挤出前6名提前出局，宽限不是硬保证；②门槛仍通过但被排名挤出，0天
+保护，当天立刻卖。
+
+新增 `rotation.py::industry_targets` 的 `protected` 参数：买入起
+`industry_min_hold_days`（日历日）天数内的代码，不管门槛/排名/
+`exit_ma20` 判断结果如何，强制保留在 `chosen` 里——覆盖上面两种退出
+路径。止损（`exclude`）永远优先于这条保护，一只代码不会同时被两边判定
+（止损触发的代码已经被从候选池 `industry_etfs` 本身排除，不会进入
+`protected` 判断）。`pipeline.py` 新增静态方法
+`_etf_min_hold_protected`，用 `current_positions` 的 `entry_date`（已经
+由 `_track_entry_dates` 补全，覆盖所有代码不只是股票）算出保护集合，
+传入 `IndustryEtfStrategy.select(..., protected=...)`。天数按日历日算
+（和 `TurnoverController._trading_days_between` 没有交易日历时的回退
+规则一致）——跨周末时会比"交易日差"多算，min_hold_days 取值小（2天）
+时这个近似只会让保护期略长，不会算短。
+
+`book_regime.industry_min_hold_days` 新增，默认0（不启用，向后兼容），
+生产值按用户要求设为 **2**。
+
+新增测试：`test_etf_and_entry_price_fixes.py`（4个，覆盖两种退出路径的
+保护、以及止损优先于保护）、`test_pipeline_helpers.py`（5个，覆盖
+`_etf_min_hold_protected` 的边界情况）。全量回归505 passed。
+
+### 后续
+
+用修复后的最终代码（真实费率 + 最短持有期），重新跑2020年至今的完整
+回测，覆盖之前"干净holdout"年份（2020-2023）和重度调参年份
+（2025-2026），更新对策略真实水平的评估。
+
+## 2026-12-13（用户确认）：行业ETF轮动池里标普500换成银行，低波sleeve删掉银行备选
+
+### 背景
+
+用户提出：把ETF轮动池里的标普500（513500）去掉，换成银行（512800）；
+低波策略里的银行也去掉。用户决定前，已经被提醒过标普500不是随便选的——
+2026-12-10那次是专门测过样本外相关系数（0.01~0.07，池内最干净）才选的，
+目的是增加池子分散性；银行是A股内部标的，换进来相关性大概率明显高于
+标普500，这次交换会让分散性变差，是主动的取舍，不是技术改进。用户确认
+要改。
+
+### 改动范围
+
+**`book_codes.py`**：`INDUSTRY_ETFS` 用512800替换513500；`BANK`常量保留
+（其它地方按名字引用）；`BOOK_OHLCV_CODES`删掉重复的BANK追加（现在通过
+`*INDUSTRY_ETFS`带入，不用再单独加一次）。
+
+**`strategy_low/allocation.py`**：`low_volatility_targets`删掉银行分支——
+黄金不达标直接平分给两只国债，不再退一步看银行的双均线状态。
+`LowVolatilityStrategy.select`不再查BANK的行情。
+
+**`sleeve_combine.py`**：`_NOT_STOCK`不再需要单独union BANK（现在它在
+`_INDUSTRY`里，自动排除）；`_ETF_SW2`新增银行的屏蔽映射（手里持有银行
+股票时不买银行ETF）——四个子行业名称（国有大型银行/股份制银行/城商行/
+农商行）用真实查库核实过，不是猜的。
+
+**`pipeline.py`**：`_etf_stops_from_positions`/低波select调用的`exclude`
+参数不再单独union BANK（已经通过INDUSTRY_ETFS覆盖）。
+
+**配置**：`strategy_params.json`的`industry_etfs`列表、`intraday_risk.
+codes`（删掉513500条目，512800条目本来就有、参数不变）同步更新；
+`strategy_config.py`的`get_book_regime_config`默认值列表同步。
+
+**研究脚本同步更新**（避免下次跑诊断工具时用旧的池子定义产生误导性结果）：
+`verify_light_hypotheses.py`（删掉死掉的"bank"独立分类分支）、
+`run_night_backtests.py`、`analyze_holdings_vs_benchmark.py`、
+`intraday_grid.py`的硬编码标的集合/名称表。
+
+### 顺带发现一个真实的副作用（不是bug，是这次改动的真实结果）
+
+银行退出低波sleeve之后，`low_vol_or_bond_or_gold`这个sleeve分类剩下的
+全部标的（两只国债+黄金，政金债已经在用的时候也在内）都在
+`FEE_FREE_CODES`（免佣免税名单）里——这意味着低波sleeve现在**永远不
+产生任何交易成本**，不是近似值，是结构性的。之前银行还在低波里时，
+银行ETF份额虽然不大，但毕竟要收普通ETF佣金，现在这部分彻底消失。
+`test_backtester.py::test_hard_stop_breakdown_splits_by_sleeve`的断言
+因此从"低波止损成本>0"改成了"低波止损成本恒为0"。
+
+### 测试
+
+受影响的测试文件（`test_strategy_low_volatility.py`整个重写去掉银行
+维度；`test_backtester.py`两个用512800做"非股票"示例的测试改用真正属于
+低波档的代码）全部更新，全量回归732 passed。
+
+### 下一步
+
+用这次改动后的最终代码：①重新跑2020年至今的连续7年回测；②再跑
+2020/2021/2022/2023/2024/2025/2026每年各自独立重置的回测，重新评估过
+拟合问题是否依然存在（之前的"干净holdout均值2.10%"是用还有一堆bug的
+旧代码跑出来的，需要用最终代码重新验证这个结论）。

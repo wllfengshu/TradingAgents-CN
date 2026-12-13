@@ -54,13 +54,16 @@ def test_risk_scale_sign_convention_matches_drawdown_usage():
     assert risk_scale_for_drawdown(-0.99, limit, start) == pytest.approx(0.0)
 
 
-def test_note_volatility_scale_disabled_by_default_returns_full_scale():
+def test_note_volatility_scale_enabled_by_default_in_production_config():
+    """2026-12-12：用户要求打开，生产默认配置现在是 volatility_brake.enabled=true
+    （原来默认关闭，这次改动是已知的、未经额外回测验证就直接启用，见
+    strategy_params.json 里 volatility_brake 的注释）。安静市场下即便启用，
+    分位没到 start_percentile 也不会缩仓。"""
     pipe = make_offline_pipeline()
-    closes = _quiet_then_volatile_series()
-    # 生产默认配置：volatility_brake.enabled=false
+    quiet_closes = _quiet_then_volatile_series(n_quiet=300, n_volatile=0)
     brake = (pipe.config.get("book_regime") or {}).get("volatility_brake") or {}
-    assert brake.get("enabled") is not True
-    scale = pipe._note_volatility_scale(closes, brake)
+    assert brake.get("enabled") is True
+    scale = pipe._note_volatility_scale(quiet_closes, brake)
     assert scale == pytest.approx(1.0)
 
 

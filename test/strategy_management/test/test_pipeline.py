@@ -14,11 +14,13 @@ def test_default_config_matches_ssot(strategy_params):
 
     cfg = build_runtime_config()
     top_k = int(strategy_params["final_score"]["top_k"])
-    assert cfg["portfolio_optimization"]["max_holdings"] == top_k
-    assert cfg["portfolio_optimization"]["max_weight_per_stock"] == float(
+    # 2026-12-12：portfolio_optimization 派生段已删除（max_holdings/
+    # fill_weights_min_names 等全部确认零读取）。唯一真实有效的
+    # max_weight_per_stock 现在直接读 portfolio 段本身。
+    assert cfg["final_score"]["top_k"] == top_k
+    assert cfg["portfolio"]["max_weight_per_stock"] == float(
         strategy_params["portfolio"]["max_weight_per_stock"]
     )
-    assert cfg["portfolio_optimization"].get("fill_weights_min_names", 0) == 0
     assert cfg["turnover_control"]["buffer_threshold"] == float(
         strategy_params["turnover_control"]["buffer_threshold"]
     )

@@ -79,6 +79,138 @@ def test_track_entry_dates_persists_across_days_and_drops_closed_positions():
     assert "A" not in pipe._entry_dates
 
 
+class _FakeQSOhlcv:
+    """只实现 get_ohlcv_batch，固定返回预置的逐只 DataFrame。"""
+
+    def __init__(self, frames: dict):
+        self._frames = frames
+        self.calls: list[list[str]] = []
+
+    async def get_ohlcv_batch(self, codes, start, end, **kwargs):
+        self.calls.append(list(codes))
+        return {c: self._frames[c] for c in codes if c in self._frames}
+
+
+def _day(trade_date: str, open_: float, close: float) -> pd.DataFrame:
+    return pd.DataFrame([{"trade_date": trade_date, "open": open_, "close": close}])
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_backfills_from_entry_date_open():
+    """2026-12-12 新增：entry_price 缺失但 entry_date 有效时，查 entry_date
+    当天的开盘价回填——和回测新开仓按开盘成交的口径一致。"""
+    pipe = _offline_pipeline()
+    pipe._query_service = _FakeQSOhlcv({"600000": _day("2024-06-01", open_=9.5, close=9.8)})
+    positions = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": None}]
+    )
+    out = await pipe._track_entry_prices(positions, "2024-06-05")
+    row = out[out["code"] == "600000"].iloc[0]
+    assert float(row["entry_price"]) == pytest.approx(9.5)
+    assert pipe._entry_prices["600000"] == pytest.approx(9.5)
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_falls_back_to_close_when_open_missing():
+    pipe = _offline_pipeline()
+    frame = pd.DataFrame([{"trade_date": "2024-06-01", "open": None, "close": 9.8}])
+    pipe._query_service = _FakeQSOhlcv({"600000": frame})
+    positions = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": None}]
+    )
+    out = await pipe._track_entry_prices(positions, "2024-06-05")
+    assert float(out.iloc[0]["entry_price"]) == pytest.approx(9.8)
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_does_not_overwrite_existing_valid_value():
+    pipe = _offline_pipeline()
+    qs = _FakeQSOhlcv({"600000": _day("2024-06-01", open_=9.5, close=9.8)})
+    pipe._query_service = qs
+    positions = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": 7.0}]
+    )
+    out = await pipe._track_entry_prices(positions, "2024-06-05")
+    assert float(out.iloc[0]["entry_price"]) == pytest.approx(7.0)
+    assert not qs.calls, "已经有合法 entry_price 的行不该触发任何查询"
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_skips_same_day_entries():
+    """当天新买入（entry_date==trade_date）：当天行情可能还没落库，不查询，
+    也不报错，留给第二天再补。"""
+    pipe = _offline_pipeline()
+    qs = _FakeQSOhlcv({})
+    pipe._query_service = qs
+    positions = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-05", "entry_price": None}]
+    )
+    out = await pipe._track_entry_prices(positions, "2024-06-05")
+    assert out.iloc[0]["entry_price"] is None or out.iloc[0]["entry_price"] != out.iloc[0]["entry_price"]
+    assert not qs.calls
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_persists_across_days_without_requerying():
+    pipe = _offline_pipeline()
+    qs = _FakeQSOhlcv({"600000": _day("2024-06-01", open_=9.5, close=9.8)})
+    pipe._query_service = qs
+    day1 = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": None}]
+    )
+    await pipe._track_entry_prices(day1, "2024-06-02")
+    assert len(qs.calls) == 1
+
+    # 第二天仍持有同一只、entry_price 依旧没传——应该直接用缓存，不用再查库
+    day2 = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": None}]
+    )
+    out2 = await pipe._track_entry_prices(day2, "2024-06-03")
+    assert float(out2.iloc[0]["entry_price"]) == pytest.approx(9.5)
+    assert len(qs.calls) == 1, "缓存命中，不该再查一次库"
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_drops_cache_when_position_closed():
+    pipe = _offline_pipeline()
+    pipe._query_service = _FakeQSOhlcv({"600000": _day("2024-06-01", open_=9.5, close=9.8)})
+    day1 = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": None}]
+    )
+    await pipe._track_entry_prices(day1, "2024-06-02")
+    assert "600000" in pipe._entry_prices
+
+    day2 = pd.DataFrame([{"code": "600001", "weight": 0.1, "entry_date": "2024-06-02", "entry_price": None}])
+    await pipe._track_entry_prices(day2, "2024-06-03")
+    assert "600000" not in pipe._entry_prices
+
+
+@pytest.mark.asyncio
+async def test_track_entry_prices_wrong_day_bar_is_rejected():
+    """查到的 bar 如果不恰好落在 entry_date 当天（比如停牌缺数据，查询窗口
+    里只有更早的一根），不能拿来当这一天的成交价——宁可继续缺着。"""
+    pipe = _offline_pipeline()
+    pipe._query_service = _FakeQSOhlcv({"600000": _day("2024-05-28", open_=9.0, close=9.1)})
+    positions = pd.DataFrame(
+        [{"code": "600000", "weight": 0.1, "entry_date": "2024-06-01", "entry_price": None}]
+    )
+    out = await pipe._track_entry_prices(positions, "2024-06-05")
+    val = out.iloc[0]["entry_price"]
+    assert val is None or val != val
+    assert "600000" not in pipe._entry_prices
+
+
+def test_export_and_load_runtime_state_roundtrips_entry_prices():
+    pipe = _offline_pipeline()
+    pipe._entry_prices = {"600000": 9.5, "512800": 3.2}
+    state = pipe.export_runtime_state()
+    assert state["entry_prices"] == {"600000": 9.5, "512800": 3.2}
+
+    pipe2 = _offline_pipeline()
+    pipe2.load_runtime_state(state)
+    assert pipe2._entry_prices == {"600000": 9.5, "512800": 3.2}
+
+
 def test_etf_hard_stop_pct_reads_config_and_respects_enabled_flag():
     pipe = _offline_pipeline()
     assert pipe._etf_hard_stop_pct() == pytest.approx(-0.06)
@@ -227,3 +359,139 @@ def test_industry_targets_exclude_hard_removes_even_when_held():
         closes, held=[INDUSTRY_ETFS[0]], exclude=[INDUSTRY_ETFS[0]]
     )
     assert INDUSTRY_ETFS[0] not in excluded
+
+
+def test_industry_narrow_max_weight_explicit_zero_empties_narrow_breadth():
+    """2026-12-12 回归：rotation.py 原来写成
+    `float(cfg.get("industry_narrow_max_weight", 0.30) or 0.30)`，
+    `0.0 or 0.30` 会把显式配成 0 的收窄上限悄悄改回 0.30。
+
+    构造：10 只候选里只有 1 只动量为正（positive_n=1），
+    industry_min_positive_mom=2 触发"行业整体动量不足就收窄"这条规则。
+    显式把 industry_narrow_max_weight 配成 0——修复前会被静默改回 0.30、
+    选中的那只还能留下 30% 权重；修复后应该被压到 0，整组返回空字典。"""
+    n = 80
+    flat = [100.0] * n
+    winner = []
+    px = 100.0
+    for i in range(n):
+        wobble = 1.01 if i % 5 == 0 else 0.997
+        px *= 1.01 * wobble
+        winner.append(px)
+    closes = {code: list(flat) for code in INDUSTRY_ETFS}
+    closes[INDUSTRY_ETFS[0]] = list(winner)
+    closes["399300"] = list(flat)
+
+    base_params = {
+        "book_regime": {
+            "top_n": 4,
+            "rank_buffer": 0,
+            "industry_min_positive_mom": 2,
+        }
+    }
+    # 先确认不收窄时这只 ETF 本该正常入选（排除“根本没选出来”这种假阳性）。
+    unclamped = industry_targets(closes, params=base_params)
+    assert INDUSTRY_ETFS[0] in unclamped
+
+    narrowed_params = {
+        "book_regime": {**base_params["book_regime"], "industry_narrow_max_weight": 0.0}
+    }
+    narrowed = industry_targets(closes, params=narrowed_params)
+    assert narrowed == {}
+
+
+def _flat_and_falling(n: int = 80) -> tuple[list[float], list[float]]:
+    """flat 给指数和陪跑ETF，falling 给"已持有但门槛失败"的那只——20日动量
+    明确为负，确保能真实触发门槛失败，不是碰巧算不出来。"""
+    flat = [100.0] * n
+    falling = []
+    px = 100.0
+    for i in range(n):
+        wobble = 0.995 if i % 5 == 0 else 1.001
+        px *= 0.995 * wobble
+        falling.append(px)
+    return flat, falling
+
+
+def test_industry_min_hold_protects_against_gate_failure():
+    """2026-12-12 新增：protected 里的代码即使动量门槛彻底失败（不是宽限期
+    内的噪音，是真实下跌），也必须强制留在 chosen 里——这是"最短持有"要
+    覆盖的第一种退出路径（门槛失败），比 exit_confirm_days 的宽限更强，
+    不会被排名挤出。"""
+    flat, falling = _flat_and_falling()
+    closes = {code: list(flat) for code in INDUSTRY_ETFS}
+    closes[INDUSTRY_ETFS[0]] = list(falling)
+    closes["399300"] = list(flat)
+
+    params = {
+        "book_regime": {
+            "top_n": 4,
+            "rank_buffer": 0,
+            "industry_exit_confirm_days": 0,  # 关掉宽限期，确保是 protected 在起作用，不是宽限期碰巧还没用完
+        }
+    }
+    # 不保护：门槛失败的代码应该被正常淘汰。
+    unprotected = industry_targets(
+        closes, held=[INDUSTRY_ETFS[0]], params=params
+    )
+    assert INDUSTRY_ETFS[0] not in unprotected
+
+    # 保护：同样的门槛失败，但因为还在最短持有期内，必须强制留住。
+    protected = industry_targets(
+        closes, held=[INDUSTRY_ETFS[0]], params=params, protected=[INDUSTRY_ETFS[0]]
+    )
+    assert INDUSTRY_ETFS[0] in protected
+
+
+def test_industry_min_hold_protects_against_being_outranked():
+    """2026-12-12 新增：覆盖第二种退出路径——门槛仍然通过，但被排名挤出
+    top_n+rank_buffer 名额（之前完全是 0 天保护，这是用户要修的那个缺口）。"""
+    n = 80
+    flat = [100.0] * n
+    # 构造 5 只都通过门槛的 ETF，但强度不同，排名严格递减
+    closes: dict[str, list[float]] = {}
+    for rank, code in enumerate(INDUSTRY_ETFS[:5]):
+        px = 100.0
+        series = []
+        strength = 1.01 - rank * 0.001  # 排名越靠后，涨幅越小，但仍为正
+        for i in range(n):
+            wobble = 1.002 if i % 4 == 0 else 0.9995
+            px *= strength * wobble
+            series.append(px)
+        closes[code] = series
+    for code in INDUSTRY_ETFS[5:]:
+        closes[code] = list(flat)
+    closes["399300"] = list(flat)
+
+    # top_n=4，rank_buffer=0：INDUSTRY_ETFS[4]（第5强，排名刚好在边界外）
+    # 会被挤出去——先确认不保护时真的被挤出。
+    params = {"book_regime": {"top_n": 4, "rank_buffer": 0}}
+    unprotected = industry_targets(
+        closes, held=[INDUSTRY_ETFS[4]], params=params
+    )
+    assert INDUSTRY_ETFS[4] not in unprotected
+
+    # 保护后：排名依旧落在第5（被挤出），但因为在最短持有期内，必须强制留住。
+    protected = industry_targets(
+        closes, held=[INDUSTRY_ETFS[4]], params=params, protected=[INDUSTRY_ETFS[4]]
+    )
+    assert INDUSTRY_ETFS[4] in protected
+
+
+def test_industry_min_hold_does_not_override_hard_stop_exclude():
+    """止损（exclude）永远优先于最短持有（protected）——一只代码不会同时被
+    两边判定，止损触发时即使还在最短持有期内也必须退出。"""
+    flat, falling = _flat_and_falling()
+    closes = {code: list(flat) for code in INDUSTRY_ETFS}
+    closes[INDUSTRY_ETFS[0]] = list(falling)
+    closes["399300"] = list(flat)
+    params = {"book_regime": {"top_n": 4, "rank_buffer": 0}}
+
+    out = industry_targets(
+        closes,
+        held=[INDUSTRY_ETFS[0]],
+        params=params,
+        exclude=[INDUSTRY_ETFS[0]],
+        protected=[INDUSTRY_ETFS[0]],
+    )
+    assert INDUSTRY_ETFS[0] not in out

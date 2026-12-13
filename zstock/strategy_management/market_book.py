@@ -1,11 +1,23 @@
 """账户层：红 / 黄 / 绿 → 目标仓位。
 
-状态名与红绿灯对应：
-  red    → defense  政金债 40%；银行、黄金各 30%，不达标则该档买国债
-  yellow → neutral  股票类行业 ETF（或债），不开股票新仓
-  green  → 动量才进攻股票；中性或反转停在行业 ETF
+2026-12-12 核实修正：这段说明是更早一版设计（本文件当时还在自己维护均线锁/
+回撤锁/黄金买卖冷却状态，`MarketBook.step` 现在已经简化成"灯色直接对应账户
+状态，不再另算"，见下面 `step` 的文档）的残留，和现在的实际行为不一致，
+已更新。状态名与红绿灯对应：
+  red    → defense  股票和行业 ETF 全部清零，全部换成低波：30 年国债 35%、
+                     10 年国债 35%，其余 30% 先看黄金双均线是否达标，不达标
+                     看银行，都不达标平分给两只国债（见
+                     strategy_low/allocation.py，不是这里曾写的"政金债40%+
+                     银行/黄金各30%"——那三个键已经核实过零代码读取并删除）。
+  yellow → neutral  股票不清零，按黄灯×风格的仓位上限进场（比绿灯更保守，
+                     不是"不开新仓"）；行业 ETF 按同一套灯×风格比例独立算
+                     预算；低波填满剩余。
+  green  → attack   股票按灯×风格算出的预算进场——动量风格预算最大，中性/
+                     反转风格预算更小但仍非零（不是"中性或反转就全停在
+                     行业ETF，股票仓是0"）；行业 ETF 独立算预算；低波填满
+                     剩余。
 
-判定用截至上一交易日的收盘。目标权重加总为 1；行业仓波动超标或没有行业可买时，余量买国债。
+判定用截至上一交易日的收盘。目标权重加总为 1；行业仓波动超标或没有行业可买时，余量给低波。
 """
 
 from __future__ import annotations
@@ -398,12 +410,19 @@ class MarketBook:
         nav: Optional[float] = None,
         closes: Optional[Dict[str, Sequence[float]]] = None,
         held: Optional[Iterable[str]] = None,
-        confirm_green_days: Optional[int] = None,
         params: Optional[dict] = None,
         style_regime: Optional[str] = None,
     ) -> BookDecision:
-        """灯直接对应账户状态。这里不再另算均线锁、回撤锁或一份权重。"""
-        del index_closes, nav, closes, held, confirm_green_days, params
+        """灯直接对应账户状态。这里不再另算均线锁、回撤锁或一份权重。
+
+        2026-12-12 删除 confirm_green_days 参数：这是更早一版设计（本方法
+        自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场，和
+        现在这版完全不同）的残留——被 pipeline.py/backtester.py 一路传到
+        这里，第一行就 `del` 掉，从未真正影响过任何判断。灯色的确认天数
+        现在统一由 market_factors.confirm_days（sentiment.py 的 5 日确认）
+        负责，这个方法不再做任何额外确认。
+        """
+        del index_closes, nav, closes, held, params
         grade = str(grade or "yellow").lower()
         if grade not in ("green", "yellow", "red"):
             grade = "yellow"

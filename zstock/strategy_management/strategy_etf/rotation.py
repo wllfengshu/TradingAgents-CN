@@ -84,12 +84,22 @@ def industry_targets(
     params: Optional[dict] = None,
     *,
     exclude: Optional[Iterable[str]] = None,
+    protected: Optional[Iterable[str]] = None,
 ) -> Dict[str, float]:
     """行业 ETF 池子的动量权重。选不出或权重没用满都不额外补仓，原样返回。
 
     exclude：今天硬性排除的代码（比如刚触发止损），当天完全不参与排序，也不
     会被 held 的排名容忍带carry住——和"已持有但排名下滑"是两种不同的退出，
     不走 industry_exit_confirm_days 那条确认期。
+
+    protected：2026-12-12 新增，最短持有天数（industry_min_hold_days）还没
+    到的代码，由调用方（pipeline.py）按 current_positions 的 entry_date 算好
+    传进来。这些代码不管门槛有没有通过、排名有没有被挤出前 top_n+rank_
+    buffer 名额，都强制保留在 chosen 里——和 exclude 是相反的两极：exclude
+    是"不管你多好，今天都不能选"（止损），protected 是"不管你多差，今天都
+    不能卖"（最短持有）。两者不会同时命中同一个代码：止损触发的代码会从
+    exclude_set 里被踢出 industry_etfs 候选池本身，不会再出现在这里的
+    protected 判断里。
     """
     from zstock.strategy_management.market_book import (
         cap_weights,
@@ -104,6 +114,9 @@ def industry_targets(
     cfg = resolve_book_cfg(params)
     exclude_set = {normalize_code(str(c)) for c in (exclude or [])}
     industry_etfs = tuple(c for c in cfg["industry_etfs"] if c not in exclude_set)
+    # protected 只在 industry_etfs（已经排除止损代码）范围内生效——止损永远
+    # 优先于最短持有，一只代码不会同时被两边判定。
+    protected_set = {normalize_code(str(c)) for c in (protected or [])} & set(industry_etfs)
     mom_window = int(cfg["mom_window"])
     vol_window = int(cfg["vol_window"])
     top_n = int(cfg["top_n"])
@@ -113,7 +126,12 @@ def industry_targets(
     rel_gate = float(cfg.get("industry_rel_index_gate", 0.0) or 0.0)
     exit_confirm_days = int(cfg.get("industry_exit_confirm_days", 0) or 0)
     min_pos = int(cfg.get("industry_min_positive_mom", 0) or 0)
-    narrow_cap = float(cfg.get("industry_narrow_max_weight", 0.30) or 0.30)
+    # 2026-12-12 修复：`cfg` 来自 resolve_book_cfg，缺失的键早就被填成默认值
+    # 0.30 了——这里的 `or 0.30` 只会在显式配成 0.0（比如想完全关掉"行业
+    # 动量不足就收窄仓位"这条规则）时把它悄悄改回 0.30，和配置意图相反。
+    # 去掉 `or`。同一行其余几个 `or` 的默认值本身就是 0，不受这个问题影响，
+    # 不用动。
+    narrow_cap = float(cfg.get("industry_narrow_max_weight", 0.30))
     exit_ma20 = bool(cfg.get("industry_exit_below_ma20", False))
     index_code = str(cfg.get("index_code") or "399300")
     # 2026-12-12 新增（默认关闭，不改变现有生产行为）：排序分改用"等权排名
@@ -228,6 +246,13 @@ def industry_targets(
                 continue
             filtered.append(code)
         chosen = filtered
+    if protected_set:
+        # 最短持有：不管门槛/排名/exit_ma20 判断的结果如何，强制留住——这里
+        # 是唯一一处无条件覆盖，和 exclude（止损）互不冲突（protected_set
+        # 已经在上面和排除止损后的 industry_etfs 做过交集）。
+        for code in protected_set:
+            if code not in chosen:
+                chosen.append(code)
     if not chosen:
         return {}
 
@@ -288,11 +313,14 @@ class IndustryEtfStrategy:
         *,
         params: Optional[dict] = None,
         exclude: Optional[Iterable[str]] = None,
+        protected: Optional[Iterable[str]] = None,
     ) -> Dict[str, float]:
         td = _trade_day(trade_date)
         qs = self._query_service or get_data_query_service()
         closes = await _load_closes(qs, list(BOOK_OHLCV_CODES), td)
-        return industry_targets(closes, held=held, params=params, exclude=exclude)
+        return industry_targets(
+            closes, held=held, params=params, exclude=exclude, protected=protected
+        )
 
 
 def _trade_day(trade_date: Optional[str]) -> str:

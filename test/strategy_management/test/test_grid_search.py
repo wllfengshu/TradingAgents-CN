@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from zstock.strategy_management.script.grid_search_real import RealGridSearchOptimizer
 
 
@@ -74,7 +76,14 @@ def test_runtime_config_and_parser(tmp_path):
     cfg = opt._build_factor_config(params)
     rt = build_runtime_config(cfg)
     assert rt["final_score"]["top_k"] == params["top_k"]
-    assert rt["portfolio_optimization"]["max_holdings"] == params["top_k"]
+    # 2026-12-12：原来这里还断言 rt["portfolio_optimization"]["max_holdings"]
+    # == top_k——_build_factor_config 从来没往 cfg["portfolio"] 写过
+    # max_holdings，这个相等只是 build_runtime_config 已删除的派生逻辑里
+    # "缺失时回退到 top_k" 这条默认值规则的巧合，不是网格搜索真的在配置
+    # 持仓数量上限（grid_search_real.py 本身也不读这个键）。
+    assert rt["portfolio"]["max_weight_per_stock"] == pytest.approx(
+        float(params["max_weight_per_stock"])
+    )
 
     p = build_parser()
     args = p.parse_args(["--space", "core", "--max-combinations", "2"])

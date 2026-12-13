@@ -40,16 +40,16 @@ logger = logging.getLogger("night_backtests")
 END_DEFAULT = "2026-11-13"
 
 # book 套件的仓位分类（_exposure_stats 专用，判断当天是攻击/中性/防御仓）。
-# 银行(512800) 2026-12-10 退出行业 ETF 轮动池，只留在低波 30% 档位——仍是
-# 合法的 book 持仓，留在 _BOOK_CODES 里；不再算"行业 ETF"，从 _INDUSTRY_ETF_CODES 去掉。
+# 2026-12-13：银行(512800)重新加入行业 ETF 轮动池（取代移出的标普500
+# 513500，见 book_codes.py 的改动说明），回到 _INDUSTRY_ETF_CODES 里。
 _BOOK_CODES = {
-    "511260", "511010", "511090", "511520", "518880", "512800",
+    "511260", "511010", "511090", "511520", "518880",
     "159928", "512010", "512880", "512660", "512400", "512480",
-    "515220", "561170", "561360", "513500",
+    "515220", "561170", "561360", "512800",
 }
 _INDUSTRY_ETF_CODES = {
     "159928", "512010", "512880", "512660", "512400", "512480",
-    "515220", "561170", "561360", "513500",
+    "515220", "561170", "561360", "512800",
 }
 
 
@@ -58,22 +58,23 @@ _INDUSTRY_ETF_CODES = {
 # ---------------------------------------------------------------------------
 
 def _book_experiments() -> List[Dict[str, Any]]:
-    """Book 账户层过夜对照：必跑 + 余力组，相对基线覆盖 book_regime 单项字段。"""
+    """Book 账户层过夜对照：必跑 + 余力组，相对基线覆盖 book_regime 单项字段。
+
+    2026-12-12 删除：原来的 B1/B2/B3/B5/B6/E1-E4/H1/H3 这组实验全部用了
+    confirm_green_days/regime_confirm/attack_skip_neutral_on_green/
+    gold_ma_confirm_days 这四个配置键——核实过它们在当前代码里都已经是死的
+    （confirm_green_days 被 MarketBook.step 用 del 直接丢弃；regime_confirm/
+    attack_skip_neutral_on_green/gold_ma_confirm_days 核实过全代码库零读取，
+    详见 strategy_params.json 的删除记录）。这组实验现在跑出来的结果和
+    baseline 完全一样，等于在跟自己比，不是真的在测这些旋钮——直接删除，
+    不是降低优先级。保留的 D/F 组用的都是仍然真实生效的配置键
+    （etf_hard_stop_pct/industry_rel_index_gate/industry_min_positive_mom/
+    industry_narrow_max_weight/industry_exit_below_ma20/vol_target/
+    max_weight）。
+    """
     raw = [
         {"id": "A0_baseline", "book_regime": {}},
         {"id": "A1_book_off", "book_regime": {"enabled": False}},
-        {"id": "B1_atk_g1", "book_regime": {"confirm_green_days": 1}},
-        {"id": "B2_atk_g2", "book_regime": {"confirm_green_days": 2}},
-        {"id": "B3_atk_g1_rc3", "book_regime": {"confirm_green_days": 1, "regime_confirm": 3}},
-        {"id": "B5_atk_g1_leave", "book_regime": {
-            "confirm_green_days": 1,
-            "attack_skip_neutral_on_green": True,
-        }},
-        {"id": "B6_atk_g1_rc3_leave", "book_regime": {
-            "confirm_green_days": 1,
-            "regime_confirm": 3,
-            "attack_skip_neutral_on_green": True,
-        }},
         {"id": "D1_neu_dd6", "book_regime": {"etf_hard_stop_pct": -0.06}},
         {"id": "D2_neu_dd8", "book_regime": {"etf_hard_stop_pct": -0.08}},
         {"id": "D3_neu_dd6_rel", "book_regime": {
@@ -94,49 +95,6 @@ def _book_experiments() -> List[Dict[str, Any]]:
         {"id": "D6_neu_ma20_exit", "book_regime": {"industry_exit_below_ma20": True}},
         {"id": "F1_neu_vol10", "book_regime": {"vol_target": 0.10, "max_weight": 0.25}},
         {"id": "F2_neu_vol12", "book_regime": {"vol_target": 0.12, "max_weight": 0.30}},
-        {"id": "E1_combo_mild", "book_regime": {
-            "confirm_green_days": 2,
-            "etf_hard_stop_pct": -0.06,
-            "vol_target": 0.12,
-            "max_weight": 0.30,
-        }},
-        {"id": "E2_combo_mid", "book_regime": {
-            "confirm_green_days": 1,
-            "regime_confirm": 3,
-            "etf_hard_stop_pct": -0.06,
-            "industry_rel_index_gate": -0.03,
-            "vol_target": 0.12,
-            "max_weight": 0.30,
-        }},
-        {"id": "E3_combo_strong", "book_regime": {
-            "confirm_green_days": 1,
-            "regime_confirm": 3,
-            "attack_skip_neutral_on_green": True,
-            "etf_hard_stop_pct": -0.06,
-            "industry_rel_index_gate": -0.03,
-            "industry_min_positive_mom": 2,
-            "industry_narrow_max_weight": 0.30,
-            "vol_target": 0.10,
-            "max_weight": 0.25,
-        }},
-        {"id": "E4_combo_atk_neu", "book_regime": {
-            "confirm_green_days": 1,
-            "attack_skip_neutral_on_green": True,
-            "etf_hard_stop_pct": -0.06,
-            "industry_rel_index_gate": -0.03,
-            "industry_min_positive_mom": 2,
-            "industry_narrow_max_weight": 0.30,
-        }},
-        {"id": "H1_def_gold_lag2", "book_regime": {"gold_ma_confirm_days": 2}},
-        {"id": "H3_E2_gold_lag2", "book_regime": {
-            "confirm_green_days": 1,
-            "regime_confirm": 3,
-            "etf_hard_stop_pct": -0.06,
-            "industry_rel_index_gate": -0.03,
-            "vol_target": 0.12,
-            "max_weight": 0.30,
-            "gold_ma_confirm_days": 2,
-        }},
     ]
     start, end = "2025-01-01", END_DEFAULT
     out = []
@@ -199,28 +157,11 @@ def _night_experiments() -> List[Dict[str, Any]]:
             "end": END_DEFAULT,
             "book_regime": {"industry_rank_score": "combo"},
         },
-        # —— 2026-12-12 临时验证用：三个参数敏感性，全部覆盖 2020-2026 共 7 年
-        # （不只测调参常用的 2025/2026，避免又一次只在重度调参年份上验证）：
-        #   1) drawdown_brake.start_drawdown 12%→10%
-        #   2) industry_rel_index_gate 0.0→0.01（ETF 轮动准入门槛从"不输大盘"
-        #      提高到"至少跑赢1个百分点"）
-        #   3) vol_target 25%→20%（ETF 轮动子组合目标年化波动收紧）
-        # 跑完对比后视结果决定是否采纳为新默认值，这组实验本身用完即可删除。
-        *[
-            {
-                "id": f"year_{y}_dd10",
-                "start": f"{y}-01-01",
-                "end": (f"{y}-12-31" if y < 2026 else END_DEFAULT),
-                "book_regime": {
-                    "drawdown_brake": {
-                        "enabled": True,
-                        "start_drawdown": 0.10,
-                        "max_drawdown": 0.20,
-                    }
-                },
-            }
-            for y in range(2020, 2027)
-        ],
+        # —— industry_rel_index_gate 0.0→0.01（ETF 轮动准入门槛从"不输大盘"
+        # 提高到"至少跑赢1个百分点"），全部覆盖 2020-2026 共 7 年（不只测
+        # 调参常用的 2025/2026，避免又一次只在重度调参年份上验证）——这组
+        # 已经验证过并采纳为新默认值（见 docs/decisions.md），保留作为可
+        # 复核的记录。
         *[
             {
                 "id": f"year_{y}_relgate01",
@@ -230,6 +171,9 @@ def _night_experiments() -> List[Dict[str, Any]]:
             }
             for y in range(2020, 2027)
         ],
+        # —— vol_target 25%→20%（ETF 轮动子组合目标年化波动收紧）：同一轮
+        # 验证的另一个参数，已确认 7 年里全部和 baseline 精确相等（当前池子
+        # 下这个约束从未真正触发过），不建议采纳，保留作为记录。
         *[
             {
                 "id": f"year_{y}_vol20",
@@ -239,30 +183,15 @@ def _night_experiments() -> List[Dict[str, Any]]:
             }
             for y in range(2020, 2027)
         ],
-        # —— 2025/2026 回撤刹车敏感性（drawdown_brake 是实际生效的键；只用 2025/2026 数据，不碰 2020-2024）——
-        {
-            "id": "cold25_brake_default",
-            "start": "2025-01-01",
-            "end": END_DEFAULT,
-            "book_regime": {
-                "drawdown_brake": {"enabled": True, "start_drawdown": 0.30, "max_drawdown": 0.40}
-            },
-        },
-        {
-            "id": "cold25_brake_tight",
-            "start": "2025-01-01",
-            "end": END_DEFAULT,
-            "book_regime": {
-                "drawdown_brake": {"enabled": True, "start_drawdown": 0.15, "max_drawdown": 0.20}
-            },
-        },
-        {
-            "id": "cold25_brake_off",
-            "start": "2025-01-01",
-            "end": END_DEFAULT,
-            "book_regime": {"drawdown_brake": {"enabled": False}},
-        },
-        # —— 2025/2026 硬止损开/关对比（exit_rules.hard_stop_enabled）——
+        # 2026-12-12 删除：原来这里还有 year_{y}_dd10（7 条，drawdown_brake
+        # 敏感性）、cold25_brake_default/tight/off（同样测 drawdown_brake）、
+        # cold25_confirm3/cold25_b5_only（测 confirm_green_days/
+        # attack_skip_neutral_on_green）——drawdown_brake 已按用户要求整段
+        # 删除代码，confirm_green_days/attack_skip_neutral_on_green 核实过
+        # 全代码库零读取，这些实验现在全部和 baseline 跑出一样的结果，不是
+        # 在测真实差异。直接删除，不是降低优先级。
+        # —— 2025/2026 硬止损开/关对比（exit_rules.hard_stop_enabled，仍是
+        # 真实生效的键）——
         {
             "id": "cold25_hardstop_on",
             "start": "2025-01-01",
@@ -276,28 +205,6 @@ def _night_experiments() -> List[Dict[str, Any]]:
             "end": END_DEFAULT,
             "book_regime": {},
             "exit_rules": {"hard_stop_enabled": False},
-        },
-        # —— 进攻确认对比（冷启动 2025）——
-        {
-            "id": "cold25_confirm3",
-            "start": "2025-01-01",
-            "end": END_DEFAULT,
-            "book_regime": {
-                "confirm_green_days": 3,
-                "attack_skip_neutral_on_green": False,
-            },
-        },
-        {
-            "id": "cold25_b5_only",
-            "start": "2025-01-01",
-            "end": END_DEFAULT,
-            "book_regime": {
-                "confirm_green_days": 1,
-                "attack_skip_neutral_on_green": True,
-                "etf_hard_stop_pct": 0.0,
-                "industry_rel_index_gate": 0.0,
-                "industry_min_positive_mom": 0,
-            },
         },
     ]
     out = []
@@ -332,8 +239,12 @@ def _xs_bull_experiments() -> List[Dict[str, Any]]:
       base       当前生产配置
       coop05     合力门槛一律 0.5%，牛市里少被 1% 挡住
       hard8      打开相对买入价 -8% 的个股止损
-      budget45   股票预算 45%，用来区分「没选对」和「仓位只有 30%」
       sector10   主线强度改用 10 日而不是 20 日
+
+    2026-12-12 删除 budget45：`book_regime.stock_budget` 核实过全代码库
+    零读取——真正决定股票预算的是 pipeline.py 里按 equity_budget() 算出来
+    的本地变量 `stock_budget`，不是从配置读的，这个覆盖键是摆设，跑出来
+    和 base 一样。
     """
     years = [("2025", "2025-01-01", "2025-12-31"), ("2026", "2026-01-01", END_DEFAULT)]
     coop = {
@@ -348,7 +259,6 @@ def _xs_bull_experiments() -> List[Dict[str, Any]]:
         {"id": "base", "override": {}},
         {"id": "coop05", "override": {"cooperative_force": coop}},
         {"id": "hard8", "override": {"exit_rules": {"hard_stop_enabled": True}}},
-        {"id": "budget45", "override": {"book_regime": {"stock_budget": 0.45}}},
         {
             "id": "sector10",
             "override": {
@@ -511,9 +421,15 @@ async def _run_one_async(
     try:
         await init_zstock_database()
         pipe = StrategyPipeline(config_override=deepcopy(exp.get("config_override") or {}))
-        fee = float((pipe.config.get("backtest") or {}).get("fee_rate", 0.0015))
-        capital = float((pipe.config.get("backtest") or {}).get("initial_capital", 10_000_000))
-        bt = Backtester(strategy_pipeline=pipe, initial_capital=capital, fee_rate=fee)
+        bt_cfg = pipe.config.get("backtest") or {}
+        fee = float(bt_cfg.get("fee_rate", 0.000085))
+        # 2026-12-12：显式读配置里独立的 ETF 佣金率，不依赖 Backtester 的
+        # 隐式回落规则——这里要的是生产真实费率，不是敏感性测试用的统一费率。
+        etf_fee = float(bt_cfg.get("etf_fee_rate", fee))
+        capital = float(bt_cfg.get("initial_capital", 10_000_000))
+        bt = Backtester(
+            strategy_pipeline=pipe, initial_capital=capital, fee_rate=fee, etf_fee_rate=etf_fee
+        )
         result = await bt.run_real_data(
             exp["start"],
             exp["end"],

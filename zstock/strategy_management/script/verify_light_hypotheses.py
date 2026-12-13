@@ -31,9 +31,9 @@ END = "2026-11-13"
 OUT = Path(__file__).resolve().parent / "output" / "verify_light"
 INDUSTRY = {str(c).zfill(6) for c in INDUSTRY_ETFS}
 FREE = {str(c).zfill(6) for c in FEE_FREE_CODES}
-# 2026-12-10 起银行(512800)退出行业 ETF 轮动池，只留在低波 30% 袖套里，
-# 不再和行业 ETF 共用同一只标的——_sleeve() 里 "bank" 分支因此始终走
-# 下面显式的 c == "512800" 判断，不会经过 INDUSTRY 这条路径。
+# 2026-12-13：银行(512800)重新加入行业 ETF 轮动池（取代移出的标普500，见
+# book_codes.py 的改动说明），_sleeve() 不再需要单独的 "bank" 分支——现在
+# 它会正常走 INDUSTRY 这条路径，归到 "sector"。
 
 
 class _Ctx:
@@ -219,8 +219,6 @@ def _sleeve(code: str) -> str:
         return "lowvol"
     if c in INDUSTRY:
         return "sector"
-    if c == "512800":
-        return "bank"
     return "stock"
 
 
@@ -250,10 +248,12 @@ def _yearly(equity: pd.Series) -> list[dict]:
 
 
 def _weights(result, grades: list[tuple[str, str, str]]) -> dict:
+    # 2026-12-13：删掉独立的 "bank" 桶——银行现在归在 "sector"（见 _sleeve
+    # 的改动说明），不再是和行业ETF分开统计的第四类。
     rows = []
     for snap in result.holdings_log:
         td = str(snap.get("trade_date"))[:10]
-        bucket = {"stock": 0.0, "sector": 0.0, "bank": 0.0, "lowvol": 0.0}
+        bucket = {"stock": 0.0, "sector": 0.0, "lowvol": 0.0}
         for h in snap.get("holdings") or []:
             bucket[_sleeve(str(h.get("code")))] += float(h.get("weight") or 0.0)
         rows.append({"date": td, **bucket})
@@ -263,12 +263,12 @@ def _weights(result, grades: list[tuple[str, str, str]]) -> dict:
     g = pd.DataFrame(grades, columns=["date", "raw", "effective"])
     g = g.drop_duplicates("date", keep="last")
     m = hold.merge(g, on="date", how="left")
-    out = {"avg": {k: float(m[k].mean()) for k in ("stock", "sector", "bank", "lowvol")}}
+    out = {"avg": {k: float(m[k].mean()) for k in ("stock", "sector", "lowvol")}}
     for key in ("raw", "effective"):
         if key not in m.columns or m[key].isna().all():
             continue
         out[key] = {
-            str(name): {c: float(chunk[c].mean()) for c in ("stock", "sector", "bank", "lowvol")}
+            str(name): {c: float(chunk[c].mean()) for c in ("stock", "sector", "lowvol")}
             for name, chunk in m.groupby(key)
         }
     if "raw" in m.columns:

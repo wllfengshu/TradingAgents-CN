@@ -14,7 +14,6 @@ from .config.strategy_config import (
     build_runtime_config,
     resolve_runtime_config,
     get_book_regime_config,
-    build_risk_limits,
 )
 from .logging_setup import logs_dir, setup_logging
 from .prefilters import PreFilters
@@ -27,7 +26,6 @@ __all__ = [
     "build_runtime_config",
     "resolve_runtime_config",
     "get_book_regime_config",
-    "build_risk_limits",
     "logs_dir",
     "setup_logging",
     "PreFilters",

@@ -249,7 +249,6 @@ class StrategyPipeline(SignalFunnelMixin):
         self._sectors_cache_asof: Optional[str] = None
         self._style_cache: Dict[str, Dict[str, object]] = {}
         self._sentiment_cache: Dict[str, Dict[str, Any]] = {}
-        self._account_navs: List[Tuple[str, float]] = []
         if turnover_controller is None:
             tov = self.runtime.get("turnover_control", {})
             turnover_controller = TurnoverController(
@@ -268,6 +267,10 @@ class StrategyPipeline(SignalFunnelMixin):
         self._sector_of: Dict[str, str] = {}
         self._stock_scores: Dict[str, float] = {}
         self._entry_dates: Dict[str, str] = {}
+        # 2026-12-12 新增：entry_date 的数值版——见 _track_entry_prices 文档，
+        # 补的是 entry_date 当时同一次修复漏掉的另一半（硬止损需要的是具体
+        # 买入价，不是买入日期本身）。
+        self._entry_prices: Dict[str, float] = {}
         self._runtime_state_path: Optional[str] = None
         self._runtime_state_loaded = False
         self._hard_stop_block: Set[str] = set()
@@ -525,7 +528,6 @@ class StrategyPipeline(SignalFunnelMixin):
         asset_closes: Optional[Dict[str, List[float]]] = None,
         held: Optional[List[str]] = None,
         nav: Optional[float] = None,
-        confirm_green_days: Optional[int] = None,
         index_df: Optional[pd.DataFrame] = None,
     ) -> BookDecision:
         """当日只走这一处：M1 灯 → 账户状态。回测和执行层都调用它。"""
@@ -546,7 +548,6 @@ class StrategyPipeline(SignalFunnelMixin):
             nav=nav,
             closes=asset_closes,
             held=held,
-            confirm_green_days=confirm_green_days,
             params=self.config,
             style_regime=regime,
         )
@@ -559,6 +560,7 @@ class StrategyPipeline(SignalFunnelMixin):
             "stock_scores": {str(k): float(v) for k, v in self._stock_scores.items()},
             "exit_latch": sorted(self._exit_latch),
             "entry_dates": {str(k): str(v) for k, v in self._entry_dates.items()},
+            "entry_prices": {str(k): float(v) for k, v in self._entry_prices.items()},
         }
 
     def load_runtime_state(self, state: Optional[Dict[str, Any]]) -> None:
@@ -597,6 +599,19 @@ class StrategyPipeline(SignalFunnelMixin):
             if name and value:
                 cleaned_entry_dates[name] = str(value)[:10]
         self._entry_dates = cleaned_entry_dates
+        entry_prices = state.get("entry_prices") or {}
+        cleaned_entry_prices: Dict[str, float] = {}
+        for code, value in entry_prices.items():
+            name = normalize_code(str(code))
+            if not name:
+                continue
+            try:
+                price = float(value)
+            except (TypeError, ValueError):
+                continue
+            if price > 0:
+                cleaned_entry_prices[name] = price
+        self._entry_prices = cleaned_entry_prices
 
     def bind_runtime_state(self, path: str) -> None:
         """实盘进程每天新建管道时，从这份文件读昨天的状态，收盘再写回。"""
@@ -633,6 +648,58 @@ class StrategyPipeline(SignalFunnelMixin):
             )
         except OSError as exc:
             logger.warning("运行状态写入失败 %s: %s", path, exc)
+
+    @staticmethod
+    def _etf_min_hold_protected(
+        current_positions: Optional[pd.DataFrame],
+        trade_date: str,
+        min_hold_days: int,
+        industry_codes: Set[str],
+    ) -> Set[str]:
+        """持有天数（日历日）还没到 min_hold_days 的行业ETF代码，不管门槛/
+        排名判断结果如何都强制保留（见 rotation.py::industry_targets 的
+        protected 参数文档）。
+
+        2026-12-12 新增。天数按日历日算（entry_date 到 trade_date 的日历日
+        差，不是交易日差）——和 TurnoverController._trading_days_between
+        没有交易日历时的回退规则一致，是仓库里已有的同一种近似：跨周末时
+        会比"交易日差"多算 1~2 天，min_hold_days 取值较小（比如 2）时，这个
+        近似只会让保护期略长，不会算短，不会出现"交易日意义上还没到最短
+        持有、但这里已经判定可以卖"的反向错误。entry_date 依赖
+        `_track_entry_dates` 已经对所有代码（不只是股票）补全，这里不用
+        再回填一次。
+        """
+        protected: Set[str] = set()
+        if min_hold_days <= 0:
+            return protected
+        if current_positions is None or getattr(current_positions, "empty", True):
+            return protected
+        if "code" not in current_positions.columns or "entry_date" not in current_positions.columns:
+            return protected
+        try:
+            today = datetime.strptime(str(trade_date)[:10], "%Y-%m-%d")
+        except ValueError:
+            return protected
+        for _, row in current_positions.iterrows():
+            code = normalize_code(str(row.get("code")))
+            if code not in industry_codes:
+                continue
+            try:
+                weight = float(row.get("weight") or 0.0)
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight <= 1e-8:
+                continue
+            entry_raw = row.get("entry_date")
+            if not entry_raw:
+                continue
+            try:
+                entry_dt = datetime.strptime(str(entry_raw)[:10], "%Y-%m-%d")
+            except ValueError:
+                continue
+            if (today - entry_dt).days < min_hold_days:
+                protected.add(code)
+        return protected
 
     def _track_entry_dates(
         self, current_positions: Optional[pd.DataFrame], trade_date: str
@@ -684,6 +751,114 @@ class StrategyPipeline(SignalFunnelMixin):
                 entry_dates_col.append(raw_entry)
         df["entry_date"] = entry_dates_col
         self._entry_dates = new_tracked
+        return df
+
+    async def _track_entry_prices(
+        self, current_positions: Optional[pd.DataFrame], trade_date: str
+    ) -> Optional[pd.DataFrame]:
+        """确保 current_positions 有可用的 entry_price：已经有效值的行不改；
+        缺失/非正数但有 entry_date 的行，查 entry_date 当天的开盘价（缺开盘
+        用收盘，和 backtester.py 新开仓按开盘成交的口径一致）回填，回填结果
+        跨日缓存在 self._entry_prices，不用每天都查库。entry_date 就是今天
+        （当天新买）的不查——明天这一天的行情才会出现在库里，且止损本来就
+        不检查当天买入的仓位（见 _price_stop_block 的 same-day 判断）。不再
+        持有的代码从缓存里移除，之后重新买入算全新入场，不沿用旧的
+        entry_price。
+
+        2026-12-10 的 _track_entry_dates 修的是"实盘/影子账的 current_
+        positions 从来没有 entry_date 这一列"——但那次修复只管了"这只股票
+        算不算当天买的"（entry_date 本身），没有管 _price_stop_block 真正
+        用来算止损线的数值 entry_price：那段代码在 entry_price 缺失时直接
+        `return set()`，没有自愈。结果是个股硬止损（-8%）和行业ETF/黄金/
+        银行止损（-6%）在实盘和影子账里从 2026-12-10 那次修复之后，entry_
+        date 对了，但止损仍然从未真正触发过——这是同一个问题被分两次发现、
+        这次才补完整的另一半。
+        """
+        today = str(trade_date)[:10]
+        if (
+            current_positions is None
+            or getattr(current_positions, "empty", True)
+            or "code" not in current_positions.columns
+        ):
+            self._entry_prices = {}
+            return current_positions
+
+        def _valid_price(value: Any) -> Optional[float]:
+            try:
+                price = float(value)
+            except (TypeError, ValueError):
+                return None
+            return price if price > 0 else None
+
+        df = current_positions.copy()
+        if "entry_price" not in df.columns:
+            df["entry_price"] = None
+
+        held_codes: Set[str] = set()
+        missing: Dict[str, str] = {}
+        for _, row in df.iterrows():
+            code = normalize_code(str(row.get("code")))
+            try:
+                weight = float(row.get("weight") or 0.0)
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight <= 1e-8 or not code:
+                continue
+            held_codes.add(code)
+            if _valid_price(row.get("entry_price")) is not None:
+                continue
+            entry_date = str(row.get("entry_date") or "")[:10]
+            if not entry_date or entry_date == today or code in self._entry_prices:
+                continue
+            missing[code] = entry_date
+
+        if missing and self._query_service is not None:
+            from zstock.strategy_management.strategy_section.rank_hold import last_bar_asof
+
+            codes = list(missing)
+            start = (
+                datetime.strptime(min(missing.values()), "%Y-%m-%d") - timedelta(days=5)
+            ).strftime("%Y-%m-%d")
+            try:
+                batch = await self._query_service.get_ohlcv_batch(codes, start, today)
+            except Exception as exc:
+                logger.warning("回填 entry_price 批量查询失败: %s", exc)
+                batch = {}
+            for code, entry_date in missing.items():
+                # code 已经是 normalize_code 过的（missing 的 key 来自上面
+                # held_codes 的构造），get_ohlcv_batch 返回的字典 key 同样是
+                # normalize_code 过的，不需要也不能用 `or` 做第二次兜底查找
+                # ——DataFrame 的真值判断是模糊的，`a or b` 会在 a 非空时报错。
+                frame = (batch or {}).get(code)
+                if frame is None or getattr(frame, "empty", True):
+                    continue
+                bar = last_bar_asof(frame, entry_date)
+                # _asof 是 _bars_through 自己按 normalize_date 加的规范化日期列，
+                # 和这里的 entry_date（同样经过 normalize_date）比较才可靠；原始
+                # trade_date 列的格式不保证一致。只认恰好落在 entry_date 当天的
+                # 那根——之前/之后的 bar 不能当成这一天的成交价，宁可继续缺着，
+                # 不要用错误的价格去判断止损。
+                if bar is None or str(bar.get("_asof") or "")[:10] != entry_date:
+                    continue
+                price = _valid_price(bar.get("open"))
+                if price is None:
+                    price = _valid_price(bar.get("close"))
+                if price is not None:
+                    self._entry_prices[code] = price
+
+        entry_price_col: List[Any] = []
+        for _, row in df.iterrows():
+            code = normalize_code(str(row.get("code")))
+            raw = row.get("entry_price")
+            existing = _valid_price(raw)
+            if existing is not None:
+                self._entry_prices[code] = existing
+                entry_price_col.append(raw)
+                continue
+            cached = self._entry_prices.get(code)
+            entry_price_col.append(cached if cached is not None else raw)
+        df["entry_price"] = entry_price_col
+        self._entry_prices = {c: v for c, v in self._entry_prices.items() if c in held_codes}
         return df
 
     def _min_stock_price(self) -> float:
@@ -827,13 +1002,15 @@ class StrategyPipeline(SignalFunnelMixin):
         ohlcv_by_code,
         trade_date: str,
     ) -> Set[str]:
-        """手里的行业 ETF / 黄金 / 银行，当天最低价触及买入价的止损线，就列入当天禁买。"""
-        from zstock.common.book_codes import BANK, GOLD, INDUSTRY_ETFS
+        """手里的行业 ETF / 黄金，当天最低价触及买入价的止损线，就列入当天禁买。
 
-        etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS} | {
-            normalize_code(GOLD),
-            normalize_code(BANK),
-        }
+        2026-12-13：银行（512800）已经并入 INDUSTRY_ETFS（见 book_codes.py
+        的改动说明），不再需要单独 union 一次——`{INDUSTRY_ETFS} | {GOLD}`
+        已经覆盖它。
+        """
+        from zstock.common.book_codes import GOLD, INDUSTRY_ETFS
+
+        etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS} | {normalize_code(GOLD)}
         return await self._price_stop_block(
             positions,
             ohlcv_by_code,
@@ -1434,6 +1611,9 @@ class StrategyPipeline(SignalFunnelMixin):
         # 这里从跨日状态回填——否则硬止损/移动止盈/当日买入保护/最短持有这些
         # 依赖 entry_date 的机制在实盘里不会触发（见 _track_entry_dates 文档）。
         current_positions = self._track_entry_dates(current_positions, td)
+        # 2026-12-12 新增：entry_date 回填只解决了"算不算当天买的"，硬止损
+        # 真正要用的数值 entry_price 还是缺的，见 _track_entry_prices 文档。
+        current_positions = await self._track_entry_prices(current_positions, td)
 
         logger.info("=" * 60)
         logger.info(f"🚀 策略层管道启动 trade_date={td}")
@@ -1520,67 +1700,20 @@ class StrategyPipeline(SignalFunnelMixin):
         finally:
             self._save_runtime_file()
 
-    def _note_drawdown_scale(self, trade_date: str, nav: float, brake: Dict[str, Any]) -> float:
-        """回撤不到起点时不动。从起点到上限，线性把已有风险仓让给低波。"""
-        from zstock.strategy_management.sleeve_combine import risk_scale_for_drawdown
-
-        if not brake or not brake.get("enabled", False):
-            return 1.0
-        try:
-            level = float(nav)
-        except (TypeError, ValueError):
-            return 1.0
-        if level <= 0:
-            return 1.0
-        history = self._account_navs
-        lookback = int(brake.get("peak_lookback_days", 120) or 0)
-        if history and trade_date < history[-1][0]:
-            # 日期比已记录的最后一条还早（回测意外重跑了同一段区间、或调用方
-            # 传参出错）：之前这里只检查"是不是等于今天"，日期乱序时会把一条
-            # "过去"的净值接到"未来"净值后面，用 max()/切片算出的峰值和回撤
-            # 完全错乱且没有任何提示。现在直接丢弃这条过期输入，不往 history
-            # 里追加，也不往前修改已有记录——宁可这一天的刹车系数保持上一次的
-            # 结果（1.0 的话就是不生效），不要用乱序数据算出一个更危险的错误值。
-            logger.warning(
-                "回撤刹车收到乱序日期 %s（最后记录 %s），忽略本次净值更新",
-                trade_date,
-                history[-1][0],
-            )
-        elif history and history[-1][0] == trade_date:
-            history[-1] = (trade_date, level)
-        else:
-            history.append((trade_date, level))
-            # 滑动裁剪：只保留滚动窗口会用到的长度，避免 history 随运行天数
-            # 无限增长。多留一倍余量，防止 peak_lookback_days 配置被调大时
-            # 历史已经被裁过头。lookback<=0（看全部历史）时不裁剪。
-            if lookback > 0:
-                keep = max(lookback * 2, lookback + 30)
-                if len(history) > keep:
-                    del history[: len(history) - keep]
-        if not history:
-            return 1.0
-        window = history[-lookback:] if lookback > 0 else history
-        peak = max(value for _, value in window)
-        if peak <= 0:
-            return 1.0
-        drawdown = window[-1][1] / peak - 1.0
-        limit = float(brake.get("max_drawdown", 0.40))
-        start_raw = brake.get("start_drawdown")
-        start = float(start_raw) if start_raw is not None else limit / 2.0
-        return risk_scale_for_drawdown(drawdown, limit, start)
-
     def _note_volatility_scale(
         self, index_closes: Optional[List[float]], brake: Dict[str, Any]
     ) -> float:
         """沪深300波动率相对自己历史的分位，达到 start 分位开始线性缩风险仓，
         到 limit 分位缩到 0。
 
-        和 _note_drawdown_scale 是同一种"算出 0~1 保留比例"的刹车，但输入是
-        波动率分位，不是净值回撤——领先信号：哪怕价格还在均线上方（绿灯，
-        equity_budget 给满仓预算），只要波动率本身已经异常放大，也能在价格
-        真的跌下来、回撤刹车触发之前先缩一部分仓位。2026-12-10 新增，默认
-        关闭（enabled=false）：没有跑过回测验证就默认打开，会重复我们刚纠正
-        过的"先调参再验证"的错误。
+        2026-12-12：原来和它共用 min() 的账户净值回撤刹车（drawdown_brake /
+        _note_drawdown_scale）已按用户要求删除——不根据账户自己的盈亏历史做
+        判断，只按每个标的自己的走势管好自己（个股硬止损/移动止盈、ETF/黄金/
+        银行各自的止损）。这个波动率刹车保留且已启用（原来默认关闭，理由是
+        "没有跑过回测验证"；用户 2026-12-12 要求直接打开，没有先补这项验证——
+        这是一个已知的、用户知情接受的偏离，不是遗漏，上线后需要观察）：沪深
+        300 的波动率是指数层面的市场状态读数，不是账户自己的盈亏记录，在用户
+        "不依赖账户自身表现做判断"的要求下是允许保留的那一类输入。
         """
         from zstock.strategy_management.market_book import vol_percentile
         from zstock.strategy_management.sleeve_combine import risk_scale_for_drawdown
@@ -1656,98 +1789,102 @@ class StrategyPipeline(SignalFunnelMixin):
             str(results.get("style_regime") or "neutral"),
             (cfg.get("book_regime") or {}).get("equity_scale"),
         )
-        cap = float(
-            (cfg.get("portfolio_optimization") or {}).get(
-                "max_weight_per_stock",
-                (cfg.get("portfolio") or {}).get("max_weight_per_stock", 0.2),
-            )
-        )
+        # 2026-12-12 修复：原来先读 cfg["portfolio_optimization"]["max_weight_
+        # per_stock"]，读不到才回退到 cfg["portfolio"]——但 build_runtime_
+        # config 从来不会往 portfolio_optimization 这个键里写值（只会从
+        # portfolio.max_weight_per_stock 抄一份到别的派生段），所以这个
+        # "优先读 A"的分支从来没有被真正读到过的机会,只是看起来像是一个
+        # 可以独立覆盖的配置入口，容易误导——真正的唯一来源一直只有
+        # cfg["portfolio"]["max_weight_per_stock"]，现在直接读这一个。
+        cap = float((cfg.get("portfolio") or {}).get("max_weight_per_stock", 0.2))
         held_stocks = [
             code for code in weight_map(current_positions) if is_stock(code)
         ]
         blocked = set()
         trailed = set()
-        if bool(getattr(self, "_sleeve_locked", False)):
-            stocks = {}
-        else:
-            signals_df = await self._drop_untradable_stocks(signals_df, trade_date)
-            blocked = set(getattr(self, "_hard_stop_block", set()) or set())
-            blocked |= await self._stops_from_positions(
-                current_positions, ohlcv_by_code, trade_date
+        # 2026-12-12 删除：stock_sleeve_lock / stock_sleeve_drawdown_lock
+        # 驱动的 self._sleeve_locked 锁仓分支——两个配置键在当前
+        # strategy_params.json 里都不存在，锁仓代码本身也随之删除（见
+        # backtester.py 同一次改动），这里不再需要按 _sleeve_locked
+        # 分流，直接走原来 else 分支的逻辑。
+        signals_df = await self._drop_untradable_stocks(signals_df, trade_date)
+        blocked = set(getattr(self, "_hard_stop_block", set()) or set())
+        blocked |= await self._stops_from_positions(
+            current_positions, ohlcv_by_code, trade_date
+        )
+        self._hard_stop_block = blocked
+        if blocked and signals_df is not None and not signals_df.empty and "code" in signals_df.columns:
+            attrs = dict(getattr(signals_df, "attrs", {}))
+            keep = signals_df["code"].map(lambda value: normalize_code(str(value)) not in blocked)
+            signals_df = signals_df.loc[keep].copy()
+            signals_df.attrs = attrs
+        held_stocks = [code for code in held_stocks if code not in blocked]
+        rank_signals = signals_df
+        if _theme_cap(cfg) is not None and signals_df is not None and "sector_code" in signals_df.columns:
+            rank_signals = signals_df.copy()
+            rank_signals["sector_code"] = rank_signals["sector_code"].map(
+                lambda value: theme_key(str(value or ""))
             )
-            self._hard_stop_block = blocked
-            if blocked and signals_df is not None and not signals_df.empty and "code" in signals_df.columns:
-                attrs = dict(getattr(signals_df, "attrs", {}))
-                keep = signals_df["code"].map(lambda value: normalize_code(str(value)) not in blocked)
-                signals_df = signals_df.loc[keep].copy()
-                signals_df.attrs = attrs
-            held_stocks = [code for code in held_stocks if code not in blocked]
-            rank_signals = signals_df
-            if _theme_cap(cfg) is not None and signals_df is not None and "sector_code" in signals_df.columns:
-                rank_signals = signals_df.copy()
-                rank_signals["sector_code"] = rank_signals["sector_code"].map(
-                    lambda value: theme_key(str(value or ""))
-                )
-            self._remember_sectors(rank_signals)
-            name_cap = _name_cap(cfg)
-            eligible = intended_buys(rank_signals, n, name_cap)
-            streak = self._entry_streak
-            eligible_set = set(eligible)
-            for code in list(streak):
-                if code not in eligible_set:
-                    streak.pop(code, None)
-            for code in eligible:
-                streak[code] = int(streak.get(code, 0)) + 1
-            need = self._entry_confirm_days(cfg)
-            confirmed = {code for code, days in streak.items() if days >= need}
-            trailed = await self._trail_break_codes(
-                current_positions,
-                ohlcv_by_code,
-                trade_date,
-                self._trail_pct(cfg),
+        self._remember_sectors(rank_signals)
+        name_cap = _name_cap(cfg)
+        eligible = intended_buys(rank_signals, n, name_cap)
+        streak = self._entry_streak
+        eligible_set = set(eligible)
+        for code in list(streak):
+            if code not in eligible_set:
+                streak.pop(code, None)
+        for code in eligible:
+            streak[code] = int(streak.get(code, 0)) + 1
+        need = self._entry_confirm_days(cfg)
+        confirmed = {code for code, days in streak.items() if days >= need}
+        trailed = await self._trail_break_codes(
+            current_positions,
+            ohlcv_by_code,
+            trade_date,
+            self._trail_pct(cfg),
+        )
+        if trailed:
+            logger.info("%s 最高收盘回撤卖出: %s", trade_date, ",".join(sorted(trailed)))
+        stocks = rank_stock_weights(
+            rank_signals,
+            held_stocks,
+            n=n,
+            cap=cap,
+            exit_codes=blocked | trailed,
+            confirmed=confirmed,
+            max_per_sector=name_cap,
+            remembered_sectors=self._sector_of,
+        )
+        if str((cfg.get("book_regime") or {}).get("stock_weighting") or "") == "inverse_vol":
+            stocks = inverse_vol_weights(
+                stocks,
+                _vol_by_code(stocks, ohlcv_by_code),
+                cap,
             )
-            if trailed:
-                logger.info("%s 最高收盘回撤卖出: %s", trade_date, ",".join(sorted(trailed)))
-            stocks = rank_stock_weights(
-                rank_signals,
-                held_stocks,
-                n=n,
-                cap=cap,
-                exit_codes=blocked | trailed,
-                confirmed=confirmed,
-                max_per_sector=name_cap,
-                remembered_sectors=self._sector_of,
-            )
-            if str((cfg.get("book_regime") or {}).get("stock_weighting") or "") == "inverse_vol":
-                stocks = inverse_vol_weights(
-                    stocks,
-                    _vol_by_code(stocks, ohlcv_by_code),
-                    cap,
-                )
-            budget = stock_room
-            gate_win = (cfg.get("book_regime") or {}).get("ma_stock_gate_window")
-            if gate_win is not None and ma_gap is not None and ma_gap < 0:
+        budget = stock_room
+        gate_win = (cfg.get("book_regime") or {}).get("ma_stock_gate_window")
+        if gate_win is not None and ma_gap is not None and ma_gap < 0:
+            budget = float(budget) * 0.5
+        if (cfg.get("book_regime") or {}).get("index_mom20_gate") and index_mom20 is not None:
+            floor = (cfg.get("book_regime") or {}).get("index_mom20_floor")
+            if floor is not None and index_mom20 < float(floor):
+                budget = 0.0
+            elif index_mom20 < 0:
                 budget = float(budget) * 0.5
-            if (cfg.get("book_regime") or {}).get("index_mom20_gate") and index_mom20 is not None:
-                floor = (cfg.get("book_regime") or {}).get("index_mom20_floor")
-                if floor is not None and index_mom20 < float(floor):
+        if bool((cfg.get("book_regime") or {}).get("stock_mom_gate")):
+            stock_moms = _vol_by_code(stocks, ohlcv_by_code, window=20, ret=True)
+            market_moms = _market_mom20(ohlcv_by_code)
+            med = _median(market_moms)
+            if stock_moms and med == med:
+                avg = sum(stock_moms.values()) / len(stock_moms)
+                if avg < med:
                     budget = 0.0
-                elif index_mom20 < 0:
-                    budget = float(budget) * 0.5
-            if bool((cfg.get("book_regime") or {}).get("stock_mom_gate")):
-                stock_moms = _vol_by_code(stocks, ohlcv_by_code, window=20, ret=True)
-                market_moms = _market_mom20(ohlcv_by_code)
-                med = _median(market_moms)
-                if stock_moms and med == med:
-                    avg = sum(stock_moms.values()) / len(stock_moms)
-                    if avg < med:
-                        budget = 0.0
-            stocks = cap_stock_budget(stocks, budget)
-            stocks = self._apply_turnover_buffer(
-                stocks, current_positions, signals_df, trade_date,
-                force_exit_codes=blocked | trailed,
-            )
-            stocks = cap_stock_budget(stocks, budget)
+        stocks = cap_stock_budget(stocks, budget)
+        stocks = self._apply_turnover_buffer(
+            stocks, current_positions, signals_df, trade_date,
+            force_exit_codes=blocked | trailed,
+        )
+        stocks = cap_stock_budget(stocks, budget)
         fresh_exit = {
             normalize_code(str(code))
             for code in (blocked | trailed)
@@ -1769,10 +1906,10 @@ class StrategyPipeline(SignalFunnelMixin):
                 for code, weight in stocks.items()
                 if normalize_code(code) not in must_exit
             }
-        from zstock.common.book_codes import BANK, GOLD
+        from zstock.common.book_codes import GOLD
 
-        # 行业ETF/黄金/银行当天触发止损的，这一轮都不选（无冷却，第二天满足
-        # 条件可以立刻再买回——2026-12-10 新增，和股票的硬止损同一套机制。
+        # 行业ETF（含银行）/黄金当天触发止损的，这一轮都不选（无冷却，第二天
+        # 满足条件可以立刻再买回——2026-12-10 新增，和股票的硬止损同一套机制。
         etf_stop_codes = await self._etf_stops_from_positions(
             current_positions, ohlcv_by_code, trade_date
         )
@@ -1787,11 +1924,16 @@ class StrategyPipeline(SignalFunnelMixin):
                     for code in (normalize_code(c) for c in weight_map(current_positions))
                     if code in industry_codes and code not in etf_stop_codes
                 ]
+                etf_min_hold = int((cfg.get("book_regime") or {}).get("industry_min_hold_days", 0) or 0)
+                etf_protected = self._etf_min_hold_protected(
+                    current_positions, trade_date, etf_min_hold, industry_codes
+                )
                 industry = await IndustryEtfStrategy(query_service=qs).select(
                     trade_date,
                     held=held_etf,
                     params=cfg,
                     exclude=etf_stop_codes & industry_codes,
+                    protected=etf_protected,
                 )
         else:
             industry = dict(industry_weights)
@@ -1799,23 +1941,25 @@ class StrategyPipeline(SignalFunnelMixin):
             (cfg.get("book_regime") or {}).get("yellow_no_industry")
         ):
             industry = {}
-        if bool(getattr(self, "_sleeve_locked", False)) and bool(
-            (cfg.get("book_regime") or {}).get("sleeve_lock_drops_industry")
-        ):
-            industry = {}
+        # 2026-12-12 删除：self._sleeve_locked / sleeve_lock_drops_industry 这条
+        # 分支——驱动它的 stock_sleeve_lock/stock_sleeve_drawdown_lock 已经整段
+        # 删除（见上面同一次改动的注释），_sleeve_locked 不会再被设成 True。
         if low_vol_weights is None:
             if qs is None:
                 low_vol = {"511260": 1.0}
             else:
-                # 低波档里的黄金/银行二选一，不挑 ETF 轮动今天已经选中的那只，
-                # 也不挑今天刚止损卖出的那只：前者是避免两个 sleeve 各自独立
-                # 选中同一只标的、实际敞口被悄悄叠加；后者是止损卖出当天不能
-                # 立刻换个 sleeve 的名义买回来，等于没止损。
+                # 低波档只看黄金（2026-12-13 起不再二选一——银行已经并入
+                # 行业ETF轮动池，见 book_codes.py 的改动说明），不挑ETF轮动
+                # 今天已经选中的黄金，也不挑今天刚止损卖出的黄金：前者是避免
+                # 两个 sleeve 各自独立选中同一只标的、实际敞口被悄悄叠加；
+                # 后者是止损卖出当天不能立刻换个 sleeve 的名义买回来，等于
+                # 没止损。industry 里不会出现黄金（它不在 INDUSTRY_ETFS 里），
+                # 这里的 exclude 实际只会命中 etf_stop_codes 那部分。
                 low_vol = await LowVolatilityStrategy(query_service=qs).select(
                     trade_date,
                     params=cfg,
                     exclude={normalize_code(c) for c in industry}
-                    | (etf_stop_codes & {normalize_code(GOLD), normalize_code(BANK)}),
+                    | (etf_stop_codes & {normalize_code(GOLD)}),
                 )
         else:
             low_vol = dict(low_vol_weights)
@@ -1896,20 +2040,17 @@ class StrategyPipeline(SignalFunnelMixin):
                     industry = {**industry, **cap_weights(etf_part, cap)}
         target = combine_by_light(grade, stocks, industry, low_vol)
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
-        brake = (cfg.get("book_regime") or {}).get("drawdown_brake") or {}
-        dd_scale = self._note_drawdown_scale(trade_date, total_capital, brake)
+        # 2026-12-12 删除：账户净值回撤刹车（drawdown_brake / _note_drawdown_
+        # scale）——用户要求不根据账户自己的盈亏历史做判断，只靠每个标的自己
+        # 管好自己（个股硬止损/移动止盈、ETF/黄金/银行各自的止损）。现在只剩
+        # 波动率刹车这一个风险敞口缩放输入，它看的是沪深300指数自己的波动率
+        # 分位，不是账户的盈亏，符合"不依赖账户自身表现"这条要求。
         vol_brake = (cfg.get("book_regime") or {}).get("volatility_brake") or {}
-        vol_scale = self._note_volatility_scale(index_closes, vol_brake)
-        # 两个刹车谁更严就听谁的（取 min，不是叠乘）：回撤刹车是滞后信号（净值
-        # 已经跌了才触发），波动率刹车是领先信号（价格还在均线上方、绿灯满仓
-        # 预算时，只要波动率本身已经异常放大就能提前缩仓）。叠乘会在两者都
-        # 部分触发时重复惩罚同一笔风险仓位。
-        scale = min(dd_scale, vol_scale)
+        scale = self._note_volatility_scale(index_closes, vol_brake)
         if scale < 1.0 - 1e-12:
             target = apply_drawdown_brake(target, low_vol, scale)
         results["position_scale"] = scale
-        results["drawdown_scale"] = dd_scale
-        results["volatility_scale"] = vol_scale
+        results["volatility_scale"] = scale
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}

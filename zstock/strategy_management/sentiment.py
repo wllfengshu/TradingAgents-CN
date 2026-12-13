@@ -90,18 +90,17 @@ def _light_result(
     *,
     params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    mc = get_market_factors_config(params)
     green_band, red_band, _release = _band(params)
-    scale = {
-        "green": mc["scale_green"],
-        "yellow": mc["scale_yellow"],
-        "red": mc["scale_red"],
-    }[grade]
     score = float(np.clip(50.0 + 50.0 * (gap / red_band if red_band else 0.0), 0.0, 100.0))
     return {
         "market_composite_score": score,
         "market_risk_level": grade,
-        "position_scale_factor": scale,
+        # 2026-12-12 删除：market_factors.scale_green/yellow/red 三个数——
+        # sleeve_combine.py/pipeline.py 合成目标仓位从不读这个字段，仓位完全
+        # 由 book_regime.equity_scale（灯×风格）决定（README 原文已经写明）。
+        # 固定返回 1.0，和 _output_position_scale 的处理方式一致，避免有人
+        # 误以为这是另一层在真正生效的仓位缩放。
+        "position_scale_factor": 1.0,
         "allow_new_open": grade != "red",
         "trend_gap": float(gap),
         "detail": detail,
@@ -119,7 +118,9 @@ def _neutral_market_result(
     return {
         "market_composite_score": 50.0,
         "market_risk_level": "yellow",
-        "position_scale_factor": get_market_factors_config(params)["scale_yellow"],
+        # 2026-12-12 删除 scale_yellow：见 _light_result 同一条注释，这个字段
+        # 不参与仓位合成，固定 1.0。
+        "position_scale_factor": 1.0,
         "allow_new_open": True,
         "data_missing": data_missing,
         "trend_gap": 0.0,

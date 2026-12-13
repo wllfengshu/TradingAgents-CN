@@ -172,3 +172,53 @@ def test_lots_from_positions_skips_unpriced(target_holdings, real_price_map, ini
         initial_capital,
     )
     assert skipped.empty
+
+
+def test_hard_weight_cap_blocks_oversized_stock_weight(real_price_map, initial_capital):
+    """2026-12-12 新增：下单前硬顶，独立于策略层自己的权重上限——即便策略层
+    算出一个超过 10% 的权重（模拟策略层的 bug），执行层也要把它砍到 10%，
+    而不是把超出的部分重新分配给别的标的。"""
+    code = next(iter(real_price_map))
+    gen = OrderGenerator()
+    orders = gen.generate_orders(
+        pd.DataFrame([{"code": code, "weight": 0.60}]),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+    )
+    assert len(orders) == 1
+    px = real_price_map[code]
+    expected = int((initial_capital * 0.10) / px) // 100 * 100
+    assert orders[0].volume == expected
+
+
+def test_hard_weight_cap_uses_wider_etf_cap_for_industry_etf(real_price_map, initial_capital):
+    """行业 ETF 用更宽的 20% 硬顶，不是股票的 10%。"""
+    gen = OrderGenerator()
+    price_map = dict(real_price_map)
+    price_map["512010"] = 1.5  # 医药 ETF，行业轮动池成员
+    orders = gen.generate_orders(
+        pd.DataFrame([{"code": "512010", "weight": 0.35}]),
+        trade_date="2024-01-02",
+        price_map=price_map,
+        total_capital=initial_capital,
+    )
+    assert len(orders) == 1
+    expected = int((initial_capital * 0.20) / 1.5) // 100 * 100
+    assert orders[0].volume == expected
+
+
+def test_hard_weight_cap_leaves_within_cap_rows_untouched(real_price_map, initial_capital):
+    """没超限的行原样保留，不受这道检查影响。"""
+    code = next(iter(real_price_map))
+    gen = OrderGenerator()
+    orders = gen.generate_orders(
+        pd.DataFrame([{"code": code, "weight": 0.08}]),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+    )
+    assert len(orders) == 1
+    px = real_price_map[code]
+    expected = int((initial_capital * 0.08) / px) // 100 * 100
+    assert orders[0].volume == expected

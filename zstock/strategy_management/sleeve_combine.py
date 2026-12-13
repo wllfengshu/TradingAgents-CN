@@ -8,15 +8,17 @@ from __future__ import annotations
 
 from typing import Dict, Mapping
 
-from zstock.common.book_codes import BANK, INDEX_CODE, INDUSTRY_ETFS, T0_CODES
+from zstock.common.book_codes import INDEX_CODE, INDUSTRY_ETFS, T0_CODES
 from zstock.common.utils.common_utils import normalize_code
 
 _INDUSTRY = {normalize_code(c) for c in INDUSTRY_ETFS}
-# BANK 显式列在这里：它 2026-12-10 退出了行业 ETF 轮动池（只留在低波 30% 档位），
-# 不能再靠"是否在 INDUSTRY_ETFS 里"顺带把它排除出"股票"分类——否则持有银行
-# ETF 时会被 is_stock() 误判成个股，混进换手缓冲/移动止盈/强制退出这些本该
-# 只处理截面个股的逻辑里（2026-12-10 复盘 2025/2026 回测年化双双下滑才发现）。
-_NOT_STOCK = _INDUSTRY | set(T0_CODES) | {normalize_code(BANK), INDEX_CODE}
+# 2026-12-13：银行（512800）已经并入 INDUSTRY_ETFS（见 book_codes.py 的改动
+# 说明），现在靠"是否在 INDUSTRY_ETFS 里"就能正确排除它，不用再像
+# 2026-12-10 那次（银行当时退出轮动池、只留在低波）那样单独 union 一次——
+# 那次教训是：银行一旦不在 INDUSTRY_ETFS 里，又没有显式加进这个集合，
+# is_stock() 会把它误判成个股，混进换手缓冲/移动止盈/强制退出这些本该只
+# 处理截面个股的逻辑里（2026-12-10 复盘 2025/2026 回测年化双双下滑才发现）。
+_NOT_STOCK = _INDUSTRY | set(T0_CODES) | {INDEX_CODE}
 
 
 def is_stock(code: str) -> bool:
@@ -50,12 +52,15 @@ _ETF_SW2 = {
     "159928": {"食品加工", "白酒", "非白酒", "饮料乳品", "调味发酵品", "休闲食品", "农产品加工"},
     "512880": {"证券"},
     "512660": {"航天装备", "航空装备", "地面兵装", "军工电子"},
-    # 2026-12-10 池子扩容新增（银行已退出轮动池，不再需要这条屏蔽）：
     "515220": {"煤炭开采"},
     "561170": {"水力发电", "火力发电", "核力发电", "新能源发电", "电能综合服务"},
     "561360": {"油气开采", "炼化及贸易"},
-    # 513500（标普500，QDII）没有条目：它跟踪美股大盘指数，不对应任何单一
-    # 申万二级行业，这里"持有同行业股票就不买"的屏蔽逻辑对它不适用。
+    # 2026-12-13 新增：银行（512800）重新加入行业ETF轮动池（取代移出的
+    # 标普500，见 book_codes.py 的改动说明），补上这条屏蔽——手里股票截面
+    # 选中了银行板块的个股时，不再买银行ETF，避免同一个行业被两个 sleeve
+    # 重复暴露。四个子行业名称来自生产 M2 板块列表的真实命名（国有大型银行/
+    # 股份制银行/城商行/农商行分开统计，不是单一"银行"一档）。
+    "512800": {"国有大型银行", "股份制银行", "城商行", "农商行"},
 }
 
 
@@ -224,7 +229,12 @@ def risk_scale_for_drawdown(
     limit: float,
     start: float | None = None,
 ) -> float:
-    """回撤不到 start 时仓位不变，达到 limit 时风险仓位为 0。start 缺省是 limit 的一半。"""
+    """"深度"不到 start 时仓位不变，达到 limit 时风险仓位为 0。start 缺省是
+    limit 的一半。名字叫 drawdown 是历史遗留（最初只给账户净值回撤用），
+    现在唯一的调用方是 pipeline.py::_note_volatility_scale，传入的是沪深300
+    波动率分位（取负号复用这同一套线性插值），不是账户自己的盈亏——账户净值
+    回撤刹车（book_regime.drawdown_brake）2026-12-12 已按用户要求删除，不再
+    有任何调用方把真实的账户回撤传进来。"""
     try:
         depth = max(0.0, -float(drawdown))
         cap = float(limit)
@@ -249,11 +259,11 @@ def apply_drawdown_brake(
 ) -> Dict[str, float]:
     """按 scale 缩小风险仓，空出来的权重用低波补满。stocks_only 时行业 ETF 保持原权重。
 
-    和回撤刹车（risk_scale_for_drawdown）共用这同一个合成函数——两者都是"算出
-    一个 0~1 的保留比例，剩下的权重转给低波"，差别只在 scale 从哪算出来：
-    回撤刹车看净值回撤（滞后信号），波动率刹车（见 pipeline.py::
-    _note_volatility_scale）看沪深300波动率相对自己历史的分位（领先信号，
-    不需要价格真的跌下来就能触发）。
+    名字叫 apply_drawdown_brake 是历史遗留（最初给账户净值回撤刹车用），现在
+    唯一的调用方是波动率刹车（pipeline.py::_note_volatility_scale,看沪深300
+    波动率相对自己历史的分位，是领先信号，不需要价格真的跌下来就能触发）。
+    账户净值回撤刹车（book_regime.drawdown_brake）2026-12-12 已按用户要求
+    删除——不根据账户自己的盈亏历史做判断，只靠每个标的自己管好自己。
     """
     try:
         kept = float(scale)

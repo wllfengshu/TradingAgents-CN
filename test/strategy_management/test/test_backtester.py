@@ -99,7 +99,7 @@ def test_light_book_keeps_names_through_entry_stop():
             ]
         )
     }
-    out, day_ret, turn, _cost, _px, _sleeve = bt._apply_hard_stops(
+    out, day_ret, turn, _cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
         holdings,
         {"512800": 1.0},
         {"512800": -0.06},
@@ -115,7 +115,7 @@ def test_light_book_keeps_names_through_entry_stop():
     assert float(out["weight"].iloc[0]) == 0.4
     assert turn == 0.0
     assert abs(day_ret - (-0.06 * 0.4)) < 1e-9
-    sold, _ret, sold_turn, _sold_cost, _sold_px, _sold_sleeve = bt._apply_hard_stops(
+    sold, _ret, sold_turn, _sold_cost, _sold_px, _sold_sleeve, _sold_stopbd = bt._apply_hard_stops(
         holdings,
         {"512800": 1.0},
         {"512800": -0.06},
@@ -129,6 +129,71 @@ def test_light_book_keeps_names_through_entry_stop():
     )
     assert sold.empty
     assert sold_turn > 0.0
+    # 512800（银行 ETF，2026-12-13 起并入行业 ETF 轮动池）止损触发：换手/
+    # 成本都应该记在 industry_etf 这一档，三档之和要等于总量
+    # （sold_turn/_sold_cost）。
+    assert sold_turn == pytest.approx(
+        sum(_sold_stopbd["turnover"].values()), abs=1e-12
+    )
+    assert _sold_cost == pytest.approx(sum(_sold_stopbd["cost"].values()), abs=1e-12)
+    assert _sold_stopbd["turnover"]["industry_etf"] == pytest.approx(
+        sold_turn, abs=1e-12
+    )
+    assert _sold_stopbd["turnover"]["stock"] == 0.0
+    assert _sold_stopbd["turnover"]["low_vol_or_bond_or_gold"] == 0.0
+
+
+def test_hard_stop_breakdown_splits_by_sleeve(ohlcv_by_code):
+    """2026-12-12 新增：_apply_hard_stops 的第 7 个返回值 stop_breakdown 按
+    sleeve 拆分换手/成本，股票止损和黄金止损各自记在不同的 sleeve 下，不是
+    笼统地只有一个总量。
+
+    价格取 -7% 这种温和跌幅，是为了避开 is_limit_down 的跌停封死判断
+    （那条分支会把 triggered 强制改回 False，不是本测试要验证的路径）。
+    用 518880（黄金）而不是 512800（银行）做"非股票"的那条腿——2026-12-13
+    起银行已经并入行业ETF轮动池（sleeve_of 会把它分类成 industry_etf，
+    见 book_codes.py 的改动说明），这里要测的是 low_vol_or_bond_or_gold
+    这一档，换成真正属于这一档的黄金。
+
+    2026-12-13 发现的真实副作用：银行退出低波 sleeve 之后，
+    low_vol_or_bond_or_gold 这一档剩下的全部标的（两只国债+黄金+政金债）
+    都在 FEE_FREE_CODES 里——这一档现在永远不产生交易成本，不是测试写错，
+    是银行这次改动带来的真实行为变化（换手仍然存在，只是免费）。
+    """
+    bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.0015)
+    stock_code = next(iter(ohlcv_by_code))
+    holdings = pd.DataFrame(
+        [
+            {"code": stock_code, "weight": 0.1, "entry_price": 10.0, "score": 0.0, "entry_date": "2020-01-01"},
+            {"code": "518880", "weight": 0.1, "entry_price": 10.0, "score": 0.0, "entry_date": "2020-01-01"},
+        ]
+    )
+    bar = pd.DataFrame(
+        [{"trade_date": "2025-04-07", "open": 9.3, "high": 9.3, "low": 9.0, "close": 9.3}]
+    )
+    day = {stock_code: bar, "518880": bar.copy()}
+    out, _ret, turn, cost, _px, _sleeve, stopbd = bt._apply_hard_stops(
+        holdings,
+        {stock_code: 9.3, "518880": 9.3},
+        {stock_code: -0.07, "518880": -0.07},
+        {stock_code: 10.0, "518880": 10.0},
+        day,
+        "2025-04-07",
+        -0.08,
+        etf_stop_pct=-0.06,
+        etf_codes={"518880"},
+        enabled=True,
+    )
+    assert out.empty  # 股票 -8% 止损、黄金 -6% 止损都触发，全部卖出
+    assert turn == pytest.approx(sum(stopbd["turnover"].values()), abs=1e-12)
+    assert cost == pytest.approx(sum(stopbd["cost"].values()), abs=1e-12)
+    assert stopbd["turnover"]["stock"] > 0.0
+    assert stopbd["turnover"]["low_vol_or_bond_or_gold"] > 0.0
+    assert stopbd["turnover"]["industry_etf"] == 0.0
+    assert stopbd["cost"]["stock"] > 0.0
+    # 黄金止损换手真实发生了（上面已经断言 turnover > 0），但黄金在
+    # FEE_FREE_CODES 里，这档成本恒为 0——不是 bug，见本函数文档。
+    assert stopbd["cost"]["low_vol_or_bond_or_gold"] == 0.0
 
 
 # 2026-12-12 删除：test_handle_no_signal_hold_is_production 测的是
@@ -186,7 +251,7 @@ def test_hard_stop_on_real_price_path(ohlcv_by_code, strategy_params):
                 ]
             )
         }
-        out, _day_ret, turn, cost, _px, _sleeve = bt._apply_hard_stops(
+        out, _day_ret, turn, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
             holdings,
             {code: last},
             {code: last / entry - 1.0},
@@ -205,7 +270,7 @@ def test_hard_stop_on_real_price_path(ohlcv_by_code, strategy_params):
             [{"trade_date": td, "open": last, "high": last, "low": last, "close": last}]
         )
     }
-    out, _day_ret, turn, cost, _px, _sleeve = bt._apply_hard_stops(
+    out, _day_ret, turn, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
         holdings,
         {code: last},
         {code: last / entry - 1.0},
@@ -457,7 +522,7 @@ async def test_run_flat_action_on_empty_signals(ohlcv_by_code, strategy_params):
 def test_apply_hard_stops_without_entry_price(real_signals):
     bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.0015)
     holdings = pd.DataFrame({"code": [str(real_signals.iloc[0]["code"])], "weight": [0.2]})
-    out, _day_ret, turn, cost, _px, _sleeve = bt._apply_hard_stops(
+    out, _day_ret, turn, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
         holdings, {}, {}, {}, {}, "2024-01-02", -0.08
     )
     assert turn == 0.0

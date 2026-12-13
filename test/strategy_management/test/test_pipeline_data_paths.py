@@ -220,7 +220,6 @@ async def test_execute_book_rebalance_band_skip(monkeypatch):
                 "enabled": True,
                 "rebalance_band": 0.5,
                 "min_utilization": 0.5,
-                "confirm_green_days": 3,
             }
         },
         respect_book_rebalance_band=True,
@@ -245,7 +244,7 @@ async def test_execute_attack_idle_empty_signals():
     out = await pipe.execute_full_pipeline(
         trade_date="2024-01-02",
         precomputed_signals=empty,
-        config={"book_regime": {"enabled": True, "confirm_green_days": 1}},
+        config={"book_regime": {"enabled": True}},
     )
     assert out["status"] == "success"
     assert out["results"].get("attack_idle") is True or out["book_state"] == "attack"

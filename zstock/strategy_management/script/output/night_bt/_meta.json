@@ -1,8 +1,8 @@
 {
   "suite": "night",
-  "workers": 3,
+  "workers": 2,
   "n_experiments": 7,
-  "started_at": "2026-12-12T15:23:33",
+  "started_at": "2026-12-13T07:15:11",
   "ids": [
     "year_2020",
     "year_2021",
@@ -12,7 +12,7 @@
     "year_2025",
     "year_2026"
   ],
-  "finished_at": "2026-12-12T15:42:51",
+  "finished_at": "2026-12-13T07:42:16",
   "ok": 7,
   "error": 0
 }

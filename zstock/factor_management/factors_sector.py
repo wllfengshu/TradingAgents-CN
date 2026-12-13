@@ -337,7 +337,15 @@ class SectorFactors:
             inputs=("sector_ohlcv", "window"),
             outputs=("Dict[sector_code, float]",),
             layer="sector",
-            default_polarity="negative",
+            # 2026-12-12 修复：原来这里写的是 negative，和生产配置
+            # （active_factors.sector 里 f21_rps_20d 的 polarity="positive"，
+            # 真正决定打分方向的是这个配置，不是这里）以及 README 第4节
+            # （"越高越好"）都不一致——这个因子就是"收益排名越高越强"的
+            # 正向因子，数值本身已经是 average_rank_percentile 算出来的
+            # 越高越强。改对之后，factor_evaluation.py 读 FactorSpec.
+            # default_polarity 来决定要不要反转符号做 IC 检验的那套逻辑，
+            # 才会对这个字段用正确的方向评估，不会再算出和生产方向相反的 IC。
+            default_polarity="positive",
             regimes=("momentum", "reversal"),
             windows=_RPS_WINDOWS,
         )
@@ -739,7 +747,11 @@ class SectorFactors:
             inputs=("sector_ohlcv", "market_ret_by_date"),
             outputs=("Dict[sector_code, float]",),
             layer="sector",
-            default_polarity="negative",
+            # 2026-12-12 修复：原来写 negative，和 f21_rps 同一个问题——生产
+            # 配置（active_factors.sector 的 f28_consistency.polarity=
+            # "positive"）和 README（"主线是否持续"，越高越好）都是正向，
+            # "跻身涨幅前10%的天数越多"显然是越多越强，不是越多越差。
+            default_polarity="positive",
             regimes=("momentum", "reversal"),
         )
     )
