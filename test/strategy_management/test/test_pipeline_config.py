@@ -41,10 +41,6 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
             },
             "sector_layer": {"top_sectors": 6, "gates": []},
             "dragon_layer": {"top_per_sector": 4},
-            "market_selection": {
-                "stops_on_red": False,
-                "strategy_blocks_new_on_red": True,
-            },
             "style_switching": False,
         }
     )
@@ -58,9 +54,10 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
     assert pipe._cfg_final_weights()["sector"] == 0.5
     assert pipe._cfg_layer_gates("sector_layer") == []
     assert pipe._cfg_layer_gates("missing_layer") is None
-    assert pipe._factor_stops_on_red() is False
-    assert pipe._allow_new_open_in_signals("yellow") is True
-    assert pipe._allow_new_open_in_signals("red") is False
+    # 2026-12-13：_factor_stops_on_red/_allow_new_open_in_signals 已删除
+    # （连同配置 market_selection.stops_on_red/strategy_blocks_new_on_red）——
+    # 红灯不开新仓完全由组合层 equity_budget/combine_by_light 决定，这两个
+    # 方法是对同一个结论的重复判断，删除后没有方法可测，这些断言随之删除。
     # 2026-12-12：market_overlay/position_scale_applied_in="factor" 分支和
     # _output_position_scale/_resolve_position_scale 方法都已删除（生产一直
     # 是 "strategy"，那条分支从未真正生效过）。funnel.py 现在直接写死
@@ -116,7 +113,6 @@ async def test_result_to_signals_and_precomputed_red(monkeypatch):
     pipe = make_offline_pipeline()
     pipe.config = {
         "final_score": {"top_k": 2},
-        "market_selection": {"stops_on_red": True},
         "universe_mode": "full",
     }
 
@@ -133,9 +129,19 @@ async def test_result_to_signals_and_precomputed_red(monkeypatch):
     )
     assert empty.empty
 
+    # 2026-12-13：market_selection.stops_on_red 已删除——红灯日
+    # _run_funnel_precomputed 不再提前短路，照样走正常路径加载全市场/板块、
+    # 跑完 M1-M5。这里全市场/板块都是空，自然会在 M3 阶段 no_candidates 退出
+    # （不是因为灯色，是因为确实没有候选），验证的是"不再有红灯专属短路分支"
+    # 这件事，而不是最终退出原因本身。
     async def fake_load(method, td, **kwargs):
         if method == "get_factor_market_range":
             return [{"trend_gap": -0.05, "trade_date": "2024-01-02"}]  # 占位；情绪由 mock 覆盖
+        if method == "get_factor_sectors":
+            # M2 对空文档会直接 raise（"无预计算 M2 数据"），给一个最小非空
+            # 文档避开这个和本次改动无关的既有保护；板块本身不在 M3 阶段
+            # 的 filtered_sectors 里也无妨——这里只验证红灯不再专属短路。
+            return [{"sector_code": "SW2A", "f21_rps_10d": 0.0}]
         return []
 
     monkeypatch.setattr(
@@ -147,6 +153,9 @@ async def test_result_to_signals_and_precomputed_red(monkeypatch):
         },
     )
     pipe._load_factor_docs = fake_load
+    pipe._get_all_stocks_cached = AsyncMock(return_value=[])
+    pipe._get_sectors_cached = AsyncMock(return_value=[])
     result = await pipe._run_funnel_precomputed("2024-01-02")
     assert result["early_exit"] is True
-    assert result["exit_reason"] == "market_red_light"
+    assert result["exit_reason"] == "no_candidates"
+    assert result["market_risk_level"] == "red"

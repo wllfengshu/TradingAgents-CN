@@ -228,9 +228,14 @@ def score_dragons_from_raw(
 def resolve_force_gate_settings(
     coop_cfg: Dict[str, Any],
     regime: str,
-    grade: str,
 ) -> Tuple[float, str, int]:
-    """cooperative_force 全局 + by_regime + gate_mode_by_grade/context。
+    """cooperative_force 全局 + by_regime。
+
+    2026-12-13 删除：gate_mode_by_grade / gate_mode_by_context——让 M4
+    资金流门禁的模式（inflow/outflow/off）被灯色或"风格_灯色"组合直接切换，
+    绕开 equity_budget 这个唯一的外层→内层通道。当前 cooperative_force 没有
+    配置这两个键，是关闭状态的死代码，按用户要求整段删除，门禁模式现在只
+    看全局配置和风格（regime）两个维度。
 
     Returns:
         (threshold_pct, gate_mode, min_sustained_days)
@@ -250,14 +255,6 @@ def resolve_force_gate_settings(
             min_sustained = int(sub["min_sustained_days"])
     if bool(cfg.get("skip_filter", False)):
         gate_mode = "off"
-    # grade 粗粒度覆盖 → context(regime_grade) 更细，后者优先
-    by_grade = cfg.get("gate_mode_by_grade") or {}
-    if isinstance(by_grade, dict) and by_grade.get(grade):
-        gate_mode = str(by_grade.get(grade)).strip().lower()
-    by_ctx = cfg.get("gate_mode_by_context") or {}
-    ctx_key = f"{regime}_{grade}"
-    if isinstance(by_ctx, dict) and by_ctx.get(ctx_key):
-        gate_mode = str(by_ctx.get(ctx_key)).strip().lower()
     return threshold, gate_mode, max(0, min_sustained)
 
 

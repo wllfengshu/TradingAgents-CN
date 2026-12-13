@@ -1006,3 +1006,185 @@ codes`（删掉513500条目，512800条目本来就有、参数不变）同步�
 2020/2021/2022/2023/2024/2025/2026每年各自独立重置的回测，重新评估过
 拟合问题是否依然存在（之前的"干净holdout均值2.10%"是用还有一堆bug的
 旧代码跑出来的，需要用最终代码重新验证这个结论）。
+
+## 2026-12-13（用户确认）：删除全部"外层灯/风格绕开 equity_budget 直接改内层"的特殊逻辑，黄金/行业ETF止损比例拆成独立变量
+
+### 背景
+
+用户明确了架构原则："最外层是灯控+风格，内层是截面→ETF轮动→低波，这3个
+策略是依次补充。每一层都做好自己的事情，不针对性地做特殊逻辑。" 要求重新
+审查代码，找出所有违反这条原则的特殊逻辑。四路并行审查（pipeline编排层/
+外层框架/股票截面/ETF轮动+低波）找出一批"外层（灯色、风格、沪深300指数
+自身状态）绕开 `sleeve_combine.equity_budget` 这一个公式，直接改写内层
+预算或打分逻辑"的分支，全部核实现网是关闭还是生效，用户确认"都需要改一下，
+核心思路是无用的逻辑都删掉，哪怕是开关是关闭的也删掉"。
+
+### 删除清单（按发现时的编号）
+
+**A1/A2 — ETF预算两处硬编码旁路（A1当前生效，A2一直是null未启用）**：
+`industry_empty_stock_cap`（股票sleeve当天空仓时ETF预算从equity_budget
+算出的正常值跳到固定0.8）和`industry_budget`（显式覆盖ETF预算，完全跳过
+equity_budget）。删除后ETF预算永远只从`equity_budget(灯,风格)`这一个公式
+算出，不再因为"股票sleeve今天选出候选没有"这个内层信号改变自己的预算——
+这是一次**会改变历史回测数字的行为变化**：股票空仓的交易日，ETF不再额外
+吃到放大的预算，多出来的仓位转给低波。新增回归测试
+`test_industry_budget_decoupled.py::test_industry_room_no_longer_widens_
+when_stock_sleeve_is_empty`验证股票为空时ETF预算仍是equity_budget算出
+的正常值，不会跳到0.8。
+
+**A3/A4/A5 — 三套独立的"再砍一次股票预算"机制（全部关闭、零代码引用）**：
+`ma_stock_gate_window`（沪深300相对均线）、`index_mom20_gate`+
+`index_mom20_floor`（指数20日动量阈值）、`stock_mom_gate`（候选股平均
+动量vs全市场中位数）。三者用三种不同口径，在equity_budget已经算出
+stock_room之后再追加一次缩放/清零，是和灯、风格并列但未被架构承认的第
+三种宏观判断，被独立实现了三次。整段删除，连同只服务于A5的死函数
+`_market_mom20`/`_median`。
+
+**A6 — `yellow_no_industry`（关闭、零代码引用）**：黄灯时无条件清空ETF
+轮动结果，和equity_budget算出的黄灯预算（表里是0.5不是0）矛盾。整段删除。
+
+**A7 — red在信号生成/预算/合成/卖出判断四处被反复手写判断**：
+- `pipeline.py`里`if light=="red": stocks={}; industry={}`——证明过是
+  公式已经得出结论之后的重复确认（stocks此时已经被`cap_stock_budget`
+  压成空，industry马上要被`fit_industry_beside_stocks`按0裁剪），删除。
+- `must_sell_stocks`里`str(grade).lower()=="red" or`这半句——
+  `stock_budget<=1e-12`单独已经完全覆盖红灯场景，删除前半句。
+- `_factor_stops_on_red`（`market_selection.stops_on_red`，生产一直是
+  False）——红灯时整段跳过M1-M5打分的早退分支，整段删除（含
+  `_run_funnel_precomputed`里对应的短路、`_market_selection`方法本身）。
+  删除后M1-M5打分不再区分灯色，永远正常跑完。
+- `_allow_new_open_in_signals`（`market_selection.strategy_blocks_new_
+  on_red`，生产一直是True，**当前生效**）——红灯时信号表signal_type
+  强制标watch的分支，整段删除。**这是本轮唯一一处有真实可见输出变化的
+  删除**：红灯日的Web端"买入候选"只读展示列表会按排名正常标buy/watch，
+  不再被强制标成watch；不影响任何下单权重（`_targets_by_light`产出的
+  仓位不读这个字段），但如果运维习惯靠这个标记判断"红灯已经不建议买"，
+  需要改成看最终持仓权重。
+
+**A8 — `_cfg_sector_polarity`/`_cfg_sector_polarity_by_index`（关闭、零
+代码引用，本轮最深的一处越权）**：灯色或沪深300指数自身20日动量直接
+反转M2板块因子的打分方向，不是缩放预算、是改算法方向。整段删除，连同
+funnel.py里的`_sector_polarity_override`和传给`score_sectors_from_raw`
+的`polarity_override`实参（函数参数本身保留，是通用接口，只是现在永远
+传None）。
+
+**A9 — `yellow_same_rank`（关闭、零代码引用，README之前声称已删除但代码
+其实还在——文档和代码不一致的一个例子）**：黄灯时让M2-M5的因子选择口径
+冒充绿灯，绕开黄=中性的官方语义。整段删除，连同`rank_grade`变量和
+`resolve_active_factors`/`_get_active_factors`/`_resolve_m4_gate_
+settings`/`factor_regime_for_grade`链路里完全服务于它的`grade`参数
+穿透（`resolve_active_factors`/`factor_regime_for_grade`的`grade`形参
+保留但函数体内不再读，避免牵连所有调用方签名；`_get_active_factors`/
+`_resolve_m4_gate_settings`两个方法直接去掉了`grade`形参，调用方只有
+funnel.py一处，已同步修改）。
+
+**股票截面层另外两处（选股本审查之前已发现，本轮一并删除，都关闭、零
+代码引用）**：`active_factors.profiles`按`"{regime}_{grade}"`查表直接
+改写M2/M3/M4因子权重的补丁逻辑（`strategy_config.py::
+resolve_active_factors`）；`cooperative_force.gate_mode_by_grade`/
+`gate_mode_by_context`让M4资金流门禁模式被灯色或"风格_灯色"组合直接
+切换（`selection.py::resolve_force_gate_settings`，同时去掉该函数的
+`grade`形参）。
+
+### 没有删除的（判定为必要耦合，不违反架构）
+
+四路审查里标注为"B类"的部分全部保留：低波选黄金时排除ETF轮动已持有/
+刚止损的黄金（避免同一标的被两个sleeve重复暴露）；ETF止损状态同时喂给
+ETF轮动的`held`/`exclude`和低波的`exclude`（外层算通用状态分发给两个
+sleeve，不是互相查探）；`_etf_min_hold_protected`/`_track_entry_prices`
+/`_track_entry_dates`（通用基础设施，不针对某个sleeve）；ETF轮动和股票
+截面的板块重叠排除（发生在合成层`sleeve_combine.py`，不是两个sleeve
+互相打探对方内部状态）。这些保留不是因为懒，是因为它们不满足"外层直接
+绕开equity_budget改内层算法/预算"这条判定标准——是外层算好通用状态分发
+给内层、内层各自决定怎么用，职责边界清楚。
+
+### 用户点2：黄金止损比例从"和行业ETF共用`etf_hard_stop_pct`"拆成独立变量
+
+新增`gold_hard_stop_pct`配置键，默认值同为-0.06（不改变当前任何实际
+行为）。`pipeline.py`新增通用的`_stop_pct_from_book(key, default)`
+helper，`_etf_hard_stop_pct`/`_gold_hard_stop_pct`各自调用一次；
+`_etf_stops_from_positions`从一次`_price_stop_block`调用（覆盖ETF+
+黄金，共用一个阈值）改成两次独立调用再union结果。两者仍共用同一个
+`etf_hard_stop_enabled`总开关（用户只要求拆阈值，没要求拆开关）。
+
+### 测试
+
+全部改动跑了完整回归：**697 passed, 12 skipped**（12个skip是环境限制
+的既有skip，与本次改动无关；另有1个akshare网络限流的既有flaky测试单独
+deselect，与本次改动无关）。新增/重写的测试覆盖：A1/A2删除后的预算行为
+（`test_industry_budget_decoupled.py`新增1个测试）、gold/etf止损阈值
+独立性（`test_etf_and_entry_price_fixes.py`新增2个测试）、红灯不再
+提前退出（`test_signal_funnel.py`的`test_funnel_red_light_early_exit`
+改写为`test_funnel_runs_normally_on_red_light`）、`resolve_force_gate_
+settings`去掉grade参数后的行为（`test_layer_scoring.py`/
+`test_branch_squeeze.py`更新）。受影响但只是签名/断言调整（不涉及行为
+本身变化）的测试文件：`test_pipeline_config.py`、`test_pipeline_
+helpers.py`、`test_pipeline_data_paths.py`、`test_signal_funnel_
+prefilter.py`、`test/factor_management/test/test_pipeline.py`。
+
+### 遗留的开放问题（审查时发现，本轮未处理）
+
+四路审查还提出几个"工程重复但不违反架构"的观察，用户没有要求本轮处理：
+ETF sleeve的最短持有（`_etf_min_hold_protected`）和股票sleeve的最短
+持有（`TurnoverController`）是两套并行实现，不是复用同一组件；低波选
+黄金时exclude参数里有一行永远不可能命中的死代码
+（`{normalize_code(c) for c in industry}`，industry字典的key不会是
+GOLD）。这两处留作已知的工程清理待办，不是本轮范围。
+
+## 2026-12-13（跑回测时顺手发现并修复）：ETF佣金独立这个fix之前只到了Backtester，没到StrategyPipeline自己构造的TurnoverController
+
+### 发现过程
+
+重跑连续7年回测时，日志里`TurnoverController 初始化完成`这一行打印的是
+`fee=8.5e-05 etf_fee=8.5e-05`（两者相等），紧接着下一行`Backtester 初始化
+完成`却是`fee=8.5e-05 etf_fee=5e-05`（两者不等）——两条日志对同一次运行
+给出了矛盾的ETF费率，查出来确认是一个真实的、本次改动范围内但之前没
+发现的遗漏。
+
+### 根因
+
+`Backtester.__init__`里，`StrategyPipeline()`是先构造的，构造过程中
+`StrategyPipeline.__init__`自己会按`self.runtime.get("turnover_control")`
+创建一个`TurnoverController`——但这行代码从来没有传`etf_fee_rate`参数，
+`TurnoverController.__init__`自己的默认行为是"没传就落回fee_rate"（和
+股票同一个费率，这是12-12那次改动特意设计的向后兼容默认值）。紧接着
+`Backtester.__init__`才会用真实配置算出正确的`etf_fee_rate`，手动
+`self.strategy._turnover_controller.etf_fee_rate = etf_fee_rate`去patch
+回去——回测数字因此是对的，但这个patch只存在于`Backtester`这一条路径上。
+
+真正的问题是：`strategy_config.py::build_runtime_config`派生
+`turnover_control`这个字典时，只从`backtest.fee_rate`派生了股票的
+`fee_rate`，从来没有派生过`etf_fee_rate`这个键——所以`StrategyPipeline.
+__init__`里那次构造，哪怕想传也没有值可传。任何不经过`Backtester`、
+直接构造`StrategyPipeline`的调用方（**生产实盘入口、web/backend下单
+服务走的正是这条路径**）都会悄悄用股票佣金率去估算ETF的换手成本，
+不是真实的ETF费率。
+
+### 影响范围
+
+**回测数字不受影响**——所有回测都通过`Backtester`跑，`Backtester.
+__init__`的手动patch一直在生效。受影响的是生产实盘/web后端这条从未被
+patch过的路径：`_apply_turnover_buffer`→`TurnoverController.
+apply_buffer_mechanism`/`estimate_trading_costs`在估算"要不要为了换一只
+更好的ETF而承担换手成本"时，用的佣金率比真实的高（8.5e-05 vs 5e-05，
+差3.5e-05，绝对数值很小，但方向是系统性偏保守——会让ETF换仓的门槛看起来
+比实际更高一点）。
+
+### 修复
+
+- `strategy_config.py::build_runtime_config`：`turnover_control`新增
+  `etf_fee_rate`派生，来源和`fee_rate`一样是`backtest`段
+  （`backtest.etf_fee_rate`，缺省落回`backtest.fee_rate`）。
+- `pipeline.py::__init__`：构造`TurnoverController`时显式传
+  `etf_fee_rate=float(tov.get("etf_fee_rate", tov.get("fee_rate", 0.0015)))`。
+- `pipeline.py::_apply_config_override`：新增`if "etf_fee_rate" in tov:
+  tc.etf_fee_rate = float(tov["etf_fee_rate"])`，和已有的`fee_rate`/
+  `stamp_tax`同步逻辑保持一致，网格搜索/配置覆盖场景下也能正确跟着变。
+
+### 测试
+
+新增`test_pipeline_helpers.py::test_strategy_pipeline_own_turnover_
+controller_gets_real_etf_fee_rate`，直接构造`StrategyPipeline()`（不经过
+`Backtester`）验证它自己的`TurnoverController`现在能拿到正确的、独立于
+股票的ETF费率，并验证`_apply_config_override`能独立覆盖这个值。全量回归
+698 passed。

@@ -111,9 +111,7 @@ flowchart TB
     S0[入口：trade_date + 宇宙] --> M1
 
     subgraph M1[M1 市场情绪]
-        M1A[收盘相对 120 日均线] --> M1C{灯色}
-        M1C -->|红且 stops_on_red| M1X[提前退出<br/>空信号 / 仓位 0]
-        M1C -->|黄 / 绿| M1D[仓位缩放因子]
+        M1A[收盘相对 120 日均线] --> M1D[灯色 + 仓位缩放因子]
     end
 
     M1D --> ST[风格检测<br/>动量 / 反转 / 中性]
@@ -157,8 +155,7 @@ flowchart TB
     end
 
     M5C --> OUT[信号表 DataFrame]
-    M1X --> OUT0[空表 + 红灯属性]
-    M3X --> OUT0
+    M3X --> OUT0[空表 + 退出原因]
 ```
 
 ### 3. 红黄绿账户（MarketBook）

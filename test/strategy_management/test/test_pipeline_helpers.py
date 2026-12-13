@@ -20,10 +20,6 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
         "dragon_layer": {"top_per_sector": 1},
         "final_score": {"top_k": 7, "by_regime": {"reversal": {"top_k": 2}}, "weights": {"sector": 0.5}},
         "universe_mode": "bogus",
-        "market_selection": {
-            "strategy_blocks_new_on_red": True,
-            "stops_on_red": True,
-        },
         "dragon_layer": {"top_per_sector": 1, "gates": [{"name": "x"}]},
     }
     assert pipe._universe_mode() == "funnel"
@@ -39,19 +35,15 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
     assert "dragon" in w
     assert pipe._cfg_layer_gates("dragon_layer") == [{"name": "x"}]
     assert pipe._cfg_layer_gates("sector_layer") is None
-    assert pipe._market_selection()["strategy_blocks_new_on_red"] is True
-    assert pipe._factor_stops_on_red() is True
-    assert pipe._allow_new_open_in_signals("green") is True
-    assert pipe._allow_new_open_in_signals("red") is False
+    # 2026-12-13：_market_selection/_factor_stops_on_red/
+    # _allow_new_open_in_signals 已删除（连同配置 market_selection.
+    # stops_on_red/strategy_blocks_new_on_red）——红灯不开新仓完全由组合层
+    # equity_budget/combine_by_light 决定，这几个方法是对同一个结论的重复
+    # 判断，删除后没有方法可测，相关断言随之删除。
     # 2026-12-12：market_overlay/position_scale_applied_in="factor" 分支和
     # _output_position_scale/_resolve_position_scale 方法都已删除（生产一直
     # 是 "strategy"，那条分支从未真正生效过）。funnel.py 现在直接写死
     # `scale = 1.0`，没有方法可测，这两条断言随之删除。
-
-    pipe.config["market_selection"] = {"strategy_blocks_new_on_red": False, "stops_on_red": False}
-    assert pipe._allow_new_open_in_signals("red") is True
-    pipe.config["market_selection"] = {"strategy_blocks_new_on_red": False, "stops_on_red": True}
-    assert pipe._allow_new_open_in_signals("red") is False
 
 
 def test_apply_config_override_and_merge():
@@ -74,6 +66,30 @@ def test_apply_config_override_and_merge():
     assert merged["portfolio"]["max_holdings"] == 9
     assert merged["extra"] == 1
     assert pipe._resolve_exec_config(None)
+
+
+def test_strategy_pipeline_own_turnover_controller_gets_real_etf_fee_rate():
+    """2026-12-13 修复：不经过 Backtester 直接构造 StrategyPipeline 时
+    （生产实盘/web后端走的正是这条路径），它自己构造的 TurnoverController
+    之前从没被传过 etf_fee_rate，会静默落回和股票相同的费率。现在
+    build_runtime_config 派生出 turnover_control.etf_fee_rate，
+    StrategyPipeline.__init__ 把它传给 TurnoverController，两者应该不相等
+    （真实配置里股票万0.85、ETF万0.5）。"""
+    from zstock.strategy_management.pipeline import StrategyPipeline
+
+    pipe = StrategyPipeline(signals=object())  # 离线构造，跳过真实 query_service
+    tc = pipe._turnover_controller
+    assert tc.fee_rate != tc.etf_fee_rate
+    assert tc.etf_fee_rate == pytest.approx(0.00005)
+    assert tc.fee_rate == pytest.approx(0.000085)
+
+    # _apply_config_override 覆盖 backtest.etf_fee_rate 时（真实来源键，
+    # turnover_control.etf_fee_rate 是从这里派生的，不是独立配置项），
+    # TurnoverController 的 etf_fee_rate 也要能独立跟着变，不能只同步股票
+    # 那一个 fee_rate。
+    pipe._apply_config_override({"backtest": {"etf_fee_rate": 0.0001}})
+    assert tc.etf_fee_rate == pytest.approx(0.0001)
+    assert tc.fee_rate == pytest.approx(0.000085)
 
 
 @pytest.mark.asyncio
@@ -159,7 +175,6 @@ async def test_result_to_signals_and_resolve_m4():
     pipe = make_offline_pipeline()
     pipe.config = {
         "final_score": {"top_k": 5},
-        "market_selection": {},
     }
     result = {
         "regime": "neutral",
@@ -172,7 +187,6 @@ async def test_result_to_signals_and_resolve_m4():
     thr, mode, n = pipe._resolve_m4_gate_settings(
         {"threshold_pct": 0.02, "mode": "inflow", "min_count": 1},
         "neutral",
-        "green",
     )
     assert isinstance(thr, float)
 

@@ -221,6 +221,20 @@ def test_etf_hard_stop_pct_reads_config_and_respects_enabled_flag():
     assert pipe._etf_hard_stop_pct() == pytest.approx(-0.10)
 
 
+def test_gold_hard_stop_pct_is_independent_of_etf_hard_stop_pct():
+    """2026-12-13：行业ETF轮动池和黄金原来共用同一个 etf_hard_stop_pct，
+    现在拆成两个独立配置键，默认值相同但互不影响。"""
+    pipe = _offline_pipeline()
+    assert pipe._gold_hard_stop_pct() == pytest.approx(-0.06)
+    pipe.config["book_regime"]["etf_hard_stop_pct"] = -0.10
+    # 只改了行业ETF那一个键，黄金的默认值不受影响。
+    assert pipe._etf_hard_stop_pct() == pytest.approx(-0.10)
+    assert pipe._gold_hard_stop_pct() == pytest.approx(-0.06)
+    pipe.config["book_regime"]["gold_hard_stop_pct"] = -0.03
+    assert pipe._gold_hard_stop_pct() == pytest.approx(-0.03)
+    assert pipe._etf_hard_stop_pct() == pytest.approx(-0.10)
+
+
 class _FakeQS:
     """只实现 get_ohlcv_batch，用于验证 _price_stop_block 的自愈查询路径。"""
 
@@ -251,6 +265,31 @@ async def test_etf_stops_from_positions_triggers_on_low_breach_and_self_heals():
     blocked = await pipe._etf_stops_from_positions(positions, None, "2024-06-05")
     assert blocked == {"515220"}
     assert fake_qs.calls, "应该走自愈查询，不是直接放行"
+
+
+@pytest.mark.asyncio
+async def test_etf_stops_from_positions_uses_independent_gold_and_etf_thresholds():
+    """黄金止损线收紧到 -3%，行业ETF止损线仍是 -6%：同样跌破买入价 4%，
+    行业ETF不该触发（没到6%），黄金应该触发（超过3%）——证明两条线现在
+    是真的独立生效，不是共用同一个数字算出来的巧合。"""
+    pipe = _offline_pipeline()
+    pipe.config.setdefault("book_regime", {})["gold_hard_stop_pct"] = -0.03
+    fake_qs = _FakeQS(
+        {
+            "518880": _bar("2024-06-05", low=0.96, close=0.97),  # 跌 4%，超过黄金的3%止损线
+            "512480": _bar("2024-06-05", low=0.96, close=0.97),  # 跌 4%，没到ETF的6%止损线
+        }
+    )
+    pipe._query_service = fake_qs
+
+    positions = pd.DataFrame(
+        [
+            {"code": "518880", "weight": 0.3, "entry_price": 1.0, "entry_date": "2024-06-01"},
+            {"code": "512480", "weight": 0.3, "entry_price": 1.0, "entry_date": "2024-06-01"},
+        ]
+    )
+    blocked = await pipe._etf_stops_from_positions(positions, None, "2024-06-05")
+    assert blocked == {"518880"}
 
 
 @pytest.mark.asyncio

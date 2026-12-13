@@ -8,11 +8,11 @@
 - get_market_factors_config()    派生 M1 均线窗口、带宽与仓位缩放
 - get_style_detector_config()    派生 M1 风格检测阈值
 - get_neutral_style()            中性风格（动量/反转对半，定义而非交易参数）
-- resolve_active_factors()       当日因子画像（profiles + factor_decay）
-- build_runtime_config()         派生各阶段运行态配置（含弱段保护/自适应/仓位 overlay）
+- resolve_active_factors()       当日因子画像（factor_decay；2026-12-13 起不再支持
+                                   按灯色覆盖的 profiles，见该函数文档）
+- build_runtime_config()         派生各阶段运行态配置（含自适应/仓位 overlay）
 - resolve_runtime_config()       统一解析：完整 JSON 派生 / 深合并覆盖 / 默认 SSOT
 - get_book_regime_config()       派生账户层（红黄绿）阈值与标的
-- build_risk_limits()            派生风控 limits
 """
 
 from __future__ import annotations
@@ -217,27 +217,16 @@ def resolve_active_factors(
     regime: str = "neutral",
     grade: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """当日 active_factors：先套 profiles（regime_grade），再按 factor_decay 缩放权重。"""
+    """当日 active_factors：按 factor_decay 缩放权重。
+
+    2026-12-13 删除：profiles（按 "{regime}_{grade}" 查表直接改写 M2/M3/M4
+    因子权重/极性）这条分支——让灯色绕开 equity_budget，直接改写内层因子
+    画像，和"外层只通过灯×风格控制预算"的架构冲突。当前 active_factors
+    没有配置 profiles 这个键，是关闭状态的死代码，整段删除。`grade` 参数
+    保留只是为了不强行改动所有调用方的签名，函数内部已经不再读它。
+    """
     src = params if params is not None else load_strategy_params()
     resolved = src.get("active_factors") or {}
-    if grade and resolved:
-        profiles = resolved.get("profiles")
-        patch = profiles.get(f"{regime}_{grade}") if isinstance(profiles, dict) else None
-        if isinstance(patch, dict):
-            resolved = copy.deepcopy(resolved)
-            resolved.pop("profiles", None)
-            for layer, spec in patch.items():
-                if layer == "profiles" or not isinstance(spec, (dict, list)):
-                    continue
-                if layer not in resolved or not isinstance(resolved.get(layer), dict):
-                    resolved[layer] = {}
-                layer_cfg = resolved[layer]
-                if isinstance(spec, list):
-                    layer_cfg[regime] = copy.deepcopy(spec)
-                else:
-                    for reg, entries in spec.items():
-                        if isinstance(entries, list):
-                            layer_cfg[str(reg)] = copy.deepcopy(entries)
 
     decay_cfg = src.get("factor_decay") or {}
     if not decay_cfg.get("enabled"):
@@ -354,6 +343,16 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "buffer_threshold": float(tov.get("buffer_threshold", 0.10)),
             "min_hold_days": int(tov.get("min_hold_days", 3)),
             "fee_rate": float(backtest.get("fee_rate", 0.0015)),
+            # 2026-12-13 新增：之前这里只派生了股票的fee_rate,ETF独立佣金率
+            # （backtest.etf_fee_rate）从来没有被派生进turnover_control,导致
+            # StrategyPipeline自己构造TurnoverController时（pipeline.py
+            # __init__,不经过Backtester）拿不到这个值,会静默落回和股票相同
+            # 的fee_rate——只有Backtester.__init__会在构造完StrategyPipeline
+            # 之后手动把真实ETF费率patch回去,所以这个问题之前只在"绕开
+            # Backtester直接构造StrategyPipeline"的路径（生产实盘/web后端）
+            # 里存在,回测数字本身不受影响。缺省时落回fee_rate,不改变没有
+            # 配置etf_fee_rate时的行为。
+            "etf_fee_rate": float(backtest.get("etf_fee_rate", backtest.get("fee_rate", 0.0015))),
             "stamp_tax": float(
                 tov.get("stamp_tax", backtest.get("stamp_tax", 0.0005))
             ),

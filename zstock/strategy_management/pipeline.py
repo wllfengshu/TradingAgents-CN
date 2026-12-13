@@ -118,22 +118,6 @@ def _vol_by_code(stocks: Dict[str, float], ohlcv_by_code, window: int = 20, ret:
     return out
 
 
-def _market_mom20(ohlcv_by_code, window: int = 20) -> list:
-    out: list = []
-    if not ohlcv_by_code:
-        return out
-    for code, frame in ohlcv_by_code.items():
-        if frame is None or getattr(frame, "empty", True) or "close" not in getattr(frame, "columns", []):
-            continue
-        closes = pd.to_numeric(frame["close"], errors="coerce").dropna()
-        if len(closes) < window + 1:
-            continue
-        prev = float(closes.iloc[-window - 1])
-        if prev > 0:
-            out.append(float(closes.iloc[-1]) / prev - 1.0)
-    return out
-
-
 def _same_day_buy_floors(positions: Optional[pd.DataFrame], trade_date: str) -> Dict[str, float]:
     """买入当天的股票份额。A 股 T+1，这些份额当天不能卖。"""
     from zstock.strategy_management.sleeve_combine import is_stock
@@ -186,17 +170,6 @@ def _sector_name_cap(cfg: Dict[str, Any]) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return cap if cap > 0 else None
-
-
-def _median(values) -> float:
-    series = sorted(float(v) for v in values if v == v)
-    if not series:
-        return float("nan")
-    n = len(series)
-    mid = n // 2
-    if n % 2:
-        return series[mid]
-    return (series[mid - 1] + series[mid]) / 2.0
 
 
 class StrategyPipeline(SignalFunnelMixin):
@@ -255,6 +228,15 @@ class StrategyPipeline(SignalFunnelMixin):
                 buffer_threshold=float(tov.get("buffer_threshold", 0.10)),
                 min_hold_days=int(tov.get("min_hold_days", 3)),
                 fee_rate=float(tov.get("fee_rate", 0.0015)),
+                # 2026-12-13 修复：之前没有传这个参数，TurnoverController自己
+                # 的默认行为是"没传就落回fee_rate"（和股票同一个费率），导致
+                # 不经过Backtester构造的StrategyPipeline（生产实盘/web后端
+                # 走的正是这条路径）里，ETF换手成本估算一直在用股票的佣金率，
+                # 不是真实的ETF佣金率——回测数字不受影响，因为Backtester.
+                # __init__会在构造完这里之后手动patch成正确值，但生产路径没有
+                # 任何代码做这个patch。见strategy_config.py::build_runtime_
+                # config新增的turnover_control.etf_fee_rate派生。
+                etf_fee_rate=float(tov.get("etf_fee_rate", tov.get("fee_rate", 0.0015))),
                 stamp_tax=float(tov.get("stamp_tax", 0.0005)),
                 fill_open_slots=bool(tov.get("fill_open_slots", False)),
                 fee_free_codes=tov.get("fee_free_codes"),
@@ -297,6 +279,8 @@ class StrategyPipeline(SignalFunnelMixin):
                 tc.stamp_tax = float(tov["stamp_tax"])
             if "fee_rate" in tov:
                 tc.fee_rate = float(tov["fee_rate"])
+            if "etf_fee_rate" in tov:
+                tc.etf_fee_rate = float(tov["etf_fee_rate"])
             if "fee_free_codes" in tov:
                 tc.fee_free_codes = {
                     str(c).zfill(6) if str(c).isdigit() else str(c)
@@ -313,27 +297,14 @@ class StrategyPipeline(SignalFunnelMixin):
     def _cfg_top_sectors(self) -> int:
         return int(self._cfg_from_layered_config("sector_layer", "top_sectors", 4))
 
-    def _cfg_sector_polarity(self, grade: str) -> Optional[str]:
-        """板块极性按灯覆盖。green_polarity / yellow_polarity，缺省 None 用配置里的极性。"""
-        layer = self.config.get("sector_layer") or {}
-        key = f"{str(grade or '').lower()}_polarity"
-        value = layer.get(key)
-        if value in ("positive", "negative"):
-            return value
-        return None
-
-    def _cfg_sector_polarity_by_index(self, index_mom20: Optional[float]) -> Optional[str]:
-        """指数 20 日动量为负用 negative，为正用 positive。开关在 sector_layer.polarity_by_index_mom20。
-
-        polarity_index_band 非空时，动量绝对值要超过这个带宽才切 positive，否则 negative。"""
-        if index_mom20 is None:
-            return None
-        if not (self.config.get("sector_layer") or {}).get("polarity_by_index_mom20"):
-            return None
-        band = (self.config.get("sector_layer") or {}).get("polarity_index_band")
-        if band is not None:
-            return "positive" if float(index_mom20) >= float(band) else "negative"
-        return "positive" if index_mom20 >= 0 else "negative"
+    # 2026-12-13 删除：_cfg_sector_polarity / _cfg_sector_polarity_by_index。
+    # 两者都是让灯色或沪深300指数自身的20日动量直接反转M2板块因子的打分
+    # 方向——这是比缩放预算更深的一种越权：改变的是内层算法的方向，不是
+    # 外层给内层多少钱。当前 sector_layer 没有配置 green_polarity/
+    # yellow_polarity/polarity_by_index_mom20 任何一个键，是关闭状态的死
+    # 代码路径。按用户要求（外层只通过灯×风格控制预算，内层各自独立打分，
+    # 不接受外层直接改写内层打分方向）整段删除，不保留"关着的开关"。见
+    # funnel.py::_sector_polarity_override（同一次改动一并删除）。
 
     def _cfg_sector_mom_quantile(self):
         """板块动量过滤：(字段, 下限分位, 上限分位)。缺省 None 不过滤。"""
@@ -388,23 +359,24 @@ class StrategyPipeline(SignalFunnelMixin):
         gates = layer.get("gates")
         return list(gates) if gates is not None else []
 
-    def _market_selection(self) -> Dict[str, Any]:
-        return self.config.get("market_selection") or {}
-
-    def _factor_stops_on_red(self) -> bool:
-        ms = self._market_selection()
-        if "stops_on_red" in ms:
-            return bool(ms["stops_on_red"])
-        return True
-
-    def _allow_new_open_in_signals(self, grade: str) -> bool:
-        if str(grade).lower() != "red":
-            return True
-        ms = self._market_selection()
-        if ms.get("strategy_blocks_new_on_red", True):
-            return False
-        return not self._factor_stops_on_red()
-
+    # 2026-12-13 删除：_market_selection/_factor_stops_on_red/
+    # _allow_new_open_in_signals，连同配置键 market_selection.stops_on_red/
+    # strategy_blocks_new_on_red。这三者是"red 在多处被反复手写判断"里的
+    # 两处：_factor_stops_on_red 控制红灯时要不要整段跳过 M1-M5 打分（生产
+    # 一直是 False，打分照样跑），_allow_new_open_in_signals 控制红灯时
+    # 信号表的 signal_type 标成 buy 还是 watch（生产一直是 True，红灯标
+    # watch）。两者都不影响最终仓位——红灯时仓位已经由 equity_budget
+    # （sleeve_combine.py，light="red"→0）和 combine_by_light 的 red 分支
+    # 唯一决定，这里再根据灯色单独判断一次，是对同一个"红灯不开新仓"结论
+    # 的重复确认，不是公式的例外。删除后：M1-M5 打分不再区分红灯/非红灯，
+    # 永远正常跑完（之前 stops_on_red=False 时已经是这个行为，这里是去掉
+    # 从未真正生效过的早退路径，不改变实际产出）；signal_type 不再在红灯
+    # 时被强制标成 watch——这一点是真实可见的行为变化：红灯日的信号表会和
+    # 平时一样按排名标 buy/watch，而不是全部标 watch。这只影响 Web 端"买入
+    # 候选"展示列表这一个只读字段，不影响任何下单权重（_targets_by_light
+    # 产出的仓位不读这个字段），但如果有人习惯靠这个字段的 watch 标记来
+    # 判断红灯日"系统已经不建议买"，需要知道现在要看最终持仓权重，不能再看
+    # 这个标记。
     # 2026-12-12 删除：_output_position_scale/_resolve_position_scale。
     # 原来 _output_position_scale(grade, m1_scale, regime) 在
     # position_scale_applied_in="strategy"（生产一直用这个值）时无条件
@@ -419,14 +391,11 @@ class StrategyPipeline(SignalFunnelMixin):
         self,
         coop_cfg: Dict[str, Any],
         regime: str,
-        grade: str,
     ) -> Tuple[float, str, int]:
-        return resolve_force_gate_settings(coop_cfg, regime, grade)
+        return resolve_force_gate_settings(coop_cfg, regime)
 
-    def _get_active_factors(
-        self, regime: str = "neutral", grade: Optional[str] = None
-    ) -> Dict[str, Any]:
-        return resolve_active_factors(self.config, regime, grade)
+    def _get_active_factors(self, regime: str = "neutral") -> Dict[str, Any]:
+        return resolve_active_factors(self.config, regime)
 
     async def _get_all_stocks_cached(
         self, as_of: Optional[str] = None
@@ -877,22 +846,39 @@ class StrategyPipeline(SignalFunnelMixin):
             return None
         return stop if stop < 0 else None
 
+    def _stop_pct_from_book(self, key: str, default: float) -> Optional[float]:
+        book_cfg = self.config.get("book_regime") or {}
+        if not bool(book_cfg.get("etf_hard_stop_enabled", True)):
+            return None
+        try:
+            stop = float(book_cfg.get(key, default))
+        except (TypeError, ValueError):
+            return None
+        return stop if stop < 0 else None
+
     def _etf_hard_stop_pct(self) -> Optional[float]:
-        """行业 ETF 轮动池 + 黄金 + 银行共用一个止损比例，固定 6%（不是股票的 8%）。
+        """行业 ETF 轮动池（含银行）止损比例，默认 6%（不是股票的 8%）。
 
         2026-12-10 新增：之前这几个 sleeve 完全没有基于买入价的止损，只靠每天
         重新排名/双均线状态间接"退出"——真正大幅不利的单日波动之间没有任何
         兜底。先定一个固定值，不随参数网格搜索调整（和黄金止损+冷却那套一样，
         没有验证依据的参数不应该先调参再上线）。
+
+        2026-12-13：原来这个比例和黄金共用同一个数字（etf_hard_stop_pct），
+        两者概念上分属不同 sleeve（行业ETF轮动 vs 低波防御），按用户要求
+        拆成两个独立配置键（本方法 / _gold_hard_stop_pct），默认值仍各自是
+        -0.06，不改变当前任何实际行为，只是以后两者可以分别调整，不会改一个
+        影响另一个。
         """
-        book_cfg = self.config.get("book_regime") or {}
-        if not bool(book_cfg.get("etf_hard_stop_enabled", True)):
-            return None
-        try:
-            stop = float(book_cfg.get("etf_hard_stop_pct", -0.06))
-        except (TypeError, ValueError):
-            return None
-        return stop if stop < 0 else None
+        return self._stop_pct_from_book("etf_hard_stop_pct", -0.06)
+
+    def _gold_hard_stop_pct(self) -> Optional[float]:
+        """黄金止损比例，独立于行业 ETF 轮动池的止损比例，默认同为 6%。
+
+        见 _etf_hard_stop_pct 的 2026-12-13 说明：两者原来共用一个配置键，
+        现在拆成 gold_hard_stop_pct 独立配置，默认值不变。
+        """
+        return self._stop_pct_from_book("gold_hard_stop_pct", -0.06)
 
     def note_hard_stop_sells(self, codes) -> None:
         """当天已经因止损卖掉的股票，这次选股不能再买回。"""
@@ -1002,22 +988,35 @@ class StrategyPipeline(SignalFunnelMixin):
         ohlcv_by_code,
         trade_date: str,
     ) -> Set[str]:
-        """手里的行业 ETF / 黄金，当天最低价触及买入价的止损线，就列入当天禁买。
+        """手里的行业 ETF（含银行）/ 黄金，当天最低价触及各自买入价的止损线，
+        就列入当天禁买。
 
-        2026-12-13：银行（512800）已经并入 INDUSTRY_ETFS（见 book_codes.py
-        的改动说明），不再需要单独 union 一次——`{INDUSTRY_ETFS} | {GOLD}`
-        已经覆盖它。
+        2026-12-13：行业 ETF 轮动池和黄金现在各自用独立的止损比例
+        （_etf_hard_stop_pct / _gold_hard_stop_pct，默认值相同，都是 -0.06），
+        分两次调用 _price_stop_block，不再共用同一个数字——两者概念上分属
+        不同 sleeve（行业ETF轮动 vs 低波防御），独立配置后以后调整一个不会
+        影响另一个。银行（512800）已经并入 INDUSTRY_ETFS（见 book_codes.py
+        的改动说明），走行业 ETF 的那条止损线，不需要单独处理。
         """
         from zstock.common.book_codes import GOLD, INDUSTRY_ETFS
 
-        etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS} | {normalize_code(GOLD)}
-        return await self._price_stop_block(
+        etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS}
+        gold_code = normalize_code(GOLD)
+        etf_blocked = await self._price_stop_block(
             positions,
             ohlcv_by_code,
             trade_date,
             self._etf_hard_stop_pct(),
             lambda code: code in etf_codes,
         )
+        gold_blocked = await self._price_stop_block(
+            positions,
+            ohlcv_by_code,
+            trade_date,
+            self._gold_hard_stop_pct(),
+            lambda code: code == gold_code,
+        )
+        return etf_blocked | gold_blocked
 
     def _entry_confirm_days(self, cfg: Dict[str, Any]) -> int:
         try:
@@ -1392,12 +1391,15 @@ class StrategyPipeline(SignalFunnelMixin):
 
     def _result_to_signals_df(self, result: Dict[str, Any]) -> pd.DataFrame:
         regime = str(result.get("regime", "neutral"))
-        grade = str(result.get("market_risk_level", "unknown"))
+        # 2026-12-13 删除：_allow_new_open_in_signals（按灯色覆盖 allow_new_
+        # open，见上面同一次改动的说明）。signal_type 的 buy/watch 标记现在
+        # 永远只看排名，不再额外按红灯强制改写——红灯不开新仓这件事由
+        # sleeve_combine.equity_budget/combine_by_light 唯一决定。
         return signal_schema.result_to_signals_df(
             result,
             exit_universe_n=self._exit_universe_n(regime),
             top_k=self._cfg_top_k(regime),
-            allow_new_open=self._allow_new_open_in_signals(grade),
+            allow_new_open=True,
         )
 
     async def _run_funnel_live(self, data: Dict[str, Any], trade_date: str) -> Dict[str, Any]:
@@ -1475,11 +1477,12 @@ class StrategyPipeline(SignalFunnelMixin):
         sentiment = await self.market_sentiment(td)
         if sentiment.get("data_missing"):
             raise ValueError(f"无预计算 M1 数据: {td}")
-        if str(sentiment.get("market_risk_level")) == "red" and self._factor_stops_on_red():
-            return await self._run_funnel(
-                td, sentiment, source="precomputed",
-                all_stocks=[], stock_infos={}, sectors=[],
-            )
+        # 2026-12-13 删除：红灯+_factor_stops_on_red() 时提前传空列表短路这段
+        # 逻辑（_factor_stops_on_red 本身已删除）。红灯日照样正常加载全市场、
+        # 跑完整的 M1-M5 打分——打分结果本来就不影响最终仓位（红灯仓位由
+        # equity_budget/combine_by_light 唯一决定），少跑这段只是一个（而且
+        # 从未真正生效过：生产一直是 stops_on_red=False）的性能优化，不是
+        # 正确性所需的分支。
         all_stocks_docs = await self._get_all_stocks_cached(as_of=td)
         return await self._run_funnel(
             td,
@@ -1621,18 +1624,8 @@ class StrategyPipeline(SignalFunnelMixin):
 
         results: Dict[str, Any] = {}
 
-        # index_mom20 要在信号生成之前就算好并写回 self._index_mom20：M2 板块极性判定
-        # （funnel.py::_sector_polarity_override，当 sector_layer.polarity_by_index_mom20
-        # 打开时）会在信号生成过程中读 self._index_mom20，必须是当天的值，不能是
-        # 上一次调用遗留的旧值（之前这段计算在信号生成之后才做，M2 读到的永远是前一天）。
         if index_bars and index_closes is None:
             index_closes = [float(r["close"]) for r in index_bars]
-        index_mom20 = None
-        if index_closes and len(index_closes) >= 21:
-            prev = float(index_closes[-21])
-            if prev > 0:
-                index_mom20 = float(index_closes[-1]) / prev - 1.0
-        self._index_mom20 = index_mom20
 
         # 1. 信号
         if precomputed_signals is not None:
@@ -1651,12 +1644,6 @@ class StrategyPipeline(SignalFunnelMixin):
         if hasattr(signals_df, "attrs") and signals_df.attrs.get("regime") is not None:
             style_regime = str(signals_df.attrs.get("regime"))
         results["style_regime"] = style_regime
-        ma_gap = None
-        gate_win = int((cfg.get("book_regime") or {}).get("ma_stock_gate_window", 10) or 10)
-        if index_closes and len(index_closes) >= gate_win:
-            ma = sum(float(v) for v in index_closes[-gate_win:]) / float(gate_win)
-            if ma > 0:
-                ma_gap = float(index_closes[-1]) / ma - 1.0
         if book_decision is not None:
             decision = book_decision
         else:
@@ -1677,7 +1664,6 @@ class StrategyPipeline(SignalFunnelMixin):
         results["market_grade"] = str(decision.grade).lower()
         results["book_state"] = _state_for_grade(results["market_grade"])
         self._stamp_grade(signals_df, results["market_grade"])
-        # self._index_mom20 已经在信号生成之前设置过了（见上方注释），这里不用再赋值一次。
         try:
             return await self._targets_by_light(
                 td,
@@ -1693,8 +1679,6 @@ class StrategyPipeline(SignalFunnelMixin):
                 respect_band=respect_book_rebalance_band,
                 industry_weights=industry_weights,
                 low_vol_weights=low_vol_weights,
-                ma_gap=ma_gap,
-                index_mom20=index_mom20,
                 index_closes=index_closes,
             )
         finally:
@@ -1750,8 +1734,6 @@ class StrategyPipeline(SignalFunnelMixin):
         respect_band: bool,
         industry_weights: Optional[Dict[str, float]] = None,
         low_vol_weights: Optional[Dict[str, float]] = None,
-        ma_gap: Optional[float] = None,
-        index_mom20: Optional[float] = None,
         index_closes: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
         """三个策略都跑，再按灯和当前持仓合成目标仓。
@@ -1861,30 +1843,21 @@ class StrategyPipeline(SignalFunnelMixin):
                 _vol_by_code(stocks, ohlcv_by_code),
                 cap,
             )
-        budget = stock_room
-        gate_win = (cfg.get("book_regime") or {}).get("ma_stock_gate_window")
-        if gate_win is not None and ma_gap is not None and ma_gap < 0:
-            budget = float(budget) * 0.5
-        if (cfg.get("book_regime") or {}).get("index_mom20_gate") and index_mom20 is not None:
-            floor = (cfg.get("book_regime") or {}).get("index_mom20_floor")
-            if floor is not None and index_mom20 < float(floor):
-                budget = 0.0
-            elif index_mom20 < 0:
-                budget = float(budget) * 0.5
-        if bool((cfg.get("book_regime") or {}).get("stock_mom_gate")):
-            stock_moms = _vol_by_code(stocks, ohlcv_by_code, window=20, ret=True)
-            market_moms = _market_mom20(ohlcv_by_code)
-            med = _median(market_moms)
-            if stock_moms and med == med:
-                avg = sum(stock_moms.values()) / len(stock_moms)
-                if avg < med:
-                    budget = 0.0
-        stocks = cap_stock_budget(stocks, budget)
+        # 2026-12-13 删除：ma_stock_gate_window / index_mom20_gate(+floor) /
+        # stock_mom_gate 三套独立的"再砍一次股票预算"机制。三者分别用沪深
+        # 300 相对均线、指数20日动量、候选股平均动量 vs 全市场中位数动量
+        # 三种不同口径，在 equity_budget(灯,风格) 已经算出 stock_room 之后
+        # 再追加一次缩放/清零——这是和灯、风格并列、但没有被架构承认的第
+        # 三种宏观判断，而且被独立实现了三次。当前 book_regime 没有配置
+        # 这三个键中的任何一个，是关闭状态的死代码路径。按用户要求（外层
+        # 只能通过灯×风格这一个公式控制预算）整段删除，不保留"关着的
+        # 开关"。budget 现在就是 equity_budget 算出的 stock_room 本身。
+        stocks = cap_stock_budget(stocks, stock_room)
         stocks = self._apply_turnover_buffer(
             stocks, current_positions, signals_df, trade_date,
             force_exit_codes=blocked | trailed,
         )
-        stocks = cap_stock_budget(stocks, budget)
+        stocks = cap_stock_budget(stocks, stock_room)
         fresh_exit = {
             normalize_code(str(code))
             for code in (blocked | trailed)
@@ -1937,10 +1910,10 @@ class StrategyPipeline(SignalFunnelMixin):
                 )
         else:
             industry = dict(industry_weights)
-        if str(grade).lower() == "yellow" and bool(
-            (cfg.get("book_regime") or {}).get("yellow_no_industry")
-        ):
-            industry = {}
+        # 2026-12-13 删除：yellow_no_industry——黄灯时无条件清空 ETF 轮动结果，
+        # 和 equity_budget 算出的黄灯预算（当前表里黄灯是 0.5，不是 0）互相
+        # 矛盾，是绕开统一公式单开的另一条判断路径。当前 book_regime 没有
+        # 配置这个键，是关闭状态的死代码，按用户要求整段删除。
         # 2026-12-12 删除：self._sleeve_locked / sleeve_lock_drops_industry 这条
         # 分支——驱动它的 stock_sleeve_lock/stock_sleeve_drawdown_lock 已经整段
         # 删除（见上面同一次改动的注释），_sleeve_locked 不会再被设成 True。
@@ -1965,57 +1938,41 @@ class StrategyPipeline(SignalFunnelMixin):
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
-        light = str(grade).lower()
-        if light == "red":
-            stocks = {}
-            industry = {}
-        # light/style_regime/equity_scale 在这个方法里从上面算出 stock_room 之后
-        # 都没有变过，这里不用再调一次 equity_budget 算一遍完全相同的结果
-        # （light_now 和 light、cfg 对应的 equity_scale 都是同一份），直接复用。
+        # 2026-12-13 删除：`if light == "red": stocks = {}; industry = {}`。
+        # stocks 在上面已经被 cap_stock_budget(stocks, stock_room) 压过，
+        # stock_room = equity_budget(light_now,...) 红灯恒为 0，stocks 到这
+        # 里已经自然是空的；industry 马上要被 fit_industry_beside_stocks
+        # 按 industry_room（同样来自 equity_budget，红灯恒为 0）裁剪，也会
+        # 自然变空。这条分支是在公式已经得出结论之后，又用灯色字符串比较
+        # 重新得出同一个结论——纯粹的重复判断，删掉不改变任何实际行为
+        # （公式本身已经能推出同样的空结果），红灯的唯一判断点留在
+        # sleeve_combine.combine_by_light 一处。
+        #
+        # 2026-12-13 删除：industry_budget 显式覆盖 / stocks_empty 时跳到
+        # industry_empty_stock_cap(0.8) 的硬编码旁路。两者都让 ETF 预算绕开
+        # equity_budget(灯,风格) 这唯一的公式——industry_budget 当前配置是
+        # null（从未启用），industry_empty_stock_cap 当前是 0.8 且确实在生效
+        # （股票 sleeve 当天空仓时 ETF 预算曾经从正常值跳到固定 80%）。按
+        # 用户要求，ETF 预算现在永远只从 equity_budget(灯,风格) 这一个公式
+        # 得出，不再因为"股票 sleeve 今天选出候选没有"这个内层信号而改变
+        # 自己的预算——这是一次会改变历史回测数字的行为变化（股票空仓的
+        # 交易日，ETF 不再额外吃到放大的预算，多出来的仓位会落给低波），
+        # 已知且用户接受，上线前需要重新跑一次回测确认新数字。
         stock_budget = stock_room
-        industry_budget = book.get("industry_budget")
-        stocks_empty = not stocks or sum(stocks.values()) <= 1e-12
-        if industry_budget is None:
-            room_cap = book.get("industry_budget_cap")
-            if stocks_empty and light != "red":
-                # 截面策略当天没有选出任何股票（M2/M3 空候选、硬止损清空、
-                # 风控把 budget 压到 0 等情况）：不再按 equity_scale 给股票
-                # sleeve 算出的（通常很小的）预算分一点残羹给 ETF，改成单独
-                # 给 ETF 轮动放到 industry_empty_stock_cap（默认 0.8）这个
-                # 上限，吃满之后剩下的交给低波（combine_by_light 的 residual
-                # 兜底，这里不用再手工算）。red 灯时 industry 在上面已经被
-                # 强制清空，这个分支对它是空操作，不用额外判断排除。
-                industry_room = float(book.get("industry_empty_stock_cap", 0.8))
-            else:
-                # 2026-12-10 改为独立缩放：ETF 预算用同一套 equity_budget(灯,
-                # 风格) 公式单独再算一次，不再是"stock_budget 减去股票已经
-                # 用掉的部分"。旧写法让股票和 ETF 共享同一个预算水池，ETF
-                # 只能吃股票的剩饭——实测过 2026-07-22~07-31：黄灯+反转风格
-                # 预算只有 20%，当天持有 3~4 只股票刚好把 20% 用满，ETF 轮动
-                # 当天明明选出 4 只强候选，也完全分不到仓位，和 ETF 自己的
-                # 信号质量无关。改成独立算之后，股票和 ETF 各自按同一套灯×
-                # 风格比例拿自己的预算，互不挤占——注意这会提高非绿灯时股票
-                # +ETF 的合计风险仓位上限（比如黄灯+反转从合计 20% 变成最多
-                # 股票 20%+ETF 20%=40%），是有意的仓位放宽，不是无意识放大
-                # 风险敞口。
-                industry_room = equity_budget(
-                    light_now,
-                    str(results.get("style_regime") or "neutral"),
-                    (cfg.get("book_regime") or {}).get("equity_scale"),
-                )
-                if room_cap is not None:
-                    industry_room = min(industry_room, float(room_cap))
-            refill_industry = True
-        else:
-            industry_room = float(industry_budget or 0.0)
-            refill_industry = False
+        room_cap = book.get("industry_budget_cap")
+        industry_room = equity_budget(
+            light_now,
+            str(results.get("style_regime") or "neutral"),
+            (cfg.get("book_regime") or {}).get("equity_scale"),
+        )
+        if room_cap is not None:
+            industry_room = min(industry_room, float(room_cap))
         industry = fit_industry_beside_stocks(
             industry,
             stocks,
             _sector_by_code(signals_df),
             {code: weight for code, weight in current.items() if code in {normalize_code(c) for c in INDUSTRY_ETFS}},
             industry_room,
-            refill=refill_industry,
         )
         # fit_industry_beside_stocks 只保证 ETF 之间的相对比例和总预算
         # （industry_room），不会单独限制某一只的最终权重：选中的 ETF 数
@@ -2054,9 +2011,14 @@ class StrategyPipeline(SignalFunnelMixin):
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}
-        must_sell_stocks = (
-            str(grade).lower() == "red" or stock_budget <= 1e-12
-        ) and any(
+        # 2026-12-13 删除：`str(grade).lower() == "red" or` 这半句。
+        # stock_budget 就是 equity_budget(light_now,...)，红灯时这个公式本来
+        # 就恒为 0（除非管理员显式把 equity_scale.light.red 配成非零——那种
+        # 情况下也应该尊重配置算出的真实预算，不该再用灯色字符串比较强行
+        # 覆盖），`stock_budget <= 1e-12` 单独一个条件已经完全覆盖红灯场景，
+        # 前半句是对同一个结论的第三次重复确认，删掉不改变当前配置下的任何
+        # 实际行为。
+        must_sell_stocks = stock_budget <= 1e-12 and any(
             is_stock(code) and weight > 1e-8 for code, weight in current.items()
         )
         held_must_exit = any(

@@ -165,7 +165,11 @@ def _apply_variant(patcher: _Patcher, variant: str) -> Dict[str, Any]:
         return _BASE_BRAKES
 
     if variant == "no_etf":
-        async def select_none(self, trade_date=None, held=None, *, params=None, exclude=None):
+        # 2026-12-13：真实 IndustryEtfStrategy.select 现在多了一个 protected
+        # 关键字参数（最短持有期保护），调用方（pipeline.py）总是按关键字传
+        # protected=...——这个 stub 必须接住它，否则会在真实回测里因为"意外
+        # 的关键字参数"直接报错，不是悄悄退化成别的行为。
+        async def select_none(self, trade_date=None, held=None, *, params=None, exclude=None, protected=None):
             return {}
 
         patcher.patch(IndustryEtfStrategy, "select", select_none)

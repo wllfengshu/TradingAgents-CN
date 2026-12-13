@@ -1,0 +1,36 @@
+[
+  {
+    "variant": "baseline",
+    "days": 7,
+    "total_return": 0.0025999204223356998,
+    "annualized_return": 0.0979838925101515,
+    "annualized_vol": 0.02880130205591423,
+    "sharpe": 3.2584674989284528,
+    "max_drawdown": -0.0012453065285185083,
+    "avg_turnover": 0.07142857142857142,
+    "total_cost": 0.0,
+    "win_rate": 0.42857142857142855,
+    "avg_weight": {
+      "stock": 0.0,
+      "etf": 0.0,
+      "lowvol": 1.0
+    }
+  },
+  {
+    "variant": "no_etf",
+    "days": 7,
+    "total_return": 0.0025999204223356998,
+    "annualized_return": 0.0979838925101515,
+    "annualized_vol": 0.02880130205591423,
+    "sharpe": 3.2584674989284528,
+    "max_drawdown": -0.0012453065285185083,
+    "avg_turnover": 0.07142857142857142,
+    "total_cost": 0.0,
+    "win_rate": 0.42857142857142855,
+    "avg_weight": {
+      "stock": 0.0,
+      "etf": 0.0,
+      "lowvol": 1.0
+    }
+  }
+]

@@ -8,7 +8,9 @@
     "gold_ma_short": 20,
     "gold_ma_trend": 60,
     "etf_hard_stop_enabled": true,
+    "_comment_gold_hard_stop_pct": "2026-12-13：原来行业ETF轮动池和黄金共用同一个etf_hard_stop_pct止损比例，按用户要求拆成两个独立变量（本键只管行业ETF+银行，黄金单独见gold_hard_stop_pct）。默认值都还是-0.06，这次拆分本身不改变任何已验证过的历史回测结果，只是以后调整一个不会牵连另一个。",
     "etf_hard_stop_pct": -0.06,
+    "gold_hard_stop_pct": -0.06,
     "_comment_industry_rel_index_gate": "2026-12-12 从 0.0 改为 0.01：ETF 轮动准入门槛从'不输大盘即可'提高到'至少跑赢1个百分点'。7 年（2020-2026）回测验证过：均值年化从 6.25% 提升到 6.97%，5 年改善（2021/2025 提升明显）、2 年变差（2020/2024，温和上涨但动量不够强的年份）。采纳前已明确接受这个权衡，详见 docs/decisions.md。",
     "industry_rel_index_gate": 0.01,
     "industry_exit_confirm_days": 2,
@@ -48,9 +50,8 @@
       "style": {"momentum": 1.0, "neutral": 0.5, "reversal": 0.2},
       "cap": 0.4
     },
-    "industry_budget": null,
+    "_comment_industry_budget_removed": "2026-12-13 删除：industry_budget（显式覆盖ETF预算，从未启用过，null）和 industry_empty_stock_cap（股票sleeve当天空仓时ETF预算跳到固定0.8，当前确实生效）。两者都让ETF预算绕开equity_budget(灯,风格)这一个公式——按用户要求，ETF预算现在永远只从这一个公式算出，不再因为股票sleeve今天选出候选没有而改变自己的预算。这会改变股票空仓交易日的历史回测数字（ETF不再额外吃到放大的预算，多出来的仓位转给低波），已知且用户接受，详见 docs/decisions.md。",
     "industry_budget_cap": 0.4,
-    "industry_empty_stock_cap": 0.8,
     "sector_name_cap": 1,
     "mom_window": 20,
     "vol_window": 20,
@@ -70,10 +71,7 @@
     },
     "_comment_stock_sleeve_lock_removed": "2026-12-12 删除（用户确认）：stock_sleeve_lock（单日跌幅≥8%锁仓）/stock_sleeve_drawdown_lock（多日回撤≥8%锁仓）两套机制已从 backtester.py/pipeline.py 整段删除，不只是配置没开。这两个键在本次之前就不存在于这份 JSON 里（之前有一条注释错误地声称对应代码『已经整段移除』，实际当时代码还在，只是配置没开——这次会话核实并纠正了那条注释，然后按用户要求把代码也真正删掉了）。删除理由和已删除的 drawdown_brake 相同：不根据账户/sleeve自己的盈亏历史做仓位判断。backtester.py 自己的注释记录过 stock_sleeve_lock 验证结果更差（2026全年：不锁年化9.40%/回撤-10.91%，锁着年化4.34%/回撤-13.46%），stock_sleeve_drawdown_lock 还有『锁住后净值冻结、无法合理解锁』的已知设计缺陷。"
   },
-  "market_selection": {
-    "stops_on_red": false,
-    "strategy_blocks_new_on_red": true
-  },
+  "_comment_market_selection_removed": "2026-12-13 删除：market_selection.stops_on_red（红灯时整段跳过M1-M5打分，生产一直是false，打分照样跑）和 strategy_blocks_new_on_red（红灯时信号表signal_type强制标watch，生产一直是true）。两者都不影响最终仓位——红灯仓位已经由 book_regime.equity_scale/sleeve_combine.combine_by_light 唯一决定，这里只是对同一个'红灯不开新仓'结论的重复判断。删除后M1-M5打分不再区分红灯/非红灯；signal_type不再在红灯日被强制标watch（这是真实可见的行为变化，但只影响Web端只读展示字段，不影响任何下单权重）。详见 pipeline.py::_factor_stops_on_red/_allow_new_open_in_signals 删除时的注释和 docs/decisions.md。",
   "style_switching": true,
   "backtest": {
     "start_date": "2024-01-01",

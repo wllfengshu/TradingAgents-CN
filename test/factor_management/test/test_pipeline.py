@@ -257,8 +257,26 @@ async def test_score_signals_red_market(strategy_params, factor_raw):
         async def get_factor_market_range(self, start, end_date, sink=None):
             return docs
 
+        # 2026-12-13：market_selection.stops_on_red 已删除——红灯日
+        # score_signals 不再提前短路，照样会调用 _get_all_stocks_cached/
+        # _get_sectors_cached 再进 M1-M5。这里不给任何股票，让打分自然在
+        # M3（无候选）阶段早退，验证"红灯不开新仓"这件事现在是靠空候选
+        # 得到空信号表，不是靠灯色本身的专属分支（sectors 不能给空列表——
+        # prefilters.apply_blacklist_filters 对空列表和 None 的处理不同，
+        # 给一个真实板块走正常路径，避免撞上这个和本次改动无关的既有分支）。
+        async def get_all_stocks(self, as_of=None):
+            return [], None
+
+        async def get_sector_list(self):
+            return [{"sector_code": "SW2A"}], None
+
+        async def get_factor_sectors(self, trade_date, **kwargs):
+            return [{"sector_code": "SW2A", "f21_rps_10d": 0.0}]
+
+        async def get_factor_dragons(self, trade_date, **kwargs):
+            return []
+
     cfg = dict(strategy_params)
-    cfg.setdefault("market_selection", {})["stops_on_red"] = True
     pipe = make_offline_pipeline(cfg, qs=RedQS())
     df = await pipe.score_signals(docs[-1]["trade_date"])
     assert df.empty

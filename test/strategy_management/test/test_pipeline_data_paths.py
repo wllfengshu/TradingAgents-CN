@@ -70,9 +70,14 @@ async def test_score_signals_precomputed_paths(monkeypatch):
     pipe = make_offline_pipeline()
     pipe.config = {
         "final_score": {"top_k": 5},
-        "market_selection": {"stops_on_red": True},
         "universe_mode": "funnel",
     }
+    # 2026-12-13：market_selection.stops_on_red 已删除——_run_funnel_
+    # precomputed 红灯日不再提前短路，照样调用 _get_all_stocks_cached/
+    # _get_sectors_cached 再进 _run_funnel（下面已经 monkeypatch 成
+    # _funnel），这里补上这两个方法的 mock，不依赖真实 query_service。
+    pipe._get_all_stocks_cached = AsyncMock(return_value=[])
+    pipe._get_sectors_cached = AsyncMock(return_value=[])
 
     async def _load(method, td, **kwargs):
         if method == "get_factor_market_range":

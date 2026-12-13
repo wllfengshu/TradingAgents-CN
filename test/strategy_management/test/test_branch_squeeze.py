@@ -42,7 +42,6 @@ def test_resolve_gate_by_regime_partial_keys():
             },
         },
         "momentum",
-        "green",
     )
     assert thr == pytest.approx(0.02)
     assert mode == "outflow"

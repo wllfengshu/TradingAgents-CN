@@ -44,14 +44,12 @@ class _Host(SignalFunnelMixin):
                     ],
                 },
             },
-            "market_selection": {"factor_stop_on_red": True},
         }
         self.prefilters = None
         self._factor_docs: Dict[str, Any] = {}
 
-    def _factor_stops_on_red(self) -> bool:
-        return bool((self.config.get("market_selection") or {}).get("factor_stop_on_red", True))
-
+    # 2026-12-13 删除：_factor_stops_on_red 这个鸭子类型 stub——funnel.py 的
+    # _run_funnel 不再有红灯提前退出分支，不再调用 self._factor_stops_on_red()。
     # 2026-12-12 删除：_output_position_scale 这个鸭子类型 stub——funnel.py
     # 的 _run_funnel 已经改成直接写死 `scale = 1.0`，不再调用
     # self._output_position_scale(...)，这个 stub 已经没有任何调用方。
@@ -71,13 +69,13 @@ class _Host(SignalFunnelMixin):
     def _cfg_layer_gates(self, layer: str) -> Dict[str, Any]:
         return {}
 
-    def _get_active_factors(self, regime: str, grade: str) -> Dict[str, Any]:
+    def _get_active_factors(self, regime: str) -> Dict[str, Any]:
         return self.config["active_factors"]
 
-    def _resolve_m4_gate_settings(self, coop_cfg, regime, grade):
+    def _resolve_m4_gate_settings(self, coop_cfg, regime):
         from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
 
-        return resolve_force_gate_settings(coop_cfg, regime, grade)
+        return resolve_force_gate_settings(coop_cfg, regime)
 
     async def _detect_style(self, td, index_df=None):
         return {"regime": "momentum", "autocorr": 0.2, "momentum_weight": 0.7, "reversal_weight": 0.3}
@@ -87,19 +85,54 @@ class _Host(SignalFunnelMixin):
 
 
 @pytest.mark.asyncio
-async def test_funnel_red_light_early_exit():
+async def test_funnel_runs_normally_on_red_light():
+    """2026-12-13：红灯不再让 M1-M5 提前退出。打分照样跑完，红灯不开新仓这件事
+    完全由组合层（equity_budget/combine_by_light）决定，不在打分层处理。"""
     host = _Host()
+    host._factor_docs["get_factor_sectors"] = [
+        {
+            "sector_code": "SW2A",
+            "f21_rps_10d": 0.3,
+            "f21_rps_20d": 0.2,
+            "f22_main_flow": 1e8,
+            "f23_limit_up_density": 0.1,
+            "f24_max_consecutive": 1,
+            "f25_volume_slope": 0.01,
+            "f26_volume_growth": 0.1,
+            "f28_consistency": 2,
+            "f29_sector_breadth": 0.5,
+            "f30_sector_concentration": 0.4,
+        },
+    ]
+    host._factor_docs["get_factor_dragons"] = [
+        {
+            "code": "600000",
+            "sector_code": "SW2A",
+            "f32_amount": 5e8,
+            "f31_excess_return_5d": 0.05,
+            "f33_consecutive_boards": 0,
+        },
+    ]
+    host._factor_docs["get_factor_forces"] = [
+        {
+            "code": "600000",
+            "fcoop1_main_net_ratio": 0.05,
+            "fcoop3_sustained_days": 3,
+            "longhu_board_bonus": 0,
+        },
+    ]
     out = await host._run_funnel(
         "2024-01-02",
         {"market_risk_level": "red", "position_scale_factor": 0.0, "market_composite_score": 10},
         source="precomputed",
         all_stocks=["600000"],
         stock_infos={},
-        sectors=[],
+        sectors=[{"sector_code": "SW2A"}],
     )
-    assert out["early_exit"] is True
-    assert out["exit_reason"] == "market_red_light"
-    assert out["funnel"]["stop"] == "red"
+    assert out["early_exit"] is False
+    assert out["funnel"]["stop"] == "ok"
+    assert len(out["ranked_all"]) >= 1
+    assert out["market_risk_level"] == "red"
 
 
 @pytest.mark.asyncio

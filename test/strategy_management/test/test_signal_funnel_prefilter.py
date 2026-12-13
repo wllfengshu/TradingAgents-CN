@@ -39,7 +39,6 @@ class _Host(SignalFunnelMixin):
                     ]
                 },
             },
-            "market_selection": {"factor_stop_on_red": True},
         }
         self.prefilters = MagicMock()
         self.prefilters.filter_universe.return_value = {
@@ -49,9 +48,8 @@ class _Host(SignalFunnelMixin):
         self._factor_docs: Dict[str, Any] = {}
         self._query_service = None
 
-    def _factor_stops_on_red(self) -> bool:
-        return True
-
+    # 2026-12-13 删除：_factor_stops_on_red 这个鸭子类型 stub——funnel.py 的
+    # _run_funnel 不再有红灯提前退出分支，不再调用 self._factor_stops_on_red()。
     # 2026-12-12 删除：_output_position_scale 这个鸭子类型 stub——funnel.py
     # 的 _run_funnel 已经改成直接写死 `scale = 1.0`，不再调用
     # self._output_position_scale(...)，这个 stub 已经没有任何调用方。
@@ -71,13 +69,13 @@ class _Host(SignalFunnelMixin):
     def _cfg_layer_gates(self, layer: str):
         return []
 
-    def _get_active_factors(self, regime, grade):
+    def _get_active_factors(self, regime):
         return self.config["active_factors"]
 
-    def _resolve_m4_gate_settings(self, coop_cfg, regime, grade):
+    def _resolve_m4_gate_settings(self, coop_cfg, regime):
         from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
 
-        return resolve_force_gate_settings(coop_cfg, regime, grade)
+        return resolve_force_gate_settings(coop_cfg, regime)
 
     async def _detect_style(self, td, index_df=None):
         return {"regime": "momentum", "autocorr": 0.2, "momentum_weight": 0.7, "reversal_weight": 0.3}

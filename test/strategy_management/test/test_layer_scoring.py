@@ -205,7 +205,6 @@ def test_resolve_gate_settings_regime_and_skip():
     thr, mode, sus = resolve_force_gate_settings(
         {"threshold_pct": 0.03, "gate_mode": "inflow"},
         "momentum",
-        "green",
     )
     assert thr == pytest.approx(0.03)
     assert mode == "inflow"
@@ -224,7 +223,6 @@ def test_resolve_gate_settings_regime_and_skip():
             },
         },
         "reversal",
-        "yellow",
     )
     assert thr2 == pytest.approx(0.01)
     assert mode2 == "outflow"
@@ -232,24 +230,20 @@ def test_resolve_gate_settings_regime_and_skip():
     _, mode3, _ = resolve_force_gate_settings(
         {"threshold_pct": 0.03, "skip_filter": True},
         "momentum",
-        "green",
     )
     assert mode3 == "off"
+    # 2026-12-13 删除：gate_mode_by_grade / gate_mode_by_context——让 M4
+    # 资金流门禁模式被灯色/风格_灯色组合直接切换，绕开 equity_budget 这个
+    # 唯一的外层→内层通道。resolve_force_gate_settings 不再接受 grade 参数，
+    # 这两个键现在即使出现在配置里也完全不被读取，门禁模式只看 gate_mode/
+    # by_regime/skip_filter 三者。
     _, mode4, _ = resolve_force_gate_settings(
-        {"threshold_pct": 0.03, "gate_mode_by_grade": {"red": "off"}},
-        "momentum",
-        "red",
-    )
-    assert mode4 == "off"
-    # context(regime_grade) 优先于 grade
-    _, mode5, _ = resolve_force_gate_settings(
         {
             "threshold_pct": 0.03,
             "gate_mode": "inflow",
-            "gate_mode_by_grade": {"yellow": "off"},
+            "gate_mode_by_grade": {"red": "off"},
             "gate_mode_by_context": {"reversal_yellow": "outflow"},
         },
         "reversal",
-        "yellow",
     )
-    assert mode5 == "outflow"
+    assert mode4 == "inflow"

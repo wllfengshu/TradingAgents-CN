@@ -30,17 +30,12 @@ class SignalFunnelMixin:
     现场用行情现算，预计算读已落库的因子，两条路径的打分规则相同。
     """
 
-    def _sector_polarity_override(self, grade: str) -> Optional[str]:
-        """板块极性覆盖：先看按指数动量，再看按灯，缺省 None。"""
-        by_index = getattr(self, "_cfg_sector_polarity_by_index", None)
-        if callable(by_index):
-            value = by_index(getattr(self, "_index_mom20", None))
-            if value is not None:
-                return value
-        by_grade = getattr(self, "_cfg_sector_polarity", None)
-        if callable(by_grade):
-            return by_grade(grade)
-        return None
+    # 2026-12-13 删除：_sector_polarity_override（连同 pipeline.py 里
+    # _cfg_sector_polarity/_cfg_sector_polarity_by_index 两个数据源）。灯色
+    # 或沪深300指数自身20日动量曾经可以直接反转 M2 板块因子的打分方向，
+    # 这比缩放预算更深——改的是内层算法的方向，不是外层给内层多少钱，和
+    # 用户"外层只通过灯×风格控制预算、内层各自独立打分"的要求冲突。当前
+    # sector_layer 没有配置任何相关键，是关闭状态的死代码，整段删除。
 
     # ===================== 主流程（现场 / 预计算共用）=====================
     # 唯一编排：M1 红灯 → 风格 → 宇宙过滤 → M2 → M3 → M4/M5。
@@ -64,40 +59,25 @@ class SignalFunnelMixin:
         td = trade_date
         grade = str(sentiment.get("market_risk_level") or "yellow")
 
-        if grade == "red" and self._factor_stops_on_red():
-            # 2026-12-12 删除：这里原来调用 self._output_position_scale(grade,
-            # m1_scale, regime=...)，但那个方法已经确认是恒返回 1.0 的死代码
-            # （position_scale_applied_in="factor" 分支从未在生产里生效），
-            # m1_scale（M1 因子层自己算的仓位系数）传进去也完全被忽略——
-            # 直接写死 1.0，不再假装这是一个可配置的计算结果。真正的仓位
-            # 缩放在组合层（book_regime.equity_scale，见
-            # sleeve_combine.equity_budget）。
-            scale = 1.0
-            logger.info(f"🔴 {td} 市场红灯，因子链终止")
-            return {
-                "early_exit": True,
-                "exit_reason": "market_red_light",
-                "trade_date": td,
-                "market_risk_level": grade,
-                "position_scale_factor": scale,
-                "regime": "neutral",
-                "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
-                "ranked_all": [],
-                "funnel": {"n_m3": 0, "n_m4": 0, "n_buy": 0, "stop": "red", "regime": "neutral"},
-            }
+        # 2026-12-13 删除：`if grade == "red" and self._factor_stops_on_red():`
+        # 整段提前退出分支，连同 pipeline.py::_factor_stops_on_red（及其配置
+        # market_selection.stops_on_red）一并删除。红灯不开新仓这件事已经由
+        # 组合层（sleeve_combine.equity_budget/combine_by_light）唯一决定，
+        # M1-M5 打分本身不需要知道灯色就该停——继续正常跑完打分，只是多算
+        # 一些注定不会被买入的候选排名，不影响最终仓位。当前生产一直是
+        # stops_on_red=False，这里删除的是一个从未真正触发过的早退路径，
+        # 不改变任何实际产出。
 
         style_info = await self._detect_style(td, index_df)
         regime = str(style_info.get("regime") or "neutral")
         # 见上面红灯分支的同一条注释：_output_position_scale 已删除，固定 1.0。
         scale = 1.0
-        rank_grade = grade
-        if (
-            str(grade).lower() == "yellow"
-            and bool((self.config.get("book_regime") or {}).get("yellow_same_rank"))
-        ):
-            rank_grade = "green"
-        factor_regime = factor_regime_for_grade(regime, rank_grade)
-        active = self._get_active_factors(factor_regime, rank_grade)
+        # 2026-12-13 删除：yellow_same_rank——黄灯时让 M2-M5 的因子选择口径
+        # 冒充绿灯（rank_grade = "green"），绕开灯色的官方语义（黄=中性），
+        # 直接用灯色改写内层打分口径。当前 book_regime 没有配置这个键，是
+        # 关闭状态的死代码，按用户要求整段删除。
+        factor_regime = factor_regime_for_grade(regime)
+        active = self._get_active_factors(factor_regime)
         logger.info(
             f"🎨 {td} 市场风格: {regime} | "
             f"volume_gap={style_info.get('volume_gap', 0):.3f} "
@@ -170,7 +150,6 @@ class SignalFunnelMixin:
                 if hasattr(self, "_cfg_sector_mom_quantile")
                 else None
             ),
-            polarity_override=self._sector_polarity_override(grade),
             require_short_mom=bool(
                 (self.config.get("sector_layer") or {}).get("require_short_mom")
             ),
@@ -270,7 +249,7 @@ class SignalFunnelMixin:
         )
         coop_cfg = self.config.get("cooperative_force") or {}
         m4_threshold, gate_mode, min_sustained = self._resolve_m4_gate_settings(
-            coop_cfg, regime, grade
+            coop_cfg, regime
         )
         ranked = score_and_compose_final(
             candidates=all_candidates,
