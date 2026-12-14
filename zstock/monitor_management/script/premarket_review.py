@@ -151,6 +151,47 @@ def _format_wecom_message(analysis: Dict[str, Any], prompt_summary: str) -> str:
     return "\n".join(lines)
 
 
+def _format_degraded_message(
+    health: Dict[str, Any],
+    targets: Dict[str, Any],
+    reason: Optional[str],
+) -> str:
+    """AI 不可用时的降级告警：只报采集到的客观事实，不做 AI 判断。
+
+    2026-12-14 新增：之前 analysis 为 None（未配 key / 超时 / 返回非 JSON /
+    被截断）时整条告警被跳过——系统真出故障又恰好 AI 不可用，就一条消息
+    都发不出去。降级消息不依赖 AI，至少让人知道"体检跑过了但 AI 没结论"。
+    """
+    lines = [
+        "### 盘前体检：AI 不可用（降级告警）",
+        f"> 原因：{reason or '未知'}",
+        "",
+    ]
+    if not targets.get("available"):
+        lines.append(f"- ⚠️ 调仓目标不可用：{targets.get('error') or '未知原因'}")
+    else:
+        stale = targets.get("stale_days")
+        lines.append(f"- 调仓目标可用（stale_days={stale}）")
+
+    backend = health.get("web_backend_errors") or {}
+    if not backend.get("available"):
+        lines.append(f"- ⚠️ 拿不到 Web 后端日志：{backend.get('error')}")
+    elif backend.get("lines"):
+        lines.append(f"- Web 后端报错/警告 {len(backend['lines'])} 条，最近一条：")
+        lines.append(f"  - {backend['lines'][-1]}")
+
+    bridge = health.get("qmt_bridge") or {}
+    if not bridge.get("available"):
+        lines.append(f"- ⚠️ 拿不到 QMT 下单桥日志：{bridge.get('error')}")
+    elif bridge.get("events"):
+        lines.append(f"- QMT 下单桥异常事件 {len(bridge['events'])} 条，最近一条：")
+        lines.append(f"  - {json.dumps(bridge['events'][-1], ensure_ascii=False)}")
+
+    lines.append("")
+    lines.append("建议：人工查看 night.log / web_backend.log，并检查 AI key 配置。")
+    return "\n".join(lines)
+
+
 def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
     from zstock.common.utils.db_utils import _load_project_env
     from zstock.monitor_management.event_log import event_source
@@ -215,7 +256,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
             detail={"error": "--no-llm", "prompt_chars": len(prompt)},
         )
 
-    if push and analysis is not None:
+    if push and analysis:
         threshold = str(cfg["risk_alert_threshold"])
         level = analysis.get("risk_level", "none")
         message = _format_wecom_message(analysis, prompt)
@@ -235,14 +276,34 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
                 result["push_skip_reason"],
                 detail={"content": message, "error": result["push_skip_reason"]},
             )
-    elif push and analysis is None:
-        result["push_skip_reason"] = "AI 分析跳过，无法判断是否需要推送"
-        record_event(
-            "wecom",
-            "skipped",
-            result["push_skip_reason"],
-            detail={"error": result["push_skip_reason"]},
-        )
+    elif push:
+        # 这里同时覆盖 analysis is None 和 analysis == {}（模型返回空对象/
+        # 非 dict 被兜成空）：两种都等于"AI 没有给出结论"，都按降级告警处理。
+        # 2026-12-14 修复：这里原来只记一条本地事件、完全不推送。AI 不可用
+        # （超时/非 JSON/未配 key）往往和"系统真出故障"同时发生，恰恰是最
+        # 需要告警的时候，却被静默跳过。现在退化成只推客观数据的降级告警；
+        # 只有显式 --no-llm（明确表示不想调 AI）才保持不推送。
+        if result.get("llm_skip_reason") == "--no-llm":
+            result["push_skip_reason"] = "AI 分析跳过（--no-llm），只写本地报告"
+            record_event(
+                "wecom",
+                "skipped",
+                result["push_skip_reason"],
+                detail={"error": result["push_skip_reason"]},
+            )
+        else:
+            message = _format_degraded_message(
+                health, targets, result.get("llm_skip_reason")
+            )
+            try:
+                send_markdown(message)
+                result["pushed"] = True
+                logger.warning(
+                    "AI 不可用（%s），已推送降级体检告警", result.get("llm_skip_reason")
+                )
+            except WeComUnavailable as e:
+                result["push_skip_reason"] = str(e)
+                logger.warning("降级告警推送跳过: %s", e)
     elif not push:
         result["push_skip_reason"] = "--no-push"
         record_event(

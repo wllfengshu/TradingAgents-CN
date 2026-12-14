@@ -1,0 +1,18 @@
+{
+  "id": "full_brake_tight",
+  "start": "2020-01-01",
+  "end": "2026-11-13",
+  "book_regime": {
+    "drawdown_brake": {
+      "enabled": true,
+      "start_drawdown": 0.15,
+      "max_drawdown": 0.2
+    }
+  },
+  "exit_rules": {},
+  "status": "error",
+  "started_at": "2026-12-06T09:11:55",
+  "error": "MemoryError: Unable to allocate 56.2 KiB for an array with shape (8, 1797) and data type float32",
+  "traceback": "Traceback (most recent call last):\n  File \"E:\\TradingAgents-CN\\zstock\\strategy_management\\script\\run_night_backtests.py\", line 164, in _run_one_async\n    result = await bt.run_real_data(\n             ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"E:\\TradingAgents-CN\\zstock\\strategy_management\\script\\backtester.py\", line 647, in run_real_data\n    ohlcv_provider = make_ohlcv_provider_from_dict(ohlcv_data)\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"E:\\TradingAgents-CN\\zstock\\strategy_management\\script\\backtester.py\", line 2247, in make_ohlcv_provider_from_dict\n    values = df[cols].to_numpy(copy=False)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"C:\\Users\\wllfe\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\pandas\\core\\frame.py\", line 1901, in to_numpy\n    result = self._mgr.as_array(dtype=dtype, copy=copy, na_value=na_value)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"C:\\Users\\wllfe\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\pandas\\core\\internals\\managers.py\", line 1908, in as_array\n    arr = self._interleave(dtype=dtype, na_value=na_value)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"C:\\Users\\wllfe\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages\\pandas\\core\\internals\\managers.py\", line 1943, in _interleave\n    result = np.empty(self.shape, dtype=dtype)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nnumpy._core._exceptions._ArrayMemoryError: Unable to allocate 56.2 KiB for an array with shape (8, 1797) and data type float32\n",
+  "elapsed_sec": 164.1
+}

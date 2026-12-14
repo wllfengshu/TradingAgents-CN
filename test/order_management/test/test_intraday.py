@@ -97,13 +97,45 @@ def test_close_buys_back_only_names_the_strategy_wanted():
 
 
 def test_resubmit_once_at_latest_price():
+    """2026-12-14：on_resubmit 不再拆成独立的 cancel + resubmit 两个动作——
+    真实QMT撤单是异步且可能失败的，之前撤单结果被丢弃、resubmit无条件照样
+    发出去，撤单失败时新旧两单会同时在场内有效，造成超买超卖。现在合并成
+    一个原子动作 cancel_then_resubmit，调用方必须先等撤单结果才能决定要不
+    要提交新单（见 pipeline.py::_dispatch_intraday）。"""
     book = _book()
     orders = [{"code": "000001", "order_id": 3, "side": "buy", "volume": 200}]
     first = book.tick(datetime(2026, 11, 20, 14, 0), {"000001": 10.2}, orders)
     second = book.tick(datetime(2026, 11, 20, 14, 5), {"000001": 10.4}, orders)
-    assert [a["action"] for a in first if a["action"] != "sell"] == ["cancel", "resubmit"]
-    assert first[-1]["price"] == 10.2
-    assert all(a["action"] != "resubmit" for a in second)
+    resubmits = [a for a in first if a["action"] == "cancel_then_resubmit"]
+    assert len(resubmits) == 1
+    assert resubmits[0]["price"] == 10.2
+    assert resubmits[0]["volume"] == 200
+    assert all(a["action"] != "cancel_then_resubmit" for a in second)
+
+
+def test_resubmit_uses_remaining_volume_not_original():
+    """2026-12-14 修复claim 3：部分成交的委托（volume=1000,已成交600），重挂
+    只应该挂剩余的400，不能按原始1000全量重挂——否则已经成交的600会被
+    重复挂单，造成超买。filled_volume缺失时按0处理（向后兼容旧数据）。"""
+    book = _book()
+    orders = [
+        {"code": "000001", "order_id": 3, "side": "buy", "volume": 1000, "filled_volume": 600},
+    ]
+    actions = book.tick(datetime(2026, 11, 20, 14, 0), {"000001": 10.2}, orders)
+    resubmits = [a for a in actions if a["action"] == "cancel_then_resubmit"]
+    assert len(resubmits) == 1
+    assert resubmits[0]["volume"] == 400
+
+
+def test_resubmit_skips_order_already_fully_filled():
+    """已经全部成交（filled_volume>=volume）但券商回报还没被轮询推进成
+    filled 状态的委托，不应该再被当成"未成交"重挂——剩余量<=0直接跳过。"""
+    book = _book()
+    orders = [
+        {"code": "000001", "order_id": 3, "side": "buy", "volume": 500, "filled_volume": 500},
+    ]
+    actions = book.tick(datetime(2026, 11, 20, 14, 0), {"000001": 10.2}, orders)
+    assert [a for a in actions if a["action"] == "cancel_then_resubmit"] == []
 
 
 def test_same_five_minute_slot_does_not_sell_twice():

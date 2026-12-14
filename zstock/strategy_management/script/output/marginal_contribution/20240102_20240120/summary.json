@@ -1,0 +1,19 @@
+[
+  {
+    "variant": "baseline",
+    "days": 14,
+    "total_return": 0.004571023537760066,
+    "annualized_return": 0.08555453268803404,
+    "annualized_vol": 0.026584136811000417,
+    "sharpe": 3.100800943556906,
+    "max_drawdown": -0.0022886381278516277,
+    "avg_turnover": 0.03571428571428571,
+    "total_cost": 0.0,
+    "win_rate": 0.42857142857142855,
+    "avg_weight": {
+      "stock": 0.0,
+      "etf": 0.0,
+      "lowvol": 0.9999999999999999
+    }
+  }
+]

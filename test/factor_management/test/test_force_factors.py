@@ -158,5 +158,38 @@ def test_lhb_bonus_base_only_when_net_buy_ratio_below_threshold():
     assert by_code[A]["longhu_board_bonus"] == pytest.approx(5.0)
 
 
+def test_lhb_bonus_ignores_future_dated_records():
+    """2026-12-14 新增：lhb_bonus 现在接收 trade_date 并做防御性截断，不再
+    只按"日期最大的那条"当最新——晚于截面日的龙虎榜记录（未来函数）必须
+    被排除，哪怕它恰好是传入列表里日期最大的一条。之前两条真实调用路径
+    （回测/实盘）都在上游先做过这次截断，这条测试直接测 lhb_bonus 本身，
+    验证它现在不再依赖"上游一定做对"这个假设。"""
+    cands, flow, ohlcv, last = _setup()
+    # 截面日 last 当天净买额占比不够高（不加分）；"未来"一天（last 之后）
+    # 净买额占比很高（会触发加分）——如果函数错误地用到了这条未来记录，
+    # 加分会算出 5.0+15.0；正确截断后应该只看到 last 当天的 5.0。
+    future = "2099-01-01"
+    lhb = {
+        A: [
+            {"trade_date": last, "net_buy_ratio": 0.10},
+            {"trade_date": future, "net_buy_ratio": 0.90},
+        ]
+    }
+    raw = ForceFactors.apply_cooperative_force_raw(
+        cands, stock_flow_recent=flow, stock_ohlcv=ohlcv, stock_lhb_recent=lhb, trade_date=last
+    )
+    by_code = {r["code"]: r for r in raw}
+    assert by_code[A]["longhu_board_bonus"] == pytest.approx(5.0)
+
+    # 不传 trade_date（旧调用方式）时保持原行为不变：按日期最大的那条
+    # （未来那条）当最新，这是向后兼容的保证，不是本次修复要改变的行为。
+    bonus_legacy = ForceFactors.lhb_bonus(A, lhb)
+    assert bonus_legacy == pytest.approx(5.0 + 15.0)
+
+    # 显式传 trade_date 时才做截断。
+    bonus_truncated = ForceFactors.lhb_bonus(A, lhb, trade_date=last)
+    assert bonus_truncated == pytest.approx(5.0)
+
+
 
 

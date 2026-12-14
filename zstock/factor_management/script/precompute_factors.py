@@ -1121,12 +1121,32 @@ class FactorPrecomputeService:
             if tail:
                 stock_lhb_recent[code] = tail
 
+        # 2026-12-14 修复：这里原来和 stock_ohlcv 用同一个 `start`（裸
+        # lookback_days，生产默认 120 日历日≈82 交易日）去切片，但
+        # f41_sector_turnover_crowding（factors_sector.py）自称是"252 日
+        # 滚动分位数"，`min(window,60)` 一过 60 条就出值——实际喂给它的
+        # market_sector_ohlcv 从未真正有过 252 天历史，算出来的一直是"约
+        # 82 日分位"，门禁 `f41<0.8` 的统计含义和字段自己的文档不符。
+        # _preload_range_data 本身早就按 max(lookback_days,400) 把
+        # sector_ohlcv_full（由 stock_ohlcv_full 聚合而来）的原始数据拉够了
+        # （见上面 window_start 的注释），问题只在这一步切片时又把它裁回
+        # lookback_days——这里改成和 index_ohlcv 同一个保护（
+        # max(lookback_days,400)），f41 才能真正拿到接近 252 个交易日的
+        # 历史。核实过 market_sector_ohlcv 的其它消费方（f21_rps/
+        # f25_volume_slope/f26_volume_growth/f28_consistency，以及 M3 层
+        # f42_drawdown_resilience）全部用 `.iloc[-1]`/`.tail(N)`/固定长度
+        # rolling 之类的写法只读序列末尾，不受"喂进去的历史比自己需要的
+        # 更长"影响，所以放宽这个窗口不会改变除 f41 之外任何因子的计算
+        # 结果。
+        sector_start = (
+            datetime.strptime(td, "%Y-%m-%d") - timedelta(days=max(int(lookback_days), 400))
+        ).strftime("%Y-%m-%d")
         sector_ohlcv: Dict[str, Any] = {}
         for code, df in preload.get("sector_ohlcv_full", {}).items():
             dates = preload.get("sector_dates_index", {}).get(code, [])
             if df is None or df.empty or not dates:
                 continue
-            left = bisect_left(dates, start)
+            left = bisect_left(dates, sector_start)
             right = bisect_right(dates, td)
             if right > left:
                 sector_ohlcv[code] = df.iloc[left:right]
@@ -1246,15 +1266,30 @@ class FactorPrecomputeService:
                     "f21_rps_10d": f21_10.get(sc, float("nan")),
                     "f21_rps_20d": f21_20.get(sc, float("nan")),
                     "f21_rps_60d": f21_60.get(sc, float("nan")),
-                    "f22_main_flow": f22.get(sc, 0.0),
-                    "f23_limit_up_density": f23.get(sc, 0.0),
-                    "f24_max_consecutive": f24.get(sc, 0),
+                    # 2026-12-14 修复：f22/f23/f24/f28 这4个字段原来缺值时落
+                    # 0.0/0（真实数字），和同一份文档里其它字段（f21/f25/
+                    # f26/f27/f29/f30/f41）缺值时统一落 float("nan") 不一致。
+                    # 后果：下游 weighted_minmax_combine→minmax_normalize会
+                    # 把NaN正确跳过（不参与排序），但真实的0不会被跳过——
+                    # 一旦某个板块当天某个因子算失败（不是真的算出0，是没
+                    # 算出来），它会被当成"这个字段真实值是0"去参与minmax
+                    # 排序。生产配置里f23_limit_up_density/f24_max_
+                    # consecutive是negative极性，minmax后会做`100-norm`
+                    # 反转——0通常是非负计数类因子的横截面最小值，反转后
+                    # 恰好被冲到接近满分100，等于"算失败的板块"被当成"这个
+                    # 指标表现最好的板块"优先选进top_sectors。改成nan后，
+                    # minmax_normalize（common_utils.py）本身已经用
+                    # math.isfinite()跳过nan，不需要额外改动——算失败的
+                    # 板块这个字段不再参与排序，而不是被当成一个真实的0值。
+                    "f22_main_flow": f22.get(sc, float("nan")),
+                    "f23_limit_up_density": f23.get(sc, float("nan")),
+                    "f24_max_consecutive": f24.get(sc, float("nan")),
                     "f25_volume_slope_3d": f25_3.get(sc, float("nan")),
                     "f25_volume_slope_5d": f25_5.get(sc, float("nan")),
                     "f25_volume_slope_10d": f25_10.get(sc, float("nan")),
                     "f26_volume_growth_5d": f26_5.get(sc, float("nan")),
                     "f26_volume_growth_20d": f26_20.get(sc, float("nan")),
-                    "f28_consistency": f28.get(sc, 0),
+                    "f28_consistency": f28.get(sc, float("nan")),
                     "f27_new_high_ratio": f27.get(sc, float("nan")),
                     "f29_sector_breadth": f29.get(sc, float("nan")),
                     "f30_sector_concentration": f30.get(sc, float("nan")),

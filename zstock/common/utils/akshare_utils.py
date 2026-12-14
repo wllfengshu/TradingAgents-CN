@@ -345,6 +345,40 @@ def fetch_sector_list(sector_type: str = 'all') -> List[Dict[str, str]]:
     return result
 
 
+_sector_name_to_code: Dict[str, Dict[str, str]] = {'concept': {}, 'industry': {}}
+
+
+def _lookup_sector_code(sector_name: str, sector_type: Optional[str]) -> Optional[str]:
+    """按板块名称反查 EM 板块代码（BKxxxx），结果缓存，查不到返回 None。"""
+    cache = _sector_name_to_code.get(sector_type or 'concept')
+    if cache is None:
+        return None
+    if sector_name in cache:
+        return cache[sector_name] or None
+    try:
+        if sector_type in (None, 'concept', 'all'):
+            df = _em_call(_get_ak().stock_board_concept_name_em)
+            if df is not None and not df.empty:
+                cache = _sector_name_to_code.setdefault('concept', {})
+                for _, row in df.iterrows():
+                    nm = str(row.get('板块名称', '')).strip()
+                    cd = str(row.get('板块代码', '')).strip()
+                    if nm:
+                        cache[nm] = cd
+        if sector_type in (None, 'industry', 'all'):
+            df = _em_call(_get_ak().stock_board_industry_name_em)
+            if df is not None and not df.empty:
+                cache = _sector_name_to_code.setdefault('industry', {})
+                for _, row in df.iterrows():
+                    nm = str(row.get('板块名称', '')).strip()
+                    cd = str(row.get('板块代码', '')).strip()
+                    if nm:
+                        cache[nm] = cd
+    except Exception as e:
+        logger.warning(f"fetch_sector_stocks: 板块名称反查 BK 代码失败 ({sector_name}): {e}")
+    return cache.get(sector_name) or None
+
+
 def _is_em_code(sector_code: str) -> bool:
     """判断是否为东方财富板块代码（BK 开头的纯ASCII字符串）。"""
     return bool(sector_code) and sector_code.upper().startswith('BK') and sector_code.isascii()
@@ -401,15 +435,46 @@ def fetch_sector_stocks(
         logger.warning(f"fetch_sector_stocks({sector_code}, name={sector_name}) EM接口失败")
         return []
 
-    # 中文名称：akshare 当前版本没有"同花顺板块成分股"接口——之前这里调用
-    # 的 stock_board_concept_info_ths/stock_board_industry_info_ths 实测
-    # 返回的是板块级汇总统计（列是「项目/值」，比如涨跌幅/总市值这类指标），
-    # 不是成分股列表，_extract_codes 找不到「代码/code」列必然返回空，这个
-    # THS 分支从写出来就不可能成功，只会白跑一次网络请求、留一堆没用的
-    # WARNING 日志。成分股（按名称查）目前只有 EM 一条真正能用的路径。
-    for em_func in _em_funcs():
+    # 中文名称：成分股只能走 EM 接口，但 EM 要求 BK 代码/板块标识。
+    # THS 没有可用的成分股接口（stock_board_concept_info_ths 返回的是板块
+    # 汇总统计而非成分股），所以先按名称反查 EM 的 BK 代码（优先用板块列表
+    # 阶段缓存好的映射，避免额外请求），拿到后再走 EM 成分股接口；拿不到
+    # BK 代码时再尝试直接传名称（akshare 部分版本支持按名称检索板块）。
+    bk_code = _lookup_sector_code(sector_code, sector_type)
+    if bk_code:
         try:
-            df = _em_call(em_func, symbol=sector_code, retries=1, delay=3.0)
+            if sector_type == 'industry':
+                df = _em_call(ak.stock_board_industry_cons_em, symbol=bk_code, retries=2, delay=5.0)
+            else:
+                df = _em_call(ak.stock_board_concept_cons_em, symbol=bk_code, retries=2, delay=5.0)
+            codes = _extract_codes(df)
+            if codes:
+                return codes
+        except Exception as e:
+            logger.warning(f"fetch_sector_stocks({sector_code}) 经 BK 代码({bk_code})查询失败: {e}")
+    else:
+        # BK 反查失败（常见于 EM 限流）：中文名称直接传给 EM 成分股接口，
+        # akshare 会先按名称在 push2 检索板块标识，多试几个函数提高成功率。
+        for em_func in (ak.stock_board_concept_cons_em, ak.stock_board_industry_cons_em):
+            try:
+                df = _em_call(em_func, symbol=sector_code, retries=2, delay=3.0)
+                codes = _extract_codes(df)
+                if codes:
+                    return codes
+            except Exception:
+                pass
+
+    # EM 全部失败时降级到 THS：stock_board_concept_info_ths 在部分 akshare
+    # 版本返回成分股明细（列含「代码」），能用则用；返回板块汇总统计（列是
+    # 「项目/值」）时 _extract_codes 自然返回空，不影响。
+    for ths_func in (
+        getattr(ak, 'stock_board_concept_info_ths', None),
+        getattr(ak, 'stock_board_industry_info_ths', None),
+    ):
+        if ths_func is None:
+            continue
+        try:
+            df = ths_func(symbol=sector_code)
             codes = _extract_codes(df)
             if codes:
                 return codes

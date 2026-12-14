@@ -38,6 +38,15 @@ class OrderGenerator:
         self.orders: Dict[str, Order] = {}
         self.trade_date: Optional[str] = None
         self.order_sequence = 0
+        # 2026-12-14 新增（第三方代码审查报告claim 5，已核实）：generate_orders
+        # 算单过程中真的抛异常时，和"目标已对齐、本来就不需要下单"一样都返回
+        # 空列表[]——调用方（pipeline.py）单看返回值完全分不出这两种情况，
+        # 日志只记一行 error 就过去了，上层把它当成"no_orders"这种偏正常的
+        # 状态处理，不会主动触发实时告警。这里记一份最近一次算单异常的文本，
+        # 调用方可以在拿到空列表后检查这个字段，判断"真的没有订单"还是
+        # "算单崩了"，从而给出不同的status/告警。每次调用开头清空，不会把
+        # 上一次的异常误判成这一次也失败了。
+        self.last_generation_error: Optional[str] = None
         logger.info("✅ OrderGenerator 初始化完成")
 
     @staticmethod
@@ -197,6 +206,7 @@ class OrderGenerator:
 
         logger.info("📋 开始生成订单")
 
+        self.last_generation_error = None
         if trade_date is None:
             trade_date = pd.Timestamp.today().strftime("%Y-%m-%d")
         self.trade_date = normalize_date(trade_date)
@@ -341,6 +351,10 @@ class OrderGenerator:
 
         except Exception as e:
             logger.error(f"❌ 订单生成失败: {e}", exc_info=True)
+            # 2026-12-14 新增：记下异常文本，调用方据此区分"算单真的崩了"
+            # 和"目标已对齐、本来就不需要下单"——两者返回值都是空列表，
+            # 调用方之前只能看日志，不会主动告警。
+            self.last_generation_error = str(e)
             return []
 
     @staticmethod

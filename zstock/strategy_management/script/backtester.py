@@ -961,7 +961,18 @@ class Backtester:
                 state_changed = light_state != prev_book_state
                 prev_book_state = light_state
                 every = int(book_cfg.get("rebalance_every_days") or 0)
-                do_rebalance = book_should_rebalance(i, every, state_changed)
+                # 2026-12-14 修复：book_should_rebalance 在 every<=0 时恒返回
+                # True（"没有固定周期就每天调"），这里无条件调用它会把上面
+                # 按 adaptive_rebalance / rebalance_freq 算出来的 do_rebalance
+                # 整个覆盖掉——配置里 rebalance_every_days=0，于是 book_on 时
+                # 每天都全量调仓，adaptive 的 min_freq=10、网格里的换仓频率
+                # 维度全部失效，不同取值跑出完全相同的曲线。
+                # 正确语义：配了固定周期才用周期（灯变仍强制调）；没配就沿用
+                # 上面的自适应/固定频率结论。
+                if every > 0:
+                    do_rebalance = book_should_rebalance(i, every, state_changed)
+                else:
+                    do_rebalance = bool(state_changed or do_rebalance)
                 refresh_satellites = True
 
             if do_rebalance:

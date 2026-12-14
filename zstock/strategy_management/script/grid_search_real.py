@@ -731,17 +731,55 @@ def _run_combination_worker(job: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def load_ohlcv(start: str, end: str) -> dict:
-    from zstock.common.utils.common_utils import normalize_date
+    from zstock.common.utils.common_utils import normalize_code, normalize_date
     from zstock.data_management.query_service import get_data_query_service
 
     qs = get_data_query_service()
     all_stocks_docs, _ = await qs.get_all_stocks()
-    mainboard_codes = [
-        d["code"]
+    info_by_code = {
+        normalize_code(str(d.get("code"))): d
         for d in all_stocks_docs
-        if d.get("is_mainboard") and not d.get("is_st")
-    ]
-    logger.info("主板非ST: %d，开始加载 OHLCV...", len(mainboard_codes))
+        if d.get("code")
+    }
+    start_norm = normalize_date(start)
+    end_norm = normalize_date(end)
+
+    def _alive_in_window(info: dict) -> bool:
+        # 2026-12-14 修复：这里原来用"今天的 is_st 标记 + 今天的股票名单"建池，
+        # 等于用未来信息剔掉"后来被 ST/退市"的历史样本（幸存者偏差），网格与
+        # OOS 结论会被系统性抬高。改成按区间内真实有成交的代码 + 上市/退市日
+        # 判定，与 backtester.run_real_data 的宇宙口径保持一致。
+        if not info.get("is_mainboard"):
+            return False
+        listed = info.get("list_date")
+        delisted = info.get("delist_date")
+        try:
+            if listed and normalize_date(str(listed)) > end_norm:
+                return False
+        except (TypeError, ValueError):
+            pass
+        try:
+            if delisted and normalize_date(str(delisted)) < start_norm:
+                return False
+        except (TypeError, ValueError):
+            pass
+        return True
+
+    getter = getattr(qs, "get_traded_codes_between", None)
+    traded_in_range = await getter(start, end) if callable(getter) else []
+    if traded_in_range:
+        mainboard_codes = [
+            normalize_code(str(code))
+            for code in traded_in_range
+            if _alive_in_window(info_by_code.get(normalize_code(str(code)), {}))
+        ]
+    else:
+        mainboard_codes = [
+            normalize_code(str(d["code"]))
+            for d in all_stocks_docs
+            if d.get("is_mainboard")
+        ]
+    logger.info("主板可交易宇宙: %d，开始加载 OHLCV...", len(mainboard_codes))
     ohlcv_data: dict = {}
     chunk_size = 500
     ohlcv_batch_size = 80
@@ -759,7 +797,12 @@ async def load_ohlcv(start: str, end: str) -> dict:
             if batch:
                 ohlcv_data.update(batch)
         except Exception as e:
-            logger.warning("OHLCV 批次失败: %s", e)
+            # 2026-12-14 修复：批次失败原来只 warning 跳过，股票池被静默削减，
+            # 网格/OOS 在残缺宇宙上照样输出"成功"结果。这里直接失败退出。
+            logger.error("OHLCV 批次失败（%d-%d）: %s", i, i + len(chunk), e)
+            raise RuntimeError(
+                f"OHLCV 批次加载失败，拒绝在残缺股票池上跑网格: {e}"
+            ) from e
     from zstock.common.book_codes import BOOK_OHLCV_CODES
 
     try:

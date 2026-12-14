@@ -155,12 +155,21 @@ def test_run_skips_llm_gracefully_when_unavailable(tmp_path, monkeypatch):
         raise llm_client.LLMUnavailable("未配置 DEEPSEEK_API_KEY")
 
     monkeypatch.setattr(llm_client, "analyze", _raise)
+    import zstock.monitor_management.wecom_sender as wecom_sender
+
+    sent = []
+    monkeypatch.setattr(wecom_sender, "send_markdown", lambda content: sent.append(content))
 
     result = pr.run()
     assert result["llm_skipped"] is True
     assert result["analysis"] is None
-    assert result["pushed"] is False
-    assert "AI 分析跳过" in result["push_skip_reason"]
+    # 2026-12-14 行为变更：AI 不可用不再静默跳过，而是推送一条不依赖 AI 的
+    # 降级告警（原来这种情况下系统真出故障也一条消息都发不出去）。
+    assert result["pushed"] is True
+    assert len(sent) == 1
+    assert "AI 不可用" in sent[0]
+    assert "降级" in sent[0]
+    assert "未配置 DEEPSEEK_API_KEY" in sent[0]
     # 即使 AI 不可用，本地报告也必须写出来
     report = tmp_path / f"{result['generated_at'][:10]}.md"
     assert report.is_file()

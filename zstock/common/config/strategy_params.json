@@ -20,6 +20,7 @@
     "industry_narrow_max_weight": 0.3,
     "min_utilization": 0.9,
     "rebalance_band": 0.10,
+    "_comment_rebalance_every_days": "0 = 不覆盖调仓节奏，交给 backtest.rebalance_freq（当前 1，即每日）。>0 时才表示固定每 N 个交易日调仓，此时 rebalance_freq 与 adaptive_rebalance 都会失效。",
     "rebalance_every_days": 0,
     "bond_code": "511260",
     "bond_fallback": "511010",
@@ -82,10 +83,12 @@
     "etf_fee_rate": 0.00005,
     "stamp_tax": 0.0005,
     "_comment_benchmark_removed": "2026-12-12 删除：benchmark（纯字符串'沪深300'）核实过没有任何代码读取，只是描述性摆设。",
-    "rebalance_freq": 10
+    "_comment_rebalance_freq": "2026-12-14 按用户确认改为 1（每个交易日都重新评估）。之前是 10，但那套 10 日周期在 book_regime.enabled=true 时被 rebalance_every_days=0 无条件覆盖成每日，从未真正生效过（回测里 rebalance_count=243 就是证据）。生产语义：每天评估一次，唯一阻止卖出的持有约束是行业ETF最短持有 2 天（book_regime.industry_min_hold_days）；股票 turnover_control.min_hold_days=0，没有最短持有。",
+    "rebalance_freq": 1
   },
+  "_comment_adaptive_rebalance_disabled": "2026-12-14 关闭：这里原来 enabled=true 且 default/min/max/by_regime/by_market_grade 全是 10，实际效果是恒定 10 日。用户确认生产按日评估（rebalance_freq=1），不需要按 regime/灯色拉长间隔，保留整套配置只作为以后要恢复自适应时的模板，enabled=false 时 target_freq 恒等于 rebalance_freq。",
   "adaptive_rebalance": {
-    "enabled": true,
+    "enabled": false,
     "default_freq": 10,
     "min_freq": 10,
     "max_freq": 10,

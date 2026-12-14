@@ -1,0 +1,24 @@
+{
+  "id": "year_2024_vol20",
+  "status": "ok",
+  "started_at": "2026-12-12T14:04:33",
+  "book_regime": {
+    "vol_target": 0.2
+  },
+  "exit_rules": {},
+  "elapsed_sec": 441.0,
+  "total_return": 0.012123778278001485,
+  "annualized_return": 0.01262791106433303,
+  "max_drawdown": -0.1485239947625454,
+  "sharpe": 0.16437589276520354,
+  "rebalance_count": 242,
+  "total_cost": 0.04832127997001942,
+  "total_return_gross": 0.06224856169059079,
+  "avg_turnover": 0.08978610172148652,
+  "output_dir": "output/night_bt/year_2024_vol20",
+  "2024_ret": 0.012123778278001263,
+  "2024_ann": 0.012627911064332809,
+  "2024_sharpe": 0.16437589276520354,
+  "2024_mdd": -0.14852399476254585,
+  "2024_days": 242.0
+}

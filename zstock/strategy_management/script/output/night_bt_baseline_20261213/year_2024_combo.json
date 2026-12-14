@@ -1,0 +1,24 @@
+{
+  "id": "year_2024_combo",
+  "status": "ok",
+  "started_at": "2026-12-12T09:49:14",
+  "book_regime": {
+    "industry_rank_score": "combo"
+  },
+  "exit_rules": {},
+  "elapsed_sec": 554.5,
+  "total_return": -0.03254784389953236,
+  "annualized_return": -0.033869763118650975,
+  "max_drawdown": -0.18062846094331952,
+  "sharpe": -0.22240704304842582,
+  "rebalance_count": 242,
+  "total_cost": 0.046337849650721394,
+  "total_return_gross": 0.013351006138872412,
+  "avg_turnover": 0.08445558744522841,
+  "output_dir": "output/night_bt/year_2024_combo",
+  "2024_ret": -0.03254784389953258,
+  "2024_ann": -0.0338697631186512,
+  "2024_sharpe": -0.22240704304842582,
+  "2024_mdd": -0.18062846094331975,
+  "2024_days": 242.0
+}

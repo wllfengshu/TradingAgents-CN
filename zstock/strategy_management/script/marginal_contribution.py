@@ -285,6 +285,18 @@ async def main_async(
         rows: List[Dict[str, Any]] = []
         for name in variants:
             bt = Backtester(fee_rate=fee_rate, etf_fee_rate=etf_fee_rate, initial_capital=10_000_000)
+            # 2026-12-14 修复：Backtester._resolve_trade_dates 只认 self._ohlcv_full，
+            # 不认 run() 的 ohlcv_provider 参数——每个变体的 bt 是全新实例，从不调用
+            # run_real_data()（那是唯一会设置 _ohlcv_full 的地方），所以之前这里
+            # 每个变体都会在"找不到交易日历"时静默回退成"周一到周五"（不排除春节/
+            # 国庆），把假的零收益交易日混进 equity_curve/daily_returns，稀释了
+            # 波动率估计、拉高了 annualized_return 的年化分母——Sharpe/年化收益
+            # 都被系统性污染了，不是边界情况。实测过：2026-02-16~02-23（春节假期）
+            # 这类整周假期会被当成6个额外的"零收益交易日"算进指标。直接复用
+            # loader 已经验证过的真实交易日历（_ohlcv_full 本身就是 run_real_data
+            # 查出来的真实 OHLCV，只包含真实交易日），不需要重新跑一次
+            # run_real_data。
+            bt._ohlcv_full = loader._ohlcv_full
             patcher = _Patcher()
             try:
                 override = _apply_variant(patcher, name)

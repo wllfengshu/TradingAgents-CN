@@ -232,7 +232,19 @@ class XtQuantExecutor:
 
     # 处于这些状态的订单不能被重新抢占提交：已经在路上/已经进过桥/已终态。
     _CLAIMED_STATUSES = frozenset(
-        {"submitting", "pending", "partial_filled", "filled", "cancelled", "rejected", "pending_cancel"}
+        {
+            "submitting",
+            "pending",
+            "partial_filled",
+            "filled",
+            "cancelled",
+            "rejected",
+            "pending_cancel",
+            # 2026-12-14 修复：撤单调用失败时订单会落到 cancel_failed，但券商
+            # 侧那笔活委托仍然在场（非终态），之前它不在本集合里，重跑的下单
+            # 会重新抢占并再次提交——旧单没撤掉、新单又发一笔，仓位翻倍/超卖。
+            "cancel_failed",
+        }
     )
 
     async def submit_order(self, order: Order) -> Optional[int]:
@@ -320,6 +332,12 @@ class XtQuantExecutor:
                     queued_id = None
             if queued_id not in (None, 0):
                 xt_order_id = queued_id
+                # 2026-12-14 修复：桥已经受理（拿到了 xt_order_id），从这里开始
+                # 这笔委托在券商侧就是真实存在的。必须先置 succeeded_xt_id，
+                # 再做落库——否则下面 update_one 一旦抛异常，finally 会把状态
+                # 退回 created 并丢掉 xt_order_id，下一轮同 order_id 会被重新
+                # 抢占并再次提交，同一笔目标仓在券商下两次。
+                succeeded_xt_id = xt_order_id
                 # 与 OrderGenerator.persist_orders 共享同一 zstock_orders 集合，
                 # 按 order_id 幂等——这里必须用 upsert 而不是 insert_one：
                 # 1) generator 侧可能已经把该 order_id 写为 status="created"，
@@ -356,6 +374,28 @@ class XtQuantExecutor:
 
         except Exception as e:
             logger.error(f"❌ 提交订单异常: {e}")
+            if succeeded_xt_id is not None:
+                # 桥已受理、但落库失败：尽最大努力把 xt_order_id 补写进去，
+                # 让这笔真实委托在库里留下凭证；补写也失败时保持 submitting
+                # （不可被重新抢占），宁可人工核对也不能重复下单。
+                try:
+                    await self._db().update_one(
+                        _ORDERS_COLLECTION,
+                        {"order_id": order.order_id},
+                        {
+                            "$set": {
+                                "xt_order_id": succeeded_xt_id,
+                                "status": "pending",
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        },
+                    )
+                except Exception:
+                    logger.critical(
+                        "订单 %s 已被桥受理(broker id=%s)但落库失败，保持 submitting 状态待人工核对",
+                        order.order_id,
+                        succeeded_xt_id,
+                    )
             return None
         finally:
             if succeeded_xt_id is None:

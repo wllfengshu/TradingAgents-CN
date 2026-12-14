@@ -1,0 +1,28 @@
+{
+  "id": "year_2025_dd10",
+  "status": "ok",
+  "started_at": "2026-12-12T13:27:38",
+  "book_regime": {
+    "drawdown_brake": {
+      "enabled": true,
+      "start_drawdown": 0.1,
+      "max_drawdown": 0.2
+    }
+  },
+  "exit_rules": {},
+  "elapsed_sec": 595.3,
+  "total_return": 0.2038250857149837,
+  "annualized_return": 0.2121244687705801,
+  "max_drawdown": -0.06131984964392645,
+  "sharpe": 1.6462469396461914,
+  "rebalance_count": 243,
+  "total_cost": 0.035199433998278976,
+  "total_return_gross": 0.24696487907776055,
+  "avg_turnover": 0.0645051555605501,
+  "output_dir": "output/night_bt/year_2025_dd10",
+  "2025_ret": 0.2038250857149846,
+  "2025_ann": 0.212124468770581,
+  "2025_sharpe": 1.6462469396461914,
+  "2025_mdd": -0.061319849643926894,
+  "2025_days": 243.0
+}

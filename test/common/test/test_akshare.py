@@ -85,18 +85,25 @@ def test_fetch_sector_stocks():
     precious_sectors = [x for x in all_sectors if '贵金属' in x['sector_name']]
     print(f"贵金属相关板块: {precious_sectors}")
 
-    if not precious_sectors:
-        # 找不到贵金属就用排名靠前的任意板块测试接口连通性
-        target = all_sectors[0]['sector_name'] if all_sectors else None
-        print(f"⚠️  未找到贵金属板块，改用: {target}")
+    if precious_sectors:
+        target = precious_sectors[0]
     else:
-        target = precious_sectors[0]['sector_name']
+        # 找不到贵金属就用任意板块测试接口连通性（BK 代码优先，更可靠）
+        target = next(
+            (x for x in all_sectors if x['sector_code'].upper().startswith('BK')),
+            all_sectors[0] if all_sectors else None,
+        )
+        print(f"⚠️  未找到贵金属板块，改用: {target}")
 
     assert target is not None, "没有任何板块可测试"
 
-    res = fetch_sector_stocks(target)
-    print(f"{target} 成分股（共 {len(res)} 只）: {res[:10]}")
-    assert len(res) > 0, f"{target} 板块返回空列表"
+    res = fetch_sector_stocks(
+        target['sector_code'],
+        sector_name=target['sector_name'],
+        sector_type='concept',
+    )
+    print(f"{target['sector_name']} 成分股（共 {len(res)} 只）: {res[:10]}")
+    assert len(res) > 0, f"{target['sector_name']} 板块返回空列表"
     assert all(len(c) == 6 and c.isdigit() for c in res), "代码格式不是 6 位纯数字"
     print("✅ test_fetch_sector_stocks 通过")
 

@@ -19,6 +19,7 @@
 4. 对账：目标股数 vs 券商实际持仓
 """
 
+import asyncio
 import logging
 from typing import Dict, List, Optional
 
@@ -60,6 +61,8 @@ class OrderManagementPipeline:
         execution_strategy=None,
         allow_mock: bool = False,
         database_service=None,
+        settle_poll_rounds: int = 2,
+        settle_poll_interval_seconds: float = 2.0,
     ):
         if order_generator is None:
             order_generator = OrderGenerator()
@@ -82,6 +85,15 @@ class OrderManagementPipeline:
         self._intraday = None
         self._intraday_seq = 0
         self._pipeline_result: Dict = {}
+        # 2026-12-14 新增（第三方代码审查报告claim 2，已核实）：之前订单
+        # 提交完立刻查持仓、立刻对账——没给刚提交的订单留任何时间真正成交，
+        # 正常的一批调仓几乎必然在对账时出现discrepancy（刚提交还没成交），
+        # 被reconcile_target_vs_broker判成error，再被这里的逻辑强制改写成
+        # status=failed，触发实时告警——真失败和"只是还没成交"完全没区分，
+        # 真告警被这类假阳性淹没。这里在提交完、对账前插入一段有限轮询，
+        # 给成交回报一点时间落地（测试传0跳过，不受真实sleep拖慢既有用例）。
+        self._settle_poll_rounds = int(settle_poll_rounds)
+        self._settle_poll_interval_seconds = float(settle_poll_interval_seconds)
 
         logger.info("OrderManagementPipeline 初始化完成")
 
@@ -216,6 +228,40 @@ class OrderManagementPipeline:
                     for p in broker_positions
                 ]
             )
+            # 2026-12-14 修复（第三方代码审查报告claim 1，已核实）：之前只拒绝
+            # get_positions() 返回 None 这一种"失败"信号，返回空列表 [] 一律
+            # 当成"真的空仓"处理——但券商持仓查询查询降级/字段异常导致每行
+            # volume 都被底层过滤成 0（qmt_util.get_positions 对 volume<=0 的
+            # 行直接跳过）时，拿到的同样是一个"技术上合法"的空列表，和真空仓
+            # 在返回值层面完全无法区分。空仓时按空仓全量买入 + 本地账本被
+            # sync_positions_from_broker([]) 清空，这两个连锁反应原本该在
+            # "真空仓"时才发生。
+            # 这里用账户层面已经查到的 cash/total_value 做一次独立交叉验证：
+            # 如果持仓列表是空的，但账户总资产明显大于现金（说明账户认为自己
+            # 持有非现金资产），两者矛盾，大概率是持仓查询静默降级，不是真的
+            # 空仓——直接拒绝，不能让后续按空仓生成全量买单。门槛同时给了
+            # 绝对值和百分比两个下限（max(100元, 1%总资产)），避免账户里只有
+            # 几块钱利息/舍入误差就被误判。
+            # 当传入的 current_positions 非空时（调用方自己也维护了一份账本），
+            # 原有的 _same_position_book 一致性校验依然是更强的保护，这条
+            # 交叉验证是额外补上"调用方没传 current_positions"时完全没有防护
+            # 的那个缺口，两者不冲突、互相补充。
+            if broker_frame.empty:
+                try:
+                    acct_cash = float(account_info.get("cash") or 0.0)
+                    acct_total = float(account_info.get("total_value") or 0.0)
+                except (TypeError, ValueError):
+                    acct_cash = acct_total = 0.0
+                unaccounted = acct_total - acct_cash
+                if unaccounted > max(100.0, acct_total * 0.01):
+                    return {
+                        "status": "failed",
+                        "error": (
+                            f"券商持仓查询返回空列表，但账户总资产({acct_total:.0f})"
+                            f"明显大于现金({acct_cash:.0f})，疑似持仓查询静默降级，"
+                            "拒绝当成真空仓下单"
+                        ),
+                    }
             if current_positions is not None and not current_positions.empty:
                 if not self._same_position_book(current_positions, broker_frame):
                     return {
@@ -250,6 +296,24 @@ class OrderManagementPipeline:
             )
 
             if not orders:
+                # 2026-12-14 修复（第三方代码审查报告claim 5，已核实）：之前
+                # generate_orders 内部真的抛异常时也返回[]，和"目标已对齐、
+                # 本来就不需要下单"完全同一个返回值——这里按
+                # last_generation_error 区分两种情况：真异常时标 failed 并
+                # 把异常文本带出去（触发 _alert_if_needed 实时告警），只有
+                # 真的没有订单可生成时才继续走原来的 no_orders 分支。
+                gen_error = getattr(self._order_generator, "last_generation_error", None)
+                if gen_error:
+                    logger.error("❌ 订单生成异常，未生成任何订单: %s", gen_error)
+                    return {
+                        "status": "failed",
+                        "error": f"订单生成异常: {gen_error}",
+                        "statistics": {
+                            "target_positions": len(target_positions),
+                            "orders_generated": 0,
+                            "orders_submitted": 0,
+                        },
+                    }
                 logger.warning("⚠️ 未生成任何订单（可能已对齐目标）")
                 reconcile = self._trade_settlement.reconcile_target_vs_broker(
                     target_lots,
@@ -316,6 +380,11 @@ class OrderManagementPipeline:
             results["failed_count"] = failed_count
             results["execution_report"] = exec_report
             results["submitted_orders"] = await self._xtquant_executor.query_all_orders()
+
+            # 2026-12-14 新增：提交完、查账户/对账之前，先给成交回报留一点
+            # 时间落地（见 __init__ 的 _settle_poll_rounds 说明）。没有真的
+            # 提交出任何订单时不需要等（例如全部延后到连续竞价/全部被拒）。
+            await self._wait_for_settlement(submitted_count > 0)
 
             logger.info("\n" + "=" * 60)
             logger.info("第三步：📊 账户查询")
@@ -614,9 +683,37 @@ class OrderManagementPipeline:
                     "order_id": doc.get("order_id"),
                     "side": doc.get("side") or doc.get("direction"),
                     "volume": doc.get("volume") or 0,
+                    # 2026-12-14 新增：之前这里不传 filled_volume，intraday.py
+                    # 的 14:00 重挂（on_resubmit）只能拿到原始委托量，一笔部分
+                    # 成交的单子会被按全量重挂——doc 里本来就有这个字段
+                    # （broker.py::on_trade/on_order_status 会写），之前只是
+                    # 没有读出来传下去。
+                    "filled_volume": doc.get("filled_volume") or 0,
                 }
             )
         return rows
+
+    async def _wait_for_settlement(self, has_orders: bool = True) -> None:
+        """提交完订单、查账户/对账之前，给成交回报留一点落地时间。
+
+        2026-12-14 新增：订单提交后立刻查持仓对账时，成交回报还没回到本地
+        订单状态机，target 与 broker 必然不一致，会把正常的一批调仓误判成
+        failed。这里做有限轮询推进订单状态；执行器没有 poll_broker_reports
+        （测试桩/纸面执行器）时直接跳过；轮询异常只记日志，不打断主流程。
+        没有任何订单真的提交出去时（has_orders=False）直接返回，不做无意义等待。
+        """
+        if not has_orders:
+            return
+        poll = getattr(self._xtquant_executor, "poll_broker_reports", None)
+        if not callable(poll):
+            return
+        for _ in range(max(0, self._settle_poll_rounds)):
+            try:
+                await poll()
+            except Exception:
+                logger.exception("等待成交回报时轮询失败，继续按已知状态推进")
+            if self._settle_poll_interval_seconds > 0:
+                await asyncio.sleep(self._settle_poll_interval_seconds)
 
     async def _dispatch_intraday(self, actions: List[dict], day: str) -> List[dict]:
         from zstock.common.entity.order_entity import Order
@@ -628,6 +725,44 @@ class OrderManagementPipeline:
                 order_id = str(action.get("order_id") or "")
                 if order_id:
                     await self._xtquant_executor.cancel_order(order_id)
+                done.append(action)
+                continue
+            if kind == "cancel_then_resubmit":
+                # 2026-12-14 新增：14:00 重挂（intraday.py::on_resubmit）现在把
+                # 撤单和重新挂单合成一个原子动作——真实QMT的撤单是异步且可能
+                # 失败的（涨跌停锁死、已成交后剩余部分不可撤），之前撤单结果
+                # 被直接丢弃、resubmit无条件照样发出去，撤单失败时旧单还在
+                # 场内有效，两笔委托同时生效会超买超卖。这里先等撤单结果，
+                # 失败就不再提交新单，只记录这个动作本身（调用方/日志能看到
+                # "本来想重挂但撤单失败，旧单还在场"这件事，不会悄悄两笔并存
+                # 也不会悄悄一笔都不剩）。
+                order_id = str(action.get("order_id") or "")
+                cancel_ok = True
+                if order_id:
+                    cancel_ok = await self._xtquant_executor.cancel_order(order_id)
+                if not cancel_ok:
+                    logger.error(
+                        "14:00重挂：撤单 %s 失败，旧委托可能仍在场内有效，"
+                        "不再提交新单（避免新旧两单并存超买超卖）", order_id,
+                    )
+                    done.append({**action, "action": "cancel_failed_skip_resubmit"})
+                    continue
+                side = str(action.get("side") or "buy")
+                volume = int(action.get("volume") or 0)
+                price = float(action.get("price") or 0.0)
+                if volume <= 0 or price <= 0:
+                    done.append(action)
+                    continue
+                self._intraday_seq += 1
+                order = Order(
+                    order_id=f"INTRA-{day}-{self._intraday_seq}",
+                    stock_code=str(action.get("code") or ""),
+                    direction=side,
+                    volume=volume,
+                    price_type="limit",
+                    price=price,
+                )
+                await self._xtquant_executor.submit_order(order)
                 done.append(action)
                 continue
             side = str(action.get("side") or ("sell" if kind == "sell" else "buy"))

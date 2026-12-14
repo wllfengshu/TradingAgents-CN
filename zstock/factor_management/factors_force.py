@@ -129,8 +129,10 @@ class ForceFactors:
             # 【P0新因子】fcoop8: 主力净流入5日趋势
             main_flow_trend_5d = ForceFactors.fcoop8_main_flow_trend_5d(metrics["day_docs"])
 
-            # P1a：龙虎榜加分因子
-            lhb_bonus = ForceFactors.lhb_bonus(code, _lhb)
+            # P1a：龙虎榜加分因子。2026-12-14：显式透传 trade_date 给
+            # lhb_bonus 做防御性截断（见该函数文档），这里本来就持有
+            # trade_date 参数，只是之前没传下去。
+            lhb_bonus = ForceFactors.lhb_bonus(code, _lhb, trade_date=trade_date)
 
             row: Dict[str, Any] = {
                 "code": code,
@@ -661,7 +663,11 @@ class ForceFactors:
                 return float(doc.get("main_net", 0.0) or 0.0)
 
             def _ratio(doc) -> float:
-                net = _net(doc)
+                # 2026-12-14 修复：main_net 单位是万元、turnover 是元，这里
+                # 必须换算成同一单位再比（同文件 fcoop1/fcoop5/fcoop7/fcoop8
+                # 都乘了 WAN_TO_YUAN）。之前漏乘导致比值恒在 1e-4 量级，
+                # 永远不可能 > 0.10，本因子对几乎所有标的返回 NaN（静默失效）。
+                net = _net(doc) * WAN_TO_YUAN
                 turnover = float(doc.get("turnover", 0.0) or 0.0)
                 if turnover <= 0:
                     return float("nan")
@@ -812,12 +818,27 @@ class ForceFactors:
         return 0.1
 
     @staticmethod
-    def lhb_bonus(code: str, stock_lhb_recent: Dict[str, List[Dict]]) -> float:
+    def lhb_bonus(
+        code: str,
+        stock_lhb_recent: Dict[str, List[Dict]],
+        trade_date: Optional[str] = None,
+    ) -> float:
         """
         P1a 龙虎榜加分计算。
 
         返回值：基础加分 + 净买额占比加分，范围 [0, 20]（见上方 2026-12-09 的
         数据源切换说明：不再区分机构/游资来源，只看资金净流向是否足够压倒性）。
+
+        2026-12-14 新增 trade_date 防御性截断：本函数原来完全不接收 trade_date，
+        只按 stock_lhb_recent 里"日期最大的那条"当最新——当前两条真实调用路径
+        （precompute_factors.py::slice_preloaded_data 的回测路径、
+        query_service.py::batch_get_lhb_recent 的实盘路径）都已经在喂数据给
+        apply_cooperative_force_raw 之前按 trade_date 做过截断，所以当前不会
+        真的吃到截面日之后的龙虎榜记录；但这不代表函数本身是安全的——任何新
+        调用方只要忘记在上游做这次截断，就会真的引入未来函数（用后面几天才
+        上榜的记录给今天的分数加分）。这里不依赖"上游一定做对"，在函数内部
+        自己也做一次截断，双重保险。trade_date=None 时保持原有行为完全不变
+        （向后兼容，排序取最大日期的那条）。
         """
         if not code or code not in stock_lhb_recent:
             return 0.0
@@ -825,6 +846,14 @@ class ForceFactors:
         lhb_docs = stock_lhb_recent.get(code, [])
         if not lhb_docs:
             return 0.0
+
+        if trade_date is not None:
+            cutoff = str(trade_date)[:10]
+            lhb_docs = [
+                d for d in lhb_docs if str(d.get("trade_date", ""))[:10] <= cutoff
+            ]
+            if not lhb_docs:
+                return 0.0
 
         # 按 trade_date 排序，取最新的龙虎榜记录
         lhb_docs_sorted = sorted(

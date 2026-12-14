@@ -1,0 +1,22 @@
+{
+  "id": "year_2021",
+  "status": "ok",
+  "started_at": "2026-12-13T07:15:14",
+  "book_regime": {},
+  "exit_rules": {},
+  "elapsed_sec": 404.0,
+  "total_return": 0.018590508468773193,
+  "annualized_return": 0.01928564374228281,
+  "max_drawdown": -0.06615869368608829,
+  "sharpe": 0.24098458299272849,
+  "rebalance_count": 243,
+  "total_cost": 0.0029585840890302677,
+  "total_return_gross": 0.02160864332886958,
+  "avg_turnover": 0.0640745011532125,
+  "output_dir": "output/night_bt/year_2021",
+  "2021_ret": 0.018590508468772304,
+  "2021_ann": 0.01928564374228192,
+  "2021_sharpe": 0.24098458299272849,
+  "2021_mdd": -0.06615869368608818,
+  "2021_days": 243.0
+}

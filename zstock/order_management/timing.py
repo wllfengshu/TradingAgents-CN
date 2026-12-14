@@ -57,15 +57,34 @@ class ExecutionStrategy:
     MARKET_CLOSE = time_obj(15, 0)
     A_SHARE_LOT = 100
 
-    def __init__(self, twap_slices: int = 5, twap_interval_seconds: int = 30):
+    def __init__(
+        self,
+        twap_slices: int = 5,
+        twap_interval_seconds: int = 30,
+        settle_poll_rounds: int = 3,
+        settle_poll_interval_seconds: float = 2.0,
+    ):
         """初始化执行策略管理器
 
         Args:
             twap_slices:           TWAP 分批数，默认 5 批
             twap_interval_seconds: 每批间隔秒数，默认 30 秒（测试时传 0）
+            settle_poll_rounds:    先卖后买之间，等卖单成交回报落地的轮询次数。
+                2026-12-14 新增（第三方代码审查报告claim 2/4，已核实）：之前
+                卖单提交完立刻用"卖单全额委托金额"当成已到账现金去算买单
+                预算，不管卖单真的成交没有——停牌/涨跌停锁死/部分成交都会让
+                这个假设落空，买单因此超发、被柜台拒单或资金不足裁量执行。
+                根因是从提交订单到继续下一步之间，全链路没有任何等待/轮询
+                成交回报的同步点。这里在卖单提交之后、买单提交之前插入一段
+                有限轮询（调用 poll_broker_reports 推进订单状态机），给
+                刚提交的卖单一个机会真正成交，而不是假设立即成交。默认
+                3 轮（测试传 0 跳过，保持既有用例确定性、不受真实sleep拖慢）。
+            settle_poll_interval_seconds: 每轮轮询之间的等待秒数，默认 2 秒。
         """
         self.twap_slices = twap_slices
         self.twap_interval_seconds = twap_interval_seconds
+        self.settle_poll_rounds = int(settle_poll_rounds)
+        self.settle_poll_interval_seconds = float(settle_poll_interval_seconds)
         self.strategy_history = []
         self.execution_stats = {
             'auction_sell_count': 0,
@@ -203,6 +222,49 @@ class ExecutionStrategy:
         )
         return report
 
+    async def _wait_for_sell_settlement(self, executor: object) -> None:
+        """卖单提交之后、买单提交之前，给成交回报留一点时间落地。
+
+        2026-12-14 新增：有限轮询 poll_broker_reports（存在就调，不存在的
+        注入executor——比如测试里的纸面执行器——直接跳过，不强求所有调用方
+        都实现这个方法）。轮询失败只记日志，不能让一次网络抖动打断整条
+        提交流程。
+        """
+        poll = getattr(executor, "poll_broker_reports", None)
+        if not callable(poll):
+            return
+        for _ in range(max(0, self.settle_poll_rounds)):
+            try:
+                await poll()
+            except Exception:
+                logger.exception("等待卖单成交回报时轮询失败，继续按已知状态推进")
+            if self.settle_poll_interval_seconds > 0:
+                await asyncio.sleep(self.settle_poll_interval_seconds)
+
+    @staticmethod
+    def _real_time_cash(executor: object) -> Optional[float]:
+        """实时现金余额——用于在提交每一批买单前兜底检查，不依赖订单生成
+        阶段"卖单全额回款当已到账现金"那个预估（见 orders.py::_cap_buys_to_
+        cash 的同一条claim 4）。取不到账户信息时返回 None，调用方不做这层
+        检查（不能因为查不到账户信息就直接拒绝所有买单，账户信息查询失败
+        有自己独立的处理路径）。注入的测试桩/简化执行器没有这个方法时
+        （比如只实现了submit_order的StubExecutor），直接跳过，不当异常处理。
+        """
+        get_info = getattr(executor, "get_account_info", None)
+        if not callable(get_info):
+            return None
+        try:
+            info = get_info()
+        except Exception:
+            logger.exception("实时现金检查：获取账户信息失败")
+            return None
+        if not info:
+            return None
+        try:
+            return float(info.get("cash") or 0.0)
+        except (TypeError, ValueError):
+            return None
+
     async def _execute_twap_buy(self, orders: List, executor: object) -> Dict:
         """连续竞价：先提交全部卖单，再按 100 股整手 TWAP 买单。"""
         logger.info("TWAP 连续竞价（先卖后买）")
@@ -225,6 +287,16 @@ class ExecutionStrategy:
             logger.info("无买入订单")
             return report
 
+        # 2026-12-14 新增：卖单提交完、买单提交前，先等一轮成交回报落地，
+        # 再按账户**实时现金**兜底检查每一批买单，不是只信订单生成阶段
+        # 算出来的那个预算（那个预算假设了卖单会全额成交，经常和真实情况
+        # 不符）。sell_orders 为空时没有"先卖后买"这个顺序依赖，不需要等。
+        if sell_orders:
+            await self._wait_for_sell_settlement(executor)
+        real_cash = self._real_time_cash(executor)
+        if real_cash is not None:
+            logger.info("买入前实时现金检查：%.0f", real_cash)
+
         TWAP_SLICES = self.twap_slices
         TWAP_INTERVAL = self.twap_interval_seconds
 
@@ -242,9 +314,26 @@ class ExecutionStrategy:
             all_ok = True
             for batch_idx, batch_qty in enumerate(batches):
                 batch_order = self._create_batch_order(order, batch_idx, batch_qty)
+                if real_cash is not None:
+                    px = float(batch_order.price or 0.0)
+                    cost = batch_order.volume * px
+                    if px > 0 and cost > real_cash + 1e-6:
+                        logger.error(
+                            "%s 第 %s 批金额 %.0f 超过实时可用现金 %.0f"
+                            "（卖单可能未完全成交/资金不足），跳过该标的剩余分批",
+                            order.stock_code, batch_idx, cost, real_cash,
+                        )
+                        all_ok = False
+                        break
                 if await executor.submit_order(batch_order):
                     report["submitted"] += 1
                     self.execution_stats["twap_buy_count"] += 1
+                    # 提交成功即认为这笔金额被"占用"——真实broker在接受委托
+                    # 时就会冻结对应资金，不是等成交才扣，这里同步扣减本地
+                    # 跟踪值，避免同一笔现金被后面的批次/标的重复计入预算。
+                    if real_cash is not None:
+                        px = float(batch_order.price or 0.0)
+                        real_cash -= batch_order.volume * px
                 else:
                     all_ok = False
                     logger.error(

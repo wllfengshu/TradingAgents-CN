@@ -193,7 +193,24 @@ class IntradayBook:
         return actions
 
     def on_resubmit(self, orders: List[dict], prices: Dict[str, float]) -> List[dict]:
-        """14:00。未成交单撤掉，按最新价再挂同样的方向和数量。"""
+        """14:00。未成交单撤掉，按最新价再挂**剩余未成交的数量**。
+
+        2026-12-14 修复两处真实bug（第三方代码审查报告claim 3，已核实）：
+        1. 之前这里用 `order.get("volume")`——这是委托的原始总量，不是剩余
+           未成交量。一笔部分成交（status="partial"）的单子，比如原始委托
+           1000股、已成交600股，之前会按1000股重挂，等于给已经成交的600股
+           又多挂了一遍，造成超买/超卖。现在改用 `volume - filled_volume`
+           算出真正还没成交的部分，缺 `filled_volume` 字段时按0处理（向后
+           兼容旧调用方，不会比之前更差）。剩余量 <=0（已经全部成交，只是
+           券商状态还没被轮询更新成filled）时跳过，不生成任何动作。
+        2. 之前cancel和resubmit是两个独立动作，撤单会不会真的成功完全不
+           检查，resubmit照样无条件跟着发出去——真实QMT的撤单是异步且可能
+           失败的（涨跌停锁死、已成交后剩余部分不可撤），撤单失败时旧单
+           还在场内有效，resubmit又挂了一笔新的，两笔委托同时有效，等于
+           超发。现在把cancel和resubmit合并成一个原子动作
+           `cancel_then_resubmit`，调用方（pipeline.py::_dispatch_intraday）
+           必须先等撤单结果，撤单失败就不再提交resubmit那一腿。
+        """
         if self._resubmitted:
             return []
         self._resubmitted = True
@@ -203,13 +220,24 @@ class IntradayBook:
             px = prices.get(code)
             if not code or px is None or px <= 0:
                 continue
-            actions.append({"action": "cancel", "code": code, "order_id": order.get("order_id")})
+            try:
+                volume = int(order.get("volume") or 0)
+            except (TypeError, ValueError):
+                volume = 0
+            try:
+                filled = int(order.get("filled_volume") or 0)
+            except (TypeError, ValueError):
+                filled = 0
+            remaining = volume - filled
+            if remaining <= 0:
+                continue
             actions.append(
                 {
-                    "action": "resubmit",
+                    "action": "cancel_then_resubmit",
                     "code": code,
+                    "order_id": order.get("order_id"),
                     "side": order.get("side"),
-                    "volume": int(order.get("volume") or 0),
+                    "volume": remaining,
                     "price": float(px),
                 }
             )

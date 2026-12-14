@@ -23,7 +23,7 @@ def _pipe(price_map, fake_db, positions=None, capital=10_000_000, allow_mock=Tru
         order_generator=gen,
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
-        execution_strategy=ExecutionStrategy(twap_interval_seconds=0),
+        execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
         allow_mock=allow_mock,
         database_service=fake_db,
     )
@@ -377,7 +377,7 @@ async def test_broker_positions_none_stops(target_holdings, real_price_map, fake
         order_generator=gen,
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
-        execution_strategy=ExecutionStrategy(twap_interval_seconds=0),
+        execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
         allow_mock=True,
         database_service=fake_db,
     )
