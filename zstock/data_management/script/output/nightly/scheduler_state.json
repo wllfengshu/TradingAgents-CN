@@ -2,8 +2,8 @@
   "enabled": true,
   "hour": 21,
   "minute": 0,
-  "last_run": "2026-12-12 10:16:16",
+  "last_run": "2026-12-14 21:00:01",
   "last_status": "error",
-  "last_message": "capital_flow: 已手动终止；lhb: 已手动终止；factors: 已手动终止；completeness: 已手动终止",
-  "next_run": "2026-12-14 21:00:00"
+  "last_message": "ohlcv: sync_ohlcv 存在 1 个失败批次/指数，数据不完整",
+  "next_run": "2026-12-15 21:00:00"
 }
