@@ -140,6 +140,16 @@ def low_volatility_targets(
     return out
 
 
+def park_weights() -> Dict[str, float]:
+    """没有数据源时的默认停泊仓：全仓十年国债。
+
+    "空仓停在哪里"是低波层自己的决定——合成层只负责把这份结果填进剩余
+    权重。2026-12-15 之前这个 `{"511260": 1.0}` 直接写在 pipeline 里，
+    等于让合成层替低波层决定标的。
+    """
+    return {BOND: 1.0}
+
+
 class LowVolatilityStrategy:
     """不接收行情入参。select 自己查日线，返回 {代码: 权重}。
 

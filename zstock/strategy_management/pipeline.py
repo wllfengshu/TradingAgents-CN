@@ -42,7 +42,6 @@ from zstock.strategy_management.market_book import (
     BookDecision,
     MarketBook,
     book_result,
-    cap_weights,
     holdings_frame,
     needs_book_trade,
     weight_map,
@@ -987,6 +986,7 @@ class StrategyPipeline(SignalFunnelMixin):
         positions: Optional[pd.DataFrame],
         ohlcv_by_code,
         trade_date: str,
+        industry_codes: Optional[Set[str]] = None,
     ) -> Set[str]:
         """手里的行业 ETF（含银行）/ 黄金，当天最低价触及各自买入价的止损线，
         就列入当天禁买。
@@ -998,9 +998,10 @@ class StrategyPipeline(SignalFunnelMixin):
         影响另一个。银行（512800）已经并入 INDUSTRY_ETFS（见 book_codes.py
         的改动说明），走行业 ETF 的那条止损线，不需要单独处理。
         """
-        from zstock.common.book_codes import GOLD, INDUSTRY_ETFS
+        from zstock.common.book_codes import GOLD, industry_etfs
 
-        etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS}
+        pool = industry_codes if industry_codes is not None else industry_etfs()
+        etf_codes = {normalize_code(c) for c in pool}
         gold_code = normalize_code(GOLD)
         etf_blocked = await self._price_stop_block(
             positions,
@@ -1742,12 +1743,14 @@ class StrategyPipeline(SignalFunnelMixin):
         并且不买和手里股票同一类的；入选名单不变就沿用已有权重。
         其余给低波。
         """
-        from zstock.common.book_codes import INDUSTRY_ETFS
+        from zstock.common.book_codes import industry_etfs
         from zstock.strategy_management.sleeve_combine import (
             apply_drawdown_brake,
             cap_stock_budget,
+            cross_sleeve_blocked,
             equity_budget,
             combine_by_light,
+            etf_sector_map,
             lock_same_day_buys,
             fit_industry_beside_stocks,
             inverse_vol_weights,
@@ -1755,8 +1758,13 @@ class StrategyPipeline(SignalFunnelMixin):
             is_stock,
             theme_key,
         )
+        from zstock.strategy_management.strategy_section.turnover_controller import (
+            should_keep_positions,
+        )
         from zstock.strategy_management.strategy_etf import IndustryEtfStrategy
+        from zstock.strategy_management.strategy_etf.rotation import resolve_min_hold_days
         from zstock.strategy_management.strategy_low import LowVolatilityStrategy
+        from zstock.strategy_management.strategy_low.allocation import park_weights
         from zstock.strategy_management.strategy_section.rank_hold import (
             intended_buys,
             rank_stock_weights,
@@ -1879,25 +1887,23 @@ class StrategyPipeline(SignalFunnelMixin):
                 for code, weight in stocks.items()
                 if normalize_code(code) not in must_exit
             }
-        from zstock.common.book_codes import GOLD
-
         # 行业ETF（含银行）/黄金当天触发止损的，这一轮都不选（无冷却，第二天
         # 满足条件可以立刻再买回——2026-12-10 新增，和股票的硬止损同一套机制。
+        industry_codes = {normalize_code(code) for code in industry_etfs(cfg)}
         etf_stop_codes = await self._etf_stops_from_positions(
-            current_positions, ohlcv_by_code, trade_date
+            current_positions, ohlcv_by_code, trade_date, industry_codes
         )
         qs = self._query_service
         if industry_weights is None:
             if qs is None:
                 industry = {}
             else:
-                industry_codes = {normalize_code(code) for code in INDUSTRY_ETFS}
                 held_etf = [
                     code
                     for code in (normalize_code(c) for c in weight_map(current_positions))
                     if code in industry_codes and code not in etf_stop_codes
                 ]
-                etf_min_hold = int((cfg.get("book_regime") or {}).get("industry_min_hold_days", 0) or 0)
+                etf_min_hold = resolve_min_hold_days(cfg)
                 etf_protected = self._etf_min_hold_protected(
                     current_positions, trade_date, etf_min_hold, industry_codes
                 )
@@ -1910,16 +1916,14 @@ class StrategyPipeline(SignalFunnelMixin):
                 )
         else:
             industry = dict(industry_weights)
-        # 2026-12-13 删除：yellow_no_industry——黄灯时无条件清空 ETF 轮动结果，
-        # 和 equity_budget 算出的黄灯预算（当前表里黄灯是 0.5，不是 0）互相
-        # 矛盾，是绕开统一公式单开的另一条判断路径。当前 book_regime 没有
-        # 配置这个键，是关闭状态的死代码，按用户要求整段删除。
-        # 2026-12-12 删除：self._sleeve_locked / sleeve_lock_drops_industry 这条
-        # 分支——驱动它的 stock_sleeve_lock/stock_sleeve_drawdown_lock 已经整段
-        # 删除（见上面同一次改动的注释），_sleeve_locked 不会再被设成 True。
+        # 已删除的旁路（yellow_no_industry 黄灯清空 ETF / sleeve_lock）见
+        # docs/decisions.md「2026-12-15 合成层旁路清理」。
         if low_vol_weights is None:
             if qs is None:
-                low_vol = {"511260": 1.0}
+                # "没有数据源时停泊在哪里"是低波层自己的决定，合成层只把
+                # 这份结果填进剩余权重（2026-12-15：字面量从 pipeline 移到
+                # strategy_low.park_weights，行为不变）。
+                low_vol = park_weights()
             else:
                 # 低波档只看黄金（2026-12-13 起不再二选一——银行已经并入
                 # 行业ETF轮动池，见 book_codes.py 的改动说明），不挑ETF轮动
@@ -1931,70 +1935,34 @@ class StrategyPipeline(SignalFunnelMixin):
                 low_vol = await LowVolatilityStrategy(query_service=qs).select(
                     trade_date,
                     params=cfg,
-                    exclude={normalize_code(c) for c in industry}
-                    | (etf_stop_codes & {normalize_code(GOLD)}),
+                    # 跨 sleeve 去重归合成层：低波层不需要知道 ETF 轮动今天
+                    # 选了什么，只接收一份"今天不能买"的代码集合。
+                    exclude=cross_sleeve_blocked(industry, etf_stop_codes),
                 )
         else:
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
-        # 2026-12-13 删除：`if light == "red": stocks = {}; industry = {}`。
-        # stocks 在上面已经被 cap_stock_budget(stocks, stock_room) 压过，
-        # stock_room = equity_budget(light_now,...) 红灯恒为 0，stocks 到这
-        # 里已经自然是空的；industry 马上要被 fit_industry_beside_stocks
-        # 按 industry_room（同样来自 equity_budget，红灯恒为 0）裁剪，也会
-        # 自然变空。这条分支是在公式已经得出结论之后，又用灯色字符串比较
-        # 重新得出同一个结论——纯粹的重复判断，删掉不改变任何实际行为
-        # （公式本身已经能推出同样的空结果），红灯的唯一判断点留在
-        # sleeve_combine.combine_by_light 一处。
-        #
-        # 2026-12-13 删除：industry_budget 显式覆盖 / stocks_empty 时跳到
-        # industry_empty_stock_cap(0.8) 的硬编码旁路。两者都让 ETF 预算绕开
-        # equity_budget(灯,风格) 这唯一的公式——industry_budget 当前配置是
-        # null（从未启用），industry_empty_stock_cap 当前是 0.8 且确实在生效
-        # （股票 sleeve 当天空仓时 ETF 预算曾经从正常值跳到固定 80%）。按
-        # 用户要求，ETF 预算现在永远只从 equity_budget(灯,风格) 这一个公式
-        # 得出，不再因为"股票 sleeve 今天选出候选没有"这个内层信号而改变
-        # 自己的预算——这是一次会改变历史回测数字的行为变化（股票空仓的
-        # 交易日，ETF 不再额外吃到放大的预算，多出来的仓位会落给低波），
-        # 已知且用户接受，上线前需要重新跑一次回测确认新数字。
+        # 已删除的旁路（红灯二次判断 / industry_budget 显式覆盖 /
+        # industry_empty_stock_cap 在股票空仓时把 ETF 预算放大到 0.8 /
+        # industry_budget_cap 给 ETF 预算再封一次顶）见 docs/decisions.md
+        # 「2026-12-15 合成层旁路清理」。ETF 预算现在唯一来源就是下面的
+        # equity_budget(灯,风格)，单只上限唯一来源是 fit 的 per_code_cap。
         stock_budget = stock_room
-        room_cap = book.get("industry_budget_cap")
         industry_room = equity_budget(
             light_now,
             str(results.get("style_regime") or "neutral"),
             (cfg.get("book_regime") or {}).get("equity_scale"),
         )
-        if room_cap is not None:
-            industry_room = min(industry_room, float(room_cap))
         industry = fit_industry_beside_stocks(
             industry,
             stocks,
             _sector_by_code(signals_df),
-            {code: weight for code, weight in current.items() if code in {normalize_code(c) for c in INDUSTRY_ETFS}},
+            {code: weight for code, weight in current.items() if code in industry_codes},
             industry_room,
+            etf_sw2=etf_sector_map(cfg),
+            per_code_cap=book.get("max_weight"),
         )
-        # fit_industry_beside_stocks 只保证 ETF 之间的相对比例和总预算
-        # （industry_room），不会单独限制某一只的最终权重：选中的 ETF 数
-        # 越少，industry_room 越大（比如空仓时的 0.8），单只实际分到的权重
-        # 就会被等比放大，可能远超 book_regime.max_weight 这个"每只上限"
-        # 配置本来的意图（实测过 2026-05-14：只选中 1 只 ETF 时，它吃满了
-        # 整个 0.8 的 room，而不是被压在 0.2）。这里按同一个配置键在最终
-        # 权重上再封一次顶，多出来的部分不强行摊给其它 ETF（没有"自由"的
-        # 标的可分，cap_weights 就按原样留着不动），缩小后的 industry 总
-        # 和会让 combine_by_light 的 residual 变大，自然把这部分让给低波，
-        # 不需要在这里手工再分配一次。
-        etf_max_weight = book.get("max_weight")
-        if etf_max_weight is not None:
-            try:
-                cap = float(etf_max_weight)
-            except (TypeError, ValueError):
-                cap = None
-            if cap is not None and 0 < cap < 1:
-                etf_codes = {normalize_code(c) for c in INDUSTRY_ETFS}
-                etf_part = {c: w for c, w in industry.items() if c in etf_codes}
-                if etf_part:
-                    industry = {**industry, **cap_weights(etf_part, cap)}
         target = combine_by_light(grade, stocks, industry, low_vol)
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         # 2026-12-12 删除：账户净值回撤刹车（drawdown_brake / _note_drawdown_
@@ -2030,8 +1998,7 @@ class StrategyPipeline(SignalFunnelMixin):
         if respect_band and current and not must_sell_stocks and not held_must_exit:
             band = float(book_cfg.get("rebalance_band", REBALANCE_BAND))
             min_util = float(book_cfg.get("min_utilization", MIN_UTILIZATION))
-            risky_gap = _risky_sum(current, is_risky) - _risky_sum(target, is_risky)
-            if risky_gap <= band + 1e-12 and not needs_book_trade(
+            if should_keep_positions(
                 current, target, band=band, min_utilization=min_util
             ):
                 keep = current_positions.copy() if current_positions is not None else holdings_frame(current)

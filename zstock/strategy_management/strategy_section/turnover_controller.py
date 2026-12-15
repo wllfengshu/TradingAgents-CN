@@ -29,6 +29,36 @@ from zstock.common.book_codes import FEE_FREE_CODES
 logger = logging.getLogger(__name__)
 
 
+def should_keep_positions(
+    current: Dict[str, float],
+    target: Dict[str, float],
+    *,
+    band: float,
+    min_utilization: float,
+) -> bool:
+    """目标仓和当前仓差别足够小时返回 True（=今天不动）。
+
+    这是合成之后的唯一"要不要动"判断，从 pipeline 里抽出来，规则本身没有
+    变化：风险腿（股票+行业ETF）合计差不超过 band，且逐标的差异都没到
+    min_utilization 的门槛，就保留现状。
+
+    放在这里而不是 pipeline，是因为它和本模块的 buffer/最短持有属于同一类
+    决策（"什么时候值得付一笔换手成本"），不应该一个在合成层、一个在换手层。
+    """
+    from zstock.strategy_management.market_book import needs_book_trade
+    from zstock.strategy_management.sleeve_combine import is_risky
+
+    risky_gap = sum(w for c, w in current.items() if is_risky(c)) - sum(
+        w for c, w in target.items() if is_risky(c)
+    )
+    if risky_gap > band + 1e-12:
+        return False
+    return not needs_book_trade(
+        current, target, band=band, min_utilization=min_utilization
+    )
+
+
+
 class TurnoverController:
     """Buffer 机制 + 最短持有 + 成本估算。"""
 

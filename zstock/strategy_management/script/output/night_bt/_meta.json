@@ -2,7 +2,7 @@
   "suite": "night",
   "workers": 3,
   "n_experiments": 7,
-  "started_at": "2026-12-14T21:52:01",
+  "started_at": "2026-12-15T12:22:01",
   "ids": [
     "year_2020",
     "year_2021",
@@ -12,7 +12,7 @@
     "year_2025",
     "year_2026"
   ],
-  "finished_at": "2026-12-14T22:16:54",
+  "finished_at": "2026-12-15T12:52:02",
   "ok": 7,
   "error": 0
 }

@@ -110,8 +110,15 @@ def _book_experiments() -> List[Dict[str, Any]]:
     return out
 
 
-def _night_experiments() -> List[Dict[str, Any]]:
-    """冷启动分段 + 回撤锁敏感性（E4 已落地为默认，这里只覆盖要测的旋钮/区间）。"""
+def _night_all_experiments() -> List[Dict[str, Any]]:
+    """冷启动分段 + 参数敏感性（含一次性实验组）的完整清单。
+
+    注意：这个函数同时包含"夜间生产口径"和"参数敏感性实验"两类，对外的
+    两个入口是 `_night_experiments`（只留生产口径）和
+    `_night_experiment_sweep`（只留实验组）——按 id 后缀区分，避免把同一份
+    长清单复制两遍。之前实验组直接混在 night 套件里，夜间默认就会跑一堆
+    只用于一次性验证的组。
+    """
     raw = [
         # —— 冷启动：对齐「分年公平比较」——
         {"id": "cold_2025_2026", "start": "2025-01-01", "end": END_DEFAULT, "book_regime": {}},
@@ -225,6 +232,31 @@ def _night_experiments() -> List[Dict[str, Any]]:
     return out
 
 
+# 参数敏感性/一次性实验组的 id 后缀：night 套件默认不跑它们。
+#   _combo     —— ETF 轮动排序分改 "combo"（样本外 IC 验证用）
+#   _relgate01 —— industry_rel_index_gate 0→0.01（已采纳为默认，保留作复核）
+#   _vol20     —— vol_target 25%→20%（已验证无差异，保留作记录）
+_EXPERIMENT_SUFFIXES = ("_combo", "_relgate01", "_vol20")
+
+
+def _night_experiments() -> List[Dict[str, Any]]:
+    """夜间生产口径：冷启动分段 + 年度分段 + 硬止损开关，不含参数扫描。"""
+    return [
+        e
+        for e in _night_all_experiments()
+        if not str(e.get("id", "")).endswith(_EXPERIMENT_SUFFIXES)
+    ]
+
+
+def _night_experiment_sweep() -> List[Dict[str, Any]]:
+    """参数敏感性实验组，按需用 `--suite experiment` 单独跑。"""
+    return [
+        e
+        for e in _night_all_experiments()
+        if str(e.get("id", "")).endswith(_EXPERIMENT_SUFFIXES)
+    ]
+
+
 _XS_BULL_SECTOR_10 = [
     {"field": "f21_rps_10d", "weight": 0.45, "polarity": "positive"},
     {"field": "f28_consistency", "weight": 0.35, "polarity": "positive"},
@@ -317,6 +349,14 @@ SUITES: Dict[str, Suite] = {
         description="冷启动分段 + 回撤锁敏感性过夜回测",
         out_subdir="night_bt",
         experiments_fn=_night_experiments,
+        extra_summary_fields=("book_regime", "exit_rules"),
+        year_stats_years=range(2020, 2027),
+    ),
+    "experiment": Suite(
+        key="experiment",
+        description="参数敏感性实验（night 生产口径不含）",
+        out_subdir="night_exp",
+        experiments_fn=_night_experiment_sweep,
         extra_summary_fields=("book_regime", "exit_rules"),
         year_stats_years=range(2020, 2027),
     ),

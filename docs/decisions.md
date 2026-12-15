@@ -1188,3 +1188,96 @@ controller_gets_real_etf_fee_rate`，直接构造`StrategyPipeline()`（不经�
 `Backtester`）验证它自己的`TurnoverController`现在能拿到正确的、独立于
 股票的ETF费率，并验证`_apply_config_override`能独立覆盖这个值。全量回归
 698 passed。
+
+## 2026-12-15 合成层旁路清理（代码注释迁入本文档）
+
+合成层的职责固定为三件事：**按预算裁剪、跨腿去重、补齐到 1**。所有"绕开
+统一公式、按当天内层结果另开一条判断路径"的分支都在这里登记，代码里只留
+一行指针，避免注释越积越长、最后和代码不同步。
+
+### 已删除的分支
+
+- **yellow_no_industry**（2026-12-13 删除）：黄灯时无条件清空 ETF 轮动结果。
+  与 `equity_budget` 算出的黄灯预算（0.5，不是 0）矛盾，是绕开统一公式单开
+  的判断；`book_regime` 里从未配置该键，属死代码。
+- **sleeve_lock / sleeve_lock_drops_industry**（2026-12-12 删除）：由
+  `stock_sleeve_lock` / `stock_sleeve_drawdown_lock` 驱动，两个键已整段删除，
+  分支恒不触发。
+- **drawdown_brake / _note_drawdown_scale**（2026-12-12 删除）：按用户要求
+  不根据账户自身盈亏做判断，只靠每个标的自己管好自己（个股硬止损/移动止盈、
+  ETF/黄金各自的止损）。合成的风险缩放只剩波动率刹车一个输入，它看的是
+  沪深300 自己的波动率分位，属领先信号，不依赖账户表现。
+- **industry_budget 显式覆盖**（2026-12-13 删除）：让 ETF 预算绕开
+  `equity_budget(灯,风格)` 这个唯一公式；配置一直是 null，从未启用。
+- **industry_empty_stock_cap（股票空仓时 ETF 预算跳到 0.8）**（2026-12-13
+  删除）：让 ETF 预算因为"股票 sleeve 今天没选出候选"这个**内层信号**而放大，
+  属于跨层耦合。删除后 ETF 预算永远只由 `equity_budget` 得出，多余的仓位
+  自然落给低波。**这是一次会改变历史回测数字的改动**（股票空仓的交易日 ETF
+  不再吃到放大预算），已确认并重跑验证。
+- **红灯二次判断**（2026-12-13 删除）：`if light == "red": stocks = {}; industry
+  = {}` 在公式已得出同一结论之后，又用灯色字符串比较重算一次。红灯的唯一
+  判断点保留在 `sleeve_combine.combine_by_light`。
+
+### 2026-12-15 追加
+
+- 跨 sleeve 去重从低波层上移到 `sleeve_combine.cross_sleeve_blocked`。
+- "今天要不要动"的判断从 pipeline 移到 `turnover_controller.should_keep_positions`。
+- 行业 ETF 最短持有天数的读取从 pipeline 移到
+  `rotation.resolve_min_hold_days`（配置键暂不变，支持未来的
+  `book_regime.industry_etf.min_hold_days` 分节写法）。
+- "无数据源时停泊国债"从 pipeline 的字面量移到 `strategy_low.park_weights`。
+- 参数敏感性实验组从 `night` 套件拆到 `--suite experiment`，夜间默认不再跑。
+
+## 2026-12-15 资产类型判定收敛 + 指数归类修复
+
+### 变更
+
+- 新增 `zstock/common/asset_kind.py`：`classify(code, universe=None)` 作为
+  资产类型的**唯一入口**，`is_stock` / `is_risky` / `sleeve_of` 都是它的薄封装；
+  `universe` 可选，为将来"以当日配置的行业 ETF 池为准"预留。
+- `sleeve_combine` 里原来的名单推导（`_NOT_STOCK = 行业ETF ∪ 债金 ∪ {399300}`）
+  删掉，改为调用 `asset_kind`。历史上 2026-12-10 银行事件（银行不在名单里被
+  当成个股）在结构上不再可能发生。
+- **行为变更**：指数从"只有 399300"扩到 `book_codes.MARKET_INDEXES`
+  （沪深300 / 深证成指 399001 / 创业板指 399006 / 科创50 000688 / 北证50
+  899050）。旧规则下后四个会被判成个股（可交易、计入风险仓），一旦进入
+  持仓表就会被换手缓冲、移动止盈、强制退出路径当作可交易标的处理。
+- `sleeve_of` 仍把指数归入 `low_vol_or_bond_or_gold` 桶——这是既有的归因
+  口径（指数不占风险仓），本次不动。
+
+### 验证
+
+- `test/common/test/test_asset_kind.py`：全部已知代码 + 2000 个随机 6 位代码
+  与旧实现逐码比对（指数除外，单独断言），另加 `universe` 覆盖能力用例。
+- 2025 回测曲线 MD5 `93C111D5D168A540E094FD2E463F8B00`、2026 回测曲线 MD5
+  `437583B1790D20E53E365484E75D5AAC`，均与变更前逐位一致——确认这四个指数
+  从未进入过持仓，本次修复不改变任何历史结果，只堵住了潜在误判。
+
+## 2026-12-15 分层契约收口（A1/A3/A4/B2/B3/C1/C2/C3 + A2）
+
+### 变更（全部不改策略语义）
+
+- **A1** 跨腿去重上移到 `sleeve_combine.cross_sleeve_blocked`，低波层不再知道
+  ETF 轮动层选了谁。
+- **A3** "今天要不要动"抽到 `turnover_controller.should_keep_positions`，
+  pipeline 只调用一次。
+- **A4** 行业 ETF 最短持有改由 `rotation.resolve_min_hold_days` 读取，预留
+  `book_regime.industry_etf.min_hold_days` 分节写法（旧键仍兼容）。
+- **B2** `book_codes.industry_etfs(params)` / `book_ohlcv_codes(params)`：
+  JSON 的 `book_regime.industry_etfs` 成为唯一生效来源，模块常量只作兜底；
+  两者不一致时打一次 warning。`sync_ohlcv --book-only` 的清单随之动态化。
+- **B3** `sleeve_combine.etf_sector_map(params)`：ETF→申万二级映射支持用
+  `book_regime.industry_etf_sectors` 覆盖；映射缺失不再静默，打 warning。
+- **A2** `fit_industry_beside_stocks(per_code_cap=...)`：单只上限（
+  `book_regime.max_weight`）从 pipeline 的后置封顶下沉到分配函数，复用
+  `market_book.cap_weights` 保证等价。纠正了旧注释的错误说法——`cap_weights`
+  会把超出部分按比例分给未达上限的 ETF，不是"原样留着不动"。
+- **C1/C2/C3** combo 排序器迁到 `strategy_etf/rankers.py`；夜间脚本拆成
+  `night`(生产) / `experiment`(实验) 两套；已删旁路的说明沉到本文件。
+
+### 验证
+
+全部改动后 2025 / 2026 回测曲线 MD5 仍为
+`93C111D5D168A540E094FD2E463F8B00` / `437583B1790D20E53E365484E75D5AAC`，
+与改造前逐位一致；全量单测 804 passed（4 个 akshare 联网用例失败，为既有
+环境问题）。结论：本轮是纯结构调整，未改变任何历史策略结果。

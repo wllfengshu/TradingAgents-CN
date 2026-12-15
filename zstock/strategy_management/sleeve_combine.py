@@ -6,29 +6,47 @@
 
 from __future__ import annotations
 
-from typing import Dict, Mapping
+import logging
+from typing import Dict, Iterable, Mapping, Optional
 
-from zstock.common.book_codes import INDEX_CODE, INDUSTRY_ETFS, T0_CODES
+from zstock.common import asset_kind
+from zstock.common.book_codes import INDUSTRY_ETFS
 from zstock.common.utils.common_utils import normalize_code
 
+logger = logging.getLogger(__name__)
+
 _INDUSTRY = {normalize_code(c) for c in INDUSTRY_ETFS}
-# 2026-12-13：银行（512800）已经并入 INDUSTRY_ETFS（见 book_codes.py 的改动
-# 说明），现在靠"是否在 INDUSTRY_ETFS 里"就能正确排除它，不用再像
-# 2026-12-10 那次（银行当时退出轮动池、只留在低波）那样单独 union 一次——
-# 那次教训是：银行一旦不在 INDUSTRY_ETFS 里，又没有显式加进这个集合，
-# is_stock() 会把它误判成个股，混进换手缓冲/移动止盈/强制退出这些本该只
-# 处理截面个股的逻辑里（2026-12-10 复盘 2025/2026 回测年化双双下滑才发现）。
-_NOT_STOCK = _INDUSTRY | set(T0_CODES) | {INDEX_CODE}
-
-
 def is_stock(code: str) -> bool:
-    return normalize_code(code) not in _NOT_STOCK
+    """是否为截面个股。
+
+    类型判定统一走 `asset_kind.classify`（zstock/common/asset_kind.py 是唯一
+    入口）。2026-12-10 的教训：以前这里靠"不在 INDUSTRY_ETFS ∪ 债金 ∪ 指数
+    里"反推，银行退出轮动池时名单没同步，行业 ETF 被当成个股混进换手缓冲/
+    移动止盈/强制退出，回测年化双双下滑。
+    """
+    return asset_kind.is_stock(code)
 
 
 def is_risky(code: str) -> bool:
-    """股票和行业 ETF。低波债基、黄金不在这里。"""
-    code = normalize_code(code)
-    return is_stock(code) or code in _INDUSTRY
+    """股票和行业 ETF 属风险仓；低波债基、黄金、指数不算。"""
+    return asset_kind.is_risky(code)
+
+
+def cross_sleeve_blocked(
+    industry: Mapping[str, float],
+    stop_codes: Iterable[str] = (),
+) -> set:
+    """低波 sleeve 今天不能买的代码：行业 ETF 已选中的 + 今日触发止损的。
+
+    跨 sleeve 去重是合成层的职责——低波层只按自己的趋势判断选标的，不需要
+    知道 ETF 轮动层今天选了什么。行业 ETF 本来就不在低波候选池里，所以这里
+    并上全部止损代码是安全的（等价于原先"只并黄金"那一条，只是不再需要
+    合成层知道"低波里只有黄金会被止损"这个内层细节）。
+    """
+    blocked = {normalize_code(str(code)) for code in (industry or {})}
+    blocked |= {normalize_code(str(code)) for code in (stop_codes or ())}
+    blocked.discard("")
+    return blocked
 
 
 def sleeve_of(code: str) -> str:
@@ -37,12 +55,7 @@ def sleeve_of(code: str) -> str:
     只用于回测归因诊断（backtester.py 的 _apply_hard_stops 按 sleeve 拆
     day_return），不参与任何权重分配或交易决策。
     """
-    code = normalize_code(code)
-    if code in _INDUSTRY:
-        return "industry_etf"
-    if is_stock(code):
-        return "stock"
-    return "low_vol_or_bond_or_gold"
+    return asset_kind.sleeve_of(code)
 
 
 _ETF_SW2 = {
@@ -69,13 +82,38 @@ def _sw2_name(sector: str) -> str:
     return text[3:] if text.startswith("SW2") else text
 
 
-def theme_key(sector: str) -> str:
-    """申万二级对应到七只行业 ETF 的哪一类。对不上的返回空。"""
+def etf_sector_map(params: Optional[Mapping] = None) -> Dict[str, set]:
+    """行业 ETF → 申万二级名称集合。
+
+    2026-12-15：映射以前只以模块常量 `_ETF_SW2` 的形式存在，数据源调整申万
+    二级命名后这里对不上，屏蔽同行业暴露会**静默失效**（不报错，只是不再屏蔽）。
+    现在支持用 `book_regime.industry_etf_sectors` 覆盖/补充，并且对"池内有
+    ETF 但映射缺失"的情况打 warning，让失效可见。
+    """
+    mapping = {code: set(names) for code, names in _ETF_SW2.items()}
+    if isinstance(params, Mapping):
+        book = params.get("book_regime")
+        if isinstance(book, Mapping):
+            extra = book.get("industry_etf_sectors")
+            if isinstance(extra, Mapping):
+                for code, names in extra.items():
+                    try:
+                        mapping[normalize_code(str(code))] = {str(n) for n in names}
+                    except TypeError:
+                        continue
+    return mapping
+
+
+def theme_key(sector: str, mapping: Optional[Mapping[str, set]] = None) -> str:
+    """申万二级对应到哪只行业 ETF。对不上的返回空。"""
     name = _sw2_name(sector)
-    for etf, names in _ETF_SW2.items():
+    for etf, names in (mapping or _ETF_SW2).items():
         if name in names:
             return etf
     return ""
+
+
+_warned_unmapped: set = set()
 
 
 def fit_industry_beside_stocks(
@@ -86,11 +124,19 @@ def fit_industry_beside_stocks(
     room: float,
     *,
     refill: bool = True,
+    etf_sw2: Optional[Mapping[str, set]] = None,
+    per_code_cap: Optional[float] = None,
 ) -> Dict[str, float]:
     """不买和手里股票同一类的行业 ETF。
 
     入选名单没变时沿用已有权重。refill 为真时，剩下的行业 ETF 占满 room。
     refill 为假时，被去掉的那一部分不转给其他行业 ETF，留给低波。
+
+    `per_code_cap` 是单只上限（对应 `book_regime.max_weight`）。2026-12-15：
+    这个上限以前落在 pipeline 里对结果"再封一次顶"，和本函数的预算分配是
+    两个 owner；现在下沉到这里，预算与单只上限同源。实现直接复用
+    `market_book.cap_weights`（超出上限的部分按比例分给未达上限的 ETF，
+    没有可分的就留给低波），与原先的后置封顶完全等价，不改变历史结果。
     """
     try:
         budget = float(room)
@@ -98,11 +144,12 @@ def fit_industry_beside_stocks(
         budget = 0.0
     if budget <= 1e-12:
         return {}
+    mapping = etf_sw2 or _ETF_SW2
     themes = {_sw2_name(sector_by_code.get(code, "")) for code in stocks}
     themes.discard("")
     blocked = {
         etf
-        for etf, names in _ETF_SW2.items()
+        for etf, names in mapping.items()
         if themes & names
     }
     raw = {
@@ -110,6 +157,14 @@ def fit_industry_beside_stocks(
         for code, weight in _clean(industry).items()
         if code in _INDUSTRY
     }
+    unmapped = [c for c in raw if c not in mapping and c not in _warned_unmapped]
+    if unmapped:
+        _warned_unmapped.update(unmapped)
+        logger.warning(
+            "行业 ETF 缺少申万二级映射，无法屏蔽同行业暴露：%s（可在 "
+            "book_regime.industry_etf_sectors 补充）",
+            sorted(unmapped),
+        )
     raw_total = sum(raw.values())
     fresh = {code: weight for code, weight in raw.items() if code not in blocked}
     held = {
@@ -126,7 +181,17 @@ def fit_industry_beside_stocks(
     if allowed <= 1e-12:
         return {}
     scale = allowed / chosen_total
-    return {code: weight * scale for code, weight in chosen.items()}
+    out = {code: weight * scale for code, weight in chosen.items()}
+    if per_code_cap is not None:
+        try:
+            cap_value = float(per_code_cap)
+        except (TypeError, ValueError):
+            cap_value = 0.0
+        if 0 < cap_value < 1:
+            from zstock.strategy_management.market_book import cap_weights
+
+            out = cap_weights(out, cap_value)
+    return out
 
 
 def inverse_vol_weights(

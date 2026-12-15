@@ -30,6 +30,7 @@ from zstock.common.book_codes import BOOK_OHLCV_CODES
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
 from zstock.factor_management.factors_etf import EtfFactors
+from zstock.strategy_management.strategy_etf.rankers import combo_rank_scores
 
 logger = logging.getLogger(__name__)
 
@@ -143,39 +144,19 @@ def industry_targets(
     # 准入条件完全不变）。显式传 "combo" 才会启用，默认 "momentum" 行为
     # 和改动前完全一致。
     rank_score_mode = str(cfg.get("industry_rank_score", "momentum") or "momentum")
-    combo_rank: Dict[str, float] = {}
-    if rank_score_mode == "combo":
-        raw_vals: Dict[str, Dict[str, float]] = {}
-        for code in industry_etfs:
-            series = closes.get(code) or []
-            i = end_i(closes, code)
-            if i < 0 or not is_ready(closes, code, i, params=params):
-                continue
-            vals: Dict[str, float] = {}
-            mom_v = EtfFactors.etf_mom(series, i, mom_window)
-            if mom_v is not None:
-                vals["mom"] = mom_v
-            vol_adj_v = EtfFactors.etf_mom_vol_adj(series, i, mom_window, vol_window)
-            if vol_adj_v is not None:
-                vals["vol_adj"] = vol_adj_v
-            trend_v = EtfFactors.etf_trend_consistency(series, i, mom_window)
-            if trend_v is not None:
-                vals["trend"] = trend_v
-            if vals:
-                raw_vals[code] = vals
-
-        def _pct_rank(key: str) -> Dict[str, float]:
-            items = sorted(
-                ((c, v[key]) for c, v in raw_vals.items() if key in v),
-                key=lambda x: x[1],
-            )
-            n = len(items)
-            return {c: (idx + 1) / n for idx, (c, _) in enumerate(items)} if n else {}
-
-        rank_tables = [_pct_rank("mom"), _pct_rank("vol_adj"), _pct_rank("trend")]
-        for code in raw_vals:
-            parts = [tbl[code] for tbl in rank_tables if code in tbl]
-            combo_rank[code] = sum(parts) / len(parts) if parts else 0.0
+    # 排序分口径：默认纯动量（下面直接用 etf_ret），"combo" 才额外算组合分。
+    # 具体算法在 rankers.py，这里只按名字取结果，主流程保持"门槛→排序→选谁"。
+    combo_rank = (
+        combo_rank_scores(
+            closes,
+            industry_etfs,
+            mom_window=mom_window,
+            vol_window=vol_window,
+            params=params,
+        )
+        if rank_score_mode == "combo"
+        else {}
+    )
     if not any(closes.get(code) for code in industry_etfs):
         return {}
     held_set = [code for code in (held or []) if code in industry_etfs]
@@ -290,6 +271,27 @@ def industry_targets(
         for code in list(targets):
             targets[code] *= shrink
     return {code: weight for code, weight in targets.items() if weight > 1e-8}
+
+
+def resolve_min_hold_days(params=None) -> int:
+    """行业 ETF 最短持有天数（日历日）。
+
+    归属本模块：这是 ETF 轮动自己的持有周期，不是灯/风格层的仓位参数，
+    所以读数也放在这里，pipeline 不再直接翻 `book_regime` 的键。
+
+    配置位置暂时仍是 `book_regime.industry_min_hold_days`（保持现有 JSON 与
+    回测口径不变）；同时支持未来的分节写法 `book_regime.industry_etf.
+    min_hold_days`，两者都给时以分节为准。
+    """
+    from zstock.strategy_management.market_book import resolve_book_cfg
+
+    cfg = resolve_book_cfg(params)
+    section = cfg.get("industry_etf") or {}
+    raw = section.get("min_hold_days", cfg.get("industry_min_hold_days", 0))
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 class IndustryEtfStrategy:

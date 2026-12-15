@@ -162,3 +162,49 @@ def test_inverse_vol_keeps_the_total_and_cuts_the_wilder_name():
     assert abs(sum(weights.values()) - 0.5) < 1e-8
     assert abs(weights["600000"] - (1.0 / 3.0)) < 1e-8
     assert abs(weights["600001"] - (1.0 / 6.0)) < 1e-8
+
+
+def test_industry_per_code_cap_shrinks_instead_of_redistributing():
+    """A2：单只上限下沉到分配函数后，行为与旧的后置封顶完全一致。
+
+    只选中 1 只 ETF、room=0.8、cap=0.2 时，结果是 0.2（不是吃满 0.8，
+    也不是把 0.6 摊给别的 ETF——没有别的 ETF 可摊，剩余留给低波）。
+    """
+    fitted = fit_industry_beside_stocks(
+        {"512880": 1.0},
+        stocks={},
+        sector_by_code={},
+        held_industry={},
+        room=0.8,
+        per_code_cap=0.2,
+    )
+    assert abs(fitted["512880"] - 0.2) < 1e-8
+    assert abs(sum(fitted.values()) - 0.2) < 1e-8
+
+
+def test_industry_per_code_cap_matches_legacy_post_cap():
+    """多只 ETF：分配时封顶 == 先分配再逐只封顶（旧 pipeline 的做法）。"""
+    from zstock.strategy_management.market_book import cap_weights
+
+    industry = {"512880": 0.5, "512480": 0.3, "512400": 0.2}
+    room, cap = 0.8, 0.25
+    new = fit_industry_beside_stocks(
+        industry,
+        stocks={},
+        sector_by_code={},
+        held_industry={},
+        room=room,
+        per_code_cap=cap,
+    )
+    legacy_base = fit_industry_beside_stocks(
+        industry,
+        stocks={},
+        sector_by_code={},
+        held_industry={},
+        room=room,
+    )
+    legacy = cap_weights(legacy_base, cap)
+    assert set(new) == set(legacy)
+    for code in new:
+        assert abs(new[code] - legacy[code]) < 1e-8
+

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+from typing import Any, Dict, Optional
+
 from zstock.common.utils.common_utils import normalize_code
 
 INDUSTRY_ETFS: tuple[str, ...] = (
@@ -46,6 +49,17 @@ POLICY = "511520"  # 政金债 ETF
 # 脚本）还按名字引用它。
 BANK = "512800"
 INDEX_CODE = "399300"
+# 指数全集（不能当个股交易）。2026-12-15：此前只有 INDEX_CODE 被当作指数，
+# 深证成指/创业板指/科创50/北证50 在旧的名单推导里会被判成"个股"，一旦它们
+# 进入持仓表就会被换手缓冲、移动止盈当成可交易标的处理。这里补全，
+# 作为 asset_kind.classify 的唯一指数来源。
+MARKET_INDEXES: tuple[str, ...] = (
+    INDEX_CODE,   # 沪深300
+    "399001",     # 深证成指
+    "399006",     # 创业板指
+    "000688",     # 科创50
+    "899050",     # 北证50
+)
 PARK_BONDS = frozenset({BOND, BOND_FALLBACK})
 # 场内债基/黄金：回测按免佣金、免印花税（实盘常见零佣或极低摩擦）
 FEE_FREE_CODES: frozenset[str] = frozenset(
@@ -63,6 +77,48 @@ BOOK_OHLCV_CODES: tuple[str, ...] = (
     POLICY,
 )
 
+_logger = logging.getLogger(__name__)
+_divergence_warned = False
+
+
+def industry_etfs(params: Optional[Dict[str, Any]] = None) -> tuple[str, ...]:
+    """行业 ETF 轮动池：配置优先，缺失时回退模块常量。
+
+    2026-12-15：此前池子在 `INDUSTRY_ETFS` 和 JSON
+    `book_regime.industry_etfs` 里各存一份，改一边另一边不跟着变，而且不会
+    报错——改 JSON 之后行情拉取、止损判定、同行业屏蔽仍按旧名单走。现在行为
+    路径统一以配置为准，常量只作"配置缺失"时的默认值。两边不一致时打一次
+    warning，提示常量已过期。
+    """
+    global _divergence_warned
+    if isinstance(params, dict):
+        book = params.get("book_regime")
+        if isinstance(book, dict):
+            codes = book.get("industry_etfs")
+            if codes:
+                resolved = tuple(str(c) for c in codes)
+                if not _divergence_warned:
+                    cfg = {normalize_code(c) for c in resolved}
+                    const = {normalize_code(c) for c in INDUSTRY_ETFS}
+                    if cfg != const:
+                        _logger.warning(
+                            "行业 ETF 池配置与模块常量不一致（配置优先）："
+                            "仅配置有 %s，仅常量有 %s；如属长期变更请同步 "
+                            "book_codes.INDUSTRY_ETFS",
+                            sorted(cfg - const) or "-",
+                            sorted(const - cfg) or "-",
+                        )
+                        _divergence_warned = True
+                return resolved
+    return INDUSTRY_ETFS
+
+
+def book_ohlcv_codes(params: Optional[Dict[str, Any]] = None) -> tuple[str, ...]:
+    """Book 行情清单：行业 ETF 跟随配置，指数/债/金固定。"""
+    pool = industry_etfs(params)
+    return (INDEX_CODE, *pool, BOND, BOND_FALLBACK, BOND30, GOLD, POLICY)
+
+
 def is_t0(code: str) -> bool:
     """国债 / 政金债 / 黄金可以当天买卖。"""
     return normalize_code(str(code)) in T0_CODES
@@ -70,6 +126,8 @@ def is_t0(code: str) -> bool:
 
 __all__ = [
     "INDUSTRY_ETFS",
+    "industry_etfs",
+    "book_ohlcv_codes",
     "BOND",
     "BOND_FALLBACK",
     "BOND30",
@@ -77,6 +135,7 @@ __all__ = [
     "POLICY",
     "BANK",
     "INDEX_CODE",
+    "MARKET_INDEXES",
     "PARK_BONDS",
     "FEE_FREE_CODES",
     "T0_CODES",

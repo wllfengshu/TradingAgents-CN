@@ -52,7 +52,7 @@
       "cap": 0.4
     },
     "_comment_industry_budget_removed": "2026-12-13 删除：industry_budget（显式覆盖ETF预算，从未启用过，null）和 industry_empty_stock_cap（股票sleeve当天空仓时ETF预算跳到固定0.8，当前确实生效）。两者都让ETF预算绕开equity_budget(灯,风格)这一个公式——按用户要求，ETF预算现在永远只从这一个公式算出，不再因为股票sleeve今天选出候选没有而改变自己的预算。这会改变股票空仓交易日的历史回测数字（ETF不再额外吃到放大的预算，多出来的仓位转给低波），已知且用户接受，详见 docs/decisions.md。",
-    "industry_budget_cap": 0.4,
+    "_comment_industry_budget_cap_removed": "2026-12-15 删除 industry_budget_cap（原值 0.4）：它给 ETF 预算再封一次顶，与 equity_scale.cap 职责重叠；数值上等于 equity_scale.cap，当前不改变任何结果。现在 ETF 预算唯一来源是 equity_budget(灯,风格)，单只上限唯一来源是 book_regime.max_weight（在分配时生效）。",
     "sector_name_cap": 1,
     "mom_window": 20,
     "vol_window": 20,

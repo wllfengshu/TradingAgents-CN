@@ -23,7 +23,7 @@ class OrderGenerator:
     """订单黑盒：generate_orders / lots_from_positions / persist_orders。"""
 
     # 2026-12-12 新增：下单前最后一道硬性风控上限，独立于策略层自己的权重计算
-    # （max_weight_per_stock / industry_budget_cap 等都在 strategy_management 里，
+    # （max_weight_per_stock / book_regime.max_weight 等都在 strategy_management 里，
     # 一旦那边的计算出 bug——比如本该 20% 却算成 60%，但仍 ≤100% 总资金，
     # _cap_buys_to_cash 这种"不超过总资产"的检查挡不住——这里再兜底砍一次。
     # 阈值按用户要求写死在这里：单股票 10%、单行业 ETF 20%。注意这比策略层自己

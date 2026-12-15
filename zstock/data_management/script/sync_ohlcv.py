@@ -461,9 +461,15 @@ async def main(argv: List[str] | None = None):
     await qs.ensure_indexes()
 
     t0 = datetime.now()
-    from zstock.common.book_codes import BOOK_OHLCV_CODES, INDEX_CODE
+    from zstock.common.book_codes import INDEX_CODE, book_ohlcv_codes
+    from zstock.common.config.strategy_config import load_strategy_params
 
-    book_extras = [str(c) for c in BOOK_OHLCV_CODES if str(c) != str(INDEX_CODE)]
+    # 2026-12-15：清单跟随配置里的行业 ETF 池，不再只认模块常量
+    book_extras = [
+        str(c)
+        for c in book_ohlcv_codes(load_strategy_params())
+        if str(c) != str(INDEX_CODE)
+    ]
     explicit = [c.strip() for c in str(args.codes or "").split(",") if c.strip()]
     if args.book_only:
         all_codes = list(dict.fromkeys(book_extras))

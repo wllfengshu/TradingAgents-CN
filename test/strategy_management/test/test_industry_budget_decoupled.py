@@ -63,7 +63,6 @@ async def test_industry_room_independent_of_stock_budget_usage():
             "book_regime": {
                 "enabled": True,
                 "equity_scale": EQUITY_SCALE,
-                "industry_budget_cap": None,
             },
             "final_score": {"top_k": 4, "entry_confirm_days": 1},
             "portfolio": {"max_weight_per_stock": 0.1},
@@ -123,7 +122,6 @@ async def test_industry_room_no_longer_widens_when_stock_sleeve_is_empty():
             "book_regime": {
                 "enabled": True,
                 "equity_scale": EQUITY_SCALE,
-                "industry_budget_cap": None,
             },
             "final_score": {"top_k": 4, "entry_confirm_days": 1},
             "portfolio": {"max_weight_per_stock": 0.1},
