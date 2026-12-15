@@ -37,7 +37,9 @@ def test_fetch_ohlcv_index_and_stock(hs300_ohlcv, stock_ohlcv_by_code, monkeypat
     ]
 
     class FakeAk:
-        def stock_zh_index_daily(self, symbol):
+        # 新浪指数日线的函数名随 akshare 版本变化，fetch_index_daily 会先试
+        # index_zh_daily_sina 再退回 stock_zh_index_daily（本机 1.18.94 只有后者）。
+        def index_zh_daily_sina(self, symbol):
             assert "399300" in symbol
             return idx
 
@@ -66,7 +68,7 @@ def test_fetch_ohlcv_index_and_stock(hs300_ohlcv, stock_ohlcv_by_code, monkeypat
         def stock_zh_a_hist_sina(self, symbol, period, start_date, end_date, adjust):
             return stock_ak
 
-        def stock_zh_index_daily(self, symbol):
+        def index_zh_daily_sina(self, symbol):
             raise AssertionError("不应走指数接口")
 
     monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk2())
@@ -82,7 +84,7 @@ def test_fetch_ohlcv_batch_and_empty(hs300_ohlcv, monkeypatch):
         def stock_zh_a_spot_em(self):
             return pd.DataFrame({"代码": ["603201"], "名称": ["常润股份"]})
 
-        def stock_zh_index_daily(self, symbol):
+        def index_zh_daily_sina(self, symbol):
             return idx
 
         def stock_zh_a_hist_sina(self, symbol, period, start_date, end_date, adjust):
@@ -178,3 +180,71 @@ def test_trade_status_single_and_batch(monkeypatch):
     assert batch["603201"]["is_limit_up"] is True
     assert batch["000060"]["is_st"] is True
     assert batch["000060"]["is_suspended"] is True
+
+
+def test_fetch_index_daily_prefix_and_shape(hs300_ohlcv, monkeypatch):
+    """fetch_index_daily：市场前缀推断（899→bj / 399→sz / 000→sh）与输出形状。
+
+    新浪指数接口（index_zh_daily_sina / stock_zh_index_daily）返回列没有
+    amount，输出也不应有 amount 列；899050（北证50）不在 is_index_code
+    集合里，降级路径靠本函数直接取数。
+    """
+    df = hs300_ohlcv.copy().rename(columns={"trade_date": "date"})
+    df = df[[c for c in ("date", "open", "high", "low", "close", "volume") if c in df.columns]]
+
+    seen_symbols = []
+
+    class FakeAk:
+        def index_zh_daily_sina(self, symbol):
+            seen_symbols.append(symbol)
+            return df
+
+    monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk())
+
+    out = aku.fetch_index_daily("899050", "2024-01-02", "2024-01-16")
+    assert seen_symbols == ["bj899050"]
+    assert not out.empty
+    assert (out["code"] == "899050").all()
+    assert "amount" not in out.columns
+    assert "preClose" in out.columns
+    # 日期过滤生效
+    dates = set(out["trade_date"].astype(str))
+    assert all("2024-01-02" <= d <= "2024-01-16" for d in dates)
+
+    aku.fetch_index_daily("399300", "2024-01-02", "2024-01-16")
+    aku.fetch_index_daily("SH000300", "2024-01-02", "2024-01-16")
+    assert seen_symbols[-2:] == ["sz399300", "sh000300"]
+
+
+def test_fetch_index_daily_legacy_func_name(hs300_ohlcv, monkeypatch):
+    """只有旧名 stock_zh_index_daily 的 akshare（如 1.18.94）也要能取到指数。
+
+    2026-12-15 指数降级整体失效就是写死新名 index_zh_daily_sina 导致的
+    AttributeError——本机装的是 1.18.94，只有旧名。
+    """
+    df = hs300_ohlcv.copy().rename(columns={"trade_date": "date"})
+    df = df[[c for c in ("date", "open", "high", "low", "close", "volume") if c in df.columns]]
+
+    seen_symbols = []
+
+    class LegacyAk:
+        def stock_zh_index_daily(self, symbol):
+            seen_symbols.append(symbol)
+            return df
+
+    monkeypatch.setattr(aku, "_get_ak", lambda: LegacyAk())
+    out = aku.fetch_index_daily("399300", "2024-01-02", "2024-01-16")
+    assert seen_symbols == ["sz399300"]
+    assert not out.empty
+    assert (out["code"] == "399300").all()
+
+
+def test_fetch_index_daily_no_func_available(monkeypatch):
+    """两个名字都不存在时返回空表而不是抛异常（降级失败由调用方按缺失处理）。"""
+
+    class NoFuncAk:
+        def stock_zh_a_spot_em(self):
+            return pd.DataFrame()
+
+    monkeypatch.setattr(aku, "_get_ak", lambda: NoFuncAk())
+    assert aku.fetch_index_daily("399300", "2024-01-02", "2024-01-16").empty

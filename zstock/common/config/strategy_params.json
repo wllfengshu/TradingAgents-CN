@@ -191,7 +191,7 @@
   },
   "style_detector": {
     "momentum_threshold": 0.10,
-    "reversal_threshold": -0.10,
+    "_comment_reversal_threshold_removed": "2026-12-15 删除：历史上 style_detector.reversal_threshold=-0.10 是死参数——_hold_style() 接收 lo 但函数体从未引用，配置里改它完全不影响风格检测结果。根 README 写「低出 20% 进反转」就是受它误导的过时描述。要让它真正生效需要重画决策表（neutral→reversal 是否也要加成交额萎缩门槛），属单独改动，本次先保守删除保持语义不变。",
     "release": 0.0,
     "min_observations": 15,
     "short_window": 20,

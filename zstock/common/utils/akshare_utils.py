@@ -86,6 +86,109 @@ def _build_name_cache(ak) -> Dict[str, str]:
     return {}
 
 
+# 新浪指数日线接口在不同 akshare 版本里名字不一样：本机 1.18.94 只有
+# stock_zh_index_daily，部分版本改名为 index_zh_daily_sina。写死任何一个都会
+# 让另一个环境直接 AttributeError（2026-12-15 指数降级路径整体失效就是这个
+# 原因），所以按可用性探测，先试新名字再退回旧名字。
+_SINA_INDEX_DAILY_FUNCS = ('index_zh_daily_sina', 'stock_zh_index_daily')
+
+
+def _resolve_sina_index_daily_func(ak):
+    for func_name in _SINA_INDEX_DAILY_FUNCS:
+        func = getattr(ak, func_name, None)
+        if func is not None:
+            return func
+    return None
+
+
+def fetch_index_daily(
+    code: str,
+    start_date: str,
+    end_date: str,
+    name: str = '',
+) -> pd.DataFrame:
+    """
+    获取指数日线（新浪财经指数历史行情）。
+
+    不经过 is_index_code 判定，任意指数代码都可调用（含 899xxx 北证系列，
+    如 899050 北证50——它不在 common_utils 的指数代码集合里）。
+    供 fetch_ohlcv 指数分支和 sync_ohlcv 指数同步的降级路径共用。
+
+    接口函数名随 akshare 版本变化（见 _SINA_INDEX_DAILY_FUNCS），两个名字都是
+    「symbol 传市场前缀 + 代码、返回全历史、列 date/open/high/low/close/volume」，
+    没有 amount，因此本函数也不输出 amount 列；volume 单位为股，与 stockdb
+    个股口径一致。窗口过滤在本地按 trade_date 完成（接口不吃 start/end）。
+
+    Returns:
+        DataFrame，列：code, name, trade_date(YYYY-MM-DD), open, high, low,
+        close, volume, preClose。无数据返回空 DataFrame。
+    """
+    ak = _get_ak()
+    c = normalize_code(code)
+    if not c:
+        return pd.DataFrame()
+    func = _resolve_sina_index_daily_func(ak)
+    if func is None:
+        logger.warning(
+            f"fetch_index_daily(指数 {c}) 不可用: 当前 akshare 缺少 "
+            f"{'/'.join(_SINA_INDEX_DAILY_FUNCS)}"
+        )
+        return pd.DataFrame()
+    # 新浪市场前缀：899xxx 北证指数 → bj；000xxx 上证系列 → sh；399xxx 深证系列 → sz
+    if c.startswith('899'):
+        market = 'bj'
+    elif c.startswith('000'):
+        market = 'sh'
+    else:
+        market = 'sz'
+    try:
+        df = func(symbol=f"{market}{c}")
+    except Exception as e:
+        logger.warning(f"fetch_index_daily(指数 {c}) 失败: {e}")
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.copy()
+    df = df.rename(columns={'date': 'trade_date'})
+    df['trade_date'] = pd.to_datetime(df['trade_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+    # 先在全量历史上算 preClose 再按窗口过滤，避免窗口首行 preClose 为 NaN
+    df = df.sort_values('trade_date').reset_index(drop=True)
+    df['preClose'] = df['close'].shift(1)
+    st = to_yyyymmdd(start_date)
+    et = to_yyyymmdd(end_date)
+    start_norm = f"{st[:4]}-{st[4:6]}-{st[6:]}"
+    end_norm = f"{et[:4]}-{et[4:6]}-{et[6:]}"
+    df = df[(df['trade_date'] >= start_norm) & (df['trade_date'] <= end_norm)]
+    df['code'] = c
+    df['name'] = name
+    cols = ['code', 'name', 'trade_date', 'open', 'high', 'low', 'close', 'volume', 'preClose']
+    return df[[col for col in cols if col in df.columns]].reset_index(drop=True)
+
+
+# 新浪个股日线接口名同样随 akshare 版本变化：本机 1.18.94 是
+# stock_zh_a_daily，部分版本改名为 stock_zh_a_hist_sina（多一个固定的
+# period 参数）。值是该名字额外需要的 kwargs。
+_STOCK_DAILY_FUNCS = {
+    'stock_zh_a_hist_sina': {'period': 'daily'},
+    'stock_zh_a_daily': {},
+}
+
+
+def _call_stock_daily(ak, full_code: str, start: str, end: str, adjust: str) -> pd.DataFrame:
+    for func_name, extra_kwargs in _STOCK_DAILY_FUNCS.items():
+        func = getattr(ak, func_name, None)
+        if func is None:
+            continue
+        return func(
+            symbol=full_code,
+            start_date=start,
+            end_date=end,
+            adjust=adjust,
+            **extra_kwargs,
+        )
+    raise RuntimeError(f"当前 akshare 缺少 {'/'.join(_STOCK_DAILY_FUNCS)}，无法获取个股日线")
+
+
 def fetch_ohlcv(
     symbol: str,
     start_date: str,
@@ -100,51 +203,21 @@ def fetch_ohlcv(
         DataFrame，列：code, trade_date(YYYY-MM-DD), open, high, low, close,
         volume, amount, preClose。无数据返回空 DataFrame。
     """
-    ak = _get_ak()
     # 保留原始 symbol 以便正确识别显式指数标记（如 "SH000001"）；
     # normalize_code 会剥掉市场前缀，因此需要在剥离前先做指数判定。
     raw_symbol = symbol
     code = normalize_code(symbol)
-    st = to_yyyymmdd(start_date)
-    et = to_yyyymmdd(end_date)
 
     # ── 指数走专用接口 ──
     # 显式带 SH 前缀（含 "SH000001"、"000001.SH"）或属于无歧义指数段时才走指数分支。
     # 深市 000xxx 段股票（如 000001 平安银行）默认按股票处理，避免历史缓存被指数曲线污染。
     if is_index_code(raw_symbol):
-        # market 从原始 symbol 的前缀推断；无前缀则按代码段兜底
-        s_upper = str(raw_symbol or '').strip().upper()
-        if s_upper.startswith('SH') or s_upper.endswith('.SH'):
-            market = 'sh'
-        elif s_upper.startswith('SZ') or s_upper.endswith('.SZ'):
-            market = 'sz'
-        else:
-            market = 'sh' if code.startswith('000') else 'sz'
-        full_code = f"{market}{code}"
-        try:
-            df = ak.stock_zh_index_daily(symbol=full_code)
-        except Exception as e:
-            logger.warning(f"fetch_ohlcv(指数 {code}) 失败: {e}")
-            return pd.DataFrame()
-        if df is None or df.empty:
-            return pd.DataFrame()
-        df = df.copy()
-        df = df.rename(columns={'date': 'trade_date'})
-        df['trade_date'] = pd.to_datetime(df['trade_date'], errors='coerce').dt.strftime('%Y-%m-%d')
-        # 按日期范围过滤
-        start_norm = f"{st[:4]}-{st[4:6]}-{st[6:]}"
-        end_norm   = f"{et[:4]}-{et[4:6]}-{et[6:]}"
-        df = df[(df['trade_date'] >= start_norm) & (df['trade_date'] <= end_norm)]
-        df['code'] = code
-        df['name'] = name
-        if 'preClose' not in df.columns:
-            df = df.sort_values('trade_date').reset_index(drop=True)
-            df['preClose'] = df['close'].shift(1)
-        cols = ['code', 'name', 'trade_date', 'open', 'high', 'low', 'close', 'volume', 'amount', 'preClose']
-        df = df[[c for c in cols if c in df.columns]].reset_index(drop=True)
-        return df
+        return fetch_index_daily(code, start_date, end_date, name=name)
 
     # ── 个股走新浪接口 ──
+    ak = _get_ak()
+    st = to_yyyymmdd(start_date)
+    et = to_yyyymmdd(end_date)
     if code.startswith('6') or code.startswith('9'):
         market = 'sh'
     else:
@@ -152,21 +225,11 @@ def fetch_ohlcv(
     full_code = f"{market}{code}"
 
     try:
-        # 2026-12-11：akshare 1.20.46 起把 stock_zh_a_daily 重命名为
-        # stock_zh_a_hist_sina（旧名调用时只打印警告，返回空 DataFrame，
-        # 不抛异常——之前这里一直在用已经不存在的接口，真实抓取从没成功
-        # 过）。已用真实数据核实过新接口参数：symbol/start_date/end_date/
-        # adjust 同名同形状，只多了一个 period 参数（固定传 "daily"，这个
-        # 函数本身只做日线）；返回列名 date/open/high/low/close/volume/
-        # amount（没有 preClose，下面已有 shift(1) 兜底在算），和旧实现
-        # 预期的列完全兼容。
-        df = ak.stock_zh_a_hist_sina(
-            symbol=full_code,
-            period="daily",
-            start_date=st,
-            end_date=et,
-            adjust=adjust,
-        )
+        # 新浪个股日线的函数名同样随 akshare 版本变化，按可用性探测（见
+        # _STOCK_DAILY_FUNCS）；两个名字接口语义一致，只有历史版本多了一个
+        # 固定的 period="daily" 参数。返回列 date/open/high/low/close/
+        # volume/amount（没有 preClose，下面 shift(1) 兜底）。
+        df = _call_stock_daily(ak, full_code, st, et, adjust)
     except Exception as e:
         logger.warning(f"fetch_ohlcv({code}) 失败: {e}")
         return pd.DataFrame()

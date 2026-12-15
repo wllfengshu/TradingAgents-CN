@@ -1,10 +1,10 @@
 {
   "id": "year_2025",
   "status": "ok",
-  "started_at": "2026-12-15T12:32:42",
+  "started_at": "2026-12-15T16:29:18",
   "book_regime": {},
   "exit_rules": {},
-  "elapsed_sec": 713.6,
+  "elapsed_sec": 639.9,
   "total_return": 0.3058734480629406,
   "annualized_return": 0.31884490107478225,
   "max_drawdown": -0.058918727645237645,

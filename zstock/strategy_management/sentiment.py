@@ -358,11 +358,18 @@ def _hold_style(
     gap: float,
     price_ret: float,
     hi: float,
-    lo: float,
     release: float,
     price_band: float,
 ) -> str:
-    """缩量上涨是中性。只有价格往下，才是要吐回去。这里只算当天该是哪种，连续天数在外面数。"""
+    """成交额放缩 + 近 price_window 天涨跌 → 当天风格（连续天数在外面数）。
+
+    注意：reversal_threshold 原本打算作为"缩量反转"对称地限制 neutral→reversal
+    的触发条件（只有 price_ret 下跌 + 成交额萎缩到 lo 以下才算反转），但实际
+    实现里 neutral→reversal 只看 price_ret 是否下跌（down），从未用到 lo。
+    2026-12-15 整理中发现 lo 是死参数——配置里改它完全不影响任何行为，容易
+    误导调参（根 README 写"低出 20% 进反转"就是受它误导）。当前先删掉 lo
+    保持策略语义不变，要不要让它真正生效需要在单独的改动里重画决策表。
+    """
     if not np.isfinite(gap):
         return previous or "neutral"
     up = np.isfinite(price_ret) and price_ret > price_band
@@ -390,7 +397,6 @@ def _hold_style(
 def _style_on_frame(frame: pd.DataFrame, params: Optional[Dict[str, Any]]) -> Dict[str, object]:
     cfg = get_style_detector_config(params)
     hi = float(cfg["momentum_threshold"])
-    lo = float(cfg["reversal_threshold"])
     release = float(cfg["release"])
     price_band = float(cfg["price_band"])
     confirm = max(1, int(cfg["confirm_days"]))
@@ -410,7 +416,7 @@ def _style_on_frame(frame: pd.DataFrame, params: Optional[Dict[str, Any]]) -> Di
         price_ret = _price_return(sub, price_n)
         if np.isfinite(price_ret):
             last_price = price_ret
-        desired = _hold_style(state, gap, price_ret, hi, lo, release, price_band)
+        desired = _hold_style(state, gap, price_ret, hi, release, price_band)
         state, count = _apply_confirm(state, desired, count, confirm)
         if np.isfinite(gap):
             last_gap = gap

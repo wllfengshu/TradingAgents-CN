@@ -134,7 +134,7 @@ def test_fetch_ohlcv_sh_prefix_index(hs300_ohlcv, monkeypatch):
         df["amount"] = 0
 
     class FakeAk:
-        def stock_zh_index_daily(self, symbol):
+        def index_zh_daily_sina(self, symbol):
             assert symbol.startswith("sh")
             return df[["date", "open", "high", "low", "close", "volume"]].assign(
                 amount=0

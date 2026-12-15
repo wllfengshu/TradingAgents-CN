@@ -183,7 +183,6 @@ def test_detect_style_empty_and_missing_close_are_neutral():
 RAW = {
     "style_detector": {
         "momentum_threshold": 0.1,
-        "reversal_threshold": -0.1,
         "release": 0.0,
         "short_window": 20,
         "base_window": 120,
@@ -233,10 +232,10 @@ def test_two_day_spike_does_not_change_style():
     assert out["regime"] == "neutral"
     from zstock.strategy_management.sentiment import _hold_style
 
-    assert _hold_style("momentum", 0.05, 0.03, 0.1, -0.1, 0.0, 0.02) == "momentum"
-    assert _hold_style("momentum", -0.01, 0.03, 0.1, -0.1, 0.0, 0.02) == "neutral"
-    assert _hold_style("neutral", 0.15, -0.03, 0.1, -0.1, 0.0, 0.02) == "reversal"
-    assert _hold_style("reversal", -0.2, 0.03, 0.1, -0.1, 0.0, 0.02) == "neutral"
+    assert _hold_style("momentum", 0.05, 0.03, 0.1, 0.0, 0.02) == "momentum"
+    assert _hold_style("momentum", -0.01, 0.03, 0.1, 0.0, 0.02) == "neutral"
+    assert _hold_style("neutral", 0.15, -0.03, 0.1, 0.0, 0.02) == "reversal"
+    assert _hold_style("reversal", -0.2, 0.03, 0.1, 0.0, 0.02) == "neutral"
 
 
 def test_calculate_market_sentiment_on_hs300(hs300_ohlcv):

@@ -17,7 +17,9 @@ def _reset(monkeypatch):
 
 def test_fetch_ohlcv_failures(monkeypatch):
     class Boom:
-        def stock_zh_index_daily(self, symbol):
+        # 新浪指数日线的函数名随 akshare 版本变化，fetch_index_daily 按可用性
+        # 探测（先 index_zh_daily_sina，再 stock_zh_index_daily）。
+        def index_zh_daily_sina(self, symbol):
             raise RuntimeError("index down")
 
         # 2026-12-11：akshare 1.20.46 起改名为 stock_zh_a_hist_sina，

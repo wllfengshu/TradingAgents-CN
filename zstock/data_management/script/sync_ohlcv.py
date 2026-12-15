@@ -237,6 +237,13 @@ def _load_bars(
     return pd.concat(parts, ignore_index=True)
 
 
+def _load_index_bars_akshare(idx_code: str, start: str, end: str) -> pd.DataFrame:
+    """指数降级数据源：akshare(新浪) 指数日线，仅日线。"""
+    from zstock.common.utils import akshare_utils
+
+    return akshare_utils.fetch_index_daily(idx_code, start, end)
+
+
 def _parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="同步 zstock_ohlcv（stockdb → MongoDB），支持 1d / 5m / 1m"
@@ -394,6 +401,7 @@ async def _sync_one_freq(
     if sync_index:
         logger.info("[%s] index ohlcv -- %s 个指数  %s ~ %s", freq, len(INDEX_CODES), start, end)
         for idx_code, idx_name in INDEX_CODES:
+            df_idx = None
             try:
                 df_idx = await asyncio.wait_for(
                     asyncio.get_running_loop().run_in_executor(
@@ -402,9 +410,25 @@ async def _sync_one_freq(
                     timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
                 )
             except Exception as e:
-                logger.warning("  指数 %s(%s) 拉取失败: %s", idx_name, idx_code, e)
-                failed_index.append(idx_code)
-                continue
+                logger.warning("  指数 %s(%s) stockdb 拉取失败: %s", idx_name, idx_code, e)
+            # 降级：stockdb 拿不到（异常或空）时改用 akshare(新浪) 指数日线。
+            # 2026-12-15 stockdb 远端 get_price 服务对所有代码返回 500，指数
+            # 同步整体断供；新浪指数接口只有日线，分钟线不降级。
+            if (df_idx is None or df_idx.empty) and stockdb_freq == "1d":
+                try:
+                    df_ak = await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(
+                            None,
+                            functools.partial(_load_index_bars_akshare, idx_code, start, end),
+                        ),
+                        timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
+                    )
+                except Exception as e:
+                    logger.warning("  指数 %s(%s) akshare 降级失败: %s", idx_name, idx_code, e)
+                    df_ak = None
+                if df_ak is not None and not df_ak.empty:
+                    logger.info("  ✓ 指数 %s(%s) 降级 akshare: %s 行", idx_name, idx_code, len(df_ak))
+                    df_idx = df_ak
             if df_idx is None or df_idx.empty:
                 logger.warning("  指数 %s(%s) 无数据，不用 ETF 外推收盘", idx_name, idx_code)
                 failed_index.append(idx_code)

@@ -97,7 +97,6 @@ def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
     cfg = (src or {}).get("style_detector") or {}
     out = {
         "momentum_threshold": float(cfg.get("momentum_threshold", 0.10)),
-        "reversal_threshold": float(cfg.get("reversal_threshold", -0.10)),
         "release": float(cfg.get("release", 0.0)),
         "min_observations": int(cfg.get("min_observations", 15)),
         "short_window": int(cfg.get("short_window", 20)),
