@@ -260,6 +260,18 @@ async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
 
 
 async def run_nightly(args: argparse.Namespace) -> int:
+    from zstock.data_management.script.nightly_pipeline_lock import nightly_pipeline_locked
+
+    with nightly_pipeline_locked() as lock_ok:
+        if not lock_ok:
+            msg = "已有夜跑实例在运行（pipeline.lock），本次拒绝启动"
+            args.errors = [f"pipeline: {msg}"]
+            logger.error(msg)
+            return 1
+        return await _run_nightly_body(args)
+
+
+async def _run_nightly_body(args: argparse.Namespace) -> int:
     end = args.end or _today()
     sync_start = args.start or _days_ago(int(args.sync_days))
     factor_start = args.start or _days_ago(int(args.factor_days))

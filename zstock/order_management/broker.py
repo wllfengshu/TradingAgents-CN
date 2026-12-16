@@ -219,6 +219,23 @@ class XtQuantExecutor:
                     last_px,
                     quote.get("lowLimit"),
                 )
+                try:
+                    from web.backend.limit_order_audit import record_limit_block
+
+                    pure = normalize_code(order.stock_code or broker_code.split(".")[0])
+                    record_limit_block(
+                        code=pure,
+                        side="buy",
+                        reason="跌停不买",
+                        extra={
+                            "open": open_px,
+                            "last": last_px,
+                            "lowLimit": quote.get("lowLimit"),
+                            "order_id": order.order_id,
+                        },
+                    )
+                except Exception:
+                    logger.debug("LIMIT_BLOCK 落盘失败", exc_info=True)
                 order.price = None
                 return
         try:
@@ -331,6 +348,17 @@ class XtQuantExecutor:
             self._ensure_limit_price(order, broker_code)
             if order.price is None or float(order.price) <= 0:
                 logger.error("❌ %s 没有有效限价，拒绝提交", order.order_id)
+                try:
+                    from web.backend.limit_order_audit import record_limit_block
+
+                    record_limit_block(
+                        code=normalize_code(order.stock_code),
+                        side=str(order.direction or ""),
+                        reason="无有效限价",
+                        extra={"order_id": order.order_id},
+                    )
+                except Exception:
+                    logger.debug("LIMIT_BLOCK 落盘失败", exc_info=True)
                 return None
             logger.info(
                 f"📤 提交订单: {order.order_id} {broker_code} "
