@@ -47,7 +47,7 @@ async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
         fake_completeness,
     )
 
-    args = np._parse_args(["--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
+    args = np._parse_args(["--skip-data-update", "--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
     assert await np.run_nightly(args) == 1
     # 2026-12-11 新增：调用方（nightly_scheduler/web 手动触发）之前只拿到
     # 0/1，失败原因必须靠人去翻日志文件。现在 run_nightly 把 errors 列表
@@ -56,7 +56,7 @@ async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
     assert any("capital_flow" in e and "flow down" in e for e in args.errors)
 
     args2 = np._parse_args(
-        ["--skip-ohlcv", "--skip-flow", "--skip-factors", "--log-dir", str(tmp_path)]
+        ["--skip-data-update", "--skip-ohlcv", "--skip-flow", "--skip-factors", "--log-dir", str(tmp_path)]
     )
     assert await np.run_nightly(args2) == 0
     assert args2.errors == []
@@ -101,7 +101,7 @@ async def test_nightly_pipeline_skips_completeness_when_aborted(monkeypatch, tmp
     fake_module.check_job_aborted = lambda: (_ for _ in ()).throw(RuntimeError("已手动终止"))
     monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
 
-    args = np._parse_args(["--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
+    args = np._parse_args(["--skip-data-update", "--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
     code = await np.run_nightly(args)
     assert code == 1
     assert completeness_called["n"] == 0
@@ -238,3 +238,93 @@ async def test_persist_ohlcv_and_empty(monkeypatch, stock_ohlcv_docs):
     sample = pd.DataFrame([d for d in stock_ohlcv_docs if d["code"] == "603201"][:2])
     await so._persist_ohlcv(sample, "D")
     assert await fake["zstock_ohlcv"].count_documents({"code": "603201"}) >= 1
+
+
+
+@pytest.mark.asyncio
+async def test_nightly_data_update_step(monkeypatch, tmp_path):
+    """夜跑准备步骤：先跑数据更新.exe；成功/skip/失败三条路径。
+
+    2026-12-15 事故：夜跑从不更新 stockdb 本地库，某天库停在 T-1 导致当天
+    只有 4 条指数、完整性抽查失败。这里验证新步骤真被接进流水线：失败计入
+    errors + critical_errors（影子账被跳过），--skip-data-update 时不调用更新程序。
+    """
+    from zstock.data_management.script import nightly_pipeline as np
+
+    async def _ok(*a, **k):
+        return {"ok": True}
+
+    state = {"update": 0, "shadow": 0}
+
+    async def _zero(*a, **k):
+        return 0
+
+    async def _empty_dict(*a, **k):
+        return {"written": 0}
+
+    async def _empty(*a, **k):
+        return {}
+
+    def _install_mocks(*, update_impl=None):
+        monkeypatch.setattr(np, "_run_ohlcv_sync", _ok)
+        monkeypatch.setattr(np, "_run_capital_flow_sync", _zero)
+        monkeypatch.setattr(np, "_run_lhb_sync", _empty_dict)
+        monkeypatch.setattr(np, "_run_precompute", _empty)
+
+        async def _fake_shadow():
+            state["shadow"] += 1
+            return {"trade_date": "2024-01-02"}
+
+        monkeypatch.setattr(np, "_run_shadow", _fake_shadow)
+        monkeypatch.setattr(
+            "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
+            _ok,
+        )
+
+        impl = update_impl or (lambda: {"ok": True, "returncode": 0})
+
+        def _fake_update(**kwargs):
+            state["update"] += 1
+            return impl()
+
+        monkeypatch.setattr("zstock.common.utils.stockdb_utils.update_data", _fake_update)
+
+    # 1) 成功：整体 ok，更新程序被调用一次，影子账照常写
+    _install_mocks()
+    args = np._parse_args(["--log-dir", str(tmp_path)])
+    assert await np.run_nightly(args) == 0
+    assert args.errors == []
+    assert state == {"update": 1, "shadow": 1}
+
+    # 2) 跳过：不调用更新程序
+    state["update"] = 0
+    _install_mocks()
+    args2 = np._parse_args(["--skip-data-update", "--log-dir", str(tmp_path)])
+    assert await np.run_nightly(args2) == 0
+    assert state["update"] == 0
+
+    # 3) 失败（抛异常）：计入 errors，影子账因 critical_error 被跳过
+    def _boom():
+        raise RuntimeError("数据更新.exe 退出码 1: disk full")
+
+    state["shadow"] = 0
+    _install_mocks(update_impl=_boom)
+    args3 = np._parse_args(["--log-dir", str(tmp_path)])
+    assert await np.run_nightly(args3) == 1
+    assert any("data_update" in e and "disk full" in e for e in args3.errors)
+    assert state["shadow"] == 0
+
+
+@pytest.mark.asyncio
+async def test_run_stockdb_update_timeout_is_soft(monkeypatch):
+    """数据更新.exe 超时（仍在运行）不算致命失败，交给完整性抽查兜底。"""
+    from zstock.data_management.script import nightly_pipeline as np
+
+    monkeypatch.setattr(
+        "zstock.common.utils.stockdb_utils.update_data",
+        lambda **k: {"running": True, "returncode": None, "pid": 123},
+    )
+    out = await np._run_stockdb_update()
+    assert out["ok"] is True
+    assert out["still_running"] is True
+    assert out["pid"] == 123

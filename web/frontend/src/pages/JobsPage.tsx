@@ -930,6 +930,7 @@ export default function JobsPage() {
                         <div>
                           <Text strong>将依次执行</Text>
                           <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                            <li>更新 stockdb 本地行情（数据更新.exe）</li>
                             <li>同步日线 OHLCV（stockdb → Mongo）</li>
                             <li>同步资金流（stockdb → Mongo）</li>
                             <li>预计算因子（板块 / 龙头 / 合力等写入 Mongo）</li>

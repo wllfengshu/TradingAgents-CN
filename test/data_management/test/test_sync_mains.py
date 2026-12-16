@@ -179,6 +179,7 @@ async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
 
     args = np._parse_args(
         [
+            "--skip-data-update",
             "--skip-sync",
             "--skip-factors",
             "--log-dir",
@@ -189,7 +190,7 @@ async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
     assert calls == {"ohlcv": 0, "flow": 0, "lhb": 0, "factors": 0}
 
     args2 = np._parse_args(
-        ["--sync-days", "3", "--factor-days", "2", "--log-dir", str(tmp_path)]
+        ["--skip-data-update", "--sync-days", "3", "--factor-days", "2", "--log-dir", str(tmp_path)]
     )
     assert await np.run_nightly(args2) == 0
     assert calls == {"ohlcv": 1, "flow": 1, "lhb": 1, "factors": 1}

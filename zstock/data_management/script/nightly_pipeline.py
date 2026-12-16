@@ -2,6 +2,7 @@
 每晚生产流水线：stockdb 同步行情/资金流 → 全市场因子预计算写入 MongoDB。
 
 步骤：
+  0. (准备) stockdb 数据更新（数据更新.exe → 本地库；--skip-data-update 可跳过）
   1. sync_ohlcv          （stockdb → zstock_ohlcv）
   2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
   3. sync_lhb            （stockdb → zstock_lhb；失败不阻断后续步骤，见下）
@@ -31,7 +32,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import logging
+import os
 import sys
 import traceback
 from datetime import datetime, timedelta
@@ -69,6 +72,50 @@ def _setup_logging(log_dir: Optional[Path] = None) -> Path:
         file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
         console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
     )
+
+
+# 数据更新.exe 是同步客户端（GUI），update_data() 会等它自行退出；给一个偏宽松
+# 的上限，超时只记 warning（进程可能仍在后台把数据同步完），让最后一步的完整性
+# 抽查兜底判断当天数据是否真的到位——不把这个"可能误报"的超时直接算成整晚失败。
+DATA_UPDATE_TIMEOUT_SECONDS = float(os.environ.get("NIGHTLY_DATA_UPDATE_TIMEOUT", "900"))
+
+
+async def _run_stockdb_update() -> Dict[str, Any]:
+    """夜跑准备步骤：先跑 stockdb 数据更新.exe，把当天本地库同步到最新。
+
+    这是 2026-12-15 事故后补的：之前夜跑只从 stockdb 本地库读、从不更新它，
+    某天没手动跑数据更新.exe，本地库就停在 T-1，夜跑同步的也是 T-1，最后
+    完整性抽查才发现当天只有 4 条指数。根因在数据更新没做，但只看流水线日志
+    根本看不出来（六步全"成功"，只有抽查失败）。
+
+    update_data() 内部是同步阻塞的 subprocess 调用（等 GUI 客户端退出），放
+    线程池里跑，避免卡住和 Web API/Monitor 共享的事件循环。
+    """
+    from zstock.common.utils.stockdb_utils import update_data
+
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(
+        None,
+        functools.partial(update_data, wait=True, timeout=DATA_UPDATE_TIMEOUT_SECONDS),
+    )
+    running = bool(result.get("running"))
+    returncode = result.get("returncode")
+    if running:
+        # GUI 客户端同步完不一定关窗口，communicate() 会超时；不能断定失败，
+        # 交给最后的完整性抽查判断数据是否真的到位。
+        logger.warning(
+            "stockdb 数据更新客户端仍在运行（超时 %ss），本次按已启动继续；"
+            "若当天日线仍不全，完整性抽查会拦下",
+            DATA_UPDATE_TIMEOUT_SECONDS,
+        )
+        return {"ok": True, "still_running": True, "pid": result.get("pid")}
+    if returncode not in (0, None):
+        raise RuntimeError(
+            f"数据更新.exe 退出码 {returncode}: "
+            f"{(result.get('stderr') or result.get('stdout') or '')[-500:]}"
+        )
+    logger.info("stockdb 数据更新完成")
+    return {"ok": True, "returncode": returncode}
 
 
 async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
@@ -122,6 +169,11 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--start", default=None, help="覆盖同步/因子起始日 YYYY-MM-DD")
     p.add_argument("--end", default=None, help="覆盖结束日 YYYY-MM-DD，默认今天")
     p.add_argument("--skip-sync", action="store_true", help="跳过 stockdb 同步")
+    p.add_argument(
+        "--skip-data-update",
+        action="store_true",
+        help="跳过 stockdb 数据更新.exe（本地库已确认最新、或离线测试时用）",
+    )
     p.add_argument("--skip-ohlcv", action="store_true", help="跳过日线同步")
     p.add_argument("--skip-flow", action="store_true", help="跳过资金流同步")
     p.add_argument("--skip-lhb", action="store_true", help="跳过龙虎榜同步")
@@ -176,13 +228,33 @@ async def run_nightly(args: argparse.Namespace) -> int:
     logger.info("=" * 60)
 
     errors: List[str] = []
-    # critical_errors 只收行情/资金流/因子预计算这三步——它们是策略当天打分
-    # 真正依赖的数据，任意一步没跑成，当天目标仓的试算（影子账）就建立在
-    # 残缺数据上，必须跳过。errors 收全部六步的失败，用于整体 ok/exit code
+    # critical_errors 只收数据更新/行情/资金流/因子预计算这几步——它们是策略
+    # 当天打分真正依赖的数据，任意一步没跑成，当天目标仓的试算（影子账）就建立在
+    # 残缺数据上，必须跳过。errors 收全部步骤的失败，用于整体 ok/exit code
     # 判断和调度层告警，范围更宽，但不是"要不要跑影子账"的判断依据——否则
     # 龙虎榜/完整性抽查这类目前不影响选股打分的辅助步骤失败，会连带把影子
     # 账也挡掉，没必要。
     critical_errors: List[str] = []
+
+    # [准备] 先跑 stockdb 数据更新.exe，把当天行情拉进本地库。2026-12-15 之前
+    # 没有这一步：夜跑只读本地库、从不更新它，某天忘了手动双击数据更新.exe，
+    # 本地库停在 T-1，整晚六步全"成功"却同步的是旧数据，直到最后的完整性抽查
+    # 才发现当天只有 4 条指数。这里把它接进来，失败按关键步骤处理（后续同步
+    # 读到的仍是旧数据，影子账必须跳过）。--skip-data-update 供离线测试/确认
+    # 库已是最新时用。
+    if not args.skip_data_update:
+        logger.info("[准备] stockdb 数据更新.exe")
+        try:
+            result = await _run_stockdb_update()
+            summary["steps"]["data_update"] = {"ok": True, **(result or {})}
+        except Exception as e:
+            errors.append(f"data_update: {e}")
+            critical_errors.append(f"data_update: {e}")
+            summary["steps"]["data_update"] = f"fail: {e}"
+            logger.error("stockdb 数据更新失败: %s\n%s", e, traceback.format_exc())
+    else:
+        summary["steps"]["data_update"] = "skipped"
+        logger.info("[准备] stockdb 数据更新跳过（--skip-data-update）")
 
     if not args.skip_sync and not args.skip_ohlcv:
         logger.info("[1/6] sync_ohlcv (stockdb)")
