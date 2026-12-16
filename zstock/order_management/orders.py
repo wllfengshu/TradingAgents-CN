@@ -347,6 +347,15 @@ class OrderGenerator:
                 f"卖出 {sum(1 for o in orders if o.direction == 'sell')}, "
                 f"买入 {sum(1 for o in orders if o.direction == 'buy')})"
             )
+            # 每笔订单明细必须落日志：早盘按影子账生成的单子是否正确（买卖方向、
+            # 数量、限价）只有看到逐笔数据才能核对，概要的"共 N 个"不够。
+            for order in orders:
+                px = f"{order.price:.3f}" if isinstance(order.price, (int, float)) else "None"
+                logger.info(
+                    "  订单 %s %s %s x%d %s价 %s",
+                    order.order_id, order.stock_code, order.direction,
+                    order.volume, order.price_type, px,
+                )
             return orders
 
         except Exception as e:

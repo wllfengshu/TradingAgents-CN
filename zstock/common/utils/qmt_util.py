@@ -204,6 +204,14 @@ class QMTUtil:
                     pos.current_price = tick["lastPrice"]
 
         logger.info("查询持仓: %d 只", len(positions))
+        # 持仓明细必须落日志：早盘/盘中任务按当前持仓决定买卖，只有"共 N 只"
+        # 的概要无法核对持仓对不对、成本/现价有没有取到。
+        for pos in positions:
+            logger.info(
+                "  持仓 %s 总量=%d 可用=%d 成本=%.3f 现价=%.3f 市值=%.2f",
+                pos.code, pos.volume, pos.can_use_volume,
+                pos.cost_price, pos.current_price, pos.market_value,
+            )
         return positions
 
     def get_realtime_quote(self, codes: List[str]) -> Dict[str, Dict]:
@@ -263,8 +271,18 @@ class QMTUtil:
                 computed = limit_price(pre_close, ratio, up=False) if pre_close > 0 else float("nan")
                 low_limit = computed if computed == computed else 0.0
 
+            try:
+                open_px = float(tick.get("open") or 0.0)
+            except (TypeError, ValueError):
+                open_px = 0.0
+            try:
+                pre_close_out = float(tick.get("lastClose") or 0.0)
+            except (TypeError, ValueError):
+                pre_close_out = 0.0
             result[original] = {
                 "lastPrice": float(last or 0.0),
+                "open": open_px,
+                "lastClose": pre_close_out,
                 "highLimit": high_limit,
                 "lowLimit": low_limit,
                 # 优先给 epoch 毫秒（真实桥格式，_quote_date_is_stale 已支持解析），

@@ -647,7 +647,7 @@ class FactorPrecomputeService:
         # 按批提交，避免一次挂上全部日期后进程池一崩全军覆没。
         #
         # 2026-12-11 新增 _abort_checkpoint：之前这个循环完全不检查
-        # web/backend/job_store.py 的 abort_requested——一个大区间（比如
+        # 任务上下文的 abort_requested——一个大区间（比如
         # overnight_backtest 跑全年 228 个交易日）一旦提交，用户点"终止"后
         # 看到"终止中，等待当前批次结束后停止（非强杀）"，但其实没有任何
         # 代码会在批次结束后真的停下来，会一直跑到全部 228 天算完才返回，
@@ -657,7 +657,7 @@ class FactorPrecomputeService:
         # 时 ImportError 直接放行，不影响离线用法）。
         def _abort_checkpoint() -> None:
             try:
-                from web.backend.job_store import check_job_aborted
+                from zstock.common.job_context import check_job_aborted
 
                 check_job_aborted()
             except ImportError:

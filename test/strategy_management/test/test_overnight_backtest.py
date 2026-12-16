@@ -187,7 +187,7 @@ def test_step_counter_next_checks_abort(monkeypatch):
     """2026-12-11 新增：_StepCounter.next() 是全脚本（预检→预计算→IC测评→
     每年每季度回测→基准→三年网格每组→每个OOS→敏感性每组→汇总报告）唯一
     一个在几乎所有步骤/子步骤边界都会被调用的函数，之前完全不检查
-    web/backend/job_store 的终止标记。这里验证第 2 次调用 next() 时会
+    任务上下文的终止标记。这里验证第 2 次调用 next() 时会
     真的抛出，不是悄悄跳过。"""
     import types
 
@@ -198,9 +198,9 @@ def test_step_counter_next_checks_abort(monkeypatch):
         if calls["n"] >= 2:
             raise RuntimeError("已手动终止")
 
-    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module = types.ModuleType("zstock.common.job_context")
     fake_module.check_job_aborted = _fake_check_job_aborted
-    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+    monkeypatch.setitem(__import__("sys").modules, "zstock.common.job_context", fake_module)
 
     counter = ob._StepCounter(3)
     counter.next("step 1")
@@ -273,7 +273,7 @@ async def test_run_backtest_current_failure_is_recorded(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_consistency_run_checks_skip_missing_precompute(monkeypatch):
-    from web.backend import signal_consistency_check as scc
+    from web.backend.scripts import signal_consistency_check as scc
 
     class _Svc:
         async def validate_consistency(self, td, **kwargs):

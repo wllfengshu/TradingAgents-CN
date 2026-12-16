@@ -1,10 +1,13 @@
 """
-Python 进程内盘前体检调度，和 nightly_scheduler.py 是同一个模式（抄过来改的，
-这个包目前没有通用的多任务调度器可以复用，两个调度器各自是独立单例）。
+旧盘前体检调度（已废弃，仅保留类供历史测试与状态机参考）。
 
-随 Web API 启动；也可单独跑：
-    python -m zstock.monitor_management.script.premarket_scheduler
-    python -m zstock.monitor_management.script.premarket_scheduler --time 08:30
+2026-12-16 起 7 个定时任务统一由 Web API 进程内的
+``web/backend/job_scripts/`` 调度；本模块的 CLI 与那个调度器共用同一份
+``scheduler_state.json``，同时运行会双触发、互写状态。因此 main() 只打印
+弃用提示，不再启动常驻循环。手工补跑/改时间请用：
+
+    python -m web.backend.job_scripts.premarket_0800 --run-once
+    python -m web.backend.job_scripts.premarket_0800 --time 08:00
 """
 from __future__ import annotations
 
@@ -26,7 +29,7 @@ logger = logging.getLogger(__name__)
 STATE_DIR = Path(__file__).resolve().parent / "output"
 STATE_PATH = STATE_DIR / "scheduler_state.json"
 DEFAULT_HOUR = 8
-DEFAULT_MINUTE = 30
+DEFAULT_MINUTE = 0
 
 
 def _now() -> datetime:
@@ -34,7 +37,7 @@ def _now() -> datetime:
 
 
 def _parse_hhmm(value: str) -> Tuple[int, int]:
-    parts = (value or "08:30").strip().split(":")
+    parts = (value or "08:00").strip().split(":")
     hour = int(parts[0])
     minute = int(parts[1]) if len(parts) > 1 else 0
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
@@ -48,7 +51,7 @@ def _default_hhmm() -> Tuple[int, int]:
 
         schedule_time = str(
             (load_strategy_params().get("premarket_review") or {}).get("schedule_time")
-            or "08:30"
+            or "08:00"
         )
         return _parse_hhmm(schedule_time)
     except Exception:
@@ -182,7 +185,7 @@ class PremarketScheduler:
 
             # 2026-12-11 新增：premarket_review.run() 本身不落盘日志——只有
             # 脚本的 main()（CLI 直接跑）才调 _setup_logging()，走这条 Web
-            # 调度路径（定点 21:00/手动「立即跑盘前」）之前完全没有专属日志
+            # 调度路径（定点 08:00/手动「立即跑盘前」）之前完全没有专属日志
             # 文件，Web 页面「调度日志预览」的完整路径只能指向旧的/不存在
             # 的文件。和 nightly_scheduler._execute() 同一个模式：Web 进程内
             # 不能 setup_logging（会拆掉 web_backend handler），用
@@ -240,37 +243,18 @@ scheduler = PremarketScheduler()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    from zstock.common.logging_setup import setup_logging
-
-    setup_logging(
-        "premarket_scheduler",
-        stamped=False,
-        file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
-        console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+    """已废弃：拒绝启动，避免与 Web 进程内的调度器双触发、互写 state。"""
+    print(
+        "premarket_scheduler 已废弃：7 个定时任务由 Web API 进程内的 "
+        "web/backend/job_scripts/ 统一调度。\n"
+        "本 CLI 与新调度器共用同一份 scheduler_state.json，同时运行会重复体检、"
+        "重复推企微、互相覆盖状态。\n"
+        "手工补跑：python -m web.backend.job_scripts.premarket_0800 --run-once\n"
+        "改时间/禁用：python -m web.backend.job_scripts.premarket_0800 "
+        "--time 08:00 / --disable",
+        file=sys.stderr,
     )
-    p = argparse.ArgumentParser(description="ZStock 盘前体检调度")
-    p.add_argument("--time", default=None, help="每日运行时间 HH:MM（默认读 strategy_params.json）")
-    p.add_argument("--run-once", action="store_true", help="立即跑一次后退出")
-    p.add_argument("--disable", action="store_true", help="禁用定时（仅写状态）")
-    args = p.parse_args(argv)
-    if args.time:
-        hour, minute = _parse_hhmm(args.time)
-        scheduler.set_time(hour, minute)
-    if args.disable:
-        scheduler.set_enabled(False)
-        print(scheduler.status())
-        return 0
-    scheduler.set_enabled(True)
-    if args.run_once:
-        return 0 if asyncio.run(scheduler.run_now()).get("last_status") == "ok" else 1
-
-    async def _serve():
-        scheduler.start()
-        while True:
-            await asyncio.sleep(3600)
-
-    asyncio.run(_serve())
-    return 0
+    return 2
 
 
 if __name__ == "__main__":

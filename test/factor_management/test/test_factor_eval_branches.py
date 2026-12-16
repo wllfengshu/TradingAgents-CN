@@ -106,7 +106,7 @@ def test_evaluate_on_real_dragon_panel(factor_raw, stock_ohlcv_by_code, tmp_path
 @pytest.mark.asyncio
 async def test_run_checks_abort_before_each_job(tmp_path, monkeypatch):
     """2026-12-11 新增：测评按 (layer, field) 逐个跑（可能跨多年、几十个
-    字段），之前完全不检查 web/backend/job_store 的终止标记。这里让
+    字段），之前完全不检查 任务上下文的终止标记。这里让
     _get_jobs 返回 2 个假 job、_eval_one 是一个立刻返回的 cheap stub，
     用一个假的 check_job_aborted 在第 2 次被调用时抛出，验证 run() 确实
     在第 2 个 job 拿到信号量名额、还没真正跑 _eval_one 之前就停了。
@@ -139,9 +139,9 @@ async def test_run_checks_abort_before_each_job(tmp_path, monkeypatch):
         if calls["n"] >= 2:
             raise RuntimeError("已手动终止")
 
-    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module = types.ModuleType("zstock.common.job_context")
     fake_module.check_job_aborted = _fake_check_job_aborted
-    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+    monkeypatch.setitem(__import__("sys").modules, "zstock.common.job_context", fake_module)
 
     with pytest.raises(RuntimeError, match="已手动终止"):
         await pipe.run()

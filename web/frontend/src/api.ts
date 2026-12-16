@@ -88,6 +88,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
+  // 交易时段定时任务：早盘/盘中/午盘/盘尾/盘后复盘，共用同一套路由。
+  tradingStatus: (key: TradingTaskKey) =>
+    request<NightlyStatus & { key?: string; cn_name?: string }>(
+      `/api/jobs/scheduler/trading/${encodeURIComponent(key)}`,
+    ),
+  tradingAction: (key: TradingTaskKey, action: string, time?: string) =>
+    request<{
+      ok?: boolean
+      message?: string
+      accepted?: boolean
+      status?: string
+      job_id?: string
+    }>(`/api/jobs/scheduler/trading/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      body: JSON.stringify({ action, ...(time ? { time } : {}) }),
+    }),
   listOrders: (q?: { code?: string; status?: string; env?: string; trade_date?: string }) => {
     const params = new URLSearchParams()
     if (q?.code) params.set('code', q.code)
@@ -146,6 +162,7 @@ export const api = {
     params.set('page_size', String(q.page_size || 10))
     return request<MongoQueryResult>(`/api/mongo/query?${params.toString()}`)
   },
+  shadowSnapshots: () => request<ShadowSnapshotResult>('/api/trade/shadow'),
 }
 
 export type QuoteItem = {
@@ -352,6 +369,8 @@ export type NightlyStatus = {
   raw?: string
 }
 
+export type TradingTaskKey = 'morning' | 'intraday' | 'noon' | 'tail' | 'postmarket'
+
 export type OrderRow = Record<string, unknown> & { id: string }
 
 export type MonitorEvent = {
@@ -438,4 +457,40 @@ export type MongoQueryResult = {
   page_size: number
   total_estimate: number
   fields: string[]
+}
+
+/** 单只标的的调仓状态：pending 未执行 / submitted 已提交 / failed 失败 / unchanged 目标已对齐无需动。 */
+export type RebalanceStatus = 'pending' | 'submitted' | 'failed' | 'unchanged'
+
+export type ShadowHolding = {
+  code: string
+  name: string
+  weight: number
+  rebalance_status: RebalanceStatus
+}
+
+export type ShadowRebalance = {
+  executed: boolean
+  status: string | null
+  executed_at: string | null
+  execution_date: string | null
+}
+
+export type ShadowSnapshot = {
+  trade_date: string
+  market_grade: string | null
+  market_grade_label: string
+  book_state: string | null
+  book_state_label: string
+  regime: string | null
+  regime_label: string
+  rebalance: ShadowRebalance
+  holdings: ShadowHolding[]
+}
+
+export type ShadowSnapshotResult = {
+  available: boolean
+  latest: ShadowSnapshot | null
+  history: ShadowSnapshot[]
+  error: string | null
 }

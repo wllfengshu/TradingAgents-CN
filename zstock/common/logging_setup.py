@@ -5,11 +5,43 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Union
 
 PathLike = Union[str, Path]
+
+
+# 当前正在执行的任务日志脚本名。attach_file_log 挂到 root 的文件 handler
+# 默认会收到 root 上所有 logger 的记录；Web 进程里多个定时任务共存时，
+# 一个任务的日志（如盘中每分钟刷 QMT 报错）会串进别的任务文件（如盘后复盘）。
+# 每个任务执行前设置这个变量，文件 handler 用 _ScriptLogFilter 只放行属于自己的
+# 记录。CLI 独立进程 / 未设置时放行全部，保持单任务场景兼容。
+_active_log_script: ContextVar[Optional[str]] = ContextVar(
+    "active_log_script", default=None
+)
+
+
+def set_active_log_script(name: Optional[str]):
+    """返回 token，调用方负责 reset（ContextVar 语义）。"""
+    return _active_log_script.set(name)
+
+
+def reset_active_log_script(token) -> None:
+    _active_log_script.reset(token)
+
+
+class _ScriptLogFilter(logging.Filter):
+    """只让当前任务（或上下文未标记时）的日志进入本文件 handler。"""
+
+    def __init__(self, script_name: str) -> None:
+        super().__init__()
+        self.script_name = script_name
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        current = _active_log_script.get()
+        return current is None or current == self.script_name
 
 
 def project_root() -> Path:
@@ -81,7 +113,7 @@ def setup_logging(
     已有 handler，改走 ``attach_file_log``，避免拆掉 ``web_backend.log``。
     """
     try:
-        from web.backend.job_store import ensure_job_log_handler, get_current_job_id
+        from zstock.common.job_context import ensure_job_log_handler, get_current_job_id
 
         if get_current_job_id():
             path = attach_file_log(
@@ -164,6 +196,7 @@ def attach_file_log(
     fh = logging.FileHandler(path, encoding="utf-8")
     fh.setFormatter(fmt)
     fh.setLevel(level)
+    fh.addFilter(_ScriptLogFilter(script_name))
     root.addHandler(fh)
     _write_run_banner(path, script_name)
     return path

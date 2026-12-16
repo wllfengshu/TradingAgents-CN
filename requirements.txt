@@ -1,5 +1,8 @@
 # zstock 运行依赖。资源探测用 Windows API，不再依赖 psutil。
+# 统一用项目自身 .venv（Python 3.14）里的版本，勿混用系统 Python312 的全局包：
+# 夜跑/降级都从 .venv 加载 akshare，跨环境版本不一致会导致接口/字段对不上。
 pandas
+akshare
 numpy
 scipy
 matplotlib

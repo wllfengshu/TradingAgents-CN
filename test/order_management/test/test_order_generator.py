@@ -33,6 +33,30 @@ def test_weight_to_lots_from_real_holdings(target_holdings, real_price_map, init
         assert o.volume == expected
 
 
+def test_generate_orders_logs_each_order_detail(
+    target_holdings, real_price_map, initial_capital, caplog
+):
+    """生成的每笔订单都要逐笔落日志，不能只打"共 N 个"概要。"""
+    import logging
+
+    gen = OrderGenerator()
+    with caplog.at_level(logging.INFO, logger="zstock.order_management.orders"):
+        orders = gen.generate_orders(
+            target_holdings,
+            current_positions=pd.DataFrame(),
+            trade_date="2024-01-02",
+            price_map=real_price_map,
+            total_capital=initial_capital,
+        )
+    assert orders
+    assert "订单生成完成" in caplog.text
+    # 每笔订单的 code / 方向 / 数量都要出现在日志里
+    for o in orders:
+        assert o.stock_code in caplog.text
+    assert "  订单 " in caplog.text
+    assert "buy" in caplog.text
+
+
 def test_missing_price_skips_without_flatten(target_holdings, real_price_map, initial_capital):
     code = str(target_holdings["code"].iloc[0])
     priced = {k: v for k, v in real_price_map.items() if k != code}

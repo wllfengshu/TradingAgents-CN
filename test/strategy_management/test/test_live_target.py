@@ -60,17 +60,19 @@ async def test_write_shadow_snapshot_passes_context_through(tmp_path, monkeypatc
         encoding="utf-8",
     )
 
-    captured = {}
+    captured = []
+    calls = {"n": 0}
 
     async def _fake_run_daily_target(trade_date, **kwargs):
-        captured["trade_date"] = trade_date
-        captured.update(kwargs)
+        calls["n"] += 1
+        captured.append({"trade_date": trade_date, **kwargs})
+        code = f"60000{calls['n']}"
         return {
             "market_grade": "green",
             "book_state": "attack",
             "regime": "momentum",
             "results": {
-                "final_holdings": pd.DataFrame([{"code": "600001", "weight": 0.5}])
+                "final_holdings": pd.DataFrame([{"code": code, "weight": 0.5}])
             },
         }
 
@@ -78,14 +80,45 @@ async def test_write_shadow_snapshot_passes_context_through(tmp_path, monkeypatc
 
     payload = await live_target.write_shadow_snapshot("2026-01-10")
 
-    assert captured["trade_date"] == "2026-01-10"
-    assert captured["total_capital"] == live_target.SHADOW_REFERENCE_CAPITAL
-    assert captured["current_positions"].iloc[0]["code"] == "600000"
-    assert captured["index_closes"] == [1.0]
+    assert captured[0]["trade_date"] == "2026-01-10"
+    assert captured[0]["total_capital"] == live_target.SHADOW_REFERENCE_CAPITAL
+    assert captured[0]["current_positions"].iloc[0]["code"] == "600000"
+    assert captured[0]["index_closes"] == [1.0]
     assert payload["holdings"] == [{"code": "600001", "weight": 0.5}]
 
-    # 同一交易日已有记录：第二次调用不应该再跑一遍（否则买入确认天数会被算两次）。
-    captured.clear()
+    # 同一交易日已有记录也必须重算并覆盖（用户明确要求不跳过）。
     again = await live_target.write_shadow_snapshot("2026-01-10")
-    assert captured == {}
-    assert again == payload
+    assert calls["n"] == 2
+    assert again["holdings"] == [{"code": "600002", "weight": 0.5}]
+    on_disk = json.loads((tmp_path / "2026-01-10.json").read_text(encoding="utf-8"))
+    assert on_disk == again
+
+
+@pytest.mark.asyncio
+async def test_existing_shadow_snapshot_is_recomputed_and_overwritten(tmp_path, monkeypatch, caplog):
+    """同交易日已有快照也必须重算覆盖，并显式记日志。"""
+    day = "2026-01-10"
+    old = {"trade_date": day, "holdings": [{"code": "600001", "weight": 0.5}]}
+    (tmp_path / f"{day}.json").write_text(
+        json.dumps(old, ensure_ascii=False), encoding="utf-8"
+    )
+
+    async def _fake_run(trade_date, **kwargs):
+        return {
+            "market_grade": "green",
+            "book_state": "attack",
+            "regime": "momentum",
+            "results": {
+                "final_holdings": pd.DataFrame([{"code": "600002", "weight": 0.7}])
+            },
+        }
+
+    monkeypatch.setattr(live_target, "run_daily_target", _fake_run)
+
+    with caplog.at_level("INFO", logger="zstock.strategy_management.live_target"):
+        out = await live_target.write_shadow_snapshot(day)
+
+    assert out["holdings"] == [{"code": "600002", "weight": 0.7}]
+    assert json.loads((tmp_path / f"{day}.json").read_text(encoding="utf-8")) == out
+    assert "强制重算并覆盖" in caplog.text
+    assert "已覆盖写入" in caplog.text

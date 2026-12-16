@@ -62,7 +62,7 @@ def _abort_checkpoint() -> None:
     段完全没有机会响应终止。和其它脚本同一个模式：延迟 import，离线跑
     （没有 web 进程）时 ImportError 直接放行。"""
     try:
-        from web.backend.job_store import check_job_aborted
+        from zstock.common.job_context import check_job_aborted
 
         check_job_aborted()
     except ImportError:

@@ -284,3 +284,9 @@ _scratch_sleeve_analysis/
 /.workbuddy
 /.cursor
 /_scratch_sleeve_analysis
+
+# zstock / web 运行时状态（调度 last_run、策略 entry_streak 等，勿提交本机产物）
+zstock/data_management/script/output/**/scheduler_state.json
+zstock/monitor_management/script/output/**/scheduler_state.json
+zstock/strategy_management/script/output/runtime_state.json
+web/backend/job_scripts/output/**/scheduler_state.json

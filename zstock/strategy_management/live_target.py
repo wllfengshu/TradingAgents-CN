@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
 from zstock.strategy_management.pipeline import StrategyPipeline
+
+logger = logging.getLogger(__name__)
 
 STATE_PATH = (
     Path(__file__).resolve().parent / "script" / "output" / "runtime_state.json"
@@ -67,21 +70,29 @@ def _load_previous_shadow_positions(day: str) -> Optional[pd.DataFrame]:
     return pd.DataFrame(rows)
 
 
-async def write_shadow_snapshot(trade_date: str) -> Dict[str, Any]:
-    """把当天目标仓写成影子账。同一交易日已有记录则不再计算，避免买入确认天数算两次。"""
+async def write_shadow_snapshot(
+    trade_date: str,
+    *,
+    snapshot_trade_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """按行情截止日 signal 日算目标仓，落盘文件名/trade_date 用 snapshot_trade_date。
+
+    夜跑在 T 日收盘后运行：signal=T 日行情，snapshot=T 的下一工作日，供次日盘前读。
+    """
     from zstock.common.utils.common_utils import normalize_code, normalize_date
     from zstock.strategy_management.market_book import load_book_market_inputs
 
-    day = normalize_date(trade_date)
+    signal_day = normalize_date(trade_date)
+    label_day = normalize_date(snapshot_trade_date or trade_date)
     SHADOW_DIR.mkdir(parents=True, exist_ok=True)
-    path = SHADOW_DIR / f"{day}.json"
+    path = SHADOW_DIR / f"{label_day}.json"
     if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+        logger.info("影子账快照已存在，本次强制重算并覆盖: %s", path)
 
-    current_positions = _load_previous_shadow_positions(day)
-    book = await load_book_market_inputs(day)
+    current_positions = _load_previous_shadow_positions(label_day)
+    book = await load_book_market_inputs(signal_day)
     summary = await run_daily_target(
-        day,
+        signal_day,
         current_positions=current_positions,
         total_capital=SHADOW_REFERENCE_CAPITAL,
         index_bars=book.index_bars,
@@ -99,11 +110,15 @@ async def write_shadow_snapshot(trade_date: str) -> Dict[str, Any]:
                 {"code": normalize_code(str(row.get("code"))), "weight": round(weight, 6)}
             )
     payload = {
-        "trade_date": day,
+        "trade_date": label_day,
+        "signal_trade_date": signal_day,
         "market_grade": summary.get("market_grade"),
         "book_state": summary.get("book_state"),
         "regime": summary.get("regime"),
         "holdings": holdings,
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    logger.info("影子账快照已覆盖写入: %s", path)
     return payload

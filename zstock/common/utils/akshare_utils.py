@@ -92,13 +92,110 @@ def _build_name_cache(ak) -> Dict[str, str]:
 # 原因），所以按可用性探测，先试新名字再退回旧名字。
 _SINA_INDEX_DAILY_FUNCS = ('index_zh_daily_sina', 'stock_zh_index_daily')
 
+# 腾讯指数日线（补新浪当日滞后用）。2026-12-16：新浪 sz399300 收盘后仍停在
+# 12-15，而腾讯 sh000300 已有 12-16，导致沪深300 不落库、影子账锁在旧交易日、
+# 夜跑整体判 error。腾讯接口比新浪更新快，且支持窗口参数（不拉 20+ 年全历史）。
+_TX_INDEX_DAILY_FUNCS = ('stock_zh_index_daily_tx',)
 
-def _resolve_sina_index_daily_func(ak):
-    for func_name in _SINA_INDEX_DAILY_FUNCS:
+# fetch_index_daily 统一输出列（不产出 amount：新浪无成交额，腾讯的 amount 实为
+# 成交量，不能当成交额写进库）
+_INDEX_DAILY_COLS = [
+    'code', 'name', 'trade_date', 'open', 'high', 'low', 'close', 'volume', 'preClose',
+]
+
+
+def _resolve_index_daily_func(ak, func_names):
+    for func_name in func_names:
         func = getattr(ak, func_name, None)
         if func is not None:
             return func
     return None
+
+
+def _resolve_sina_index_daily_func(ak):
+    return _resolve_index_daily_func(ak, _SINA_INDEX_DAILY_FUNCS)
+
+
+def _index_market_prefix(c: str) -> str:
+    """指数市场前缀：899xxx 北证 → bj；000xxx 上证 → sh；其余（399xxx）→ sz。"""
+    if c.startswith('899'):
+        return 'bj'
+    if c.startswith('000'):
+        return 'sh'
+    return 'sz'
+
+
+def _window_norm(start_date: str, end_date: str) -> tuple:
+    st = to_yyyymmdd(start_date)
+    et = to_yyyymmdd(end_date)
+    return f"{st[:4]}-{st[4:6]}-{st[6:]}", f"{et[:4]}-{et[4:6]}-{et[6:]}"
+
+
+def _fetch_index_daily_sina(ak, c: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """新浪指数日线：全历史 → 算 preClose → 按窗口过滤。volume 单位为股。"""
+    func = _resolve_sina_index_daily_func(ak)
+    if func is None:
+        logger.warning(
+            f"fetch_index_daily(指数 {c}) 新浪源不可用: 当前 akshare 缺少 "
+            f"{'/'.join(_SINA_INDEX_DAILY_FUNCS)}"
+        )
+        return pd.DataFrame()
+    market = _index_market_prefix(c)
+    try:
+        df = func(symbol=f"{market}{c}")
+    except Exception as e:
+        logger.warning(f"fetch_index_daily(指数 {c}) 新浪源失败: {e}")
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.copy().rename(columns={'date': 'trade_date'})
+    df['trade_date'] = pd.to_datetime(df['trade_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+    # 先在全量历史上算 preClose 再按窗口过滤，避免窗口首行 preClose 为 NaN
+    df = df.sort_values('trade_date').reset_index(drop=True)
+    df['preClose'] = df['close'].shift(1)
+    start_norm, end_norm = _window_norm(start_date, end_date)
+    return df[(df['trade_date'] >= start_norm) & (df['trade_date'] <= end_norm)].copy()
+
+
+def _fetch_index_daily_tx(ak, c: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """腾讯指数日线，补新浪 T 日未更新的缺口。
+
+    腾讯接口返回 date/open/close/high/low/amount，其中 amount 实际是成交量（手），
+    ×100 换算成股，与新浪 / stockdb 口径对齐；它不是成交额，因此本函数不产出
+    amount 列（避免把成交量误写成成交额落库）。支持 start_date/end_date
+    （YYYYMMDD）按年份窗口拉取，老版本不支持时退回全历史。
+    """
+    func = _resolve_index_daily_func(ak, _TX_INDEX_DAILY_FUNCS)
+    if func is None:
+        return pd.DataFrame()
+    market = _index_market_prefix(c)
+    st = to_yyyymmdd(start_date)
+    et = to_yyyymmdd(end_date)
+    symbol = f"{market}{c}"
+    try:
+        df = func(symbol=symbol, start_date=st, end_date=et)
+    except TypeError:
+        try:
+            df = func(symbol=symbol)
+        except Exception as e:
+            logger.warning(f"fetch_index_daily(指数 {c}) 腾讯源失败: {e}")
+            return pd.DataFrame()
+    except Exception as e:
+        logger.warning(f"fetch_index_daily(指数 {c}) 腾讯源失败: {e}")
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.copy().rename(columns={'date': 'trade_date', 'amount': 'volume'})
+    df['trade_date'] = pd.to_datetime(df['trade_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+    df = df.dropna(subset=['trade_date'])
+    # 腾讯按年份拉会多带窗口外数据，本地再过滤一次
+    start_norm, end_norm = _window_norm(start_date, end_date)
+    df = df[(df['trade_date'] >= start_norm) & (df['trade_date'] <= end_norm)]
+    if df.empty:
+        return pd.DataFrame()
+    df['volume'] = pd.to_numeric(df['volume'], errors='coerce') * 100
+    df = df.sort_values('trade_date').reset_index(drop=True)
+    return df[[col for col in ('trade_date', 'open', 'high', 'low', 'close', 'volume') if col in df.columns]]
 
 
 def fetch_index_daily(
@@ -108,16 +205,20 @@ def fetch_index_daily(
     name: str = '',
 ) -> pd.DataFrame:
     """
-    获取指数日线（新浪财经指数历史行情）。
+    获取指数日线（新浪财经指数历史行情 + 腾讯源补当日缺口）。
 
     不经过 is_index_code 判定，任意指数代码都可调用（含 899xxx 北证系列，
     如 899050 北证50——它不在 common_utils 的指数代码集合里）。
     供 fetch_ohlcv 指数分支和 sync_ohlcv 指数同步的降级路径共用。
 
-    接口函数名随 akshare 版本变化（见 _SINA_INDEX_DAILY_FUNCS），两个名字都是
+    新浪接口函数名随 akshare 版本变化（见 _SINA_INDEX_DAILY_FUNCS），两个名字都是
     「symbol 传市场前缀 + 代码、返回全历史、列 date/open/high/low/close/volume」，
     没有 amount，因此本函数也不输出 amount 列；volume 单位为股，与 stockdb
     个股口径一致。窗口过滤在本地按 trade_date 完成（接口不吃 start/end）。
+
+    新浪源在收盘后数小时才更新当日指数（2026-12-16 实测 sz399300 只到 12-15），
+    会让沪深300 当天不落库、影子账与夜跑连锁失败。因此额外取腾讯源，只把新浪
+    缺失的交易日补进来；新浪已有的日期一律保留原值，历史数据与口径不受影响。
 
     Returns:
         DataFrame，列：code, name, trade_date(YYYY-MM-DD), open, high, low,
@@ -127,42 +228,45 @@ def fetch_index_daily(
     c = normalize_code(code)
     if not c:
         return pd.DataFrame()
-    func = _resolve_sina_index_daily_func(ak)
-    if func is None:
-        logger.warning(
-            f"fetch_index_daily(指数 {c}) 不可用: 当前 akshare 缺少 "
-            f"{'/'.join(_SINA_INDEX_DAILY_FUNCS)}"
-        )
-        return pd.DataFrame()
-    # 新浪市场前缀：899xxx 北证指数 → bj；000xxx 上证系列 → sh；399xxx 深证系列 → sz
-    if c.startswith('899'):
-        market = 'bj'
-    elif c.startswith('000'):
-        market = 'sh'
+
+    sina = _fetch_index_daily_sina(ak, c, start_date, end_date)
+    tx = _fetch_index_daily_tx(ak, c, start_date, end_date)
+
+    if sina is None or sina.empty:
+        base = tx
     else:
-        market = 'sz'
-    try:
-        df = func(symbol=f"{market}{c}")
-    except Exception as e:
-        logger.warning(f"fetch_index_daily(指数 {c}) 失败: {e}")
+        base = sina
+    if base is None or base.empty:
         return pd.DataFrame()
-    if df is None or df.empty:
-        return pd.DataFrame()
-    df = df.copy()
-    df = df.rename(columns={'date': 'trade_date'})
-    df['trade_date'] = pd.to_datetime(df['trade_date'], errors='coerce').dt.strftime('%Y-%m-%d')
-    # 先在全量历史上算 preClose 再按窗口过滤，避免窗口首行 preClose 为 NaN
-    df = df.sort_values('trade_date').reset_index(drop=True)
-    df['preClose'] = df['close'].shift(1)
-    st = to_yyyymmdd(start_date)
-    et = to_yyyymmdd(end_date)
-    start_norm = f"{st[:4]}-{st[4:6]}-{st[6:]}"
-    end_norm = f"{et[:4]}-{et[4:6]}-{et[6:]}"
-    df = df[(df['trade_date'] >= start_norm) & (df['trade_date'] <= end_norm)]
-    df['code'] = c
-    df['name'] = name
-    cols = ['code', 'name', 'trade_date', 'open', 'high', 'low', 'close', 'volume', 'preClose']
-    return df[[col for col in cols if col in df.columns]].reset_index(drop=True)
+
+    base = base.copy()
+    base['code'] = c
+    base['name'] = name
+    if 'preClose' not in base.columns:
+        base = base.sort_values('trade_date').reset_index(drop=True)
+        base['preClose'] = base['close'].shift(1)
+
+    # 只补新浪没有的交易日，给新增行按合并后的时间序列算 preClose
+    if sina is not None and not sina.empty and tx is not None and not tx.empty:
+        have = set(base['trade_date'].astype(str))
+        extra = tx[~tx['trade_date'].astype(str).isin(have)].copy()
+        if not extra.empty:
+            seq = pd.concat(
+                [base[['trade_date', 'close']], extra[['trade_date', 'close']]],
+                ignore_index=True,
+            ).sort_values('trade_date').reset_index(drop=True)
+            prev = dict(zip(seq['trade_date'], seq['close'].shift(1)))
+            extra['preClose'] = extra['trade_date'].map(prev)
+            extra['code'] = c
+            extra['name'] = name
+            base = pd.concat([base, extra], ignore_index=True)
+            logger.info(
+                "fetch_index_daily(指数 %s) 新浪源滞后，腾讯源补齐 %s 个交易日: %s",
+                c, len(extra), ",".join(extra['trade_date'].astype(str)),
+            )
+
+    base = base.sort_values('trade_date').reset_index(drop=True)
+    return base[[col for col in _INDEX_DAILY_COLS if col in base.columns]]
 
 
 # 新浪个股日线接口名同样随 akshare 版本变化：本机 1.18.94 是

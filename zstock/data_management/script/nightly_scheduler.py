@@ -1,9 +1,13 @@
 """
-Python 进程内夜跑调度（替代 Windows schtasks）。
+旧夜跑调度（已废弃，仅保留类供历史测试与状态机参考）。
 
-随 Web API 启动；也可单独跑：
-    python -m zstock.data_management.script.nightly_scheduler
-    python -m zstock.data_management.script.nightly_scheduler --time 21:00
+2026-12-16 起 7 个定时任务统一由 Web API 进程内的
+``web/backend/job_scripts/`` 调度；本模块的 CLI 与那个调度器共用同一份
+``scheduler_state.json``，同时运行会双触发、互写状态。因此 main() 只打印
+弃用提示，不再启动常驻循环。手工补跑/改时间请用：
+
+    python -m web.backend.job_scripts.nightly_2000 --run-once
+    python -m web.backend.job_scripts.nightly_2000 --time 20:00
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 STATE_DIR = PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly"
 STATE_PATH = STATE_DIR / "scheduler_state.json"
-DEFAULT_HOUR = 21
+DEFAULT_HOUR = 20
 DEFAULT_MINUTE = 0
 
 
@@ -33,7 +37,7 @@ def _now() -> datetime:
 
 
 def _parse_hhmm(value: str) -> Tuple[int, int]:
-    parts = (value or "21:00").strip().split(":")
+    parts = (value or "20:00").strip().split(":")
     hour = int(parts[0])
     minute = int(parts[1]) if len(parts) > 1 else 0
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
@@ -306,36 +310,18 @@ scheduler = NightlyScheduler()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    from zstock.common.logging_setup import setup_logging
-
-    setup_logging(
-        "nightly_scheduler",
-        stamped=False,
-        file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
-        console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+    """已废弃：拒绝启动，避免与 Web 进程内的调度器双触发、互写 state。"""
+    print(
+        "nightly_scheduler 已废弃：7 个定时任务由 Web API 进程内的 "
+        "web/backend/job_scripts/ 统一调度。\n"
+        "本 CLI 与新调度器共用同一份 scheduler_state.json，同时运行会重复跑夜跑、"
+        "互相覆盖状态。\n"
+        "手工补跑：python -m web.backend.job_scripts.nightly_2000 --run-once\n"
+        "改时间/禁用：python -m web.backend.job_scripts.nightly_2000 "
+        "--time 20:00 / --disable",
+        file=sys.stderr,
     )
-    p = argparse.ArgumentParser(description="ZStock Python 夜跑调度")
-    p.add_argument("--time", default="21:00", help="每日运行时间 HH:MM")
-    p.add_argument("--run-once", action="store_true", help="立即跑一次后退出")
-    p.add_argument("--disable", action="store_true", help="禁用定时（仅写状态）")
-    args = p.parse_args(argv)
-    hour, minute = _parse_hhmm(args.time)
-    scheduler.set_time(hour, minute)
-    if args.disable:
-        scheduler.set_enabled(False)
-        print(scheduler.status())
-        return 0
-    scheduler.set_enabled(True)
-    if args.run_once:
-        return 0 if asyncio.run(scheduler.run_now()).get("last_status") == "ok" else 1
-
-    async def _serve():
-        scheduler.start()
-        while True:
-            await asyncio.sleep(3600)
-
-    asyncio.run(_serve())
-    return 0
+    return 2
 
 
 if __name__ == "__main__":

@@ -43,3 +43,37 @@ def test_tail_logs_prefers_pipeline_over_fresher_web_backend(tmp_path, monkeypat
     assert lines[0].startswith("── 2026-12-09.log")
     assert "NEW start" in text
     assert "different loop" not in text
+
+
+def test_trading_log_tail_only_shows_last_run(tmp_path, monkeypatch):
+    """同一天多次运行追加进同一文件，预览只显示最近一次，不混入旧错误。
+
+    真实场景：14:00 桥没开刷了 WinError 10061，17:04 重跑桥连上了、任务
+    成功。页面若直接 tail n 行，会把 14:00 的旧错误一起显示，让人误以为
+    刚跑的任务也失败了。
+    """
+    log_dir = tmp_path / "logs"
+    (log_dir / "trading_noon").mkdir(parents=True)
+    log = log_dir / "trading_noon" / "2026-12-16.log"
+    log.write_text(
+        "==================== trading_noon 启动 2026-12-16 14:00:02 pid=100 ====================\n"
+        "2026-12-16 14:00:02 ERROR QMT 桥连接失败 WinError 10061\n"
+        "Traceback (most recent call last):\n"
+        "QMTConnectionError: QMT 桥不可用\n"
+        "==================== trading_noon 启动 2026-12-16 17:04:06 pid=200 ====================\n"
+        "2026-12-16 17:04:06 INFO 已连接 QMT 桥\n"
+        "2026-12-16 17:04:06 INFO 午盘任务执行结束 status=ok\n",
+        encoding="utf-8",
+    )
+    # _tail_trading_logs 内部是 from zstock.common.logging_setup import logs_dir
+    import zstock.common.logging_setup as logging_setup
+
+    monkeypatch.setattr(logging_setup, "logs_dir", lambda: log_dir)
+    lines = jobs_router._tail_trading_logs("trading_noon", 100)
+    text = "\n".join(lines)
+    assert "17:04:06" in text
+    assert "已连接 QMT 桥" in text
+    assert "WinError 10061" not in text
+    assert "QMTConnectionError" not in text
+    # 只有最后一条启动分隔线
+    assert sum(jobs_router._is_run_banner(l) for l in lines) == 1

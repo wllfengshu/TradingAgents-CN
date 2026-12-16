@@ -15,6 +15,11 @@ def _write_json(path, payload):
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
+def test_label_day_after_signal_day_skips_weekend():
+    assert collectors.label_day_after_signal_day("2026-12-16") == "2026-12-17"
+    assert collectors.label_day_after_signal_day("2026-12-18") == "2026-12-21"
+
+
 # ---------------------------------------------------------------- targets ----
 
 def test_collect_target_positions_missing_dir(tmp_path, monkeypatch):
@@ -160,7 +165,13 @@ def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
     monkeypatch.setattr(collectors, "WEB_BACKEND_LOG", tmp_path / "missing.log")
     monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "missing.log")
     out = collectors.collect_system_health(lookback_hours=1)
-    assert set(out.keys()) == {"nightly_scheduler", "nightly_log_errors", "web_backend_errors", "qmt_bridge"}
+    assert set(out.keys()) == {
+        "nightly_scheduler",
+        "nightly_log_errors",
+        "web_backend_errors",
+        "qmt_bridge",
+        "log_date",
+    }
 
 
 # ------------------------------------------------------------------- news ----

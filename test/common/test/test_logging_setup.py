@@ -18,6 +18,8 @@ import pytest
 from zstock.common.logging_setup import (
     attach_file_log,
     default_log_path,
+    reset_active_log_script,
+    set_active_log_script,
     setup_logging,
 )
 
@@ -69,11 +71,11 @@ def test_setup_logging_without_stamped_false_matches_attach_file_log_path(_isola
     ohlcv")，再由 sync_ohlcv.main() 自己的 setup_logging("sync_ohlcv", ...)
     （去掉 stamped=False 之后）接棒——两边必须算出完全相同的路径，且
     只产生一个 FileHandler，否则同一条日志会被写两份。"""
-    import web.backend.job_store as job_store_mod
+    from zstock.common import job_context
 
-    token = job_store_mod._current_job_id.set("fake-job-id")
+    token = job_context.set_current_job_id("fake-job-id")
     try:
-        job_store_mod.ensure_job_log_handler()
+        job_context.ensure_job_log_handler()
         p1 = attach_file_log("sync_ohlcv")
         n1 = sum(1 for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler))
         # 不传 stamped（默认 True），和 sync_ohlcv.py 修复后的调用方式一致。
@@ -86,7 +88,7 @@ def test_setup_logging_without_stamped_false_matches_attach_file_log_path(_isola
         assert str(p1) == str(p2)
         assert n1 == n2
     finally:
-        job_store_mod._current_job_id.reset(token)
+        job_context.reset_current_job_id(token)
 
 
 def test_write_run_banner_appends_without_duplicating_on_second_attach(_isolate_logs_dir):
@@ -98,3 +100,42 @@ def test_write_run_banner_appends_without_duplicating_on_second_attach(_isolate_
     attach_file_log("demo_script")
     text2 = path.read_text(encoding="utf-8")
     assert text1 == text2
+
+
+def test_logs_do_not_cross_tasks_when_active_script_set(_isolate_logs_dir):
+    """并发多任务时，每个任务文件只收自己的日志，不串台。
+
+    根因场景：盘后复盘日志被盘中每分钟的 QMT 报错刷屏——所有任务的
+    FileHandler 都挂在 root 上，任何 logger 的记录都会写进每个文件。
+    """
+    morning = attach_file_log("morning_task")
+    postmarket = attach_file_log("postmarket_task")
+
+    root = logging.getLogger()
+    token = set_active_log_script("morning_task")
+    try:
+        root.info("MORNING_ONLY_LINE")
+    finally:
+        reset_active_log_script(token)
+
+    token2 = set_active_log_script("postmarket_task")
+    try:
+        root.info("POSTMARKET_ONLY_LINE")
+    finally:
+        reset_active_log_script(token2)
+
+    morning_text = morning.read_text(encoding="utf-8")
+    postmarket_text = postmarket.read_text(encoding="utf-8")
+    assert "MORNING_ONLY_LINE" in morning_text
+    assert "MORNING_ONLY_LINE" not in postmarket_text
+    assert "POSTMARKET_ONLY_LINE" in postmarket_text
+    assert "POSTMARKET_ONLY_LINE" not in morning_text
+
+
+def test_logs_flow_to_all_when_no_active_script(_isolate_logs_dir):
+    """未标记当前任务时（CLI 单任务）放行全部，保持单进程兼容。"""
+    a = attach_file_log("script_a")
+    b = attach_file_log("script_b")
+    logging.getLogger().info("SHARED_LINE")
+    assert "SHARED_LINE" in a.read_text(encoding="utf-8")
+    assert "SHARED_LINE" in b.read_text(encoding="utf-8")

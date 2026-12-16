@@ -1,4 +1,4 @@
-"""盘前体检：收集昨晚调仓目标 + 系统日志 + 财经快讯，交给 LLM 判断有没有问题，
+"""盘前体检：读取当天影子账 + 前一晚夜跑日志（按执行日命名）+ 财经快讯，交给 LLM 判断有没有问题，
 达到阈值才发企微。不管 AI/企微能不能用，本地报告每次都会写一份。
 
 用法：
@@ -6,8 +6,9 @@
     python -m zstock.monitor_management.script.premarket_review --no-push   # 只看本地报告，不发企微
     python -m zstock.monitor_management.script.premarket_review --no-llm   # 连 AI 分析也跳过，只收集数据
 
-定时调度（随 Web API 启动，也可单独跑）：
-    python -m zstock.monitor_management.script.premarket_scheduler
+定时调度（随 Web API 启动，见 web/backend/job_scripts/premarket_0800.py）：
+    python -m web.backend.job_scripts.premarket_0800 --run-once
+    python -m web.backend.job_scripts.premarket_0800 --time 08:00
 """
 
 from __future__ import annotations
@@ -61,10 +62,28 @@ def _fmt_holdings(holdings: list) -> str:
     return "、".join(f"{h.get('code')} {float(h.get('weight') or 0):.1%}" for h in holdings)
 
 
+def _log_payload(title: str, payload: Any) -> None:
+    """把某一步的完整输入/输出写进日志，便于事后还原每一步的数据。
+
+    盘前体检的四步（采集 → 给 AI → AI 返回 → 给企微）都要留痕，否则日志里
+    只有"收集完成/分析完成/已推送"这种概要，出问题时没法判断是哪一步的数据
+    出了问题。dict/list 用缩进 JSON 打印，字符串原样打印；序列化失败也不能
+    影响主流程，兜底用 repr。
+    """
+    if isinstance(payload, str):
+        body = payload
+    else:
+        try:
+            body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        except Exception as e:  # pragma: no cover - 仅极端不可序列化对象
+            body = f"<序列化失败: {e}> {payload!r}"
+    logger.info("\n----- %s -----\n%s\n----- %s 结束 -----", title, body, title)
+
+
 def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str, Any]) -> str:
     lines = [f"# 盘前体检 {datetime.now().strftime('%Y-%m-%d %H:%M')}", ""]
 
-    lines.append("## 1. 昨晚计算的调仓目标")
+    lines.append("## 1. 当天影子账调仓目标（前一晚 20:00 夜跑写入）")
     if not targets.get("available"):
         lines.append(f"- ⚠️ 拿不到调仓目标: {targets.get('error')}")
     else:
@@ -77,6 +96,10 @@ def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str
         lines.append(f"- 目标持仓: {_fmt_holdings(targets.get('holdings') or [])}")
     lines.append("")
 
+    log_day = (health.get("log_date") or targets.get("trade_date") or "")
+    if log_day:
+        lines.append(f"（系统日志仅统计自然日 {log_day}）")
+    lines.append("")
     lines.append("## 2. 系统运行状况")
     sched = health.get("nightly_scheduler") or {}
     if not sched.get("available"):
@@ -213,16 +236,32 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
     from zstock.monitor_management.llm_client import LLMUnavailable, analyze
     from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
 
-    logger.info("开始收集数据")
-    targets = collectors.collect_target_positions()
-    health = collectors.collect_system_health(lookback_hours=int(cfg["log_lookback_hours"]))
+    shadow_day = collectors.calendar_today(now)
+    log_day = collectors.calendar_yesterday(now)
+    logger.info(
+        "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s）",
+        shadow_day,
+        log_day,
+    )
+    targets = collectors.collect_target_positions(required_trade_date=shadow_day)
+    if not targets.get("available"):
+        err = str(targets.get("error") or "当天影子账不可用")
+        logger.error("盘前体检终止: %s", err)
+        raise RuntimeError(err)
+    health = collectors.collect_system_health(log_date=log_day)
     news = collectors.collect_news(limit=int(cfg["news_limit"]))
+    # 每一步的原始数据全部落日志：调仓目标、系统状况、财经快讯。
+    _log_payload("步骤1 收集数据·调仓目标 targets", targets)
+    _log_payload("步骤1 收集数据·系统状况 health", health)
+    _log_payload("步骤1 收集数据·财经快讯 news", news)
     logger.info(
         "数据收集完成 targets.available=%s news.available=%s",
         targets.get("available"), news.get("available"),
     )
 
     prompt = build_prompt(targets, health, news)
+    # 交给 AI 的完整内容（prompt 就是 AI 看到的全部输入）。
+    _log_payload("步骤2 给AI的数据 prompt", prompt)
 
     result: Dict[str, Any] = {
         "generated_at": now.isoformat(sep=" "),
@@ -241,6 +280,8 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
         try:
             analysis = analyze(prompt)
             result["analysis"] = analysis
+            # AI 返回的完整结构化结果。
+            _log_payload("步骤3 AI返回的数据 analysis", analysis)
             logger.info("AI 分析完成 risk_level=%s", analysis.get("risk_level"))
         except LLMUnavailable as e:
             result["llm_skipped"] = True
@@ -260,7 +301,12 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
         threshold = str(cfg["risk_alert_threshold"])
         level = analysis.get("risk_level", "none")
         message = _format_wecom_message(analysis, prompt)
+        logger.info("企微推送阈值判断 risk_level=%s threshold=%s will_push=%s",
+                    level, threshold,
+                    _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2))
         if _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2):
+            # 真正推送给企微的 Markdown 原文（阈值判断通过后）。
+            _log_payload("步骤4 给企微推送的数据 message", message)
             try:
                 send_markdown(message)
                 result["pushed"] = True
@@ -295,6 +341,8 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
             message = _format_degraded_message(
                 health, targets, result.get("llm_skip_reason")
             )
+            # 降级推送的内容同样要留痕（AI 不可用时唯一的对外输出）。
+            _log_payload("步骤4 给企微推送的数据 message（降级）", message)
             try:
                 send_markdown(message)
                 result["pushed"] = True

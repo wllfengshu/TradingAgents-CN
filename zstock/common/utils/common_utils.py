@@ -95,6 +95,64 @@ def limit_price(pre_close: float, ratio: float, *, up: bool) -> float:
     return round(raw + 1e-8, 2)
 
 
+def clamp_price_to_limits(
+    price: float,
+    *,
+    high_limit: float = 0.0,
+    low_limit: float = 0.0,
+) -> float:
+    """把限价裁剪到交易所允许区间 [跌停价, 涨停价]。超界则截断，不拒单。"""
+    try:
+        px = float(price)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not math.isfinite(px) or px <= 0:
+        return float("nan")
+    try:
+        hi = float(high_limit or 0.0)
+        lo = float(low_limit or 0.0)
+    except (TypeError, ValueError):
+        hi = lo = 0.0
+    if hi > 0:
+        px = min(px, hi)
+    if lo > 0:
+        px = max(px, lo)
+    return px
+
+
+def _price_at_limit_down(
+    code: str,
+    price: float,
+    *,
+    pre_close: float,
+    low_limit: float,
+) -> bool:
+    if price <= 0:
+        return False
+    pure = normalize_code(str(code).split(".")[0])
+    if pre_close > 0 and is_limit_down(pure, pre_close, price):
+        return True
+    if low_limit > 0 and price <= low_limit + 1e-4:
+        return True
+    return False
+
+
+def quote_at_limit_down_for_buy(code: str, quote: dict) -> bool:
+    """买单风控：开盘价或现价任一在跌停 → 拒绝买入。"""
+    try:
+        pre = float(quote.get("lastClose") or 0.0)
+        low_lim = float(quote.get("lowLimit") or 0.0)
+        open_px = float(quote.get("open") or 0.0)
+        last = float(quote.get("lastPrice") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if open_px > 0 and _price_at_limit_down(code, open_px, pre_close=pre, low_limit=low_lim):
+        return True
+    if last > 0 and _price_at_limit_down(code, last, pre_close=pre, low_limit=low_lim):
+        return True
+    return False
+
+
 def is_limit_up(
     code: str,
     pre_close: float,

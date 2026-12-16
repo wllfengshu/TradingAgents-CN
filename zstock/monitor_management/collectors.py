@@ -44,12 +44,60 @@ def _today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def collect_target_positions() -> Dict[str, Any]:
-    """最新的影子账快照（昨晚调仓目标），以及它是不是"新鲜"的。
+def calendar_today(ref: Optional[datetime] = None) -> str:
+    """自然日「当天」YYYY-MM-DD（盘前/早盘读取影子账用：夜跑已按下一工作日落盘）。"""
+    return (ref or datetime.now()).date().strftime("%Y-%m-%d")
 
-    影子账只在 nightly_pipeline 四步全部成功时才写（见 nightly_pipeline.py
-    `_run_shadow`），所以文件可能是好几天前的——这本身就是系统健康信号，
-    不能假装它是"今晚"的目标直接喂给 AI。
+
+def calendar_yesterday(ref: Optional[datetime] = None) -> str:
+    """自然日「前一天」YYYY-MM-DD（盘前 8:00 收集系统日志用）。"""
+    base = (ref or datetime.now()).date()
+    return (base - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def next_weekday_after(ref: Optional[datetime] = None) -> str:
+    """从 ref 所在自然日的次日开始，顺延到下一个工作日（跳过周六日）。
+
+    夜跑在 T 日收盘后运行，影子账文件交易日记为「下一工作日」，供次日盘前读取。
+    """
+    base = (ref or datetime.now()).date()
+    candidate = base + timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate += timedelta(days=1)
+    return candidate.strftime("%Y-%m-%d")
+
+
+def label_day_after_signal_day(signal_day: str) -> str:
+    """行情截止日 signal_day 对应的影子账标签日（下一工作日）。"""
+    from zstock.common.utils.common_utils import normalize_date
+
+    d = datetime.strptime(normalize_date(signal_day)[:10], "%Y-%m-%d").date()
+    return next_weekday_after(datetime.combine(d, datetime.min.time()))
+
+
+def load_shadow_payload_for_date(trade_date: str) -> Dict[str, Any]:
+    """按交易日读 shadow/{trade_date}.json；不存在或解析失败返回空 dict。"""
+    day = str(trade_date or "").strip()[:10]
+    if not day:
+        return {}
+    if not SHADOW_DIR.is_dir():
+        return {}
+    path = SHADOW_DIR / f"{day}.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("读取影子账 %s 失败: %s", path.name, e)
+        return {}
+
+
+def collect_target_positions(
+    *, required_trade_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """影子账快照。盘前/早盘传 required_trade_date=当天（与夜跑落盘标签一致），缺文件则失败。
+
+    未指定 required 时仍读「最新」文件（兼容其它调用方），并给出 stale_days。
     """
     out: Dict[str, Any] = {
         "available": False,
@@ -60,10 +108,37 @@ def collect_target_positions() -> Dict[str, Any]:
         "holdings": [],
         "stale_days": None,
         "error": None,
+        "required_trade_date": required_trade_date,
     }
     if not SHADOW_DIR.is_dir():
         out["error"] = f"影子账目录不存在: {SHADOW_DIR}"
         return out
+
+    if required_trade_date:
+        day = str(required_trade_date).strip()[:10]
+        payload = load_shadow_payload_for_date(day)
+        if not payload:
+            out["error"] = f"缺少 {day} 的影子账快照 shadow/{day}.json（需先成功跑 20:00 夜跑）"
+            return out
+        trade_date = str(payload.get("trade_date") or day)[:10]
+        if trade_date != day:
+            out["error"] = (
+                f"影子账文件 {day}.json 内 trade_date={trade_date}，与要求的 {day} 不一致"
+            )
+            return out
+        out.update(
+            {
+                "available": True,
+                "trade_date": trade_date,
+                "market_grade": payload.get("market_grade"),
+                "book_state": payload.get("book_state"),
+                "regime": payload.get("regime"),
+                "holdings": payload.get("holdings") or [],
+                "stale_days": 1,
+            }
+        )
+        return out
+
     files = sorted(SHADOW_DIR.glob("*.json"), key=lambda p: p.name)
     if not files:
         out["error"] = "影子账目录里没有任何快照文件"
@@ -96,23 +171,37 @@ def collect_target_positions() -> Dict[str, Any]:
     return out
 
 
-def collect_system_health(lookback_hours: int = 16) -> Dict[str, Any]:
-    """夜跑调度状态 + 最近 N 小时的错误日志（nightly/web_backend/QMT 桥）。
+def collect_system_health(
+    lookback_hours: int = 16,
+    *,
+    log_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """夜跑调度状态 + 错误日志。
 
-    lookback_hours 默认 16：覆盖"昨晚夜跑开始"到"今天盘前体检运行"之间的
-    整段时间，不需要精确对齐夜跑的具体开始时间。
+    log_date 指定时（盘前：前一天 YYYY-MM-DD）只读该日的夜跑日志
+    logs/nightly_pipeline/{log_date}.log——文件名是夜跑**执行当晚**的日期，与影子账
+    落盘的下一工作日无关；web/桥日志也只保留该自然日的 ERROR/WARNING 行。否则用 lookback_hours 窗口。
     """
-    cutoff = datetime.now() - timedelta(hours=lookback_hours)
+    day = str(log_date or "").strip()[:10] if log_date else None
+    if day:
+        nightly_log = _tail_errors_in_file(
+            LOGS_DIR / "nightly_pipeline" / f"{day}.log", None, max_lines=80
+        )
+        web_backend = _tail_errors_in_file(WEB_BACKEND_LOG, None, max_lines=80, date_prefix=day)
+        bridge = _tail_bridge_errors(None, date_prefix=day)
+    else:
+        cutoff = datetime.now() - timedelta(hours=lookback_hours)
+        nightly_log = _tail_errors_in_latest(
+            LOGS_DIR / "nightly_pipeline", "*.log", cutoff
+        )
+        web_backend = _tail_errors_in_file(WEB_BACKEND_LOG, cutoff)
+        bridge = _tail_bridge_errors(cutoff)
     out: Dict[str, Any] = {
         "nightly_scheduler": _read_nightly_scheduler_state(),
-        # 2026-12-10 起 nightly_pipeline 日志按天分文件夹存放（见
-        # zstock/common/logging_setup.py::default_log_path），不再是
-        # logs/ 根目录下的 nightly_pipeline_<时间戳>.log 平铺文件。
-        "nightly_log_errors": _tail_errors_in_latest(
-            LOGS_DIR / "nightly_pipeline", "*.log", cutoff
-        ),
-        "web_backend_errors": _tail_errors_in_file(WEB_BACKEND_LOG, cutoff),
-        "qmt_bridge": _tail_bridge_errors(cutoff),
+        "nightly_log_errors": nightly_log,
+        "web_backend_errors": web_backend,
+        "qmt_bridge": bridge,
+        "log_date": day,
     }
     return out
 
@@ -156,14 +245,22 @@ def _tail_errors_in_latest(
     return {"available": True, "file": latest.name, "stale": False, "lines": lines}
 
 
-def _tail_errors_in_file(path: Path, cutoff: datetime, max_lines: int = 50) -> Dict[str, Any]:
+def _tail_errors_in_file(
+    path: Path,
+    cutoff: Optional[datetime],
+    max_lines: int = 50,
+    *,
+    date_prefix: Optional[str] = None,
+) -> Dict[str, Any]:
     if not path.is_file():
         return {"available": False, "error": f"日志文件不存在: {path}", "lines": []}
     try:
         mtime = datetime.fromtimestamp(path.stat().st_mtime)
     except OSError:
         mtime = None
-    lines = _grep_error_lines(path, max_lines, cutoff=cutoff)
+    lines = _grep_error_lines(
+        path, max_lines, cutoff=cutoff, date_prefix=date_prefix
+    )
     return {
         "available": True,
         "file": path.name,
@@ -172,7 +269,13 @@ def _tail_errors_in_file(path: Path, cutoff: datetime, max_lines: int = 50) -> D
     }
 
 
-def _grep_error_lines(path: Path, max_lines: int, cutoff: Optional[datetime] = None) -> List[str]:
+def _grep_error_lines(
+    path: Path,
+    max_lines: int,
+    cutoff: Optional[datetime] = None,
+    *,
+    date_prefix: Optional[str] = None,
+) -> List[str]:
     """日志行格式固定是 "<asctime>  <levelname>  <message>"（logging_setup.py
     的 file_fmt），asctime 现在带完整日期，所以能直接按时间字符串比较，不用
     解析每一行。拿不到就退化成"不按时间过滤，只看末尾"。"""
@@ -181,9 +284,12 @@ def _grep_error_lines(path: Path, max_lines: int, cutoff: Optional[datetime] = N
     except Exception as e:
         return [f"（读取失败: {e}）"]
     cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S") if cutoff else None
+    day = str(date_prefix or "").strip()[:10]
     hits: List[str] = []
     for line in text.splitlines():
         if " ERROR " not in line and " WARNING " not in line and "Traceback" not in line:
+            continue
+        if day and len(line) >= 10 and not line.startswith(day):
             continue
         if cutoff_str and len(line) >= 19 and line[:19] < cutoff_str:
             continue
@@ -191,7 +297,12 @@ def _grep_error_lines(path: Path, max_lines: int, cutoff: Optional[datetime] = N
     return hits[-max_lines:]
 
 
-def _tail_bridge_errors(cutoff: datetime, max_lines: int = 50) -> Dict[str, Any]:
+def _tail_bridge_errors(
+    cutoff: Optional[datetime],
+    max_lines: int = 50,
+    *,
+    date_prefix: Optional[str] = None,
+) -> Dict[str, Any]:
     """QMT 桥是 JSON Lines，一行一个事件，按 event 名称筛错误，按 ts 字段筛时间。"""
     if not QMT_BRIDGE_LOG.is_file():
         return {
@@ -208,7 +319,8 @@ def _tail_bridge_errors(cutoff: datetime, max_lines: int = 50) -> Dict[str, Any]
     except Exception as e:
         return {"available": True, "error": f"读取失败: {e}", "events": [], "mtime": None}
 
-    cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+    cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S") if cutoff else None
+    day = str(date_prefix or "").strip()[:10]
     events: List[Dict[str, Any]] = []
     for line in text.splitlines():
         line = line.strip()
@@ -221,7 +333,9 @@ def _tail_bridge_errors(cutoff: datetime, max_lines: int = 50) -> Dict[str, Any]
         if rec.get("event") not in _BRIDGE_ERROR_EVENTS:
             continue
         ts = str(rec.get("ts") or "")
-        if ts and ts[:19] < cutoff_str:
+        if day and ts and not ts.startswith(day):
+            continue
+        if cutoff_str and ts and ts[:19] < cutoff_str:
             continue
         events.append(rec)
     return {

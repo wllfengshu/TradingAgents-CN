@@ -289,6 +289,11 @@ def _parse_args(argv: List[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="只同步 Book 账户所需债基/行业ETF/黄金等（不含指数）",
     )
+    parser.add_argument(
+        "--index-only",
+        action="store_true",
+        help="只同步 INDEX_CODES 指数日线，不拉全市场股票",
+    )
     args, _ = parser.parse_known_args(argv)
     return args
 
@@ -342,7 +347,7 @@ async def _sync_one_freq(
 
     def _abort_checkpoint() -> None:
         try:
-            from web.backend.job_store import check_job_aborted
+            from zstock.common.job_context import check_job_aborted
 
             check_job_aborted()
         except ImportError:
@@ -468,7 +473,7 @@ async def main(argv: List[str] | None = None):
         console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
     )
     args = _parse_args(argv)
-    freqs = _parse_freqs(args.freq)
+    freqs = ["1d"] if args.index_only else _parse_freqs(args.freq)
     start = args.start
     end = args.end
     pause = max(0.0, float(args.sleep))
@@ -495,7 +500,10 @@ async def main(argv: List[str] | None = None):
         if str(c) != str(INDEX_CODE)
     ]
     explicit = [c.strip() for c in str(args.codes or "").split(",") if c.strip()]
-    if args.book_only:
+    if args.index_only:
+        all_codes: List[str] = []
+        logger.info("  ✓ 仅同步指数（--index-only）")
+    elif args.book_only:
         all_codes = list(dict.fromkeys(book_extras))
         logger.info("  ✓ Book-only 同步 %s 只: %s", len(all_codes), ",".join(all_codes))
     elif explicit:
@@ -534,7 +542,9 @@ async def main(argv: List[str] | None = None):
         if newest_first:
             windows = list(reversed(windows))
 
-        if args.no_index:
+        if args.index_only:
+            sync_index = True
+        elif args.no_index:
             sync_index = False
         elif args.with_index:
             sync_index = True

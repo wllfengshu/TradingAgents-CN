@@ -212,7 +212,7 @@ async def test_precompute_date_range_stops_at_batch_boundary_when_aborted(
     strategy_params, monkeypatch
 ):
     """2026-12-11 新增：precompute_date_range 要在每批提交前检查
-    web/backend/job_store.check_job_aborted()，否则像 overnight_backtest 这种
+    zstock/common/job_context 的 check_job_aborted()，否则像 overnight_backtest 这种
     跑一整年（228 个交易日）的任务，用户点"终止"后看到"等待当前批次结束后
     停止"，但实际没有任何代码会在批次边界真的停下来，会一直跑到全部交易日
     算完才返回。这里用 compute_workers=1（批大小 step=4）喂 5 个交易日，
@@ -255,7 +255,7 @@ async def test_precompute_date_range_stops_at_batch_boundary_when_aborted(
             raise RuntimeError("已手动终止")
 
     monkeypatch.setattr(
-        "web.backend.job_store.check_job_aborted", _check_job_aborted
+        "zstock.common.job_context.check_job_aborted", _check_job_aborted
     )
 
     with pytest.raises(RuntimeError, match="已手动终止"):

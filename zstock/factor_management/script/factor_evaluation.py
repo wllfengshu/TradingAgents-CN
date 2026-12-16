@@ -45,11 +45,11 @@ logger = logging.getLogger(__name__)
 
 def _abort_checkpoint() -> None:
     """2026-12-11 新增：测评按 (layer, field) 逐个跑（可能跨多年、几十个
-    字段），之前完全不检查 web/backend/job_store 的终止标记。和其它脚本
+    字段），之前完全不检查 任务上下文的终止标记。和其它脚本
     同一个模式：延迟 import，离线跑（没有 web 进程）时 ImportError 直接
     放行。"""
     try:
-        from web.backend.job_store import check_job_aborted
+        from zstock.common.job_context import check_job_aborted
 
         check_job_aborted()
     except ImportError:

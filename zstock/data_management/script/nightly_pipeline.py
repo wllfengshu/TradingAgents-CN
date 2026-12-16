@@ -7,7 +7,7 @@
   2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
   3. sync_lhb            （stockdb → zstock_lhb；失败不阻断后续步骤，见下）
   4. precompute_factors  （写入 zstock_factor_*）
-  5. shadow              （最新交易日的目标仓，不下单）
+  5. shadow              （按最新行情日算目标；日志按执行当晚日期；影子 JSON 为下一工作日，不下单）
   6. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
 
 1/2/4/5 任意一步失败会跳过第 5 步影子账（这几步是策略当天打分真正依赖的
@@ -24,9 +24,9 @@
     python -m zstock.data_management.script.nightly_pipeline --skip-sync
     python -m zstock.data_management.script.nightly_pipeline --skip-factors
 
-定时调度（Python，随 Web API 启动，也可单独跑）：
-    python -m zstock.data_management.script.nightly_scheduler
-    python -m zstock.data_management.script.nightly_scheduler --time 21:00
+定时调度（随 Web API 启动，见 web/backend/job_scripts/nightly_2000.py）：
+    python -m web.backend.job_scripts.nightly_2000 --run-once
+    python -m web.backend.job_scripts.nightly_2000 --time 20:00
 """
 from __future__ import annotations
 
@@ -74,10 +74,11 @@ def _setup_logging(log_dir: Optional[Path] = None) -> Path:
     )
 
 
-# 数据更新.exe 是同步客户端（GUI），update_data() 会等它自行退出；给一个偏宽松
-# 的上限，超时只记 warning（进程可能仍在后台把数据同步完），让最后一步的完整性
-# 抽查兜底判断当天数据是否真的到位——不把这个"可能误报"的超时直接算成整晚失败。
-DATA_UPDATE_TIMEOUT_SECONDS = float(os.environ.get("NIGHTLY_DATA_UPDATE_TIMEOUT", "900"))
+# 数据更新.exe 最久等待 5 分钟：manifest 空闲后强关 GUI，到点仍不退则 taskkill。
+DATA_UPDATE_MAX_WAIT_SECONDS = 300.0
+DATA_UPDATE_TIMEOUT_SECONDS = float(
+    os.environ.get("NIGHTLY_DATA_UPDATE_TIMEOUT", str(int(DATA_UPDATE_MAX_WAIT_SECONDS)))
+)
 
 
 async def _run_stockdb_update() -> Dict[str, Any]:
@@ -91,31 +92,45 @@ async def _run_stockdb_update() -> Dict[str, Any]:
     update_data() 内部是同步阻塞的 subprocess 调用（等 GUI 客户端退出），放
     线程池里跑，避免卡住和 Web API/Monitor 共享的事件循环。
     """
-    from zstock.common.utils.stockdb_utils import update_data
+    from zstock.common.utils.stockdb_utils import terminate_stockdb_updater_orphans, update_data
 
+    terminate_stockdb_updater_orphans()
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(
         None,
-        functools.partial(update_data, wait=True, timeout=DATA_UPDATE_TIMEOUT_SECONDS),
+        functools.partial(
+            update_data,
+            wait=True,
+            timeout=DATA_UPDATE_TIMEOUT_SECONDS,
+            kill_on_timeout=True,
+        ),
     )
+    # update_data 在 Windows 上会按 manifest 空闲强关 GUI；再清一遍残留子进程。
+    terminate_stockdb_updater_orphans()
     running = bool(result.get("running"))
     returncode = result.get("returncode")
+    closed_after_idle = bool(result.get("closed_after_idle"))
     if running:
-        # GUI 客户端同步完不一定关窗口，communicate() 会超时；不能断定失败，
-        # 交给最后的完整性抽查判断数据是否真的到位。
-        logger.warning(
-            "stockdb 数据更新客户端仍在运行（超时 %ss），本次按已启动继续；"
-            "若当天日线仍不全，完整性抽查会拦下",
-            DATA_UPDATE_TIMEOUT_SECONDS,
+        terminate_stockdb_updater_orphans()
+        raise RuntimeError(
+            f"stockdb 数据更新在 {DATA_UPDATE_TIMEOUT_SECONDS:.0f}s 内仍未结束，"
+            "已尝试强制结束；请检查任务管理器是否还有 数据更新.exe / stockdb.exe"
         )
-        return {"ok": True, "still_running": True, "pid": result.get("pid")}
-    if returncode not in (0, None):
+    # Windows GUI 同步完常不关窗口；夜跑用 manifest 稳定/超时后 taskkill，退出码常为 1，
+    # 不代表同步失败——不能把这种情况当成 data_update 失败从而跳过影子账。
+    if returncode not in (0, None) and not closed_after_idle:
         raise RuntimeError(
             f"数据更新.exe 退出码 {returncode}: "
             f"{(result.get('stderr') or result.get('stdout') or '')[-500:]}"
         )
-    logger.info("stockdb 数据更新完成")
-    return {"ok": True, "returncode": returncode}
+    if closed_after_idle:
+        logger.info(
+            "stockdb 数据更新完成（GUI 未自行退出，已按 manifest 空闲规则结束，code=%s）",
+            returncode,
+        )
+    else:
+        logger.info("stockdb 数据更新完成")
+    return {"ok": True, "returncode": returncode, "closed_after_idle": closed_after_idle}
 
 
 async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
@@ -186,7 +201,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-async def _run_shadow() -> Dict[str, Any]:
+async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
     """同步和因子都成功后，按库里最新的沪深300交易日写影子账。"""
     from zstock.common.utils.db_utils import init_zstock_database
     from zstock.data_management.query_service import get_data_query_service
@@ -202,13 +217,45 @@ async def _run_shadow() -> Dict[str, Any]:
         raise RuntimeError("没有沪深300日线，不能写影子账")
     day = str(doc["trade_date"])[:10]
     logger.info("影子账交易日 %s source=%s", day, doc.get("source") or "行情")
-    payload = await write_shadow_snapshot(day)
+
+    # 2026-12-16 事故：股票日线已到 12-16，但 stock_sdk 缺 normalize_code，
+    # 399300 走 akshare 降级时当天指数还没更新，影子账就退回 12-15。上层日志
+    # 仍报"已写入"，看起来像没产出，实际是沿用了旧快照。这里显式对比全市场
+    # 最新交易日，落后时给出可操作的告警。
+    query: Dict[str, Any] = {"period": "D"}
+    if end:
+        query["trade_date"] = {"$lte": end}
+    stock_doc = await db["zstock_ohlcv"].find_one(
+        query, {"trade_date": 1}, sort=[("trade_date", -1)]
+    )
+    stock_day = str(stock_doc["trade_date"])[:10] if stock_doc else ""
+    stale = bool(stock_day and day < stock_day)
+    if stale:
+        logger.warning(
+            "影子账交易日 %s 落后于全市场最新交易日 %s：多半是沪深300指数当天"
+            "尚未入库；本次按 %s 重算覆盖旧快照，但这一步会记为失败，待指数"
+            "补齐后重跑夜跑才会生成新日期",
+            day, stock_day, day,
+        )
+
+    from zstock.monitor_management.collectors import label_day_after_signal_day
+
+    label_day = label_day_after_signal_day(day)
+    payload = await write_shadow_snapshot(day, snapshot_trade_date=label_day)
     logger.info(
-        "影子账已写入 %s grade=%s holdings=%s",
+        "影子账已写入 %s（行情截止 %s）grade=%s holdings=%s",
+        label_day,
         day,
         payload.get("market_grade"),
         len(payload.get("holdings") or []),
     )
+    if stale:
+        # 不能让"写了一份旧日期快照"冒充当天成功：否则夜跑 ok=True、页面显示
+        # 正常，用户却拿不到当天目标仓。计入 errors 后 overall ok=False 并告警。
+        raise RuntimeError(
+            f"影子账交易日 {day} 落后于全市场最新交易日 {stock_day}："
+            "沪深300指数尚未入库，未生成当日快照"
+        )
     return payload
 
 
@@ -323,7 +370,7 @@ async def run_nightly(args: argparse.Namespace) -> int:
     if not critical_errors:
         logger.info("[5/6] 影子账")
         try:
-            summary["steps"]["shadow"] = await _run_shadow()
+            summary["steps"]["shadow"] = await _run_shadow(end)
         except Exception as e:
             errors.append(f"shadow: {e}")
             critical_errors.append(f"shadow: {e}")
@@ -345,7 +392,7 @@ async def run_nightly(args: argparse.Namespace) -> int:
     # job.abort_requested 并覆盖成"已手动终止"，不需要这里额外抛异常。
     aborted = False
     try:
-        from web.backend.job_store import check_job_aborted
+        from zstock.common.job_context import check_job_aborted
 
         check_job_aborted()
     except ImportError:

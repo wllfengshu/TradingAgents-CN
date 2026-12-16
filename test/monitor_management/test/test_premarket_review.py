@@ -69,17 +69,42 @@ def test_build_prompt_includes_news_and_bridge_events():
 def _fake_collectors(monkeypatch, targets=None, health=None, news=None):
     import zstock.monitor_management.collectors as collectors
 
+    default_targets = {
+        "available": True,
+        "trade_date": "2026-12-15",
+        "market_grade": "green",
+        "book_state": "attack",
+        "regime": "momentum",
+        "holdings": [{"code": "511090", "weight": 0.5}],
+        "stale_days": 1,
+    }
     monkeypatch.setattr(
-        collectors, "collect_target_positions",
-        lambda: targets or {"available": False, "error": "no targets"},
+        collectors,
+        "calendar_today",
+        lambda ref=None: "2026-12-15",
     )
     monkeypatch.setattr(
-        collectors, "collect_system_health",
-        lambda lookback_hours=16: health or {
+        collectors,
+        "calendar_yesterday",
+        lambda ref=None: "2026-12-14",
+    )
+    monkeypatch.setattr(
+        collectors,
+        "collect_target_positions",
+        lambda *args, **kwargs: (
+            targets if targets is not None else default_targets
+        ),
+    )
+    monkeypatch.setattr(
+        collectors,
+        "collect_system_health",
+        lambda *args, **kwargs: health
+        or {
             "nightly_scheduler": {"available": False, "error": "x"},
             "nightly_log_errors": {"available": False, "error": "x"},
             "web_backend_errors": {"available": False, "error": "x"},
             "qmt_bridge": {"available": False, "error": "x"},
+            "log_date": "2026-12-15",
         },
     )
     monkeypatch.setattr(
@@ -194,6 +219,56 @@ def test_run_no_llm_flag_skips_analysis_without_calling_it(tmp_path, monkeypatch
     result = pr.run(use_llm=False)
     assert result["llm_skipped"] is True
     assert result["llm_skip_reason"] == "--no-llm"
+
+
+def test_run_logs_every_step_payload(tmp_path, monkeypatch, caplog):
+    """采集 / 给 AI / AI 返回 / 给企微 四步的完整数据都要进日志。
+
+    之前日志只有"收集完成/分析完成/已推送"概要，AI 额度耗尽这类问题无法从
+    日志判断到底把什么数据给了模型、模型返回了什么、推了什么给企微。
+    """
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(
+        pr, "_load_config",
+        lambda: {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+    )
+    _fake_collectors(
+        monkeypatch,
+        targets={"available": True, "trade_date": "2026-12-15",
+                 "market_grade": "red", "holdings": [{"code": "511090", "weight": 0.5}]},
+        news={"available": True, "items": [{"title": "测试快讯", "summary": "摘要",
+                                            "published_at": "t", "url": "u"}]},
+    )
+
+    import zstock.monitor_management.llm_client as llm_client
+    import zstock.monitor_management.wecom_sender as wecom_sender
+
+    monkeypatch.setattr(
+        llm_client, "analyze",
+        lambda prompt, timeout=60.0: {
+            "risk_level": "high", "summary": "AI摘要",
+            "issues": ["一个问题"], "recommendation": "建议",
+        },
+    )
+    monkeypatch.setattr(wecom_sender, "send_markdown", lambda content: None)
+
+    with caplog.at_level("INFO", logger="zstock.monitor_management.script.premarket_review"):
+        pr.run()
+
+    # 步骤1：采集到的原始数据（目标 code、快讯标题都要出现）
+    assert "步骤1 收集数据·调仓目标 targets" in caplog.text
+    assert "511090" in caplog.text
+    assert "步骤1 收集数据·财经快讯 news" in caplog.text
+    assert "测试快讯" in caplog.text
+    # 步骤2：给 AI 的 prompt 原文（build_prompt 里的章节标题）
+    assert "步骤2 给AI的数据 prompt" in caplog.text
+    assert "昨晚计算的调仓目标" in caplog.text
+    # 步骤3：AI 返回的数据（summary 字段名与值）
+    assert "步骤3 AI返回的数据 analysis" in caplog.text
+    assert "AI摘要" in caplog.text
+    # 步骤4：给企微推送的数据（消息正文）
+    assert "步骤4 给企微推送的数据 message" in caplog.text
+    assert "盘前体检" in caplog.text
 
 
 def test_run_no_push_flag_skips_wecom_even_with_high_risk(tmp_path, monkeypatch):

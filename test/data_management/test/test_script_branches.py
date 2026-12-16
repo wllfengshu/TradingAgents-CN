@@ -42,6 +42,11 @@ async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
     monkeypatch.setattr(np, "_run_capital_flow_sync", boom_flow)
     monkeypatch.setattr(np, "_run_lhb_sync", fake_lhb)
     monkeypatch.setattr(np, "_run_precompute", boom_pre)
+    # 第 5 步用桩，避免真实库里指数落后全市场时把本用例变成"预期失败"。
+    async def _fake_shadow(end=None):
+        return {"trade_date": "2024-01-03", "holdings": []}
+
+    monkeypatch.setattr(np, "_run_shadow", _fake_shadow)
     monkeypatch.setattr(
         "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
         fake_completeness,
@@ -91,15 +96,15 @@ async def test_nightly_pipeline_skips_completeness_when_aborted(monkeypatch, tmp
     monkeypatch.setattr(np, "_run_capital_flow_sync", _ok_capital)
     monkeypatch.setattr(np, "_run_lhb_sync", lambda start, end: {"written": 0, "total": 0})
     monkeypatch.setattr(np, "_run_precompute", lambda start, end, lookback: {})
-    monkeypatch.setattr(np, "_run_shadow", lambda: {"trade_date": "2024-01-02"})
+    monkeypatch.setattr(np, "_run_shadow", lambda end=None: {"trade_date": "2024-01-02"})
     monkeypatch.setattr(
         "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
         _completeness_should_not_run,
     )
 
-    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module = types.ModuleType("zstock.common.job_context")
     fake_module.check_job_aborted = lambda: (_ for _ in ()).throw(RuntimeError("已手动终止"))
-    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+    monkeypatch.setitem(__import__("sys").modules, "zstock.common.job_context", fake_module)
 
     args = np._parse_args(["--skip-data-update", "--log-dir", str(tmp_path), "--start", "2024-01-02", "--end", "2024-01-03"])
     code = await np.run_nightly(args)
@@ -271,7 +276,7 @@ async def test_nightly_data_update_step(monkeypatch, tmp_path):
         monkeypatch.setattr(np, "_run_lhb_sync", _empty_dict)
         monkeypatch.setattr(np, "_run_precompute", _empty)
 
-        async def _fake_shadow():
+        async def _fake_shadow(end=None):
             state["shadow"] += 1
             return {"trade_date": "2024-01-02"}
 
@@ -316,15 +321,110 @@ async def test_nightly_data_update_step(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_run_stockdb_update_timeout_is_soft(monkeypatch):
-    """数据更新.exe 超时（仍在运行）不算致命失败，交给完整性抽查兜底。"""
+@pytest.mark.asyncio
+async def test_nightly_shadow_fails_when_index_lags_stock_day(monkeypatch, caplog):
+    """指数落后全市场交易日时必须记失败，不能让整条夜跑仍报 ok。"""
+    from zstock.data_management.script import nightly_pipeline as np
+
+    class _FakeCollection:
+        def __init__(self):
+            self.responses = [
+                {"trade_date": "2026-12-15", "source": "akshare"},
+                {"trade_date": "2026-12-16"},
+            ]
+
+        async def find_one(self, *args, **kwargs):
+            return self.responses.pop(0)
+
+    class _FakeDB(dict):
+        def __init__(self):
+            super().__init__()
+            self.collections = {}
+
+        def __getitem__(self, key):
+            if key not in self.collections:
+                self.collections[key] = _FakeCollection()
+            return self.collections[key]
+
+    class _FakeQueryService:
+        db = _FakeDB()
+
+    async def _fake_init_db():
+        return None
+
+    written = []
+
+    async def _fake_write(day):
+        written.append(day)
+        return {"trade_date": day, "holdings": []}
+
+    monkeypatch.setattr(
+        "zstock.common.utils.db_utils.init_zstock_database", _fake_init_db
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.query_service.get_data_query_service",
+        lambda: _FakeQueryService(),
+    )
+    monkeypatch.setattr(
+        "zstock.strategy_management.live_target.write_shadow_snapshot", _fake_write
+    )
+
+    with caplog.at_level("WARNING", logger="zstock.data_management.script.nightly_pipeline"):
+        with pytest.raises(RuntimeError, match="未生成当日快照"):
+            await np._run_shadow("2026-12-16")
+
+    # 旧日期仍然按用户要求重算覆盖，但该步骤必须抛错让流水线判失败。
+    assert written == ["2026-12-15"]
+    assert "落后于全市场最新交易日 2026-12-16" in caplog.text
+    assert "本次按 2026-12-15 重算覆盖旧快照" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_nightly_overall_fails_when_shadow_is_stale(monkeypatch, tmp_path):
+    """影子账落后必须让 run_nightly 返回 1，不能再给页面/调度器报 ok。"""
+    from zstock.data_management.script import nightly_pipeline as np
+
+    async def _stale_shadow(end=None):
+        raise RuntimeError("影子账交易日 2026-12-15 落后于全市场最新交易日 2026-12-16")
+
+    async def _ok_check(*a, **k):
+        return {"ok": True}
+
+    monkeypatch.setattr(np, "_run_shadow", _stale_shadow)
+    monkeypatch.setattr(
+        "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
+        _ok_check,
+    )
+    args = np._parse_args([
+        "--skip-data-update", "--skip-sync", "--skip-factors",
+        "--log-dir", str(tmp_path),
+    ])
+    assert await np.run_nightly(args) == 1
+    assert any("shadow" in e and "落后" in e for e in args.errors)
+
+
+@pytest.mark.asyncio
+async def test_run_stockdb_update_idle_close_nonzero_code_ok(monkeypatch):
+    """manifest 无变化时强关 GUI，taskkill 退出码常为 1，仍应视为准备步骤成功。"""
     from zstock.data_management.script import nightly_pipeline as np
 
     monkeypatch.setattr(
         "zstock.common.utils.stockdb_utils.update_data",
-        lambda **k: {"running": True, "returncode": None, "pid": 123},
+        lambda **k: {"running": False, "returncode": 1, "closed_after_idle": True},
     )
     out = await np._run_stockdb_update()
     assert out["ok"] is True
-    assert out["still_running"] is True
-    assert out["pid"] == 123
+    assert out["closed_after_idle"] is True
+    assert out["returncode"] == 1
+
+
+@pytest.mark.asyncio
+async def test_run_stockdb_update_real_failure_exit_code(monkeypatch):
+    from zstock.data_management.script import nightly_pipeline as np
+
+    monkeypatch.setattr(
+        "zstock.common.utils.stockdb_utils.update_data",
+        lambda **k: {"running": False, "returncode": 1, "closed_after_idle": False},
+    )
+    with pytest.raises(RuntimeError, match="退出码 1"):
+        await np._run_stockdb_update()

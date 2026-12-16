@@ -79,7 +79,7 @@ def test_to_qmt_code_suffix():
     assert to_qmt_code("920808") == "920808.BJ"
 
 
-def test_qmt_util_talks_to_bridge(monkeypatch):
+def test_qmt_util_talks_to_bridge(monkeypatch, caplog):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -103,9 +103,16 @@ def test_qmt_util_talks_to_bridge(monkeypatch):
         assert quote["600000"]["lastPrice"] == 10.5
         order_id = client.buy("600000", amount=0, price=10.5, volume=100)
         assert order_id == -7
-        positions = client.get_positions()
+        import logging
+
+        with caplog.at_level(logging.INFO, logger="zstock.common.utils.qmt_util"):
+            positions = client.get_positions()
         assert positions and positions[0].code == "600000.SH"
         assert positions[0].current_price == 10.5
+        # 持仓明细必须逐只落日志，不能只打"查询持仓: N 只"
+        assert "查询持仓" in caplog.text
+        assert "  持仓 600000.SH" in caplog.text
+        assert "可用=" in caplog.text and "成本=" in caplog.text
         assert client.query_orders()
         sell_id = client.sell("600000", volume=100, price=10.5)
         assert sell_id == -7

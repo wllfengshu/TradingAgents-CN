@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from zstock.common.utils.stockdb_utils import (
@@ -106,11 +108,23 @@ def test_get_billboard_list_converts_dataframe_return():
     assert rows == [{"code": "000062", "day": "2026-12-07", "buy_value": 1.0}]
 
 
-def test_get_billboard_list_missing_api_raises():
-    client = StockDbClient(sdk=object())
+def test_get_billboard_list_missing_api_falls_back_to_akshare(monkeypatch):
+    # 2026-12-16 新版 stock_sdk 移除 get_billboard_list：不再抛错，改走
+    # akshare 降级。这里打桩降级函数，验证它被调且返回值原样透传。
+    from zstock.common.utils import stockdb_utils as su
+
+    seen = {}
+
+    def fake_akshare(start, end):
+        seen["range"] = (start, end)
+        return [{"code": "000062", "day": "2026-12-07", "buy_value": 1.0}]
+
+    monkeypatch.setattr(su, "_billboard_list_akshare", fake_akshare)
+    client = StockDbClient(sdk=object())  # 新版 SDK：无 get_billboard_list
     client.connect()
-    with pytest.raises(StockDbError, match="get_billboard_list"):
-        client.get_billboard_list("2026-12-01", "2026-12-09")
+    rows = client.get_billboard_list("2026-12-01", "2026-12-09")
+    assert seen["range"] == ("2026-12-01", "2026-12-09")
+    assert rows == [{"code": "000062", "day": "2026-12-07", "buy_value": 1.0}]
 
 
 def test_get_billboard_list_unexpected_type_raises():
@@ -156,6 +170,69 @@ def test_index_bars_retries_then_returns_rows(monkeypatch):
     assert frame["trade_date"].iloc[0] == "2026-12-08"
     assert frame["close"].iloc[0] == 1.5
     assert frame["amount"].iloc[0] == 20
+
+
+def test_index_bars_missing_sdk_api_returns_empty(monkeypatch):
+    # 新版 stock_sdk 无 normalize_code / get_price：不重试、不打 WARNING，
+    # 直接返回空表，交给上层 sync_ohlcv 的 akshare 降级。
+    from zstock.common.utils import stockdb_utils as su
+
+    calls = {"n": 0}
+    monkeypatch.setattr(
+        su, "_as_records", lambda _raw: (_ for _ in ()).throw(
+            AssertionError("不应进入 get_price 解析")
+        )
+    )
+
+    class NewSdk:  # 无 normalize_code / get_price
+        pass
+
+    frame = su._index_bars_frame(NewSdk(), "399300", "2026-12-08", "2026-12-09", "1d")
+    assert frame.empty
+    assert calls["n"] == 0
+
+
+def test_billboard_akshare_maps_fields(monkeypatch):
+    import types
+    from zstock.common.utils import stockdb_utils as su
+
+    class FakeAk:
+        def __init__(self):
+            self.calls = []
+
+        def stock_lhb_detail_em(self, **kwargs):
+            self.calls.append(kwargs)
+            return types.SimpleNamespace(
+                empty=False,
+                to_dict=lambda orient=None: [
+                    {
+                        "代码": "000026",
+                        "上榜日": "2026-12-02",
+                        "上榜原因": "日振幅值达到15%",
+                        "龙虎榜买入额": 342689063.64,
+                        "龙虎榜卖出额": 299151115.86,
+                        "龙虎榜净买额": 43537947.78,
+                        "解读": "忽略这个字段",
+                    }
+                ],
+            )
+
+    fake = FakeAk()
+    monkeypatch.setattr(su, "_get_ak_for_test", lambda: fake, raising=False)
+    monkeypatch.setattr(
+        "zstock.common.utils.akshare_utils._get_ak", lambda: fake
+    )
+    rows = su._billboard_list_akshare("2026-12-01", "2026-12-09")
+    assert len(rows) == 1
+    assert rows[0] == {
+        "code": "000026",
+        "day": "2026-12-02",
+        "reason": "日振幅值达到15%",
+        "buy_value": 342689063.64,
+        "sell_value": 299151115.86,
+        "net_value": 43537947.78,
+    }
+    assert fake.calls == [{"start_date": "20261201", "end_date": "20261209"}]
 
 
 def test_group_bars_single_symbol_list_and_minute_frame():
@@ -218,6 +295,14 @@ def test_update_data_builds_official_command(tmp_path, monkeypatch):
         return _FakeUpdater(args, **kwargs)
 
     monkeypatch.setattr("zstock.common.utils.stockdb_utils.subprocess.Popen", _popen)
+    monkeypatch.setattr(
+        "zstock.common.utils.stockdb_utils._wait_updater_process",
+        lambda proc, **kw: {"running": False, "returncode": 0, "closed_after_idle": False},
+    )
+    monkeypatch.setattr(
+        "zstock.common.utils.stockdb_utils.terminate_stockdb_updater_orphans",
+        lambda *_a, **_k: 0,
+    )
     result = update_data(
         str(tmp_path),
         run_at="15:50:00",
@@ -231,7 +316,8 @@ def test_update_data_builds_official_command(tmp_path, monkeypatch):
     assert result["returncode"] == 0
     assert result["running"] is False
     assert result["pid"] == 4321
-    assert result["stdout"].startswith("v0.3.5")
+    if os.name != "nt":
+        assert result["stdout"].startswith("v0.3.5")
     assert captured["args"][0].endswith("数据更新.exe")
     assert captured["args"][1:] == [
         "-run", "15:50:00",
@@ -248,6 +334,47 @@ def test_update_data_builds_official_command(tmp_path, monkeypatch):
     again = client.update_data(wait=False)
     assert again["running"] is True
     assert again["cwd"] == str(tmp_path)
+
+
+def test_wait_updater_idle_close_after_manifest_stable(tmp_path, monkeypatch):
+    from zstock.common.utils import stockdb_utils as su
+
+    manifest = tmp_path / ".sync_manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    old_mtime = manifest.stat().st_mtime
+    manifest.touch()
+    time_fn = {"t": old_mtime + 5.0}
+
+    def fake_time():
+        return time_fn["t"]
+
+    class HungProc:
+        pid = 999
+        returncode = 1
+
+        def poll(self):
+            return None
+
+    proc = HungProc()
+    sleeps = {"n": 0}
+
+    def fake_sleep(seconds):
+        sleeps["n"] += 1
+        if sleeps["n"] >= 2:
+            time_fn["t"] += 25.0
+
+    monkeypatch.setattr(su.time, "time", fake_time)
+    monkeypatch.setattr(su.time, "sleep", fake_sleep)
+    monkeypatch.setattr(su, "_kill_process_tree", lambda _p: None)
+
+    out = su._wait_updater_process(
+        proc,
+        stockdb_dir=str(tmp_path),
+        timeout=600.0,
+        kill_on_timeout=False,
+        idle_close_seconds=20.0,
+    )
+    assert out.get("closed_after_idle") is True
 
 
 def test_update_data_rejects_bad_clock_and_missing_exe(tmp_path):

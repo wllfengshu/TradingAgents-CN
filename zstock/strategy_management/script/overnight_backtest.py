@@ -101,12 +101,12 @@ def _elapsed_str(seconds: float) -> str:
 def _abort_checkpoint() -> None:
     """2026-12-11 新增：之前这整个脚本（预检→预计算→IC测评→多年回测→
     基准对比→三年网格→敏感性→汇总报告，实测过一次就是跑了 20 分钟才算完
-    228 个交易日里的 6 天）没有一处检查 web/backend/job_store 的终止标记，
+    228 个交易日里的 6 天）没有一处检查 任务上下文的终止标记，
     点"终止"完全没用，只能等脚本自己跑完或崩溃。和 sync_ohlcv.py 等脚本
     同一个模式：延迟 import，CLI 直接跑（没有 web 进程）时 ImportError
     直接放行，不影响离线用法。"""
     try:
-        from web.backend.job_store import check_job_aborted
+        from zstock.common.job_context import check_job_aborted
 
         check_job_aborted()
     except ImportError:

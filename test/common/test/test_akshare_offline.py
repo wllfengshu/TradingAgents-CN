@@ -248,3 +248,72 @@ def test_fetch_index_daily_no_func_available(monkeypatch):
 
     monkeypatch.setattr(aku, "_get_ak", lambda: NoFuncAk())
     assert aku.fetch_index_daily("399300", "2024-01-02", "2024-01-16").empty
+
+
+def _index_rows(last_day: str, last_close: float):
+    return pd.DataFrame(
+        [
+            {"date": "2024-01-15", "open": 10.0, "close": 10.5, "high": 10.8, "low": 9.9, "volume": 100000000},
+            {"date": last_day, "open": 10.5, "close": last_close, "high": 11.0, "low": 10.4, "volume": 120000000},
+        ]
+    )
+
+
+def test_fetch_index_daily_tx_fills_sina_lag(monkeypatch):
+    """2026-12-16 事故：新浪当日滞后 → 腾讯源补齐最新交易日，volume ×100 对齐股口径。"""
+    sina = _index_rows("2024-01-15", 10.5).iloc[:1].copy()
+    # 腾讯接口的 amount 列其实是成交量（手），且多一个 T 日
+    tx = pd.DataFrame(
+        [
+            {"date": "2024-01-15", "open": 10.0, "close": 10.5, "high": 10.8, "low": 9.9, "amount": 1000000.0},
+            {"date": "2024-01-16", "open": 10.5, "close": 11.2, "high": 11.3, "low": 10.4, "amount": 1200000.0},
+        ]
+    )
+    seen = []
+
+    class FakeAk:
+        def index_zh_daily_sina(self, symbol):
+            seen.append(("sina", symbol))
+            return sina
+
+        def stock_zh_index_daily_tx(self, symbol, start_date, end_date):
+            seen.append(("tx", symbol, start_date, end_date))
+            return tx
+
+    monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk())
+    out = aku.fetch_index_daily("399300", "2024-01-02", "2024-01-16")
+
+    assert seen == [("sina", "sz399300"), ("tx", "sz399300", "20240102", "20240116")]
+    assert set(out["trade_date"]) == {"2024-01-15", "2024-01-16"}
+    assert "amount" not in out.columns  # 腾讯的 amount 是成交量，不能当成交额落库
+    row = out[out["trade_date"] == "2024-01-16"].iloc[0]
+    assert row["close"] == 11.2
+    assert row["volume"] == 120000000  # 手 ×100 = 股
+    assert row["preClose"] == 10.5  # 用新浪最后一日的 close 衔接
+    # 新浪已有的日期不被腾讯覆盖（数值口径保持原样）
+    old = out[out["trade_date"] == "2024-01-15"].iloc[0]
+    assert old["volume"] == 100000000
+
+
+def test_fetch_index_daily_tx_sole_source(monkeypatch):
+    """新浪源完全不可用时，腾讯源单独兜底，不能因为主源失败就整体返回空。"""
+    tx = pd.DataFrame(
+        [
+            {"date": "2024-01-15", "open": 10.0, "close": 10.5, "high": 10.8, "low": 9.9, "amount": 1000000.0},
+            {"date": "2024-01-16", "open": 10.5, "close": 11.2, "high": 11.3, "low": 10.4, "amount": 1200000.0},
+        ]
+    )
+
+    class FakeAk:
+        def index_zh_daily_sina(self, symbol):
+            raise RuntimeError("sina down")
+
+        def stock_zh_index_daily_tx(self, symbol, start_date, end_date):
+            return tx
+
+    monkeypatch.setattr(aku, "_get_ak", lambda: FakeAk())
+    out = aku.fetch_index_daily("399300", "2024-01-02", "2024-01-16")
+    assert not out.empty
+    assert set(out["trade_date"]) == {"2024-01-15", "2024-01-16"}
+    assert out.iloc[-1]["preClose"] == 10.5
+    assert out.iloc[-1]["volume"] == 120000000

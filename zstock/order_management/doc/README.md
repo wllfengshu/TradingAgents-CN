@@ -1,5 +1,14 @@
 # Order Management 模块（执行层 / 第 4 层）
 
+> **架构更新（2026-12-16）**：日内风控逻辑已全部迁到 web 层，本模块不再涉及。
+> - `IntradayBook` 内核 + `run_session` 日内会话编排 → `web/backend/order_session.py`
+> - 日内决策内核 → `web/backend/job_scripts/intraday_book.py`
+> - 三个日内回测脚本（`intraday_sim` / `intraday_backtest` / `intraday_grid`）→ `web/backend/job_scripts/`
+>
+> 本模块现在只做**单次下单执行**（`OrderManagementPipeline.execute_full_pipeline`）。
+> 下方涉及 `intraday.py` / `run_session` / `script/intraday_sim.py` 的段落是迁移前的
+> 历史记录，路径和"未接入生产"的描述均已过时，仅作背景参考。
+
 ## 概述
 
 `order_management` 是量化交易系统的执行层：目标持仓 → 订单 → 按时段提交 QMT → 对账。
@@ -20,38 +29,17 @@
 
 ```text
 orders.py     订单生成与成交对账
-broker.py     QMT 桥客户端与下单 / 回报
+broker.py     QMT 桥客户端与下单 / 回报（含 poll_broker_reports）
 timing.py     集合竞价 / TWAP / 尾盘时段策略
-intraday.py   盘中回撤卖出、14:00 重挂、14:50 撤单和尾盘买回（见下方"⚠️ 未接入生产"）
-pipeline.py   流程编排
-script/intraday_sim.py   用 5 分钟 K 回放 IntradayBook 规则的回测模拟器；不是 CLI 脚本，
-                          是纯库函数，唯一消费方是 strategy_management/script/intraday_backtest.py
+pipeline.py   单次 execute_full_pipeline 编排
 ```
 
-> ## ⚠️ `intraday.py`（`IntradayBook`）当前没有被生产调用链触发
->
-> `IntradayBook` 的止盈保护 / 14:00 撤单重挂 / 14:50 清仓买回，只能通过
-> `OrderManagementPipeline.run_session()` 驱动（见下方"细节 6"）。2026-12-09
-> 核实过：**`run_session` 在整个代码库里没有任何生产调用点**——Web 后端唯一
-> 的下单入口 `web/backend/signal_service.py::execute_orders` 只调用
-> `execute_full_pipeline`（一次性提交目标仓位），从未调用过 `run_session`；
-> 夜跑调度、任何定时任务也都没有调用它。`run_session` 现在只被
-> `test/order_management/test/test_pipeline.py` 单测触发。
->
-> 这不代表 `IntradayBook` 的逻辑有问题——它本身用 `intraday_backtest.py` 认真
-> 回测调过参（2026-12-08/09 两次迭代，删过又加回"尾盘买回"，因为实测两年
-> 收益会差 6 个百分点以上），逻辑是可信的。**问题纯粹是"接上了模拟盘之后，
-> 开盘后系统不会在盘中每 5 分钟检查一次这些规则"**——没有任何代码在调用
-> 这条路径。同理，`XtQuantExecutor.poll_broker_reports`（见细节 3）设计上
-> 挂在 `run_session` 的 tick 循环里，`run_session` 没被调用，它也不会在生产
-> 环境里真正执行。
->
-> 2026-12-09 已和维护者确认：暂不接入，先在文档里标注清楚，等后续决定要不要
-> 把 `run_session` 接进 Web 后端的下单入口。
+日内风控（`IntradayBook`、09:30~收盘 tick、14:00/14:56 任务）在 **web** 层：
+`web/backend/order_session.py`、`web/backend/job_scripts/intraday_*.py`。
+阈值仍读 `strategy_params.json` 的 `intraday_risk`。`poll_broker_reports` 由 web
+定时任务 / 日内会话在盘中调用。
 
-日内阈值在 `strategy_params.json` 的 `intraday_risk`。`default` 是全部股票的统一参数。行业 ETF、国债、黄金在 `codes` 里按代码各写一行，例如 `518880`。表里没有的代码用 `default`。09:30 仍由策略层给出目标持仓，再交给 `IntradayBook.note_targets` 和 `on_open`。之后每 5 分钟调用 `tick`。
-
-典型串联（当前生产实际走的路径，不含 intraday 盘中循环）：
+典型串联（策略 → 单次执行；盘中编排由 web 另路驱动）：
 
 ```text
 StrategyPipeline → final_holdings (code + weight)

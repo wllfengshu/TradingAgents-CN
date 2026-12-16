@@ -37,12 +37,14 @@ import {
   type LightRunResult,
   type NightlyStatus,
   type StyleRunResult,
+  type TradingTaskKey,
 } from '../api'
 import {
   UNIVERSE_OPTIONS,
   type UniverseMode,
   validateRange,
 } from '../components/RangeUniverseControls'
+import TradingTaskCard, { type TradingRunConfig } from '../components/TradingTaskCard'
 import { formatDateTime } from '../datetime'
 
 const { Title, Paragraph, Text } = Typography
@@ -75,16 +77,22 @@ function kindLabel(kind: string) {
     'data:ohlcv_1d': '同步日线',
     'data:ohlcv_5m': '同步 5 分钟',
     'data:ohlcv_1m': '同步 1 分钟',
+    'data:ohlcv_index': '同步指数',
     'data:capital_flow': '同步资金流',
     'data:lhb': '同步龙虎榜',
     'data:precompute': '预计算因子',
     'data:nightly': '夜跑流水线',
-    'scheduler:nightly': '立即跑夜跑',
+    'scheduler:nightly': '20:00夜间计算',
     'data:factor_eval': '因子测评',
     'data:overnight_backtest': '隔夜回测',
     'data:style_detector': '市场风格检测',
     'data:light_detector': '灯色检测',
-    'scheduler:premarket': '立即跑盘前体检',
+    'scheduler:premarket': '8:00盘前体检',
+    'scheduler:trading/morning': '9:27早盘任务',
+    'scheduler:trading/intraday': '盘中任务',
+    'scheduler:trading/noon': '14:00午盘任务',
+    'scheduler:trading/tail': '14:56盘尾任务',
+    'scheduler:trading/postmarket': '18:00盘后复盘',
     backtest: '策略回测',
   }
   return map[kind] || kind
@@ -165,6 +173,7 @@ type TriggerKind =
   | 'ohlcv'
   | 'ohlcv_5m'
   | 'ohlcv_1m'
+  | 'ohlcv_index'
   | 'capital_flow'
   | 'lhb'
   | 'precompute'
@@ -193,6 +202,10 @@ const TRIGGER_META: Record<
   ohlcv: { title: '同步日线', blurb: '从 stockdb 拉取日线 OHLCV 写入 Mongo。' },
   ohlcv_5m: { title: '同步 5 分钟', blurb: '从 stockdb 拉取 5 分钟 K 线写入 Mongo。' },
   ohlcv_1m: { title: '同步 1 分钟', blurb: '从 stockdb 拉取 1 分钟 K 线写入 Mongo。' },
+  ohlcv_index: {
+    title: '同步指数',
+    blurb: '仅同步沪深300/深成指/创业板/北证50 等指数日线（INDEX_CODES），不拉全市场股票。',
+  },
   capital_flow: { title: '同步资金流', blurb: '从 stockdb 拉取个股资金流写入 Mongo。' },
   lhb: {
     title: '同步龙虎榜',
@@ -206,7 +219,7 @@ const TRIGGER_META: Record<
   nightly: {
     title: '按区间跑夜跑流水线',
     blurb:
-      '与定时夜跑同一套步骤（stockdb 日线/资金流 → 因子预计算），作为异步任务提交，用你选的开始/结束日，结果在下方「异步任务」。',
+      '与 20:00 夜间计算任务同一套步骤（stockdb 日线/资金流 → 因子预计算），作为异步任务提交，用你选的开始/结束日，结果在下方「异步任务」。',
   },
   factor_eval: {
     title: '因子测评',
@@ -235,6 +248,13 @@ export default function JobsPage() {
   const init = defaultRange(15)
   const [nightly, setNightly] = useState<NightlyStatus | null>(null)
   const [premarket, setPremarket] = useState<NightlyStatus | null>(null)
+  const [trading, setTrading] = useState<Record<TradingTaskKey, NightlyStatus | null>>({
+    morning: null,
+    intraday: null,
+    noon: null,
+    tail: null,
+    postmarket: null,
+  })
   const [jobs, setJobs] = useState<JobInfo[]>([])
   const [evals, setEvals] = useState<FactorEvalSummary[]>([])
   const [evalDetail, setEvalDetail] = useState<FactorEvalDoc | null>(null)
@@ -251,14 +271,20 @@ export default function JobsPage() {
   const refresh = useCallback(async () => {
     try {
       setError('')
-      const [n, p, j, e] = await Promise.all([
+      const [n, p, j, e, morning, intraday, noon, tail, postmarket] = await Promise.all([
         api.nightlyStatus(),
         api.premarketStatus(),
         api.listJobs(),
         api.listFactorEvals().catch(() => ({ items: [] as FactorEvalSummary[] })),
+        api.tradingStatus('morning').catch(() => null),
+        api.tradingStatus('intraday').catch(() => null),
+        api.tradingStatus('noon').catch(() => null),
+        api.tradingStatus('tail').catch(() => null),
+        api.tradingStatus('postmarket').catch(() => null),
       ])
       setNightly(n)
       setPremarket(p)
+      setTrading({ morning, intraday, noon, tail, postmarket })
       setJobs(j.items)
       setEvals(e.items)
     } catch (err) {
@@ -325,6 +351,36 @@ export default function JobsPage() {
         }
       } else {
         message.success(action === 'enable' ? '盘前体检已启用' : '盘前体检已禁用')
+      }
+      await refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function actTrading(key: TradingTaskKey, action: string) {
+    const jobKey = `${key}-${action}`
+    setBusy(jobKey)
+    try {
+      const res = await api.tradingAction(key, action)
+      const cn: Record<TradingTaskKey, string> = {
+        morning: '早盘任务',
+        intraday: '盘中任务',
+        noon: '午盘任务',
+        tail: '盘尾任务',
+        postmarket: '盘后复盘',
+      }
+      if (action === 'run') {
+        if (res.accepted === false) {
+          message.warning(res.message || `${cn[key]}已在执行中`)
+        } else {
+          message.success(res.message || `${cn[key]}已提交后台执行，见下方执行结果`)
+          setResultTab('jobs')
+        }
+      } else {
+        message.success(`${cn[key]}已${action === 'enable' ? '启用' : '禁用'}`)
       }
       await refresh()
     } catch (e) {
@@ -450,6 +506,94 @@ export default function JobsPage() {
   const failed = jobs.filter((j) => j.status === 'error').length
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
   const premarketOk = premarket?.status && !/disabled|error|fail/i.test(String(premarket.status))
+
+  // 交易时段定时任务的「立即跑」确认弹窗内容，样式与夜跑/盘前一致。
+  const tradingRunConfigs: Record<TradingTaskKey, TradingRunConfig> = {
+    morning: {
+      title: '立即跑9:27早盘任务？',
+      intro:
+        '读取当天影子账目标持仓（shadow/{今天}.json，由前一交易日 20:00 夜跑写入），生成订单并提交全部委托（走与「下单执行」相同的执行层，allow_mock=False，会真实调用 QMT 桥）。',
+      params: [
+        { label: '目标来源', value: '当天影子账 holdings（trade_date=今天）' },
+        { label: '交易日', value: '今天（与文件标签一致）' },
+      ],
+      steps: [
+        '读取 shadow/{今天}.json 的目标持仓（code + weight）',
+        '按目标 vs 券商持仓生成买卖订单（含硬风控上限）',
+        '订单落库 created 后提交到 QMT 桥',
+        '查询账户/持仓并与目标对账',
+      ],
+      warning: '这会真实下单。若当天影子账缺失或夜跑未成功，任务会直接失败。',
+      footer: '提交后会出现在下方「执行结果」；完整日志落 logs/trading_morning/<日期>.log。',
+    },
+    intraday: {
+      title: '立即跑一次盘中风控？',
+      intro: '执行 intraday.py 的日内决策逻辑（浮盈保护）：按券商持仓与最新价，浮盈激活后从峰值回撤即卖出，锁定利润。每分钟一拍，未成交委托和现价实时拉取。',
+      params: [
+        { label: '触发频率', value: '交易时段每分钟一次（09:30~14:55）' },
+        { label: '风控内容', value: '浮盈保护卖出' },
+      ],
+      steps: [
+        '从当天影子账（shadow/{今天}.json）读取目标代码',
+        '同步券商持仓到日内账本（新交易日自动重置）',
+        '拉取持仓/目标的最新价',
+        '轮询券商回报推进订单状态',
+        '浮盈保护触发时提交卖出委托',
+      ],
+      footer: '14:00 重挂、14:56 避险已拆成独立任务，这里不重复执行。完整日志 logs/trading_intraday/<日期>.log。',
+    },
+    noon: {
+      title: '立即跑14:00午盘任务？',
+      intro:
+        '拉取今天所有尚未成交的委托，全部撤销，然后以限价重新提交剩余未成交量（买略低于现价、卖略高于现价）。撤单失败的单据不重挂，避免新旧两笔并存超买超卖。',
+      params: [
+        { label: '处理范围', value: '今日未终态委托' },
+        { label: '重挂价格', value: '限价：买 Last×(1−0.2%)、卖 Last×(1+0.2%)' },
+      ],
+      steps: [
+        '轮询券商回报，更新订单状态',
+        '拉取今日未成交委托（跳过终态单）',
+        '逐笔撤销，失败则跳过其重挂',
+        '按剩余未成交量（委托量 − 已成交）以限价重挂（买−0.2%、卖+0.2%）',
+      ],
+      warning: '撤单是异步的，重挂后请留意 QMT 里新旧委托是否并存。',
+      footer: '完整日志 logs/trading_noon/<日期>.log。',
+    },
+    tail: {
+      title: '立即跑14:56盘尾任务？',
+      intro: '拉取今天所有尚未成交的委托全部撤销，然后用账户全部可用现金以现价买入 30 年国债 ETF（511090）避险过夜。',
+      params: [
+        { label: '避险标的', value: '511090（30年国债ETF）' },
+        { label: '买入金额', value: '全部可用现金' },
+      ],
+      steps: [
+        '轮询券商回报，更新订单状态',
+        '拉取今日未成交委托并全部撤销',
+        '读取账户可用现金与 511090 现价',
+        '按整手股数（现金 ÷ 现价）现价买入 511090',
+      ],
+      warning: '这会真实下单，且用掉全部可用现金。请确保确实要在盘尾避险。',
+      footer: '完整日志 logs/trading_tail/<日期>.log。',
+    },
+    postmarket: {
+      title: '立即跑18:00盘后复盘？',
+      intro:
+        '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；本地报告始终写一份。',
+      params: [
+        { label: '影子账', value: '当天 shadow/{今天}.json（与 9:27 早盘同一文件）' },
+        { label: 'AI 判定', value: 'risk_level ≥ medium 才推企微' },
+        { label: '报告', value: 'output/postmarket/<日期>.md / .json' },
+      ],
+      steps: [
+        '收集 8:00 / 9:27 / 9:30 / 14:00 / 14:56 各任务今日运行情况',
+        '读取当天影子账目标持仓（对照今日委托）',
+        '统计今日委托（状态/方向/国债买入笔数）',
+        '收集系统报错与财经快讯',
+        '交给 AI 分析，达到阈值推企微；写本地复盘报告',
+      ],
+      footer: '提交后会出现在下方「执行结果」；完整日志 logs/postmarket_review/<日期>.log。',
+    },
+  }
 
   const jobColumns: ColumnsType<JobInfo> = useMemo(
     () => [
@@ -791,7 +935,7 @@ export default function JobsPage() {
             任务与夜跑
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            API 进程里挂着两个闹钟：夜跑 {nightly?.schedule || '21:00'}、盘前体检 {premarket?.schedule || '08:30'}。下面也可以按区间手动触发同步和测评。
+            API 进程里挂着完整交易日的闹钟：盘前体检 {premarket?.schedule || '08:00'}、早盘 09:27、盘中 09:30~14:55、午盘 14:00、盘尾 14:56、盘后复盘 18:00、夜间计算 {nightly?.schedule || '20:00'}。下面也可以按区间手动触发同步和测评。
           </Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
@@ -807,22 +951,22 @@ export default function JobsPage() {
             <Text type="secondary">定时任务</Text>
             <div style={{ marginTop: 8 }}>
               <div>
-                <Badge status={nightlyOk ? 'success' : 'warning'} />
-                <Text>
-                  {' '}
-                  夜跑 {nightly?.schedule || '21:00'} · {nightly?.status || '—'}
-                </Text>
-              </div>
-              <div>
                 <Badge status={premarketOk ? 'success' : 'warning'} />
                 <Text>
                   {' '}
-                  盘前 {premarket?.schedule || '08:30'} · {premarket?.status || '—'}
+                  盘前 {premarket?.schedule || '08:00'} · {premarket?.status || '—'}
+                </Text>
+              </div>
+              <div>
+                <Badge status={nightlyOk ? 'success' : 'warning'} />
+                <Text>
+                  {' '}
+                  夜跑 {nightly?.schedule || '20:00'} · {nightly?.status || '—'}
                 </Text>
               </div>
             </div>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              下次夜跑 {nightly?.next_run || '—'} · 下次盘前 {premarket?.next_run || '—'}
+              下次盘前 {premarket?.next_run || '—'} · 下次夜跑 {nightly?.next_run || '—'}
             </Text>
           </Card>
         </Col>
@@ -849,14 +993,218 @@ export default function JobsPage() {
         title={
           <Space>
             <ScheduleOutlined />
-            定时盘后夜跑（Python 调度）
+            8:00盘前体检任务
           </Space>
         }
       >
         <Paragraph style={{ marginTop: 0 }}>
-          这是挂在 API 进程里的<strong>闹钟</strong>（默认 {nightly?.schedule || '21:00'}）：
-          到点后自动执行下面的「夜跑流水线」步骤。启用/禁用只管会不会每天自动响；
-          「立即跑夜跑」= 现在按调度器默认回看天数跑一遍（不使用下方自选区间）。
+          同样挂在 API 进程里，默认 {premarket?.schedule || '08:00'}（早于开盘集合竞价）。
+          到点读取<strong>当天</strong>影子账（<Text code>{'shadow/{当天}.json'}</Text>，由前一自然日 20:00
+          夜跑写入，文件名 trade_date 为当天）。系统日志读<strong>前一天</strong>的
+          <Text code>{'logs/nightly_pipeline/{前一天}.log'}</Text>（夜跑日志按<strong>执行当晚</strong>的日期命名，与影子账文件名无关），再配合 web/QMT 桥当日报错与财经快讯，交给 AI 判断；风险达到阈值才发企微。
+        </Paragraph>
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary" style={{ marginRight: 8 }}>
+            当前定时任务状态：
+          </Text>
+          <Space size={6}>
+            {enabledTag(premarket?.enabled)}
+            {schedulerExecTag(premarket?.status)}
+          </Space>
+        </div>
+        <Row gutter={[12, 12]}>
+          <Col xs={24} md={12}>
+            {[
+              { k: '上次运行', v: premarket?.last_run || '—' },
+              { k: '上次结果', v: premarket?.last_status || '—' },
+              { k: '上次信息', v: premarket?.last_message || '—' },
+              { k: '下次运行', v: premarket?.next_run || '—' },
+            ].map((item) => (
+              <div className="kv-row" key={item.k}>
+                <Text type="secondary">{item.k}</Text>
+                <Text code style={{ maxWidth: '70%', textAlign: 'right' }}>
+                  {item.v}
+                </Text>
+              </div>
+            ))}
+            <Space wrap style={{ marginTop: 12 }}>
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                loading={busy === 'premarket-run'}
+                disabled={!!busy && busy !== 'premarket-run'}
+                onClick={() => {
+                  // 与 premarket_review._run_collected：shadow=calendar_today，logs=calendar_yesterday
+                  const shadowDay = dayjs().format('YYYY-MM-DD')
+                  const logDay = dayjs().subtract(1, 'day').format('YYYY-MM-DD')
+                  const newsLimit = 20
+                  const riskAlertThreshold = 'medium'
+                  Modal.confirm({
+                    title: '立即跑盘前体检？',
+                    width: 520,
+                    content: (
+                      <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+                        <Text>
+                          用当前时刻立刻读取当天影子账、前一天系统日志与财经快讯，交给 AI 判断，
+                          会调用真实的 AI 接口；风险达到阈值会发真实企微。本地报告无论如何都会写一份。
+                        </Text>
+                        <div>
+                          <Text strong>参数</Text>
+                          <div className="kv-row">
+                            <Text type="secondary">影子账文件</Text>
+                            <Text code>shadow/{shadowDay}.json</Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">夜跑日志（执行当晚日期）</Text>
+                            <Text code>logs/nightly_pipeline/{logDay}.log</Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">财经快讯条数</Text>
+                            <Text code>{newsLimit} 条</Text>
+                          </div>
+                          <div className="kv-row">
+                            <Text type="secondary">企微推送阈值</Text>
+                            <Text code>risk_level ≥ {riskAlertThreshold}</Text>
+                          </div>
+                        </div>
+                        <div>
+                          <Text strong>将依次执行</Text>
+                          <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                            <li>读取当天影子账调仓目标（shadow/{shadowDay}.json，缺文件则失败）</li>
+                            <li>
+                              收集前一天夜跑日志（logs/nightly_pipeline/按执行当晚日期.log）及 web / QMT 桥报错
+                            </li>
+                            <li>收集当天财经快讯</li>
+                            <li>交给 AI 分析，判定风险等级</li>
+                            <li>风险达到阈值才推送企微；本地报告始终写一份</li>
+                          </ol>
+                        </div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          提交后会出现在下方「执行结果」；本卡「调度日志」跟最新落盘文件。
+                        </Text>
+                      </Space>
+                    ),
+                    okText: '开始执行',
+                    cancelText: '取消',
+                    onOk: () => actPremarket('run'),
+                  })
+                }}
+              >
+                立即跑
+              </Button>
+              <Button
+                disabled={!!busy}
+                loading={busy === 'premarket-enable'}
+                onClick={() => void actPremarket('enable')}
+              >
+                启用
+              </Button>
+              <Button
+                disabled={!!busy}
+                loading={busy === 'premarket-disable'}
+                onClick={() => void actPremarket('disable')}
+              >
+                禁用
+              </Button>
+            </Space>
+          </Col>
+          <Col xs={24} md={12}>
+            <Collapse
+              size="small"
+              items={[
+                {
+                  key: 'report',
+                  label: '最近一份盘前报告',
+                  children: (
+                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
+                      {(premarket?.latest_report || '').trim() || '暂无报告'}
+                    </pre>
+                  ),
+                },
+                {
+                  key: 'logs',
+                  label: '调度日志预览（最近 100 行）',
+                  children: (
+                    <>
+                      {premarket?.log_file && (
+                        <div style={{ marginBottom: 8 }}>
+                          <Text type="secondary">完整日志文件：</Text>
+                          <Text code copyable style={{ fontSize: 12 }}>
+                            {premarket.log_file}
+                          </Text>
+                        </div>
+                      )}
+                      <pre className="mono job-pre" style={{ maxHeight: 320 }}>
+                        {(premarket?.logs || []).join('\n') || '暂无日志'}
+                      </pre>
+                    </>
+                  ),
+                },
+              ]}
+            />
+          </Col>
+        </Row>
+      </Card>
+
+      {([
+        {
+          key: 'morning' as const,
+          title: '9:27早盘任务',
+          blurb:
+            '每个交易日 09:27 触发：读取当天影子账（shadow/{当天}.json，前一晚 20:00 夜跑写入）目标持仓，生成订单并提交全部委托（真实调用 QMT 桥）。',
+        },
+        {
+          key: 'intraday' as const,
+          title: '9:30到14:55盘中任务',
+          blurb:
+            '交易时段内每分钟一次：按当天影子账目标代码执行 intraday.py 日内风控（浮盈保护卖出），持仓/委托/现价实时拉取，进程内保留浮盈峰值。',
+        },
+        {
+          key: 'noon' as const,
+          title: '14:00午盘任务',
+          blurb:
+            '每个交易日 14:00 触发：拉取今天所有未成交委托，全部撤销，再以限价重挂剩余量（买现价−0.2%、卖+0.2%）。',
+        },
+        {
+          key: 'tail' as const,
+          title: '14:56盘尾任务',
+          blurb:
+            '每个交易日 14:56 触发：拉取今天所有未成交委托全部撤销，然后用全部可用现金以现价买入 30 年国债 ETF（511090）避险。',
+        },
+        {
+          key: 'postmarket' as const,
+          title: '18:00盘后复盘任务',
+          blurb:
+            '每个交易日 18:00 触发：收集今天各任务执行情况 + 当天影子账目标 + 今日委托 + 系统日志 + 财经快讯，交给 AI 分析，达到阈值发企微。',
+        },
+      ]).map((t) => (
+        <TradingTaskCard
+          key={t.key}
+          taskKey={t.key}
+          title={t.title}
+          blurb={t.blurb}
+          status={trading[t.key]}
+          busy={busy}
+          runConfig={tradingRunConfigs[t.key]}
+          onAction={(key, action) => void actTrading(key, action)}
+          showReport={t.key === 'postmarket'}
+        />
+      ))}
+
+      <Card
+        className="panel-card"
+        title={
+          <Space>
+            <ScheduleOutlined />
+            20:00夜间计算任务
+          </Space>
+        }
+      >
+        <Paragraph style={{ marginTop: 0 }}>
+          这是挂在 API 进程里的<strong>闹钟</strong>（默认 {nightly?.schedule || '20:00'}）：
+          到点后自动执行「夜跑流水线」。本任务日志写入{' '}
+          <Text code>{'logs/nightly_pipeline/{执行当天}.log'}</Text>（例如 12-16 晚跑记 12-16.log）。影子账按库内最新行情日算策略，
+          落盘 <Text code>{'shadow/{下一工作日}.json'}</Text>（仅 JSON 的 trade_date / 文件名跳下一工作日）。次日 8:00 盘前与 9:27 早盘读次日标签影子账。启用/禁用只管会不会每天自动响；
         </Paragraph>
         <div style={{ marginBottom: 12 }}>
           <Text type="secondary" style={{ marginRight: 8 }}>
@@ -930,11 +1278,17 @@ export default function JobsPage() {
                         <div>
                           <Text strong>将依次执行</Text>
                           <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                            <li>
+                              日志写入 logs/nightly_pipeline/{endDay}.log（按执行当晚日期，与影子账文件名无关）
+                            </li>
                             <li>更新 stockdb 本地行情（数据更新.exe）</li>
                             <li>同步日线 OHLCV（stockdb → Mongo）</li>
                             <li>同步资金流（stockdb → Mongo）</li>
                             <li>预计算因子（板块 / 龙头 / 合力等写入 Mongo）</li>
-                            <li>写影子持仓（前置成功才做）</li>
+                            <li>
+                              写影子账到 <Text code>{'shadow/{下一工作日}.json'}</Text>
+                              （按当晚最新行情日算策略，标签 trade_date 为下一工作日，供次日盘前/早盘读取）
+                            </li>
                             <li>最近 10 天全市场日线覆盖率抽查</li>
                           </ol>
                         </div>
@@ -949,7 +1303,7 @@ export default function JobsPage() {
                   })
                 }}
               >
-                立即跑夜跑
+                立即跑
               </Button>
               <Button
                 disabled={!!busy}
@@ -1005,164 +1359,13 @@ export default function JobsPage() {
         </Row>
       </Card>
 
-      <Card
-        className="panel-card"
-        title={
-          <Space>
-            <ScheduleOutlined />
-            定时盘前体检（Python 调度）
-          </Space>
-        }
-      >
-        <Paragraph style={{ marginTop: 0 }}>
-          同样挂在 API 进程里，默认 {premarket?.schedule || '08:30'}（早于开盘集合竞价）。
-          到点收集调仓目标、系统日志和财经快讯，交给 AI 判断；风险达到阈值才发企微。
-          「立即跑盘前」不使用下方自选区间。
-        </Paragraph>
-        <div style={{ marginBottom: 12 }}>
-          <Text type="secondary" style={{ marginRight: 8 }}>
-            当前定时任务状态：
-          </Text>
-          <Space size={6}>
-            {enabledTag(premarket?.enabled)}
-            {schedulerExecTag(premarket?.status)}
-          </Space>
-        </div>
-        <Row gutter={[12, 12]}>
-          <Col xs={24} md={12}>
-            {[
-              { k: '上次运行', v: premarket?.last_run || '—' },
-              { k: '上次结果', v: premarket?.last_status || '—' },
-              { k: '上次信息', v: premarket?.last_message || '—' },
-              { k: '下次运行', v: premarket?.next_run || '—' },
-            ].map((item) => (
-              <div className="kv-row" key={item.k}>
-                <Text type="secondary">{item.k}</Text>
-                <Text code style={{ maxWidth: '70%', textAlign: 'right' }}>
-                  {item.v}
-                </Text>
-              </div>
-            ))}
-            <Space wrap style={{ marginTop: 12 }}>
-              <Button
-                type="primary"
-                icon={<PlayCircleOutlined />}
-                loading={busy === 'premarket-run'}
-                disabled={!!busy && busy !== 'premarket-run'}
-                onClick={() => {
-                  // 与 strategy_params.json::premarket_review 的默认值一致
-                  // （premarket_review.py::_load_config 的 setdefault）。
-                  const logLookbackHours = 16
-                  const newsLimit = 20
-                  const riskAlertThreshold = 'medium'
-                  Modal.confirm({
-                    title: '立即跑盘前体检？',
-                    width: 520,
-                    content: (
-                      <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
-                        <Text>
-                          用当前时刻立刻收集调仓目标 / 系统日志 / 财经快讯，交给 AI 判断，
-                          会调用真实的 AI 接口；风险达到阈值会发真实企微。本地报告无论如何都会写一份。
-                        </Text>
-                        <div>
-                          <Text strong>参数</Text>
-                          <div className="kv-row">
-                            <Text type="secondary">系统日志回看窗口</Text>
-                            <Text code>近 {logLookbackHours} 小时</Text>
-                          </div>
-                          <div className="kv-row">
-                            <Text type="secondary">财经快讯条数</Text>
-                            <Text code>{newsLimit} 条</Text>
-                          </div>
-                          <div className="kv-row">
-                            <Text type="secondary">企微推送阈值</Text>
-                            <Text code>risk_level ≥ {riskAlertThreshold}</Text>
-                          </div>
-                        </div>
-                        <div>
-                          <Text strong>将依次执行</Text>
-                          <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
-                            <li>收集最近一次调仓目标（影子账）</li>
-                            <li>收集系统日志（夜跑调度 / web_backend / QMT 桥错误）</li>
-                            <li>收集财经快讯</li>
-                            <li>交给 AI 分析，判定风险等级</li>
-                            <li>风险达到阈值才推送企微；本地报告始终写一份</li>
-                          </ol>
-                        </div>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          提交后会出现在下方「执行结果」；本卡「调度日志」跟最新落盘文件。
-                        </Text>
-                      </Space>
-                    ),
-                    okText: '开始执行',
-                    cancelText: '取消',
-                    onOk: () => actPremarket('run'),
-                  })
-                }}
-              >
-                立即跑盘前
-              </Button>
-              <Button
-                disabled={!!busy}
-                loading={busy === 'premarket-enable'}
-                onClick={() => void actPremarket('enable')}
-              >
-                启用
-              </Button>
-              <Button
-                disabled={!!busy}
-                loading={busy === 'premarket-disable'}
-                onClick={() => void actPremarket('disable')}
-              >
-                禁用
-              </Button>
-            </Space>
-          </Col>
-          <Col xs={24} md={12}>
-            <Collapse
-              size="small"
-              items={[
-                {
-                  key: 'report',
-                  label: '最近一份盘前报告',
-                  children: (
-                    <pre className="mono job-pre" style={{ maxHeight: 320 }}>
-                      {(premarket?.latest_report || '').trim() || '暂无报告'}
-                    </pre>
-                  ),
-                },
-                {
-                  key: 'logs',
-                  label: '调度日志预览（最近 100 行）',
-                  children: (
-                    <>
-                      {premarket?.log_file && (
-                        <div style={{ marginBottom: 8 }}>
-                          <Text type="secondary">完整日志文件：</Text>
-                          <Text code copyable style={{ fontSize: 12 }}>
-                            {premarket.log_file}
-                          </Text>
-                        </div>
-                      )}
-                      <pre className="mono job-pre" style={{ maxHeight: 320 }}>
-                        {(premarket?.logs || []).join('\n') || '暂无日志'}
-                      </pre>
-                    </>
-                  ),
-                },
-              ]}
-            />
-          </Col>
-        </Row>
-      </Card>
-
       <Card className="panel-card" title="手动触发">
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
           title="先选区间，再点按钮；每次提交前会弹出确认。"
-          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日。定时调度的「立即跑夜跑」不受此项影响。重任务（同步/夜跑/测评等）全局串行：后提交的会显示 queued 排队，获锁后才变 running。"
+          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日。定时调度的「立即跑」不受此项影响。重任务（同步/夜跑/测评等）最多 2 个同时执行：超过的会显示 queued 排队，拿到并发名额后才变 running。"
         />
         <Space wrap align="end" style={{ marginBottom: 16 }}>
           <Form.Item label="开始" style={{ marginBottom: 0 }}>
@@ -1246,6 +1449,9 @@ export default function JobsPage() {
                 </Button>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('ohlcv_1m')}>
                   同步 1 分钟
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('ohlcv_index')}>
+                  同步指数
                 </Button>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('capital_flow')}>
                   同步资金流
@@ -1459,7 +1665,7 @@ export default function JobsPage() {
                 showIcon
                 style={{ margin: '8px 0' }}
                 title="排队中"
-                description="等待其它隔离任务释放串行锁后再执行。"
+                description="已有 2 个隔离任务在执行，等待并发名额释放后再运行。"
               />
             )}
             <div className="kv-row">
@@ -1532,7 +1738,7 @@ export default function JobsPage() {
                   <Button href={styleArtifactUrl(styleRunId, 'style_detection.csv')} target="_blank">
                     下载 CSV
                   </Button>
-                  {styleMerged.plot_name && (
+                  {Boolean(styleMerged.plot_name) && (
                     <Button
                       type="primary"
                       href={styleArtifactUrl(styleRunId, 'style_detection.png')}
@@ -1542,7 +1748,7 @@ export default function JobsPage() {
                     </Button>
                   )}
                 </Space>
-                {styleMerged.plot_name && (
+                {Boolean(styleMerged.plot_name) && (
                   <img
                     src={styleArtifactUrl(styleRunId, 'style_detection.png')}
                     alt="style detection"
@@ -1625,7 +1831,7 @@ export default function JobsPage() {
                   <Button href={lightArtifactUrl(lightRunId, 'light_detection.csv')} target="_blank">
                     下载 CSV
                   </Button>
-                  {lightMerged.plot_name && (
+                  {Boolean(lightMerged.plot_name) && (
                     <Button
                       type="primary"
                       href={lightArtifactUrl(lightRunId, 'light_detection.png')}
@@ -1635,7 +1841,7 @@ export default function JobsPage() {
                     </Button>
                   )}
                 </Space>
-                {lightMerged.plot_name && (
+                {Boolean(lightMerged.plot_name) && (
                   <img
                     src={lightArtifactUrl(lightRunId, 'light_detection.png')}
                     alt="light detection"

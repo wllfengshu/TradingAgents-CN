@@ -2,8 +2,8 @@
 
 import pandas as pd
 
-from zstock.order_management.intraday import IntradayBook
-from zstock.order_management.script.intraday_sim import SharePos, simulate_day
+from web.backend.job_scripts.intraday_book import IntradayBook
+from web.backend.job_scripts.intraday_sim import SharePos, simulate_day
 
 
 def _bars(code: str, points: list) -> pd.DataFrame:

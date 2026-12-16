@@ -1,6 +1,4 @@
-"""端到端验证：XtQuantExecutor._ensure_limit_price 现在真的能用计算出来的
-涨跌停价拒绝"涨停价买入/跌停价卖出"，不是只有 get_realtime_quote 返回值对，
-链路接起来也要对。"""
+"""XtQuantExecutor._ensure_limit_price：涨跌停裁剪 + 允许涨停价排队买/跌停价排队卖。"""
 
 from __future__ import annotations
 
@@ -32,6 +30,8 @@ class _RealShapedQMT:
             ratio = limit_ratio(pure)
             out[c] = {
                 "lastPrice": float(t.get("lastPrice") or 0.0),
+                "open": float(t.get("open") or 0.0),
+                "lastClose": last_close,
                 "highLimit": limit_price(last_close, ratio, up=True) if last_close > 0 else 0.0,
                 "lowLimit": limit_price(last_close, ratio, up=False) if last_close > 0 else 0.0,
                 "time": t.get("time"),
@@ -52,18 +52,42 @@ def _now_ms():
     return int(datetime.now(ZoneInfo("Asia/Shanghai")).timestamp() * 1000)
 
 
-def test_buy_at_computed_limit_up_price_is_refused(executor):
+def test_buy_at_computed_limit_up_price_is_accepted_for_queue(executor):
     ex, qmt = executor
     qmt._tick = {"lastClose": 8.9, "time": _now_ms()}  # 涨停价算出来是 9.79
     order = Order("o-limit-up", "601398", "buy", 100, price_type="limit", price=9.79)
     ex._ensure_limit_price(order, "601398.SH")
-    assert order.price is None
+    assert order.price == 9.79
 
 
-def test_sell_at_computed_limit_down_price_is_refused(executor):
+def test_sell_at_computed_limit_down_price_is_accepted_for_queue(executor):
     ex, qmt = executor
     qmt._tick = {"lastClose": 8.9, "time": _now_ms()}  # 跌停价算出来是 8.01
     order = Order("o-limit-down", "601398", "sell", 100, price_type="limit", price=8.01)
+    ex._ensure_limit_price(order, "601398.SH")
+    assert order.price == 8.01
+
+
+def test_buy_above_limit_up_is_clamped(executor):
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "lastPrice": 9.79, "time": _now_ms()}
+    order = Order("o-over", "601398", "buy", 100, price_type="limit", price=10.5)
+    ex._ensure_limit_price(order, "601398.SH")
+    assert order.price == 9.79
+
+
+def test_buy_at_limit_down_open_refused(executor):
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "open": 8.01, "lastPrice": 8.05, "time": _now_ms()}
+    order = Order("o-dn", "601398", "buy", 100, price_type="limit", price=None)
+    ex._ensure_limit_price(order, "601398.SH")
+    assert order.price is None
+
+
+def test_buy_near_limit_down_but_not_open_refused_if_last_at_limit(executor):
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "open": 8.5, "lastPrice": 8.01, "time": _now_ms()}
+    order = Order("o-dn2", "601398", "buy", 100, price_type="limit", price=8.01)
     ex._ensure_limit_price(order, "601398.SH")
     assert order.price is None
 

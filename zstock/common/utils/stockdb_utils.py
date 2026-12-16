@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PYBAO = os.environ.get("STOCKDB_PYBAO", r"D:\stockdb\pybao")
 _DEFAULT_STOCKDB_DIR = os.environ.get("STOCKDB_DIR", r"D:\stockdb")
 _UPDATER_EXE_NAME = "数据更新.exe"
+# 部分安装包里 GUI 标题/任务管理器显示为 stockdb.exe，实为同一步的更新客户端子进程。
+_UPDATER_ORPHAN_IMAGES = (_UPDATER_EXE_NAME,)
+_EXTRA_ORPHAN_IMAGE = os.environ.get("STOCKDB_EXTRA_ORPHAN_EXE", "").strip()
+_MANIFEST_NAME = ".sync_manifest.json"
 _FLOW_WORKERS = int(os.environ.get("STOCKDB_FLOW_WORKERS", "8"))
 _RUN_AT_RE = re.compile(r"^(?:\d{4}|\d{6}|\d{2}:\d{2}|\d{2}:\d{2}:\d{2})$")
 
@@ -175,11 +179,15 @@ class StockDbClient:
         延迟可能明显高于本地资金流/K线接口。这里不假设返回类型，是
         list[dict] 就按原样返回，是 DataFrame 就转成同样的结构，其它类型
         直接报错，不猜测字段含义。
+
+        2026-12-16：新版 stock_sdk（本地版）已移除 get_billboard_list，
+        且本地 rd 库无龙虎榜表。改走 akshare/东方财富降级（字段映射见
+        _billboard_list_akshare），保持返回结构不变，调用方无需改动。
         """
         sdk = self._require()
         fn = getattr(sdk, "get_billboard_list", None)
         if fn is None:
-            raise StockDbError("stock_sdk 无 get_billboard_list，无法读本地龙虎榜")
+            return _billboard_list_akshare(start, end)
         raw = fn(stock_list=None, start_date=start, end_date=end)
         if isinstance(raw, list):
             return [r for r in raw if isinstance(r, dict)]
@@ -248,6 +256,113 @@ class StockDbClient:
         return update_data(**kwargs)
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception as e:
+            logger.warning("taskkill pid=%s 失败: %s", proc.pid, e)
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    else:
+        proc.kill()
+    try:
+        proc.wait(timeout=30)
+    except Exception:
+        pass
+
+
+def _manifest_path(stockdb_dir: str) -> str:
+    return os.path.join(stockdb_dir, _MANIFEST_NAME)
+
+
+def _manifest_mtime(path: str) -> Optional[float]:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def _wait_updater_process(
+    proc: subprocess.Popen,
+    *,
+    stockdb_dir: str,
+    timeout: Optional[float],
+    kill_on_timeout: bool,
+    idle_close_seconds: float,
+) -> dict:
+    """等数据更新客户端退出；GUI 同步完不关窗口时用 manifest 稳定判断后强杀。"""
+    manifest = _manifest_path(stockdb_dir)
+    start_mtime = _manifest_mtime(manifest)
+    last_mtime = start_mtime
+    seen_change = False
+    stable_since = time.time()
+    started = stable_since
+    deadline = time.time() + timeout if timeout is not None else None
+    poll_s = 2.0
+    no_change_kill = max(float(idle_close_seconds), 90.0)
+
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return {"running": False, "returncode": rc, "closed_after_idle": False}
+
+        now = time.time()
+        if deadline is not None and now >= deadline:
+            logger.warning("数据更新超时 pid=%s（仍在运行=%s）", proc.pid, kill_on_timeout)
+            if kill_on_timeout:
+                _kill_process_tree(proc)
+                return {
+                    "running": False,
+                    "returncode": proc.returncode,
+                    "killed": True,
+                    "closed_after_idle": False,
+                }
+            return {"running": True, "returncode": None, "closed_after_idle": False}
+
+        mtime = _manifest_mtime(manifest)
+        if mtime is not None and start_mtime is not None and mtime != start_mtime:
+            seen_change = True
+        if mtime != last_mtime:
+            last_mtime = mtime
+            stable_since = now
+        elif seen_change and idle_close_seconds > 0 and (now - stable_since) >= idle_close_seconds:
+            logger.info(
+                "数据更新 manifest 已稳定 %.0fs，进程 pid=%s 仍未退出，结束客户端以便夜跑继续",
+                idle_close_seconds,
+                proc.pid,
+            )
+            _kill_process_tree(proc)
+            return {
+                "running": False,
+                "returncode": proc.returncode,
+                "closed_after_idle": True,
+            }
+        elif not seen_change and (now - started) >= no_change_kill:
+            logger.info(
+                "数据更新已运行 %.0fs 且 manifest 未变化（可能库已最新），结束未退出的客户端 pid=%s",
+                now - started,
+                proc.pid,
+            )
+            _kill_process_tree(proc)
+            return {
+                "running": False,
+                "returncode": proc.returncode,
+                "closed_after_idle": True,
+            }
+
+        time.sleep(poll_s)
+
+
 def update_data(
     stockdb_dir: Optional[str] = None,
     *,
@@ -260,6 +375,8 @@ def update_data(
     no_keep_old: bool = False,
     wait: bool = True,
     timeout: Optional[float] = None,
+    kill_on_timeout: bool = False,
+    idle_close_seconds: Optional[float] = None,
 ) -> dict:
     """启动官方数据更新客户端，代替手动双击 数据更新.exe。
 
@@ -268,7 +385,9 @@ def update_data(
     stockdb 执行 /?cmd=reload。
 
     run_at 对应 -run，格式 HHMM、HH:MM、HHMMSS 或 HH:MM:SS，进程会停到下次同步。
-    wait=False 时立即返回 pid，窗口自己跑完。超时不会杀掉进程，避免截断下载。
+    wait=False 时立即返回 pid，窗口自己跑完。
+    夜跑默认 timeout=300（5 分钟），超时且 kill_on_timeout=True 时会结束进程树。
+    Windows 上 manifest 稳定 idle_close_seconds 后也会主动结束未退出的 GUI。
     """
     directory = stockdb_dir or _DEFAULT_STOCKDB_DIR
     argv = _updater_argv(
@@ -281,11 +400,18 @@ def update_data(
         verbose_ip=verbose_ip,
         no_keep_old=no_keep_old,
     )
+    if idle_close_seconds is None:
+        idle_close_seconds = float(os.environ.get("STOCKDB_IDLE_CLOSE_SECONDS", "20"))
     logger.info("启动 stockdb 数据更新: %s", _redact_argv(argv))
     popen_kwargs = {"cwd": directory, "args": argv}
-    if wait:
+    use_windows_idle_wait = wait and os.name == "nt"
+    if wait and not use_windows_idle_wait:
         popen_kwargs["stdout"] = subprocess.PIPE
         popen_kwargs["stderr"] = subprocess.PIPE
+    elif use_windows_idle_wait:
+        popen_kwargs["stdout"] = subprocess.DEVNULL
+        popen_kwargs["stderr"] = subprocess.DEVNULL
+        popen_kwargs["stdin"] = subprocess.DEVNULL
     elif os.name == "nt":
         popen_kwargs["creationflags"] = (
             subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -306,12 +432,40 @@ def update_data(
     }
     if not wait:
         return result
+    if use_windows_idle_wait:
+        waited = _wait_updater_process(
+            proc,
+            stockdb_dir=directory,
+            timeout=timeout,
+            kill_on_timeout=kill_on_timeout,
+            idle_close_seconds=float(idle_close_seconds),
+        )
+        result.update(waited)
+        logger.info(
+            "数据更新结束 pid=%s code=%s idle_close=%s",
+            proc.pid,
+            result.get("returncode"),
+            result.get("closed_after_idle"),
+        )
+        terminate_stockdb_updater_orphans(directory)
+        return result
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         result["stdout"] = _decode_output(exc.stdout)
         result["stderr"] = _decode_output(exc.stderr)
-        logger.info("数据更新仍在运行 pid=%s", proc.pid)
+        logger.warning("数据更新超时 pid=%s（仍在运行=%s）", proc.pid, not kill_on_timeout)
+        if kill_on_timeout:
+            try:
+                proc.kill()
+                proc.wait(timeout=30)
+            except Exception as e:
+                logger.warning("终止数据更新进程失败 pid=%s: %s", proc.pid, e)
+            else:
+                logger.info("已终止超时未退出的数据更新 pid=%s", proc.pid)
+            result["running"] = False
+            result["killed"] = True
+            result["returncode"] = proc.returncode
         return result
     result["running"] = False
     result["returncode"] = proc.returncode
@@ -319,6 +473,40 @@ def update_data(
     result["stderr"] = _decode_output(err)
     logger.info("数据更新结束 pid=%s code=%s", proc.pid, proc.returncode)
     return result
+
+
+def terminate_stockdb_updater_orphans(stockdb_dir: Optional[str] = None) -> int:
+    """结束可能残留的更新客户端（数据更新.exe / stockdb.exe），避免夜跑卡在准备步骤。"""
+    if os.name != "nt":
+        return 0
+    directory = stockdb_dir or _DEFAULT_STOCKDB_DIR
+    exe_path = os.path.join(directory, _UPDATER_EXE_NAME)
+    if not os.path.isfile(exe_path):
+        return 0
+    images = list(_UPDATER_ORPHAN_IMAGES)
+    if _EXTRA_ORPHAN_IMAGE:
+        images.append(_EXTRA_ORPHAN_IMAGE)
+    killed = 0
+    for image in images:
+        try:
+            r = subprocess.run(
+                ["taskkill", "/F", "/IM", image, "/T"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except Exception as e:
+            logger.warning("终止残留 %s 失败: %s", image, e)
+            continue
+        if r.returncode == 0:
+            logger.info("已终止残留的 %s", image)
+            killed += 1
+            continue
+        msg = (r.stdout or "") + (r.stderr or "")
+        if "128" in msg or "找不到" in msg or "not found" in msg.lower():
+            continue
+        logger.debug("taskkill %s: rc=%s %s", image, r.returncode, msg.strip()[:200])
+    return killed
 
 
 def _updater_argv(
@@ -455,6 +643,47 @@ def _bars_frame(code: str, rows: list) -> pd.DataFrame:
     return frame
 
 
+def _billboard_list_akshare(start: str, end: str) -> List[dict]:
+    """新版 stock_sdk 无 get_billboard_list 时的兜底：akshare 东方财富龙虎榜。
+
+    2026-12-16 实测 stock_lhb_detail_em(start_date, end_date)（入参 YYYYMMDD）
+    返回"股票+上榜原因"级记录，和旧 get_billboard_list 字段一一对应：
+        代码 → code，上榜日 → day，上榜原因 → reason，
+        龙虎榜买入额/卖出额/净买额 → buy_value/sell_value/net_value。
+
+    只在这里做字段映射，聚合（同 code+day 多原因累加、算 net_buy_ratio）
+    和落库仍由 sync_lhb.py 处理，口径与用 stockdb 时完全一致——这只是把
+    "股票+上榜原因"这一层的数据来源换掉，不改变下游任何计算。
+
+    返回空表表示降级源当天确实没有龙虎榜（非交易日/无上榜），不视为失败。
+    """
+    from zstock.common.utils.akshare_utils import _get_ak
+
+    ak = _get_ak()
+    fn = getattr(ak, "stock_lhb_detail_em", None)
+    if not callable(fn):
+        raise StockDbError("akshare 无 stock_lhb_detail_em，无法降级拉龙虎榜")
+    raw = fn(start_date=_compact_date(start), end_date=_compact_date(end))
+    if raw is None or getattr(raw, "empty", True):
+        return []
+
+    mapping = {
+        "代码": "code",
+        "上榜日": "day",
+        "上榜原因": "reason",
+        "龙虎榜买入额": "buy_value",
+        "龙虎榜卖出额": "sell_value",
+        "龙虎榜净买额": "net_value",
+    }
+    rows: List[dict] = []
+    for record in raw.to_dict(orient="records"):
+        item = {dst: record.get(src) for src, dst in mapping.items() if src in record}
+        if item.get("code") and item.get("day"):
+            rows.append(item)
+    logger.info("龙虎榜降级 akshare: %s ~ %s  %d 条", start, end, len(rows))
+    return rows
+
+
 def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> pd.DataFrame:
     """指数日线：sdk.get_price + 交易所后缀，字段名和个股路径（_bars_frame）
     对齐（trade_date/open/high/low/close/volume/amount），money→amount。
@@ -462,10 +691,19 @@ def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> p
     get_price 打远端（默认 12328），连接重置时经常直接空返回或抛错。
     空结果和异常都重试几次，避免一次抖动把整次 OHLCV 同步打成失败。
     仍取不到时返回空表，让调用方按「无数据」处理，不编造。
+
+    2026-12-16：新版 stock_sdk（本地版）已移除 normalize_code / get_price，
+    这两个接口原本也走远端 12328。SDK 不具备能力时直接返回空表，走调用方
+    sync_ohlcv.py 里现成的 akshare 降级，而不是在这里对 AttributeError
+    重试三次刷 WARNING（降级本来就会成功，日志里只是徒增噪音）。
     """
     empty = pd.DataFrame(
         columns=["code", "trade_date", "open", "high", "low", "close", "volume", "amount"]
     )
+    if not callable(getattr(sdk, "normalize_code", None)) or not callable(
+        getattr(sdk, "get_price", None)
+    ):
+        return empty
     start_n = normalize_date(start)
     end_n = normalize_date(end)
     last_err: Optional[BaseException] = None

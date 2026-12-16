@@ -102,7 +102,7 @@ async def _run_detection(
 
     def _abort_checkpoint() -> None:
         try:
-            from web.backend.job_store import check_job_aborted
+            from zstock.common.job_context import check_job_aborted
 
             check_job_aborted()
         except ImportError:

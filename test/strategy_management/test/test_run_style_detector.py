@@ -105,7 +105,7 @@ async def test_run_detection_mocks_query_and_style(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_detection_checks_abort_between_days(monkeypatch):
     """2026-12-11 新增：这个脚本一次可能要跑一两年的交易日，之前完全不检查
-    web/backend/job_store 的终止标记。这里用一个假的 check_job_aborted，在
+    任务上下文的终止标记。这里用一个假的 check_job_aborted，在
     第 2 次被调用（第 2 个交易日）时抛出，验证循环确实在那里停了，不会把
     这段区间的交易日全跑完。"""
     import types
@@ -141,9 +141,9 @@ async def test_run_detection_checks_abort_between_days(monkeypatch):
         if calls["n"] >= 2:
             raise RuntimeError("已手动终止")
 
-    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module = types.ModuleType("zstock.common.job_context")
     fake_module.check_job_aborted = _fake_check_job_aborted
-    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+    monkeypatch.setitem(__import__("sys").modules, "zstock.common.job_context", fake_module)
 
     with pytest.raises(RuntimeError, match="已手动终止"):
         await rsd._run_detection("2024-01-02", "2024-01-05", "399300")

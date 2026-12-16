@@ -216,9 +216,9 @@ async def test_run_grid_search_sequential_checks_abort(tmp_path, monkeypatch):
         if calls["n"] >= 2:
             raise RuntimeError("已手动终止")
 
-    fake_module = types.ModuleType("web.backend.job_store")
+    fake_module = types.ModuleType("zstock.common.job_context")
     fake_module.check_job_aborted = _fake_check_job_aborted
-    monkeypatch.setitem(__import__("sys").modules, "web.backend.job_store", fake_module)
+    monkeypatch.setitem(__import__("sys").modules, "zstock.common.job_context", fake_module)
 
     with pytest.raises(RuntimeError, match="已手动终止"):
         await opt.run_grid_search(

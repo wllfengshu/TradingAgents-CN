@@ -301,6 +301,20 @@ a {
   border-bottom: none;
 }
 
+/* 交易时段定时任务卡片：左右两列（状态 / 日志），窄屏自动堆叠。
+   与 JobsPage 夜跑/盘前卡片用 Row+Col 的布局视觉效果一致。 */
+.trading-task-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+}
+
+@media (max-width: 992px) {
+  .trading-task-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .collection-item {
   display: block;
   width: 100%;

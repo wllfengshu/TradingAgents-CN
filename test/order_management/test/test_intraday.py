@@ -2,7 +2,11 @@
 
 from datetime import datetime
 
-from zstock.order_management.intraday import IntradayBook, risk_row_for
+from web.backend.job_scripts.intraday_book import (
+    IntradayBook,
+    classify_profit_sell_scenario,
+    risk_row_for,
+)
 
 
 def _book() -> IntradayBook:
@@ -15,6 +19,12 @@ def _book() -> IntradayBook:
     return book
 
 
+def test_classify_profit_sell_scenario_bands():
+    assert classify_profit_sell_scenario(0.05, profit_activate_pct=0.05) == "A_刚启动即回撤"
+    assert classify_profit_sell_scenario(0.07, profit_activate_pct=0.05) == "B_小幅冲高后回撤"
+    assert classify_profit_sell_scenario(0.12, profit_activate_pct=0.05) == "C_明显冲高后回撤"
+
+
 def test_profit_protection_sells_all_after_giveback():
     """2026-12-08 起日内只保留浮盈保护：先涨够激活线（不卖），再从峰值回撤够
     给回线才卖。000001 成本 10.0，默认阈值激活 5%/给回 4%。"""
@@ -23,9 +33,12 @@ def test_profit_protection_sells_all_after_giveback():
     assert first == []
     assert book.lots["000001"].profit_on
     second = book.on_prices(datetime(2026, 11, 20, 10, 5), {"000001": 10.15})
-    assert second == [
-        {"action": "sell", "code": "000001", "volume": 1000, "price": 10.15, "reason": "盈利回撤"}
-    ]
+    assert len(second) == 1
+    assert second[0]["action"] == "sell"
+    assert second[0]["code"] == "000001"
+    assert second[0]["reason"] == "盈利回撤"
+    assert second[0]["profit_log"]["event"] == "sell"
+    assert second[0]["profit_log"]["scenario"] == "B_小幅冲高后回撤"
 
 
 def test_profit_giveback_waits_until_next_bar():

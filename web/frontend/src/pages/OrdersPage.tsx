@@ -65,6 +65,22 @@ function execStatusTagColor(status: string) {
   return 'error'
 }
 
+function orderDisplayCode(o: OrderRow): string {
+  const raw = String(o.stock_code ?? o.code ?? o.broker_code ?? o.symbol ?? '')
+  const digits = raw.replace(/^\D+|\.\w+$/g, '').replace(/\D/g, '')
+  if (digits.length <= 6 && digits.length > 0) return digits.padStart(6, '0')
+  return raw.trim()
+}
+
+function orderDisplayName(o: OrderRow): string {
+  const name = String(o.stock_name ?? o.name ?? '').trim()
+  if (!name) return ''
+  const code = orderDisplayCode(o)
+  // 后端解析成功时多为中文名或带空格的 ETF 全称
+  if (/[一-鿿]/.test(name) || (name !== code && name.length > code.length)) return name
+  return ''
+}
+
 export default function OrdersPage() {
   const [items, setItems] = useState<OrderRow[]>([])
   const [code, setCode] = useState('')
@@ -262,8 +278,17 @@ export default function OrdersPage() {
     },
     {
       title: '代码',
-      width: 120,
-      render: (_, o) => String(o.stock_code ?? o.code ?? o.broker_code ?? ''),
+      width: 110,
+      render: (_, o) => <Text code>{String(o.stock_code ?? o.code ?? o.broker_code ?? '')}</Text>,
+    },
+    {
+      title: '名称',
+      ellipsis: true,
+      render: (_, o) => {
+        const name = String(o.stock_name ?? o.name ?? '').trim()
+        const code = String(o.stock_code ?? o.code ?? '')
+        return name && name !== code ? name : <Text type="secondary">—</Text>
+      },
     },
     {
       title: '方向',
@@ -335,9 +360,25 @@ export default function OrdersPage() {
 
       {error && <Alert type="error" showIcon closable title={error} onClose={() => setError('')} />}
 
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 16 }}
+        title="目标仓与影子账"
+        description={
+          <>
+            夜跑（20:00）按最新行情算策略，写入{' '}
+            <Text code>shadow/&#123;下一工作日&#125;.json</Text>；当天盘前/早盘/盘中读{' '}
+            <Text code>shadow/&#123;今天&#125;.json</Text>（即「今天」要执行的那份影子账）。定时{' '}
+            <Text strong>9:27 早盘任务</Text>{' '}
+            是推荐的主链路。本页「立即下单 / 全天下单」与 09:27 相同，只读当天影子文件下单，缺文件时请先完成夜跑。
+          </>
+        }
+      />
+
       <Card className="panel-card" title="手动下单">
         <Paragraph type="secondary" style={{ marginTop: 0 }}>
-          把今天的目标持仓通过 QMT 桥发出真实委托（当前账户为模拟盘）。点一下会先弹确认，提交后这里会显示进度和结果。
+          按自然日「今天」的目标持仓通过 QMT 桥发出真实委托（当前账户为模拟盘）。点一下会先弹确认，提交后这里会显示进度和结果。
         </Paragraph>
         <Popconfirm
           title="确认对今日目标仓位下单？"

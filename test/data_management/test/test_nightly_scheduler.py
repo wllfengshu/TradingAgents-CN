@@ -288,11 +288,16 @@ def test_restart_after_already_ran_does_not_rerun(tmp_path, monkeypatch):
     assert datetime.strptime(sched.next_run, "%Y-%m-%d %H:%M:%S") > now
 
 
-def test_main_disable(tmp_path, monkeypatch):
+def test_main_is_deprecated_guard(tmp_path, monkeypatch, capsys):
+    """旧 CLI 与新 Web 调度器共用 state，必须拒绝启动而不是双触发。"""
     monkeypatch.setattr(ns, "STATE_DIR", tmp_path)
     monkeypatch.setattr(ns, "STATE_PATH", tmp_path / "scheduler_state.json")
-    # 重置模块单例状态文件路径后重建
     ns.scheduler = ns.NightlyScheduler()
+    state = tmp_path / "scheduler_state.json"
+    before = state.read_text(encoding="utf-8") if state.exists() else None
     code = ns.main(["--disable", "--time", "20:00"])
-    assert code == 0
-    assert ns.scheduler.enabled is False
+    assert code != 0
+    assert "已废弃" in capsys.readouterr().err
+    # 旧 CLI 不得改动 state，避免覆盖 Web 进程内的调度状态
+    after = state.read_text(encoding="utf-8") if state.exists() else None
+    assert after == before

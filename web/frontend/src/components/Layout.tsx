@@ -9,6 +9,7 @@ import {
   DatabaseOutlined,
   ExperimentOutlined,
   FundProjectionScreenOutlined,
+  PieChartOutlined,
   ScheduleOutlined,
   ShoppingCartOutlined,
 } from '@ant-design/icons'
@@ -33,6 +34,8 @@ function crumbItems(path: string) {
     return [{ title: <Link to="/ops/data">运维</Link> }, { title: '数据管理' }]
   if (path.startsWith('/ops/jobs'))
     return [{ title: <Link to="/ops/jobs">运维</Link> }, { title: '任务与夜跑' }]
+  if (path.startsWith('/trade/shadow'))
+    return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '影子账户持仓' }]
   if (path.startsWith('/trade'))
     return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '订单' }]
   if (path.startsWith('/monitor')) return [{ title: '监控' }, { title: '监控与告警' }]
@@ -48,6 +51,7 @@ function selectedKey(path: string): string {
   if (path.startsWith('/ops/sources')) return '/ops/sources'
   if (path.startsWith('/ops/data')) return '/ops/data'
   if (path.startsWith('/ops/jobs')) return '/ops/jobs'
+  if (path.startsWith('/trade/shadow')) return '/trade/shadow'
   if (path.startsWith('/trade')) return '/trade/orders'
   if (path.startsWith('/monitor')) return '/monitor'
   return path
@@ -122,6 +126,11 @@ export default function Layout() {
             key: '/trade/orders',
             icon: <ShoppingCartOutlined />,
             label: '订单',
+          },
+          {
+            key: '/trade/shadow',
+            icon: <PieChartOutlined />,
+            label: '影子账户持仓',
           },
         ],
       },

@@ -25,10 +25,19 @@ cd .\web\frontend\;npm run dev
 | 运维 | 数据源探测 · Mongo 只读 · 任务与夜跑（Python 调度） |
 | 交易 | 订单只读 |
 
-夜跑调度在 API 进程内（默认 21:00），也可单独：
+7 个定时任务（盘前体检 / 早盘 / 盘中 / 午盘 / 盘尾 / 盘后复盘 / 夜间计算）
+统一在 API 进程内由 `web/backend/job_scripts/` 调度，随 `main.py` 的 lifespan
+启动/停止；默认时间见 `zstock/common/config/strategy_params.json` 的
+`trading_schedule`，实际生效时间以各任务 `scheduler_state.json` 为准。
+
+不要再用旧的 `zstock.{data_management,monitor_management}.script.*_scheduler`
+启动常驻进程：它们与新调度器读写同一份 state，会双触发并互相覆盖状态
+（旧 CLI 现在只打印弃用提示）。手工补跑 / 改时间 / 禁用可用对应 job 脚本：
 
 ```powershell
-.\.venv\Scripts\python.exe -m zstock.data_management.script.nightly_scheduler --time 21:00
+.\.venv\Scripts\python.exe -m web.backend.job_scripts.nightly_2000 --run-once
+.\.venv\Scripts\python.exe -m web.backend.job_scripts.nightly_2000 --time 20:00
+.\.venv\Scripts\python.exe -m web.backend.job_scripts.premarket_0800 --disable
 ```
 
 ## Mongo 集合（Web）

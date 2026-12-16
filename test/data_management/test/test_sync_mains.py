@@ -168,10 +168,16 @@ async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
         # 标志决定跑哪几步"完全无关。
         return {"ok": True, "window": {"start": trade_date, "end": trade_date}}
 
+    async def fake_shadow(day):
+        # 影子账步骤依赖真实库（沪深300指数最新交易日）；这里只测 skip 标志，
+        # 用桩避免随库里指数是否补齐而真假不定。
+        return {"trade_date": day, "holdings": []}
+
     monkeypatch.setattr(np, "_run_ohlcv_sync", fake_ohlcv)
     monkeypatch.setattr(np, "_run_capital_flow_sync", fake_flow)
     monkeypatch.setattr(np, "_run_lhb_sync", fake_lhb)
     monkeypatch.setattr(np, "_run_precompute", fake_pre)
+    monkeypatch.setattr(np, "_run_shadow", fake_shadow)
     monkeypatch.setattr(
         "zstock.data_management.script.audit_db_completeness.quick_completeness_check",
         fake_completeness,

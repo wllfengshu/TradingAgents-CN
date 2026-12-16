@@ -327,7 +327,7 @@ export default function MonitorPage() {
           <Col xs={24} lg={12}>
             <Text strong>premarket_review.py</Text>
             <Paragraph type="secondary" style={{ margin: '4px 0 8px' }}>
-              收集调仓目标、日志和快讯。完整试跑会调 AI，风险达到阈值会发企微。
+              读取当天影子账；前一天夜跑日志（logs/nightly_pipeline/按执行当晚日期）与 web/QMT 报错；财经快讯。完整试跑会调 AI，风险达到阈值会发企微。
             </Paragraph>
             <Space wrap>
               <Button

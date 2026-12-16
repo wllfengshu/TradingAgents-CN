@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
@@ -191,7 +192,9 @@ class XtQuantExecutor:
         return to_qmt_code(normalize_code(stock_code))
 
     def _ensure_limit_price(self, order: Order, broker_code: str) -> None:
-        """所有申报都用限价。缺价时用最新价；涨停不买、跌停不卖、非当日行情不下。"""
+        """所有申报都用限价。缺价时用最新价；价格裁剪到涨跌停区间（含涨停价排队买/跌停价排队卖）。"""
+        from zstock.common.utils.common_utils import clamp_price_to_limits
+
         order.price_type = "limit"
         quote: Dict = {}
         try:
@@ -199,6 +202,25 @@ class XtQuantExecutor:
             quote = quotes.get(broker_code) or {}
         except Exception as e:
             logger.error("❌ 获取 %s 行情失败: %s", broker_code, e)
+        if _quote_date_is_stale(quote.get("time")):
+            logger.error("❌ %s 行情时间 %s 不是今天，拒绝按这个价格下单", broker_code, quote.get("time"))
+            order.price = None
+            return
+        if order.direction == "buy":
+            from zstock.common.utils.common_utils import quote_at_limit_down_for_buy
+
+            if quote_at_limit_down_for_buy(broker_code, quote):
+                open_px = quote.get("open")
+                last_px = quote.get("lastPrice")
+                logger.error(
+                    "❌ %s 开盘/现价在跌停（open=%s last=%s low=%s），拒绝买入",
+                    broker_code,
+                    open_px,
+                    last_px,
+                    quote.get("lowLimit"),
+                )
+                order.price = None
+                return
         try:
             last = float(quote.get("lastPrice") or 0.0)
         except (TypeError, ValueError):
@@ -215,17 +237,22 @@ class XtQuantExecutor:
             low = float(quote.get("lowLimit") or 0.0)
         except (TypeError, ValueError):
             high = low = 0.0
-        if order.direction == "buy" and high > 0 and px + 1e-6 >= high:
-            logger.error("❌ %s 涨停价 %.2f，不买入", broker_code, high)
+        if px <= 0:
             order.price = None
             return
-        if order.direction == "sell" and low > 0 and 0 < px <= low + 1e-6:
-            logger.error("❌ %s 跌停价 %.2f，不卖出", broker_code, low)
+        clamped = clamp_price_to_limits(px, high_limit=high, low_limit=low)
+        if not math.isfinite(clamped) or clamped <= 0:
             order.price = None
             return
-        if _quote_date_is_stale(quote.get("time")):
-            logger.error("❌ %s 行情时间 %s 不是今天，拒绝按这个价格下单", broker_code, quote.get("time"))
-            order.price = None
+        if high > 0 and px > high + 1e-6:
+            logger.warning(
+                "⚠️ %s 买单价 %.3f 超涨停 %.3f，已裁剪", broker_code, px, high
+            )
+        if low > 0 and px < low - 1e-6:
+            logger.warning(
+                "⚠️ %s 卖单价 %.3f 低于跌停 %.3f，已裁剪", broker_code, px, low
+            )
+        order.price = clamped
 
     # 允许推进为终态/流转态的状态图（防止 broker 回报把 filled 打回 pending）
     _TERMINAL_STATUSES = frozenset({"filled", "cancelled", "rejected"})
@@ -694,15 +721,63 @@ class XtQuantExecutor:
             logger.exception("纠正 xt_order_id 失败: order_id=%s", order_ref)
         return reported_xt_id
 
+    async def _is_managed_order(self, xt_order_id: int, remark: Any) -> bool:
+        """回报里的单是不是本系统下的、需要推进状态机的单。
+
+        QMT 桥上常挂着本系统之外下的单（手工单/其它策略单）：它们的
+        ``order_remark`` 没有我们下单时塞的 ``Order:<order_id>`` 标记，
+        Mongo 里也没有对应文档。这类单不该当成"字段解析失败"反复告警，
+        更不能传给 on_order_status 触发"未找到订单"的 ERROR。
+        判定：带本系统 remark 标记即认；否则看本地有没有 xt_order_id 对得上。
+        """
+        if _extract_order_ref(remark):
+            return True
+        try:
+            doc = await self._db().query_one(
+                _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
+            )
+        except Exception:
+            return False
+        return bool(doc)
+
+    async def _managed_xt_id_set(self, pairs: List[Tuple[int, Any]]) -> set:
+        """一轮 poll 内批量判定哪些 xt_order_id 属于本系统，避免桥上手工单逐笔查库。"""
+        managed: set = set()
+        need_db: List[int] = []
+        for xt_id, remark in pairs:
+            if _extract_order_ref(remark):
+                managed.add(int(xt_id))
+            else:
+                need_db.append(int(xt_id))
+        if not need_db:
+            return managed
+        unique_ids = list(dict.fromkeys(need_db))
+        try:
+            docs = await self._db().query(
+                _ORDERS_COLLECTION, {"xt_order_id": {"$in": unique_ids}}
+            )
+        except Exception:
+            logger.debug("批量查询 xt_order_id 失败", exc_info=True)
+            return managed
+        for doc in docs or []:
+            raw = doc.get("xt_order_id")
+            if raw is None:
+                continue
+            try:
+                managed.add(int(raw))
+            except (TypeError, ValueError):
+                continue
+        return managed
+
     async def poll_broker_reports(self) -> Dict[str, int]:
         """轮询 query_stock_orders / query_stock_trades，推进本地订单状态机。
 
         见 on_order_status/on_trade 上面的说明：这是接回报的实际入口，没有
-        它，提交成功的订单会永远停在 pending，intraday 的重挂/撤单逻辑会把
-        已经成交完的订单当成还没成交。
+        它，提交成功的订单会永远停在 pending，web 日内编排（order_session /
+        job_scripts）的重挂/撤单会把已经成交完的订单当成还没成交。
 
-        单次轮询失败（网络、字段解析）只记日志，不抛异常——调用方（intraday
-        tick 循环）不能因为这次轮询失败就整个中断。
+        单次轮询失败（网络、字段解析）只记日志，不抛异常——调用方（web 侧
+        定时 tick）不能因为这次轮询失败就整个中断。
         """
         try:
             raw_orders = await asyncio.to_thread(self._qmt_util.query_orders)
@@ -718,12 +793,17 @@ class XtQuantExecutor:
         status_updates = 0
         trade_updates = 0
         unresolved = 0
+        external = 0
+
+        order_jobs: List[Dict[str, Any]] = []
+        trade_jobs: List[Dict[str, Any]] = []
+        managed_pairs: List[Tuple[int, Any]] = []
 
         for row in raw_orders or []:
             if not isinstance(row, dict):
                 unresolved += 1
                 continue
-            raw_xt_id = _first(row, "order_id", "xt_order_id")
+            raw_xt_id = _first(row, "order_id", "xt_order_id", "order_sysid")
             try:
                 xt_id = int(raw_xt_id)
             except (TypeError, ValueError):
@@ -731,6 +811,44 @@ class XtQuantExecutor:
                 continue
             remark = _first(row, "order_remark", "remark")
             xt_id = await self._resolve_xt_order_id(xt_id, remark)
+            managed_pairs.append((xt_id, remark))
+            order_jobs.append({"xt_id": xt_id, "row": row})
+
+        for row in raw_trades or []:
+            if not isinstance(row, dict):
+                unresolved += 1
+                continue
+            raw_xt_id = _first(row, "order_id", "xt_order_id", "order_sysid")
+            trade_id = _first(row, "traded_id", "trade_id", "order_sysid")
+            price = _first(row, "traded_price", "trade_price", "price")
+            volume = _first(row, "traded_volume", "trade_volume", "volume")
+            if raw_xt_id is None or trade_id is None or price is None or volume is None:
+                unresolved += 1
+                continue
+            try:
+                xt_id = int(raw_xt_id)
+            except (TypeError, ValueError):
+                unresolved += 1
+                continue
+            remark = _first(row, "order_remark", "remark")
+            xt_id = await self._resolve_xt_order_id(xt_id, remark)
+            managed_pairs.append((xt_id, remark))
+            trade_jobs.append({
+                "xt_id": xt_id,
+                "trade_id": trade_id,
+                "price": price,
+                "volume": volume,
+                "trade_time": _first(row, "traded_time", "trade_time"),
+            })
+
+        managed_ids = await self._managed_xt_id_set(managed_pairs)
+
+        for job in order_jobs:
+            xt_id = job["xt_id"]
+            row = job["row"]
+            if xt_id not in managed_ids:
+                external += 1
+                continue
             status_raw = _first(row, "order_status", "status", "order_status_name")
             mapped = _map_order_status(status_raw)
             if mapped is None:
@@ -748,32 +866,18 @@ class XtQuantExecutor:
             if ok:
                 status_updates += 1
 
-        for row in raw_trades or []:
-            if not isinstance(row, dict):
-                unresolved += 1
+        for job in trade_jobs:
+            xt_id = job["xt_id"]
+            if xt_id not in managed_ids:
+                external += 1
                 continue
-            raw_xt_id = _first(row, "order_id", "xt_order_id")
-            trade_id = _first(row, "traded_id", "trade_id", "order_sysid")
-            price = _first(row, "traded_price", "trade_price", "price")
-            volume = _first(row, "traded_volume", "trade_volume", "volume")
-            if raw_xt_id is None or trade_id is None or price is None or volume is None:
-                unresolved += 1
-                continue
-            try:
-                xt_id = int(raw_xt_id)
-            except (TypeError, ValueError):
-                unresolved += 1
-                continue
-            remark = _first(row, "order_remark", "remark")
-            xt_id = await self._resolve_xt_order_id(xt_id, remark)
-            trade_time = _first(row, "traded_time", "trade_time")
             try:
                 ok = await self.on_trade(
                     xt_id,
-                    filled_price=float(price),
-                    filled_volume=int(volume),
-                    broker_trade_id=str(trade_id),
-                    trade_time=str(trade_time) if trade_time else None,
+                    filled_price=float(job["price"]),
+                    filled_volume=int(job["volume"]),
+                    broker_trade_id=str(job["trade_id"]),
+                    trade_time=str(job["trade_time"]) if job["trade_time"] else None,
                 )
             except Exception:
                 logger.exception("应用成交回报失败 xt_order_id=%s", xt_id)
@@ -788,10 +892,14 @@ class XtQuantExecutor:
                 "假设的一致（_first 里列的候选名）",
                 unresolved,
             )
+        if external:
+            # 桥上挂着非本系统下的单是常态，不再逐笔刷 ERROR，只记一行 DEBUG。
+            logger.debug("轮询回报中 %d 条为非本系统订单（无本系统 remark），已忽略", external)
         return {
             "status_updates": status_updates,
             "trade_updates": trade_updates,
             "unresolved": unresolved,
+            "external": external,
         }
 
     def get_account_info(self) -> Optional[Dict]:
@@ -830,6 +938,10 @@ class XtQuantExecutor:
 
     def get_price_map(self, codes: List[str]) -> Dict[str, float]:
         """批量获取最新价 {6位code: price}。"""
+        return {c: float(q.get("lastPrice") or 0.0) for c, q in self.get_quote_map(codes).items() if float(q.get("lastPrice") or 0.0) > 0}
+
+    def get_quote_map(self, codes: List[str]) -> Dict[str, Dict[str, float]]:
+        """批量行情 {6位code: {lastPrice, highLimit, lowLimit}}。"""
         if not codes:
             return {}
         broker_codes = [self._to_broker_code(c) for c in codes]
@@ -839,12 +951,22 @@ class XtQuantExecutor:
             logger.error(f"❌ 批量行情失败: {e}")
             return {}
 
-        out: Dict[str, float] = {}
+        out: Dict[str, Dict[str, float]] = {}
         for pure, broker in zip(codes, broker_codes):
-            tick = quotes.get(broker, {})
-            px = float(tick.get("lastPrice", 0.0) or 0.0)
-            if px > 0:
-                out[normalize_code(pure)] = px
+            tick = quotes.get(broker, {}) or {}
+            if not isinstance(tick, dict):
+                continue
+            try:
+                last = float(tick.get("lastPrice") or 0.0)
+                high = float(tick.get("highLimit") or 0.0)
+                low = float(tick.get("lowLimit") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            out[normalize_code(pure)] = {
+                "lastPrice": last,
+                "highLimit": high,
+                "lowLimit": low,
+            }
         return out
 
     def is_connected(self) -> bool:

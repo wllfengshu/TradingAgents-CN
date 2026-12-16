@@ -17,6 +17,10 @@
 2. 策略执行：根据时间选择执行策略
 3. 订单提交：通过 XtQuant 提交订单
 4. 对账：目标股数 vs 券商实际持仓
+
+职责边界：本层只做"单次下单执行"。"开盘后每 5 分钟日内风控、14:00 重挂、
+14:50 撤单买回直到收盘"这套**日内编排**在 web/backend/order_session.py，
+由 web 定时任务/下单会话驱动；zstock 只负责策略、影子持仓与单次执行。
 """
 
 import asyncio
@@ -82,8 +86,6 @@ class OrderManagementPipeline:
         self._xtquant_executor = xtquant_executor
         self._trade_settlement = trade_settlement
         self._execution_strategy = execution_strategy
-        self._intraday = None
-        self._intraday_seq = 0
         self._pipeline_result: Dict = {}
         # 2026-12-14 新增（第三方代码审查报告claim 2，已核实）：之前订单
         # 提交完立刻查持仓、立刻对账——没给刚提交的订单留任何时间真正成交，
@@ -498,201 +500,6 @@ class OrderManagementPipeline:
             logger.error(f"❌ 管道执行失败: {e}", exc_info=True)
             return {"status": "failed", "error": str(e)}
 
-    async def run_session(
-        self,
-        target_positions: pd.DataFrame,
-        current_positions: Optional[pd.DataFrame] = None,
-        trade_date: Optional[str] = None,
-        price_map: Optional[Dict[str, float]] = None,
-        total_capital: Optional[float] = None,
-        strategy: Optional[str] = None,
-        clocks: Optional[List] = None,
-        prices_at=None,
-        sleeper=None,
-    ) -> Dict:
-        """09:30 提交目标仓，之后每个给定时刻跑日内风控。
-
-        clocks 为空时按上海时间从现在走到 15:00，每 5 分钟一拍。
-        测试传入 clocks，就不睡真实时间。
-        """
-        from datetime import time as time_obj
-
-        from zstock.order_management.intraday import IntradayBook
-
-        if self._intraday is None:
-            self._intraday = IntradayBook()
-        times = list(clocks) if clocks else await self._live_clocks(sleeper)
-        if not times:
-            return {"status": "failed", "error": "没有可执行的时刻"}
-        opened = await self.execute_full_pipeline(
-            target_positions,
-            current_positions=current_positions,
-            trade_date=trade_date,
-            price_map=price_map,
-            total_capital=total_capital,
-            strategy=strategy,
-        )
-        if opened.get("status") == "failed" and "Mock" in str(opened.get("error") or ""):
-            return opened
-        day = str(trade_date or times[0].strftime("%Y-%m-%d"))[:10]
-        self._arm_intraday(target_positions, price_map or {}, day)
-        # 2026-12-10 新增默认行情源：之前这里 prices_at 没有默认值，
-        # 调用方（测试/intraday_sim.py）必须自己喂行情；生产这条链路一直没有
-        # 入口调用 run_session，就是因为少这一步——没人愿意每次都手写一个取
-        # 行情的回调。现在默认用券商批量最新价，覆盖当前持仓 + 今天目标代码
-        # （这两者正是 IntradayBook 真正会用到价格的范围），调用方仍可以传
-        # 自己的 prices_at 覆盖这个默认值（测试就是这么做的，传固定价格表）。
-        if prices_at is None:
-            prices_at = self._default_prices_at
-        applied: List[dict] = []
-
-        # 2026-12-11 新增：这个循环会一直跑到 15:00（真实下单场景下是几个
-        # 小时），之前完全不检查 web/backend/job_store 的终止标记——点"终止"
-        # 只会弹出"终止中，等待当前批次结束后停止"，但没有任何代码会真的
-        # 停下来，只能等到 15:00 自然收尾。这里和其它长任务同一个模式：
-        # 延迟 import，CLI/测试直接跑（没有 web 进程）时 ImportError 直接
-        # 放行。检查到终止直接让异常往上抛——不补做尾盘撤单/买回，终止请求
-        # 之后的真实状态要靠人去 QMT 客户端核对，不能假装"安全收尾"。
-        def _abort_checkpoint() -> None:
-            try:
-                from web.backend.job_store import check_job_aborted
-
-                check_job_aborted()
-            except ImportError:
-                return
-
-        for now in times[1:]:
-            if now.time() >= time_obj(15, 0):
-                break
-            _abort_checkpoint()
-            prices = dict(price_map or {})
-            if prices_at is not None:
-                prices.update(prices_at(now) or {})
-            # 每次 tick 前先轮询券商回报，把 Mongo 里的订单状态推进到最新——
-            # 没有这一步，_open_order_rows() 读到的永远是提交时的 pending，
-            # 14:00 重挂/14:50 撤单买回会把早就成交完的订单当成还没成交，重复
-            # 下单。轮询失败（网络等）只记日志，不能让一次失败打断整条 tick
-            # 循环（poll_broker_reports 内部已经兜底，这里再加一层防御）。
-            try:
-                await self._xtquant_executor.poll_broker_reports()
-            except Exception:
-                logger.exception("intraday tick 轮询券商回报失败，本次 tick 按旧状态继续")
-            actions = self._intraday.tick(now, prices, await self._open_order_rows())
-            applied.extend(await self._dispatch_intraday(actions, day))
-            if sleeper is not None:
-                await sleeper(0)
-        result: Dict[str, Any] = {"status": opened.get("status"), "open": opened, "intraday": applied}
-        if opened.get("status") == "failed":
-            # 2026-12-10 修复：开盘下单失败时（比如收市后点了这个按钮），之前
-            # 这里只把失败的 opened 原样塞进 "open" 字段，顶层 result 本身没有
-            # error——调用方（web/signal_service.py::run_order_session 包成
-            # job.result.session）如果只看 session.error（和 execute_orders
-            # 的 session.execution.error 是对称结构），永远读不到这条信息，
-            # UI 上只会显示"status=failed"，看不出具体原因。实测过一次：
-            # 20:44 收市后点按钮，日志里明明写着"市场已关闭或午休，拒绝提交
-            # 订单"，前端提示却是空的。
-            result["error"] = opened.get("error")
-        return result
-
-    async def _live_clocks(self, sleeper) -> List:
-        import asyncio
-        from datetime import datetime, time as time_obj
-
-        wait = sleeper or asyncio.sleep
-        now = self._execution_strategy._now_shanghai() or datetime.now()
-        clocks = [now]
-        close_at = time_obj(15, 0)
-        stop_after = time_obj(14, 50)
-        while True:
-            now = self._execution_strategy._now_shanghai() or datetime.now()
-            if now.time() >= close_at:
-                break
-            nxt = self._next_five(now)
-            if nxt.time() > stop_after and now.time() >= stop_after:
-                break
-            delay = max(0.0, (nxt - now).total_seconds())
-            await wait(delay)
-            clocks.append(nxt)
-            if nxt.time() >= stop_after:
-                break
-        return clocks
-
-    @staticmethod
-    def _next_five(now):
-        from datetime import timedelta
-
-        slot = (now.minute // 5) * 5
-        base = now.replace(minute=slot, second=0, microsecond=0)
-        if base <= now:
-            base = base + timedelta(minutes=5)
-        return base
-
-    def _arm_intraday(self, target_positions: pd.DataFrame, prices: Dict[str, float], day: str) -> None:
-        from zstock.common.utils.common_utils import normalize_code
-
-        codes = []
-        if target_positions is not None and not target_positions.empty and "code" in target_positions.columns:
-            for _, row in target_positions.iterrows():
-                weight = float(row.get("weight") or 0.0)
-                if weight > 1e-8:
-                    codes.append(str(row["code"]))
-        self._intraday.note_targets(codes)
-        positions = self._xtquant_executor.get_positions() or []
-        for pos in positions:
-            code = normalize_code(str(pos.get("code") or ""))
-            cost = float(pos.get("cost_price") or prices.get(code) or 0.0)
-            self._intraday.sync(
-                code,
-                int(pos.get("volume") or 0),
-                int(pos.get("can_use_volume") or 0),
-                cost,
-            )
-        self._intraday.on_open(prices, day)
-
-    def _default_prices_at(self, now) -> Dict[str, float]:
-        """run_session 没传 prices_at 时的默认行情源：当前持仓 + 今天目标代码
-        的券商批量最新价。只覆盖 IntradayBook 真正会用到价格的两类代码——
-        不拉全市场行情，调用成本随持仓/目标数量线性增长，不会随便放大。
-        单次取价失败（网络抖动等）记日志，返回空字典让这一拍的 tick 空转，
-        不中断整条 run_session 循环（下一拍 5 分钟后重试）。
-        """
-        if self._intraday is None:
-            return {}
-        codes = sorted(set(self._intraday.lots.keys()) | set(self._intraday.day_target))
-        if not codes:
-            return {}
-        try:
-            return self._xtquant_executor.get_price_map(codes)
-        except Exception:
-            logger.exception("run_session 默认行情源取价失败，本次 tick 空转")
-            return {}
-
-    async def _open_order_rows(self) -> List[dict]:
-        try:
-            docs = await self._xtquant_executor.query_all_orders()
-        except Exception:
-            return []
-        rows = []
-        for doc in docs or []:
-            status = str(doc.get("status") or "")
-            if status in {"filled", "cancelled", "rejected"}:
-                continue
-            rows.append(
-                {
-                    "code": doc.get("code") or doc.get("stock_code"),
-                    "order_id": doc.get("order_id"),
-                    "side": doc.get("side") or doc.get("direction"),
-                    "volume": doc.get("volume") or 0,
-                    # 2026-12-14 新增：之前这里不传 filled_volume，intraday.py
-                    # 的 14:00 重挂（on_resubmit）只能拿到原始委托量，一笔部分
-                    # 成交的单子会被按全量重挂——doc 里本来就有这个字段
-                    # （broker.py::on_trade/on_order_status 会写），之前只是
-                    # 没有读出来传下去。
-                    "filled_volume": doc.get("filled_volume") or 0,
-                }
-            )
-        return rows
-
     async def _wait_for_settlement(self, has_orders: bool = True) -> None:
         """提交完订单、查账户/对账之前，给成交回报留一点落地时间。
 
@@ -714,72 +521,4 @@ class OrderManagementPipeline:
                 logger.exception("等待成交回报时轮询失败，继续按已知状态推进")
             if self._settle_poll_interval_seconds > 0:
                 await asyncio.sleep(self._settle_poll_interval_seconds)
-
-    async def _dispatch_intraday(self, actions: List[dict], day: str) -> List[dict]:
-        from zstock.common.entity.order_entity import Order
-
-        done = []
-        for action in actions:
-            kind = str(action.get("action") or "")
-            if kind == "cancel":
-                order_id = str(action.get("order_id") or "")
-                if order_id:
-                    await self._xtquant_executor.cancel_order(order_id)
-                done.append(action)
-                continue
-            if kind == "cancel_then_resubmit":
-                # 2026-12-14 新增：14:00 重挂（intraday.py::on_resubmit）现在把
-                # 撤单和重新挂单合成一个原子动作——真实QMT的撤单是异步且可能
-                # 失败的（涨跌停锁死、已成交后剩余部分不可撤），之前撤单结果
-                # 被直接丢弃、resubmit无条件照样发出去，撤单失败时旧单还在
-                # 场内有效，两笔委托同时生效会超买超卖。这里先等撤单结果，
-                # 失败就不再提交新单，只记录这个动作本身（调用方/日志能看到
-                # "本来想重挂但撤单失败，旧单还在场"这件事，不会悄悄两笔并存
-                # 也不会悄悄一笔都不剩）。
-                order_id = str(action.get("order_id") or "")
-                cancel_ok = True
-                if order_id:
-                    cancel_ok = await self._xtquant_executor.cancel_order(order_id)
-                if not cancel_ok:
-                    logger.error(
-                        "14:00重挂：撤单 %s 失败，旧委托可能仍在场内有效，"
-                        "不再提交新单（避免新旧两单并存超买超卖）", order_id,
-                    )
-                    done.append({**action, "action": "cancel_failed_skip_resubmit"})
-                    continue
-                side = str(action.get("side") or "buy")
-                volume = int(action.get("volume") or 0)
-                price = float(action.get("price") or 0.0)
-                if volume <= 0 or price <= 0:
-                    done.append(action)
-                    continue
-                self._intraday_seq += 1
-                order = Order(
-                    order_id=f"INTRA-{day}-{self._intraday_seq}",
-                    stock_code=str(action.get("code") or ""),
-                    direction=side,
-                    volume=volume,
-                    price_type="limit",
-                    price=price,
-                )
-                await self._xtquant_executor.submit_order(order)
-                done.append(action)
-                continue
-            side = str(action.get("side") or ("sell" if kind == "sell" else "buy"))
-            volume = int(action.get("volume") or 0)
-            price = float(action.get("price") or 0.0)
-            if volume <= 0 or price <= 0:
-                continue
-            self._intraday_seq += 1
-            order = Order(
-                order_id=f"INTRA-{day}-{self._intraday_seq}",
-                stock_code=str(action.get("code") or ""),
-                direction=side,
-                volume=volume,
-                price_type="limit",
-                price=price,
-            )
-            await self._xtquant_executor.submit_order(order)
-            done.append(action)
-        return done
 

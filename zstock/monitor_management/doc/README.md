@@ -38,13 +38,15 @@
 python -m zstock.monitor_management.script.premarket_review          # 跑一次完整流程
 python -m zstock.monitor_management.script.premarket_review --no-llm # 只收集数据，不调 AI
 python -m zstock.monitor_management.script.premarket_review --no-push # 不发企微，只写本地报告
-python -m zstock.monitor_management.script.premarket_scheduler --run-once --time 08:30
+python -m web.backend.job_scripts.premarket_0800 --run-once
+python -m web.backend.job_scripts.premarket_0800 --time 08:30
 ```
 
 不用操作系统的定时任务——调度跑在 Web 后端进程内（随 `../../../web/backend/main.py` 的
-FastAPI lifespan 启动 `premarket_scheduler.scheduler`，和 `nightly_scheduler`
-是同一个单例+asyncio轮询模式），所以要让 08:30 的自动体检生效，后端进程必须
-在跑；后端重启后这个调度会自动重新启动。
+FastAPI lifespan 启动 `web.backend.job_scripts` 的 7 个调度单例），所以要让 08:30 的
+自动体检生效，后端进程必须在跑；后端重启后调度会自动重新启动。旧的
+`script/premarket_scheduler.py` / `script/nightly_scheduler.py` CLI 已废弃（与新
+调度器共用 state 会双触发），不要再单独启动常驻进程。
 
 Web 端：`GET/POST /api/jobs/scheduler/premarket`（和 `/scheduler/nightly` 同构）。
 
