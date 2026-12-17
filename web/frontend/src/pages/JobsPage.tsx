@@ -5,6 +5,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Col,
   Collapse,
   DatePicker,
@@ -97,6 +98,9 @@ function kindLabel(kind: string) {
   }
   return map[kind] || kind
 }
+
+// 盘中任务每分钟一拍，是「屏蔽盘中任务」开关唯一针对的 kind。
+const INTRADAY_JOB_KIND = 'scheduler:trading/intraday'
 
 function defaultRange(days = 15) {
   const end = dayjs()
@@ -267,6 +271,10 @@ export default function JobsPage() {
   const [end, setEnd] = useState(init.end)
   const [universeMode, setUniverseMode] = useState<UniverseMode>('funnel')
   const [resultTab, setResultTab] = useState('jobs')
+  // 「执行结果 → 异步任务」列表的两个筛选条件。盘中任务每分钟一拍，默认不屏蔽
+  // （保留全部记录），需要时勾选即可；任务类型按当前列表实际出现的 kind 动态生成。
+  const [hideIntraday, setHideIntraday] = useState(false)
+  const [jobKindFilter, setJobKindFilter] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -500,6 +508,34 @@ export default function JobsPage() {
     })
   }
 
+  // 任务类型选项只列当前列表里真实出现过的 kind，并带上条数，避免给出一堆
+  // 永远筛不出结果的静态选项；按条数降序，盘中任务这类高频类型自然靠前。
+  const jobKindOptions = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const j of jobs) counts.set(j.kind, (counts.get(j.kind) || 0) + 1)
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([kind, n]) => ({ value: kind, label: `${kindLabel(kind)} (${n})` }))
+  }, [jobs])
+
+  const filteredJobs = useMemo(
+    () =>
+      jobs.filter((j) => {
+        if (hideIntraday && j.kind === INTRADAY_JOB_KIND) return false
+        if (jobKindFilter && j.kind !== jobKindFilter) return false
+        return true
+      }),
+    [jobs, hideIntraday, jobKindFilter],
+  )
+
+  // 刷新后选中的类型可能已从列表消失，避免 Select 挂着一个不在选项里的值。
+  useEffect(() => {
+    if (jobKindFilter && !jobKindOptions.some((o) => o.value === jobKindFilter)) {
+      setJobKindFilter(null)
+    }
+  }, [jobKindOptions, jobKindFilter])
+
+  const hasJobFilter = hideIntraday || !!jobKindFilter
   const queuedCount = jobs.filter((j) => j.status === 'queued').length
   const runningCount = jobs.filter((j) => j.status === 'running').length
   const running = queuedCount + runningCount
@@ -1530,19 +1566,53 @@ export default function JobsPage() {
           items={[
             {
               key: 'jobs',
-              label: `异步任务 (${jobs.length})`,
+              label: `异步任务 (${hasJobFilter ? `${filteredJobs.length}/${jobs.length}` : jobs.length})`,
               children: (
                 <>
                   <Paragraph type="secondary" style={{ marginTop: 0 }}>
-                    手动触发与策略回测都会出现在这里；有测评 / 回测产物时可直接点开。
+                    手动触发、定时触发与策略回测都会出现在这里；有测评 / 回测产物时可直接点开。
                   </Paragraph>
+                  <Space wrap size={8} style={{ marginBottom: 12 }}>
+                    <Checkbox
+                      checked={hideIntraday}
+                      onChange={(e) => setHideIntraday(e.target.checked)}
+                    >
+                      屏蔽盘中任务
+                    </Checkbox>
+                    <Select
+                      allowClear
+                      placeholder="任务类型筛选"
+                      value={jobKindFilter}
+                      onChange={(v) => setJobKindFilter(v ?? null)}
+                      options={jobKindOptions}
+                      style={{ width: 220 }}
+                    />
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      显示 {filteredJobs.length} / {jobs.length} 条
+                    </Text>
+                    {hasJobFilter && (
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ padding: 0 }}
+                        onClick={() => {
+                          setHideIntraday(false)
+                          setJobKindFilter(null)
+                        }}
+                      >
+                        清除筛选
+                      </Button>
+                    )}
+                  </Space>
                   <Table
                     rowKey="id"
                     size="small"
                     columns={jobColumns}
-                    dataSource={jobs}
+                    dataSource={filteredJobs}
                     pagination={{ pageSize: 10, hideOnSinglePage: true }}
-                    locale={{ emptyText: '暂无异步任务' }}
+                    locale={{
+                      emptyText: hasJobFilter ? '当前筛选条件下没有任务' : '暂无异步任务',
+                    }}
                   />
                 </>
               ),

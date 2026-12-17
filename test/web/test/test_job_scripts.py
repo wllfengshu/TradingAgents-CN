@@ -907,3 +907,211 @@ async def test_isolated_jobs_allow_two_concurrent(monkeypatch):
             break
         await asyncio.sleep(0.02)
     assert [j.status for j in jobs] == ["ok", "ok", "ok"]
+
+
+# ---------- 定时触发的执行记录（7 个任务统一落 zstock_jobs） ----------
+SCHEDULER_JOB_KINDS = {
+    "premarket": "scheduler:premarket",
+    "morning": "scheduler:trading/morning",
+    "intraday": "scheduler:trading/intraday",
+    "noon": "scheduler:trading/noon",
+    "tail": "scheduler:trading/tail",
+    "postmarket": "scheduler:trading/postmarket",
+    "nightly": "scheduler:nightly",
+}
+
+
+def test_all_seven_schedulers_have_job_kind():
+    """7 个调度器的 kind 与路由「立即跑」及前端 JOB_LABEL 一致。"""
+    from web.backend.job_scripts import ALL_SCHEDULERS
+
+    assert {k: s.job_kind for k, s in ALL_SCHEDULERS.items()} == SCHEDULER_JOB_KINDS
+
+
+@pytest.mark.asyncio
+async def test_job_store_run_wait_returns_finished_job(monkeypatch):
+    """wait=True 返回时执行体已收口（定时循环靠它避免 next_run 重复触发）。"""
+    from web.backend.job_store import JobStore
+
+    store = JobStore()
+    seen = []
+
+    async def _coro(job):
+        seen.append("run")
+        return {"v": 1}
+
+    async def _no_persist(job):
+        return None
+
+    monkeypatch.setattr(store, "_persist", staticmethod(_no_persist))
+    job = await store.run("scheduler:test", _coro, message="定时触发测试", wait=True)
+    assert seen == ["run"]
+    assert job.status == "ok"
+    assert job.result == {"v": 1}
+    assert job.finished_at
+
+
+def _make_test_scheduler(tmp_path, *, key="premarket", cn_name="8:00盘前体检任务"):
+    from web.backend.job_scripts._base import JobScheduler
+
+    return JobScheduler(
+        key=key, task_name="ZStockTest", cn_name=cn_name,
+        hour=8, minute=0, log_name="test_scheduled",
+        executor=lambda: {"status": "ok"},
+        state_path=tmp_path / "scheduler_state.json",
+    )
+
+
+@pytest.mark.asyncio
+async def test_scheduled_trigger_creates_job_record(monkeypatch, tmp_path):
+    """定时到点会在 zstock_jobs 留一条记录，含结果/日志/触发来源。"""
+    from web.backend.job_store import job_store
+
+    async def _no_persist(job):
+        return None
+
+    async def _no_prune(kind, keep=None):
+        return None
+
+    monkeypatch.setattr(job_store, "_persist", _no_persist)
+    monkeypatch.setattr(job_store, "_prune_scheduled", _no_prune)
+    sched = _make_test_scheduler(tmp_path)
+    calls = []
+
+    async def _fake_execute():
+        calls.append(1)
+        sched.last_status = "ok"
+        sched.last_message = "完成 risk_level=medium pushed=True"
+        sched.last_run = "2026-12-17 08:00:13"
+
+    monkeypatch.setattr(sched, "_execute", _fake_execute)
+    before = set(job_store._jobs)
+    try:
+        await sched._execute_scheduled()
+        new_ids = set(job_store._jobs) - before
+        assert len(new_ids) == 1
+        job = job_store._jobs[new_ids.pop()]
+        assert job.kind == "scheduler:premarket"
+        assert job.message == "定时触发8:00盘前体检任务"
+        assert job.params == {"trigger": "scheduled", "scheduled_at": sched.next_run}
+        assert job.status == "ok"
+        assert job.finished_at
+        assert job.result["trigger"] == "scheduled"
+        assert job.result["last_status"] == "ok"
+        assert job.result["status"]["last_status"] == "ok"
+        assert calls == [1]
+        assert "开始（定时触发）" in job.logs[0]
+        assert "结束 last_status=ok" in job.logs[1]
+    finally:
+        for jid in set(job_store._jobs) - before:
+            job_store._jobs.pop(jid, None)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_trigger_marks_error(monkeypatch, tmp_path):
+    """执行体失败时记录为 error，message 用 last_message，不留假 ok。"""
+    from web.backend.job_store import job_store
+
+    async def _no_persist(job):
+        return None
+
+    async def _no_prune(kind, keep=None):
+        return None
+
+    monkeypatch.setattr(job_store, "_persist", _no_persist)
+    monkeypatch.setattr(job_store, "_prune_scheduled", _no_prune)
+    sched = _make_test_scheduler(tmp_path)
+
+    async def _fake_execute():
+        sched.last_status = "error"
+        sched.last_message = "AI分析不可用（降级）: quota exhausted"
+
+    monkeypatch.setattr(sched, "_execute", _fake_execute)
+    before = set(job_store._jobs)
+    try:
+        await sched._execute_scheduled()
+        job = job_store._jobs[(set(job_store._jobs) - before).pop()]
+        assert job.status == "error"
+        assert job.message == "AI分析不可用（降级）: quota exhausted"
+        assert job.finished_at
+    finally:
+        for jid in set(job_store._jobs) - before:
+            job_store._jobs.pop(jid, None)
+
+
+@pytest.mark.asyncio
+async def test_loop_uses_scheduled_record(monkeypatch, tmp_path):
+    """_loop 到点走 _execute_scheduled，而不是裸 _execute。"""
+    from datetime import datetime as dt, timedelta
+
+    sched = _make_test_scheduler(tmp_path)
+    monkeypatch.setattr(sched, "next_run", (dt.now() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"))
+    calls = []
+
+    async def _fake_scheduled():
+        calls.append(1)
+
+    async def _fake_execute():
+        raise AssertionError("不应直接调用 _execute")
+
+    monkeypatch.setattr(sched, "_execute_scheduled", _fake_scheduled)
+    monkeypatch.setattr(sched, "_execute", _fake_execute)
+    task = asyncio.create_task(sched._loop())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_prune_scheduled_jobs_keeps_recent(monkeypatch):
+    """定时记录按 kind 只保留最近 N 条，Mongo 与内存字典一起清。"""
+    from web.backend import job_persist
+    from web.backend.job_store import JobStore
+
+    docs = [{"_id": f"id{i}"} for i in range(5)]
+    deleted = []
+
+    class FakeCursor:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def sort(self, *a):
+            return self
+
+        def skip(self, n):
+            self.rows = self.rows[n:]
+            return self
+
+        def limit(self, n):
+            self.rows = self.rows[:n]
+            return self
+
+        async def to_list(self, n):
+            return self.rows[:n]
+
+    class FakeCol:
+        def find(self, query, projection):
+            return FakeCursor(list(docs))
+
+        async def delete_many(self, query):
+            deleted.append(query)
+
+    class FakeDB:
+        def __getitem__(self, name):
+            return FakeCol()
+
+    monkeypatch.setattr(job_persist, "get_database", lambda: FakeDB())
+    store = JobStore()
+    for i in range(5):
+        job = store.create("scheduler:trading/intraday", params={"trigger": "scheduled"})
+        store._jobs.pop(job.id, None)  # 换成与 FakeCursor 对齐的固定 id
+        job.id = f"id{i}"
+        store._jobs[f"id{i}"] = job
+
+    await store._prune_scheduled("scheduler:trading/intraday", keep=2)
+    assert deleted == [{"_id": {"$in": ["id2", "id3", "id4"]}}]
+    assert set(store._jobs) == {"id0", "id1"}

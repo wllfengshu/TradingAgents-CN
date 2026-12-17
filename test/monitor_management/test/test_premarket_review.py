@@ -262,7 +262,7 @@ def test_run_logs_every_step_payload(tmp_path, monkeypatch, caplog):
     assert "测试快讯" in caplog.text
     # 步骤2：给 AI 的 prompt 原文（build_prompt 里的章节标题）
     assert "步骤2 给AI的数据 prompt" in caplog.text
-    assert "昨晚计算的调仓目标" in caplog.text
+    assert "当天影子账调仓目标" in caplog.text
     # 步骤3：AI 返回的数据（summary 字段名与值）
     assert "步骤3 AI返回的数据 analysis" in caplog.text
     assert "AI摘要" in caplog.text
