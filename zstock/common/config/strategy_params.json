@@ -384,7 +384,7 @@
   },
   "trading_schedule": {
     "_comment": "交易时段定时任务（web/backend/job_scripts/）的默认触发时间；实际时间以后端调度器 scheduler_state.json 为准，CLI --time 可覆盖。intraday 是 09:30~14:55 每分钟。",
-    "morning": "09:27",
+    "morning": "09:25",
     "intraday": "09:30-14:55",
     "noon": "14:00",
     "tail": "14:56",

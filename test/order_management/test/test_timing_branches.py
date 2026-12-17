@@ -71,6 +71,26 @@ def test_lot_batches_edges():
     assert strat._lot_batches(300, 1) == [300]
 
 
+@pytest.mark.asyncio
+async def test_twap_zero_interval_submits_all_batches_without_sleep(monkeypatch):
+    """早盘定点用 twap_interval_seconds=0：5 批连续提交，批次间不 sleep。"""
+    import zstock.order_management.timing as timing_mod
+
+    slept = []
+
+    async def _no_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(timing_mod.asyncio, "sleep", _no_sleep)
+    strat = ExecutionStrategy(twap_slices=5, twap_interval_seconds=0, settle_poll_rounds=0)
+    buy = Order("b3", "603201", "buy", 500, price_type="limit", price=15.0)
+    stub = StubExec()
+    report = await strat.execute_with_strategy([buy], stub, strategy="twap_buy")
+    assert report["submitted"] == 5
+    assert len(stub.submitted) == 5
+    assert slept == []
+
+
 class _SettleTrackingExec(StubExec):
     """2026-12-14 新增：带 poll_broker_reports/get_account_info 的桩，用于
     验证 claim 2/4 修复——卖单提交后到买单提交前有没有真的等一等、买单
@@ -150,3 +170,61 @@ async def test_twap_buy_real_cash_check_skipped_when_executor_lacks_account_info
     stub = StubExec()
     report = await strat.execute_with_strategy([buy], stub, strategy="twap_buy")
     assert report["submitted"] == 1
+
+
+class _PriceAwareExec(_SettleTrackingExec):
+    """带批量行情的执行器桩，用于验证批次订单限价补齐。"""
+
+    def get_price_map(self, codes):
+        return {c: 15.0 for c in codes}
+
+
+@pytest.mark.asyncio
+async def test_prefill_price_enables_real_cash_check():
+    """订单生成常给出 limit价 None：批次订单继承空价会让实时现金检查整层
+    失效（px=0 → 不比较也不扣预算）。补价后 100股×15 > 现金1000 应被拦截。"""
+    strat = ExecutionStrategy(twap_slices=1, twap_interval_seconds=0, settle_poll_rounds=0)
+    buy = Order("b1", "603201", "buy", 100, price_type="limit", price=None)
+    stub = _PriceAwareExec(cash_after_settle=1000.0)
+    report = await strat.execute_with_strategy([buy], stub, strategy="twap_buy")
+    assert report["submitted"] == 0
+    assert report["failed"] == 1
+    assert stub.submitted == []
+    assert buy.price == 15.0
+
+
+@pytest.mark.asyncio
+async def test_reused_orders_not_counted_as_submitted_and_no_settle_wait(monkeypatch):
+    """重复触发：所有订单命中已有桥序号被跳过重发时，不得虚报"提交 N 笔"，
+    也不得再等 3 轮×2 秒的卖单成交回报（本轮没有任何新委托）。"""
+    import zstock.order_management.broker as broker_mod
+
+    monkeypatch.setattr(broker_mod, "last_submit_was_reused", lambda: True)
+    strat = ExecutionStrategy(
+        twap_slices=5, twap_interval_seconds=0,
+        settle_poll_rounds=2, settle_poll_interval_seconds=0,
+    )
+    sell = Order("s1", "601107", "sell", 100, price_type="limit", price=3.6)
+    buy = Order("b1", "603201", "buy", 500, price_type="limit", price=15.0)
+    stub = _PriceAwareExec(cash_after_settle=1_000_000.0)
+    report = await strat.execute_with_strategy([sell, buy], stub, strategy="twap_buy")
+    assert report["submitted"] == 0
+    assert report["failed"] == 0
+    assert report["reused"] == 6  # 1 卖 + 5 批买
+    assert stub.poll_count == 0
+    assert strat.execution_stats["twap_sell_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_new_sell_still_waits_for_settlement():
+    """真有新卖单提交时仍保留"先卖后买"的成交回报等待，资金风控不退化。"""
+    strat = ExecutionStrategy(
+        twap_slices=1, twap_interval_seconds=0,
+        settle_poll_rounds=2, settle_poll_interval_seconds=0,
+    )
+    sell = Order("s1", "601107", "sell", 100, price_type="limit", price=3.6)
+    buy = Order("b1", "603201", "buy", 100, price_type="limit", price=15.0)
+    stub = _PriceAwareExec(cash_after_settle=1_000_000.0)
+    report = await strat.execute_with_strategy([sell, buy], stub, strategy="twap_buy")
+    assert report["submitted"] == 2
+    assert stub.poll_count == 2

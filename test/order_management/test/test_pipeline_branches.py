@@ -12,7 +12,8 @@ from zstock.order_management.timing import ExecutionStrategy
 from test.order_management.test.conftest import FakeQMT
 
 
-def _pipe(price_map, fake_db, capital=10_000_000):
+def _pipe(price_map, fake_db, capital=10_000_000, reconcile_after_execution=True,
+          settle_poll_rounds=2):
     exe = XtQuantExecutor(
         qmt_util=FakeQMT(price_map, positions=[], capital=capital),
         allow_mock=True,
@@ -25,6 +26,8 @@ def _pipe(price_map, fake_db, capital=10_000_000):
         execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
         allow_mock=True,
         database_service=fake_db,
+        settle_poll_rounds=settle_poll_rounds,
+        reconcile_after_execution=reconcile_after_execution,
     )
 
 
@@ -194,4 +197,131 @@ async def test_pipeline_codes_from_frame_edges():
     assert OrderManagementPipeline._codes_from_frame(
         pd.DataFrame({"code": ["603201", None, ""]})
     ) == ["603201"]
+
+
+# ---------- 2026-12-17：早盘定点只判定提交结果，不做成交对账 ----------
+@pytest.mark.asyncio
+async def test_pipeline_skip_reconciliation_uses_submission_as_status(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """FakeQMT 提交后持仓仍为空（模拟刚报单还没成交）：关掉对账时应按委托
+    提交结果判 success，对账状态标 skipped，不再被改写成 failed。"""
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital,
+                 reconcile_after_execution=False)
+    out = await pipe.execute_full_pipeline(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "success"
+    assert out["statistics"]["orders_submitted"] >= 1
+    assert out["statistics"]["reconciliation_status"] == "skipped"
+    assert out["results"]["reconciliation"]["status"] == "skipped"
+    assert not out.get("error")
+
+
+@pytest.mark.asyncio
+async def test_pipeline_default_reconciliation_still_flags_drift(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """对照组：默认（订单页等调用方）保留对账口径，同样的持仓偏差仍标 failed。"""
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital,
+                 settle_poll_rounds=0)
+    out = await pipe.execute_full_pipeline(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "failed"
+    assert out["statistics"]["reconciliation_status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_skip_reconciliation_still_fails_on_submit_errors(
+    target_holdings, real_price_map, fake_db, initial_capital, monkeypatch
+):
+    """关掉对账不等于放弃提交失败判定：全部提交失败仍须 failed。"""
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital,
+                 reconcile_after_execution=False)
+
+    async def _fail(order):
+        return None
+
+    monkeypatch.setattr(pipe._xtquant_executor, "submit_order", _fail)
+    out = await pipe.execute_full_pipeline(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "failed"
+    assert out["statistics"]["orders_failed"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_pipeline_no_orders_skip_reconciliation(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """目标已对齐、无订单可生成时，关掉对账同样返回 skipped 而不是 error。"""
+    row = target_holdings.iloc[0]
+    code = str(row["code"])
+    lots = OrderGenerator().lots_from_positions(
+        pd.DataFrame([{"code": code, "weight": float(row["weight"])}]),
+        real_price_map,
+        initial_capital,
+    )
+    vol = int(lots.iloc[0]["volume"])
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital,
+                 reconcile_after_execution=False)
+    from test.order_management.test.conftest import make_position
+
+    pipe._xtquant_executor._qmt_util._positions = [make_position(code, vol, real_price_map[code])]
+    target = pd.DataFrame([{"code": code, "weight": float(row["weight"])}])
+    out = await pipe.execute_full_pipeline(
+        target,
+        current_positions=pd.DataFrame([{"stock_code": code, "volume": vol}]),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "no_orders"
+    assert out["statistics"]["reconciliation_status"] == "skipped"
+    assert out["results"]["reconciliation"] == {"status": "skipped"}
+
+
+@pytest.mark.asyncio
+async def test_pipeline_all_reused_is_success_not_failed(
+    target_holdings, real_price_map, fake_db, initial_capital, monkeypatch
+):
+    """幂等重跑：全部命中已有委托（submitted=0, reused>0）不能误判 failed。"""
+    from zstock.order_management.broker import _submit_reused
+
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital,
+                 reconcile_after_execution=False)
+
+    async def _reuse(order):
+        _submit_reused.set(True)
+        return -1  # 复用的桥队列序号，不是新提交
+
+    monkeypatch.setattr(pipe._xtquant_executor, "submit_order", _reuse)
+    out = await pipe.execute_full_pipeline(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "success"
+    assert out["statistics"]["orders_submitted"] == 0
+    assert out["statistics"]["orders_reused"] >= 1
 

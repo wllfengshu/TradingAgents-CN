@@ -4,13 +4,20 @@ repo 里没有现成的企微/webhook 发送代码（全库搜过 企微/企业�
 qyapi.weixin.qq.com/webhook，零命中），参考了 daily_stock_analysis 项目里
 `src/notification_sender/wechat_sender.py` 的最小实现（群机器人 webhook，
 不是企微智能机器人那套更复杂的长连接 AI Bot）。
+
+发送侧只做一件事：遇到 93000（invalid webhook url）当日熔断，不再拿失效
+的 key 反复重试。「一次任务只发一条」由调用方 `alerts.alert_session` 聚合
+实现，这里不做全局限流，免得把正常的分片/复盘推送一并挡掉。
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+from datetime import date, timedelta
+from pathlib import Path
 from typing import List
 
 logger = logging.getLogger(__name__)
@@ -31,6 +38,64 @@ _MAX_BYTES = 4000
 # send_markdown 里按真实页眉长度重新核验，这里只是切分时留的安全余量。
 _HEADER_RESERVE_BYTES = 32
 
+# invalid webhook url：key 失效/机器人被移除，重试没有意义，当日直接熔断。
+# 熔断标记按 webhook URL 的 hash 命名，换 key 自动失效；按天分目录，次日恢复。
+_INVALID_WEBHOOK_ERRCODE = 93000
+
+
+def _day_dir() -> Path:
+    override = os.environ.get("WECOM_STATE_DIR", "").strip()
+    if override:
+        root = Path(override)
+    else:
+        from zstock.common.logging_setup import logs_dir
+
+        root = logs_dir() / "wecom_state"
+    today = date.today()
+    day = root / today.isoformat()
+    day.mkdir(parents=True, exist_ok=True)
+    # 只清理本机制自己生成的日期目录，保留最近 7 天，避免长期堆积。
+    keep_after = (today - timedelta(days=7)).isoformat()
+    try:
+        old = [p for p in root.iterdir()
+               if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name)
+               and p.name < keep_after]
+    except OSError:
+        old = []
+    for p in old:
+        try:
+            for f in p.iterdir():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            p.rmdir()
+        except OSError:
+            pass
+    return day
+
+
+def _slug(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:20]
+
+
+def _circuit_path(url: str) -> Path:
+    return _day_dir() / f"invalid.{_slug(url)}"
+
+
+def _circuit_open(url: str) -> bool:
+    try:
+        return _circuit_path(url).is_file()
+    except OSError:
+        return False
+
+
+def _trip_circuit(url: str) -> None:
+    try:
+        _circuit_path(url).write_text(date.today().isoformat(), encoding="utf-8")
+    except OSError:
+        logger.debug("企微熔断标记写入失败", exc_info=True)
+
 
 class WeComUnavailable(Exception):
     """没配置 webhook URL，或发送失败，调用方应当把这当成"跳过推送"处理。"""
@@ -48,6 +113,12 @@ def send_markdown(content: str) -> None:
     url = _webhook_url()
     if not url:
         err = "未配置 WECOM_WEBHOOK_URL，跳过推送"
+        _record_wecom(status="skipped", summary=err, content=content, error=err, chunks=0)
+        raise WeComUnavailable(err)
+
+    # 93000 之后当日不再重试，避免刷一堆必然失败的请求把日志打满。
+    if _circuit_open(url):
+        err = "企微 webhook 已失效（errcode 93000），当日熔断；请更新 WECOM_WEBHOOK_URL"
         _record_wecom(status="skipped", summary=err, content=content, error=err, chunks=0)
         raise WeComUnavailable(err)
 
@@ -82,6 +153,8 @@ def send_markdown(content: str) -> None:
             _record_wecom(status="error", summary=err, content=content, error=err, chunks=total)
             raise WeComUnavailable(err) from e
         if result.get("errcode") != 0:
+            if result.get("errcode") == _INVALID_WEBHOOK_ERRCODE:
+                _trip_circuit(url)
             err = f"企微返回错误: {_redact(result)}"
             _record_wecom(status="error", summary=err, content=content, error=err, chunks=total)
             raise WeComUnavailable(err)

@@ -31,6 +31,7 @@ type Props = {
   runConfig: TradingRunConfig
   onAction: (key: TradingTaskKey, action: string) => void
   showReport?: boolean
+  reportLabel?: string
 }
 
 function enabledTag(enabled: boolean | undefined) {
@@ -55,6 +56,7 @@ export default function TradingTaskCard({
   runConfig,
   onAction,
   showReport = false,
+  reportLabel,
 }: Props) {
   const runKey = `${taskKey}-run`
   return (
@@ -168,7 +170,7 @@ export default function TradingTaskCard({
               ...(showReport
                 ? [{
                     key: 'report',
-                    label: '最近一份复盘报告',
+                    label: reportLabel || '最近一份复盘报告',
                     children: (
                       <pre className="mono job-pre" style={{ maxHeight: 320 }}>
                         {(status?.latest_report || '').trim() || '暂无报告'}

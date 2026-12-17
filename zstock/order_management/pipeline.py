@@ -67,6 +67,7 @@ class OrderManagementPipeline:
         database_service=None,
         settle_poll_rounds: int = 2,
         settle_poll_interval_seconds: float = 2.0,
+        reconcile_after_execution: bool = True,
     ):
         if order_generator is None:
             order_generator = OrderGenerator()
@@ -96,6 +97,13 @@ class OrderManagementPipeline:
         # 给成交回报一点时间落地（测试传0跳过，不受真实sleep拖慢既有用例）。
         self._settle_poll_rounds = int(settle_poll_rounds)
         self._settle_poll_interval_seconds = float(settle_poll_interval_seconds)
+        # 2026-12-17 新增：早盘定点任务（09:25）只负责"生成订单 + 提交委托"，
+        # 判定标准是委托提交结果；成交是否落地交给收盘后的复盘/对账链路。
+        # 传 False 时跳过第五步对账，同时跳过仅为对账服务的成交回报等待，
+        # 对账状态标 skipped——否则刚提交、还没成交的持仓偏差必然把一次
+        # 正常下单判成 failed 并触发实时告警（见 _alert_if_needed）。
+        # 默认 True：「订单」页等其它调用方仍保留原来的对账口径。
+        self._reconcile_after_execution = bool(reconcile_after_execution)
 
         logger.info("OrderManagementPipeline 初始化完成")
 
@@ -317,19 +325,25 @@ class OrderManagementPipeline:
                         },
                     }
                 logger.warning("⚠️ 未生成任何订单（可能已对齐目标）")
-                reconcile = self._trade_settlement.reconcile_target_vs_broker(
-                    target_lots,
-                    broker_positions,
-                )
+                if self._reconcile_after_execution:
+                    reconcile = self._trade_settlement.reconcile_target_vs_broker(
+                        target_lots,
+                        broker_positions,
+                    )
+                    reconcile_status = reconcile["status"]
+                    reconcile_result = reconcile
+                else:
+                    reconcile_status = "skipped"
+                    reconcile_result = {"status": "skipped"}
                 return {
                     "status": "no_orders",
                     "statistics": {
                         "target_positions": len(target_positions),
                         "orders_generated": 0,
                         "orders_submitted": 0,
-                        "reconciliation_status": reconcile["status"],
+                        "reconciliation_status": reconcile_status,
                     },
-                    "results": {"reconciliation": reconcile},
+                    "results": {"reconciliation": reconcile_result},
                 }
 
             results["orders"] = orders
@@ -375,9 +389,11 @@ class OrderManagementPipeline:
                 strategy=current_strategy,
             )
             submitted_count = int(exec_report.get("submitted", 0))
+            reused_count = int(exec_report.get("reused", 0))
             deferred_count = int(exec_report.get("deferred", 0))
             failed_count = int(exec_report.get("failed", 0))
             results["submitted_count"] = submitted_count
+            results["reused_count"] = reused_count
             results["deferred_count"] = deferred_count
             results["failed_count"] = failed_count
             results["execution_report"] = exec_report
@@ -386,7 +402,9 @@ class OrderManagementPipeline:
             # 2026-12-14 新增：提交完、查账户/对账之前，先给成交回报留一点
             # 时间落地（见 __init__ 的 _settle_poll_rounds 说明）。没有真的
             # 提交出任何订单时不需要等（例如全部延后到连续竞价/全部被拒）。
-            await self._wait_for_settlement(submitted_count > 0)
+            # 不对账的调用方（早盘定点）不需要这段等待，直接收口提交结果。
+            if self._reconcile_after_execution:
+                await self._wait_for_settlement(submitted_count > 0)
 
             logger.info("\n" + "=" * 60)
             logger.info("第三步：📊 账户查询")
@@ -409,10 +427,10 @@ class OrderManagementPipeline:
             if positions is None:
                 logger.error("提交后无法刷新券商持仓，不做空仓对账")
                 results["current_positions"] = None
-                results["reconciliation"] = {
-                    "status": "error",
-                    "error": "提交后无法刷新券商持仓",
-                }
+                results["reconciliation"] = (
+                    {"status": "error", "error": "提交后无法刷新券商持仓"}
+                    if self._reconcile_after_execution else {"status": "skipped"}
+                )
             else:
                 logger.info(f"   当前持仓: {len(positions)} 只股票")
                 results["current_positions"] = positions
@@ -421,10 +439,14 @@ class OrderManagementPipeline:
                 logger.info("第五步：🔍 目标 vs 券商对账")
                 logger.info("=" * 60)
 
-                reconcile_result = self._trade_settlement.reconcile_target_vs_broker(
-                    target_lots,
-                    positions,
-                )
+                if self._reconcile_after_execution:
+                    reconcile_result = self._trade_settlement.reconcile_target_vs_broker(
+                        target_lots,
+                        positions,
+                    )
+                else:
+                    logger.info("对账已跳过：本次调用只判定委托提交结果，成交落地由收盘后核对")
+                    reconcile_result = {"status": "skipped"}
                 results["reconciliation"] = reconcile_result
 
             cash = float((account_info or {}).get("cash", 0.0) or 0.0)
@@ -441,7 +463,9 @@ class OrderManagementPipeline:
                     f"本时段推迟 {deferred_count} 笔订单未提交（策略={current_strategy}，"
                     f"已提交 {submitted_count}），需连续竞价或尾盘再跑"
                 )
-            elif submitted_count > 0 or len(orders) == 0:
+            elif submitted_count > 0 or reused_count > 0 or len(orders) == 0:
+                # 幂等重跑：全部命中已有委托时 submitted=0、reused>0，含义是
+                # "委托早已落地"，不是"一笔都没发出去"，不能误判成 failed。
                 status = "success"
                 error = None
             else:
@@ -471,6 +495,7 @@ class OrderManagementPipeline:
                     "target_positions": len(target_positions),
                     "orders_generated": len(orders),
                     "orders_submitted": submitted_count,
+                    "orders_reused": reused_count,
                     "orders_deferred": deferred_count,
                     "orders_failed": failed_count,
                     "positions_count": 0 if positions is None else len(positions),
@@ -490,6 +515,7 @@ class OrderManagementPipeline:
                 f"   目标 {summary['statistics']['target_positions']} | "
                 f"订单 {summary['statistics']['orders_generated']} | "
                 f"提交 {summary['statistics']['orders_submitted']} | "
+                f"复用 {reused_count} | "
                 f"对账 {summary['statistics']['reconciliation_status']}"
             )
 

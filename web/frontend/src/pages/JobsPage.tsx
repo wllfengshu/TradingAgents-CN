@@ -89,7 +89,7 @@ function kindLabel(kind: string) {
     'data:style_detector': '市场风格检测',
     'data:light_detector': '灯色检测',
     'scheduler:premarket': '8:00盘前体检',
-    'scheduler:trading/morning': '9:27早盘任务',
+    'scheduler:trading/morning': '9:25早盘任务',
     'scheduler:trading/intraday': '盘中任务',
     'scheduler:trading/noon': '14:00午盘任务',
     'scheduler:trading/tail': '14:56盘尾任务',
@@ -543,10 +543,22 @@ export default function JobsPage() {
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
   const premarketOk = premarket?.status && !/disabled|error|fail/i.test(String(premarket.status))
 
+  // 交易时段 5 张卡片：有报告产物的才展开「最近一份报告」折叠项，标题按任务区分。
+  // 7 个定时任务同一做法：任务收口写 output/<key>/<交易日>.md，状态接口
+  // 统一返回 latest_report，卡片统一折叠展示（盘前/夜跑卡片见下方各自 Collapse）。
+  // 早盘不再挂 8:00 盘前体检报告，那份只在盘前体检任务卡片展示。
+  const reportLabels: Partial<Record<TradingTaskKey, string>> = {
+    morning: '最近一份早盘报告',
+    intraday: '最近一份盘中报告',
+    noon: '最近一份午盘报告',
+    tail: '最近一份盘尾报告',
+    postmarket: '最近一份复盘报告',
+  }
+
   // 交易时段定时任务的「立即跑」确认弹窗内容，样式与夜跑/盘前一致。
   const tradingRunConfigs: Record<TradingTaskKey, TradingRunConfig> = {
     morning: {
-      title: '立即跑9:27早盘任务？',
+      title: '立即跑9:25早盘任务？',
       intro:
         '读取当天影子账目标持仓（shadow/{今天}.json，由前一交易日 20:00 夜跑写入），生成订单并提交全部委托（走与「下单执行」相同的执行层，allow_mock=False，会真实调用 QMT 桥）。',
       params: [
@@ -556,8 +568,8 @@ export default function JobsPage() {
       steps: [
         '读取 shadow/{今天}.json 的目标持仓（code + weight）',
         '按目标 vs 券商持仓生成买卖订单（含硬风控上限）',
-        '订单落库 created 后提交到 QMT 桥',
-        '查询账户/持仓并与目标对账',
+        '订单落库 created 后提交到 QMT 桥（买单分 5 批、批次间不等待）',
+        '记录提交结果并落调仓回执（不做成交对账，收盘后核对）',
       ],
       warning: '这会真实下单。若当天影子账缺失或夜跑未成功，任务会直接失败。',
       footer: '提交后会出现在下方「执行结果」；完整日志落 logs/trading_morning/<日期>.log。',
@@ -574,6 +586,7 @@ export default function JobsPage() {
         '同步券商持仓到日内账本（新交易日自动重置）',
         '拉取持仓/目标的最新价',
         '轮询券商回报推进订单状态',
+        '09:30 首拍核对 9:25 委托是否进柜台（3 次短查，缺口告警不自动补发）',
         '浮盈保护触发时提交卖出委托',
       ],
       footer: '14:00 重挂、14:56 避险已拆成独立任务，这里不重复执行。完整日志 logs/trading_intraday/<日期>.log。',
@@ -616,12 +629,12 @@ export default function JobsPage() {
       intro:
         '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；本地报告始终写一份。',
       params: [
-        { label: '影子账', value: '当天 shadow/{今天}.json（与 9:27 早盘同一文件）' },
+        { label: '影子账', value: '当天 shadow/{今天}.json（与 9:25 早盘同一文件）' },
         { label: 'AI 判定', value: 'risk_level ≥ medium 才推企微' },
         { label: '报告', value: 'output/postmarket/<日期>.md / .json' },
       ],
       steps: [
-        '收集 8:00 / 9:27 / 9:30 / 14:00 / 14:56 各任务今日运行情况',
+        '收集 8:00 / 9:25 / 9:30 / 14:00 / 14:56 各任务今日运行情况',
         '读取当天影子账目标持仓（对照今日委托）',
         '统计今日委托（状态/方向/国债买入笔数）',
         '收集系统报错与财经快讯',
@@ -971,7 +984,7 @@ export default function JobsPage() {
             任务与夜跑
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            API 进程里挂着完整交易日的闹钟：盘前体检 {premarket?.schedule || '08:00'}、早盘 09:27、盘中 09:30~14:55、午盘 14:00、盘尾 14:56、盘后复盘 18:00、夜间计算 {nightly?.schedule || '20:00'}。下面也可以按区间手动触发同步和测评。
+            API 进程里挂着完整交易日的闹钟：盘前体检 {premarket?.schedule || '08:00'}、早盘 09:25、盘中 09:30~14:55、午盘 14:00、盘尾 14:56、盘后复盘 18:00、夜间计算 {nightly?.schedule || '20:00'}。下面也可以按区间手动触发同步和测评。
           </Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
@@ -1185,15 +1198,15 @@ export default function JobsPage() {
       {([
         {
           key: 'morning' as const,
-          title: '9:27早盘任务',
+          title: '9:25早盘任务',
           blurb:
-            '每个交易日 09:27 触发：读取当天影子账（shadow/{当天}.json，前一晚 20:00 夜跑写入）目标持仓，生成订单并提交全部委托（真实调用 QMT 桥）。',
+            '每个交易日 09:25 触发（开盘价已产生）：读取当天影子账（shadow/{当天}.json，前一晚 20:00 夜跑写入）目标持仓，生成订单后分 5 批连续提交全部委托（批次间不等待，真实调用 QMT 桥）。早盘只判定提交结果，不做成交对账。',
         },
         {
           key: 'intraday' as const,
           title: '9:30到14:55盘中任务',
           blurb:
-            '交易时段内每分钟一次：按当天影子账目标代码执行 intraday.py 日内风控（浮盈保护卖出），持仓/委托/现价实时拉取，进程内保留浮盈峰值。',
+            '交易时段内每分钟一次：按当天影子账目标代码执行 intraday.py 日内风控（浮盈保护卖出），持仓/委托/现价实时拉取，进程内保留浮盈峰值。09:30 首拍额外核对 9:25 早盘委托是否进了券商柜台，缺口发企微告警。',
         },
         {
           key: 'noon' as const,
@@ -1223,7 +1236,8 @@ export default function JobsPage() {
           busy={busy}
           runConfig={tradingRunConfigs[t.key]}
           onAction={(key, action) => void actTrading(key, action)}
-          showReport={t.key === 'postmarket'}
+          showReport={!!reportLabels[t.key]}
+          reportLabel={reportLabels[t.key]}
         />
       ))}
 
@@ -1240,7 +1254,7 @@ export default function JobsPage() {
           这是挂在 API 进程里的<strong>闹钟</strong>（默认 {nightly?.schedule || '20:00'}）：
           到点后自动执行「夜跑流水线」。本任务日志写入{' '}
           <Text code>{'logs/nightly_pipeline/{执行当天}.log'}</Text>（例如 12-16 晚跑记 12-16.log）。影子账按库内最新行情日算策略，
-          落盘 <Text code>{'shadow/{下一工作日}.json'}</Text>（仅 JSON 的 trade_date / 文件名跳下一工作日）。次日 8:00 盘前与 9:27 早盘读次日标签影子账。启用/禁用只管会不会每天自动响；
+          落盘 <Text code>{'shadow/{下一工作日}.json'}</Text>（仅 JSON 的 trade_date / 文件名跳下一工作日）。次日 8:00 盘前与 9:25 早盘读次日标签影子账。启用/禁用只管会不会每天自动响；
         </Paragraph>
         <div style={{ marginBottom: 12 }}>
           <Text type="secondary" style={{ marginRight: 8 }}>

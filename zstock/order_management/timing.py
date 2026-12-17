@@ -119,7 +119,7 @@ class ExecutionStrategy:
                 'twap_buy':     连续竞价 TWAP（09:30-11:30 / 13:00-14:50）
                 'limit':        14:50-14:57 只挂整笔限价，不再拆批
                 'final':        收盘集合竞价（14:57-15:00，仅限价）
-                'closed':       非交易时段（含 09:25-09:30 静默期与午休）
+                'closed':       非交易时段（含 09:25-09:30 交易所不接收申报时段与午休）
         """
         using_live_clock = (
             getattr(self._now_local, "__func__", None) is ExecutionStrategy._now_local
@@ -136,7 +136,12 @@ class ExecutionStrategy:
         # 因此可将 09:15-09:25 视为一个整体处理）
         if self.MARKET_OPEN_AUCTION_START <= now < self.MARKET_OPEN_AUCTION_END:
             return 'auction_sell'
-        # 09:25-09:30 静默期：交易所不受理委托，任何下单请求都会被券商拒绝
+        # 09:25-09:30：交易所主机不接收买卖申报（上交所交易规则 3.3.1 的
+        # 接受申报时段不含这 5 分钟；深交所官方答复"本所交易系统不接收买卖
+        # 申报"）。券商柜台是否暂存投资者委托取决于柜台设置——手机 APP 此时
+        # 能挂单是柜台暂存、9:30 再报交易所，不是交易所即时受理，也不成交。
+        # 这里按"交易所不受理"的保守口径返回 closed；确需在此时段经 QMT
+        # 柜台报单的调用方（如 09:25 早盘任务）显式传 strategy 绕过本判定。
         if self.MARKET_OPEN_AUCTION_END <= now < self.MARKET_OPEN:
             return 'closed'
         if self.LUNCH_START <= now < self.LUNCH_END:
@@ -157,7 +162,8 @@ class ExecutionStrategy:
         根据策略执行订单。
 
         Returns:
-            submitted: 成功提交次数（TWAP 按批次计）
+            submitted: 本轮真正新提交的次数（TWAP 按批次计）
+            reused: 命中已有桥序号/已终态而跳过重发的次数（不是新提交，也不算失败）
             deferred: 本时段故意未提交（如集合竞价的买单）
             failed: 应提交但失败或被跳过的原始订单数
         """
@@ -166,7 +172,7 @@ class ExecutionStrategy:
 
         logger.info(f"使用策略执行: {strategy}")
 
-        empty = {"submitted": 0, "deferred": 0, "failed": 0}
+        empty = {"submitted": 0, "reused": 0, "deferred": 0, "failed": 0}
 
         if strategy == 'auction_sell':
             return await self._execute_auction_sell(orders, executor)
@@ -196,7 +202,7 @@ class ExecutionStrategy:
 
         sell_orders = [o for o in orders if o.direction == 'sell']
         buy_orders = [o for o in orders if o.direction == 'buy']
-        report = {"submitted": 0, "deferred": len(buy_orders), "failed": 0}
+        report = {"submitted": 0, "reused": 0, "deferred": len(buy_orders), "failed": 0}
         if buy_orders:
             # 买单在集合竞价段推迟到连续竞价/尾盘，属正常业务分支
             logger.info(
@@ -208,9 +214,12 @@ class ExecutionStrategy:
             # 集合竞价强制限价
             if getattr(order, 'price_type', 'limit') != 'limit':
                 order.price_type = 'limit'
-            if await executor.submit_order(order):
+            outcome = await self._submit(executor, order)
+            if outcome == "submitted":
                 report["submitted"] += 1
                 self.execution_stats['auction_sell_count'] += 1
+            elif outcome == "reused":
+                report["reused"] += 1
             else:
                 report["failed"] += 1
 
@@ -221,6 +230,51 @@ class ExecutionStrategy:
             report["deferred"],
         )
         return report
+
+    @staticmethod
+    async def _submit(executor: object, order) -> str:
+        """调用 submit_order，返回 submitted / reused / failed。
+
+        broker 的幂等守卫复用已有桥序号时会返回那个（负数）队列序号，用真值
+        判断会当成一次成功提交，重复触发任务就出现"提交 12 笔"的虚报。这里
+        用 last_submit_was_reused() 把"已有委托、跳过重发"单独归类，既不虚增
+        submitted 也不误判 failed。注入的测试桩没有这个标记时行为与原来一致。
+        """
+        result = await executor.submit_order(order)
+        try:
+            from zstock.order_management.broker import last_submit_was_reused
+
+            if last_submit_was_reused():
+                return "reused"
+        except ImportError:
+            pass
+        return "submitted" if result else "failed"
+
+    @staticmethod
+    def _prefill_buy_prices(buy_orders: List, executor: object) -> None:
+        """订单生成阶段限价常为空（日志里的 "limit价 None"），批次订单继承
+        空价会让实时现金检查整层失效（px=0 → 不比较、也不扣本地预算）。
+        提交前用 executor 的批量行情补一次最新价；broker 侧
+        _ensure_limit_price 随后还会裁剪到涨跌停区间，这里只做估算。
+        """
+        missing = [o for o in buy_orders if not getattr(o, "price", None)]
+        if not missing:
+            return
+        get_price_map = getattr(executor, "get_price_map", None)
+        if not callable(get_price_map):
+            return
+        try:
+            prices = get_price_map([o.stock_code for o in missing]) or {}
+        except Exception:
+            logger.exception("补批次订单限价失败，实时现金检查按原价推进")
+            return
+        for o in missing:
+            try:
+                px = float(prices.get(o.stock_code) or 0.0)
+            except (TypeError, ValueError):
+                px = 0.0
+            if px > 0:
+                o.price = px
 
     async def _wait_for_sell_settlement(self, executor: object) -> None:
         """卖单提交之后、买单提交之前，给成交回报留一点时间落地。
@@ -271,27 +325,32 @@ class ExecutionStrategy:
 
         sell_orders = [o for o in orders if o.direction == "sell"]
         buy_orders = [o for o in orders if o.direction == "buy"]
-        report = {"submitted": 0, "deferred": 0, "failed": 0}
+        report = {"submitted": 0, "reused": 0, "deferred": 0, "failed": 0}
 
         for order in sell_orders:
-            if await executor.submit_order(order):
+            outcome = await self._submit(executor, order)
+            if outcome == "submitted":
                 report["submitted"] += 1
                 self.execution_stats["twap_sell_count"] += 1
+            elif outcome == "reused":
+                report["reused"] += 1
             else:
                 report["failed"] += 1
 
+        # 只有本轮真的新提交了卖单，才有"先卖后买等成交回报"这层顺序依赖；
+        # 重复触发时卖单全部命中已有桥序号、跳过重发，不必白等 3 轮 × 2 秒。
+        new_sell_submits = report["submitted"]
         if sell_orders:
-            logger.info("已提交卖单 %s，失败 %s", report["submitted"], report["failed"])
+            logger.info("已提交卖单 %s（新提交 %s / 复用 %s），失败 %s",
+                        len(sell_orders), new_sell_submits,
+                        report["reused"], report["failed"])
 
         if not buy_orders:
             logger.info("无买入订单")
             return report
 
-        # 2026-12-14 新增：卖单提交完、买单提交前，先等一轮成交回报落地，
-        # 再按账户**实时现金**兜底检查每一批买单，不是只信订单生成阶段
-        # 算出来的那个预算（那个预算假设了卖单会全额成交，经常和真实情况
-        # 不符）。sell_orders 为空时没有"先卖后买"这个顺序依赖，不需要等。
-        if sell_orders:
+        self._prefill_buy_prices(buy_orders, executor)
+        if new_sell_submits > 0:
             await self._wait_for_sell_settlement(executor)
         real_cash = self._real_time_cash(executor)
         if real_cash is not None:
@@ -325,7 +384,8 @@ class ExecutionStrategy:
                         )
                         all_ok = False
                         break
-                if await executor.submit_order(batch_order):
+                outcome = await self._submit(executor, batch_order)
+                if outcome == "submitted":
                     report["submitted"] += 1
                     self.execution_stats["twap_buy_count"] += 1
                     # 提交成功即认为这笔金额被"占用"——真实broker在接受委托
@@ -334,6 +394,10 @@ class ExecutionStrategy:
                     if real_cash is not None:
                         px = float(batch_order.price or 0.0)
                         real_cash -= batch_order.volume * px
+                elif outcome == "reused":
+                    # 复用已有委托：资金在首次提交时就已冻结，不重复计入
+                    # 本轮 submitted，也不再扣一次本地预算。
+                    report["reused"] += 1
                 else:
                     all_ok = False
                     logger.error(
@@ -355,9 +419,8 @@ class ExecutionStrategy:
                 report["failed"] += 1
 
         logger.info(
-            "TWAP 结束: 提交 %s / 失败 %s",
-            report["submitted"],
-            report["failed"],
+            "TWAP 结束: 提交 %s / 复用 %s / 失败 %s",
+            report["submitted"], report["reused"], report["failed"],
         )
         return report
 
@@ -368,7 +431,7 @@ class ExecutionStrategy:
         - 买单必须 100 股整手
         """
         logger.info("收盘集合竞价补单策略（限价单，禁市价）")
-        report = {"submitted": 0, "deferred": 0, "failed": 0}
+        report = {"submitted": 0, "reused": 0, "deferred": 0, "failed": 0}
 
         for order in orders:
             if order.direction == "buy":
@@ -383,9 +446,12 @@ class ExecutionStrategy:
             # 收盘集合竞价强制限价（无论买卖）
             if getattr(order, 'price_type', 'limit') != 'limit':
                 order.price_type = 'limit'
-            if await executor.submit_order(order):
+            outcome = await self._submit(executor, order)
+            if outcome == "submitted":
                 report["submitted"] += 1
                 self.execution_stats['final_buy_count'] += 1
+            elif outcome == "reused":
+                report["reused"] += 1
             else:
                 report["failed"] += 1
 

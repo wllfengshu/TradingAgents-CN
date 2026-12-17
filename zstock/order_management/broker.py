@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import re
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
@@ -19,6 +20,17 @@ logger = logging.getLogger(__name__)
 _ORDERS_COLLECTION = "zstock_orders"
 
 _REMARK_ORDER_RE = re.compile(r"Order:(\S+)")
+
+# 标记"本次 submit_order 是复用了已存在的桥序号、没有新提交委托"。
+# 幂等守卫原本在"已有桥序号"时直接返回那个（负数的）队列序号，调用方用
+# 真值判断会把它当成一次成功提交，重复触发任务就出现"提交 12 笔"的虚报。
+# ContextVar 而非实例属性：多个协程/任务共用同一个 executor 时不会串状态。
+_submit_reused: ContextVar[bool] = ContextVar("zstock_submit_reused", default=False)
+
+
+def last_submit_was_reused() -> bool:
+    """供调用方（ExecutionStrategy）区分"新提交"与"复用已有委托"。"""
+    return _submit_reused.get()
 
 
 def _extract_order_ref(remark: Any) -> Optional[str]:
@@ -303,6 +315,8 @@ class XtQuantExecutor:
         永远无法重试。
         """
         now_iso = datetime.now(timezone.utc).isoformat()
+        # 每次调用都重设：同一协程内连续提交不会继承上一次的"复用"标记。
+        _submit_reused.set(False)
         claim_filter = {
             "order_id": order.order_id,
             "status": {"$nin": list(self._CLAIMED_STATUSES)},
@@ -333,11 +347,13 @@ class XtQuantExecutor:
                         "⚠️ 订单 %s 已有桥序号 %s (status=%s)，跳过重发",
                         order.order_id, xt_id, existing_status,
                     )
+                    _submit_reused.set(True)
                     return int(xt_id)
                 logger.warning(
                     "⚠️ 订单 %s 正被另一次调用处理或已终态 (status=%s)，跳过重发",
                     order.order_id, existing_status,
                 )
+                _submit_reused.set(True)
             else:
                 logger.error("❌ 抢占订单 %s 失败且查不到记录，放弃本次提交", order.order_id)
             return None

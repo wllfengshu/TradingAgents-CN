@@ -1,4 +1,4 @@
-"""手动下单须读影子账，与早盘 09:27 同源。"""
+"""手动下单须读影子账，与早盘 09:25 同源。"""
 from __future__ import annotations
 
 import pytest
