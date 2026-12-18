@@ -12,11 +12,10 @@ from zstock.order_management.timing import ExecutionStrategy
 from test.order_management.test.conftest import FakeQMT
 
 
-def _pipe(price_map, fake_db, capital=10_000_000, reconcile_after_execution=True,
+def _pipe(price_map, fake_db, capital=10_000_000, reconcile_after_execution=False,
           settle_poll_rounds=2):
     exe = XtQuantExecutor(
         qmt_util=FakeQMT(price_map, positions=[], capital=capital),
-        allow_mock=True,
     )
     exe._db_service = fake_db
     return OrderManagementPipeline(
@@ -24,7 +23,6 @@ def _pipe(price_map, fake_db, capital=10_000_000, reconcile_after_execution=True
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
         execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
-        allow_mock=True,
         database_service=fake_db,
         settle_poll_rounds=settle_poll_rounds,
         reconcile_after_execution=reconcile_after_execution,
@@ -153,7 +151,6 @@ async def test_empty_broker_positions_rejected_when_account_implies_holdings(
 
     exe = XtQuantExecutor(
         qmt_util=InconsistentQMT(real_price_map, positions=[], capital=initial_capital),
-        allow_mock=True,
     )
     exe._db_service = fake_db
     pipe = OrderManagementPipeline(
@@ -161,7 +158,6 @@ async def test_empty_broker_positions_rejected_when_account_implies_holdings(
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
         execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
-        allow_mock=True,
         database_service=fake_db,
     )
     out = await pipe.execute_full_pipeline(
@@ -227,9 +223,9 @@ async def test_pipeline_skip_reconciliation_uses_submission_as_status(
 async def test_pipeline_default_reconciliation_still_flags_drift(
     target_holdings, real_price_map, fake_db, initial_capital
 ):
-    """对照组：默认（订单页等调用方）保留对账口径，同样的持仓偏差仍标 failed。"""
+    """显式开启管道内对账时，持仓偏差仍标 failed（生产默认关闭，收盘后复盘核对）。"""
     pipe = _pipe(real_price_map, fake_db, capital=initial_capital,
-                 settle_poll_rounds=0)
+                 reconcile_after_execution=True, settle_poll_rounds=0)
     out = await pipe.execute_full_pipeline(
         target_holdings,
         current_positions=pd.DataFrame(),

@@ -137,6 +137,23 @@ def _price_at_limit_down(
     return False
 
 
+def _price_at_limit_up(
+    code: str,
+    price: float,
+    *,
+    pre_close: float,
+    high_limit: float,
+) -> bool:
+    if price <= 0:
+        return False
+    pure = normalize_code(str(code).split(".")[0])
+    if pre_close > 0 and is_limit_up(pure, pre_close, price):
+        return True
+    if high_limit > 0 and price + 1e-4 >= high_limit:
+        return True
+    return False
+
+
 def quote_at_limit_down_for_buy(code: str, quote: dict) -> bool:
     """买单风控：开盘价或现价任一在跌停 → 拒绝买入。"""
     try:
@@ -149,6 +166,22 @@ def quote_at_limit_down_for_buy(code: str, quote: dict) -> bool:
     if open_px > 0 and _price_at_limit_down(code, open_px, pre_close=pre, low_limit=low_lim):
         return True
     if last > 0 and _price_at_limit_down(code, last, pre_close=pre, low_limit=low_lim):
+        return True
+    return False
+
+
+def quote_at_limit_up_for_sell(code: str, quote: dict) -> bool:
+    """卖单风控：开盘价或现价任一在涨停 → 拒绝卖出。"""
+    try:
+        pre = float(quote.get("lastClose") or 0.0)
+        high_lim = float(quote.get("highLimit") or 0.0)
+        open_px = float(quote.get("open") or 0.0)
+        last = float(quote.get("lastPrice") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if open_px > 0 and _price_at_limit_up(code, open_px, pre_close=pre, high_limit=high_lim):
+        return True
+    if last > 0 and _price_at_limit_up(code, last, pre_close=pre, high_limit=high_lim):
         return True
     return False
 

@@ -1,0 +1,504 @@
+"""18:00 盘后复盘任务：收集今天各定时任务的执行情况 + 今日委托结果 + 系统日志，
+交给 LLM 判断有没有问题，达到阈值才发企微。不管 AI/企微能不能用，本地报告每次都写。
+
+和盘前体检是同一套模式（收集 → AI → 阈值推送 → 本地报告），只是体检对象换成
+「今天一天的任务执行情况」。复盘读的 state 文件仍是各任务脚本写入的原路径。
+
+独立运行：
+    python -m web.backend.job_scripts.postmarket_1800 --run-once
+    python -m web.backend.job_scripts.postmarket_1800 --no-llm
+    python -m web.backend.job_scripts.postmarket_1800 --no-push
+    python -m web.backend.job_scripts.postmarket_1800          # 常驻定点调度
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from ._base import (
+    OUTPUT_ROOT,
+    PROJECT_ROOT,
+    _now,
+    _setup_logging,
+    JobScheduler,
+    default_hhmm,
+    log_payload,
+    run_async_with_isolated_db,
+    run_standalone,
+    write_task_report,
+)
+
+logger = logging.getLogger(__name__)
+
+# 与另外 6 个任务同一套报告目录：output/postmarket/<交易日>.md。
+OUTPUT_DIR = OUTPUT_ROOT / "postmarket"
+
+_RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
+_RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
+
+# 复盘要读的各调度器状态文件（相对 PROJECT_ROOT），键是展示名。
+# 交易类任务随 job 脚本放进 web 层；盘前体检 / 夜跑的 state 仍在各自 zstock 目录。
+# 路径与各 job 脚本的 state_path 严格一致，不能改。
+_TRADING_OUT = "web/backend/job_scripts/output"
+_SCHEDULER_STATES = {
+    "8:00盘前体检": "zstock/monitor_management/script/output/scheduler_state.json",
+    # 早盘集合竞价（原 9:15）与盘尾避险已并入盘中任务，只留一个盘中 state。
+    "9:15~14:55盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险)": f"{_TRADING_OUT}/intraday/scheduler_state.json",
+    "18:00盘后复盘": f"{_TRADING_OUT}/postmarket/scheduler_state.json",
+    "20:00夜间计算": "zstock/data_management/script/output/nightly/scheduler_state.json",
+}
+
+
+def _load_config() -> Dict[str, Any]:
+    from zstock.common.config.strategy_config import load_strategy_params
+
+    params = load_strategy_params()
+    cfg = dict(params.get("postmarket_review") or {})
+    cfg.setdefault("risk_alert_threshold", "medium")
+    cfg.setdefault("news_limit", 20)
+    cfg.setdefault("log_lookback_hours", 12)
+    return cfg
+
+
+def collect_task_states() -> Dict[str, Any]:
+    """读各定时任务最近一次运行状态，按今天/非今天标注新鲜度。"""
+    today = _now().strftime("%Y-%m-%d")
+    states: Dict[str, Any] = {}
+    for label, rel in _SCHEDULER_STATES.items():
+        path = PROJECT_ROOT / rel
+        entry: Dict[str, Any] = {"available": False}
+        if not path.is_file():
+            entry["error"] = f"无状态文件: {rel}"
+            states[label] = entry
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            entry["error"] = f"读取失败: {e}"
+            states[label] = entry
+            continue
+        last_run = str(data.get("last_run") or "")
+        entry.update({
+            "available": True,
+            "enabled": data.get("enabled"),
+            "last_run": last_run or None,
+            "last_status": data.get("last_status"),
+            "last_message": data.get("last_message"),
+            "ran_today": last_run[:10] == today,
+        })
+        states[label] = entry
+    return states
+
+
+def collect_today_orders() -> Dict[str, Any]:
+    """从 Mongo 拉今天的委托，按状态、方向、代码汇总。
+
+    Web 进程内由「立即跑」触发时，job_store 已在主循环开了 Motor client；
+    直接复用 db_manager.mongo_db 会报 "attached to a different loop"。
+    和其它交易任务一样走隔离会话：在独立事件循环里开临时连接，
+    用 get_database() 取当前会话注入的库（Motor Database 不能做布尔判断）。
+    """
+    from zstock.order_management.orders import ORDER_COLLECTION_NAME
+
+    out: Dict[str, Any] = {"available": False, "total": 0, "by_status": {},
+                           "by_direction": {}, "bond_bought": 0, "items": [], "error": None}
+    try:
+        async def _query():
+            from zstock.common.utils.db_utils import get_database
+
+            today = _now().strftime("%Y-%m-%d")
+            docs = await get_database()[ORDER_COLLECTION_NAME].find(
+                {"$or": [
+                    {"submitted_at": {"$regex": f"^{today}"}},
+                    {"created_at": {"$regex": f"^{today}"}},
+                    {"trade_date": today},
+                ]}
+            ).to_list(length=None)
+            return docs or []
+
+        docs = run_async_with_isolated_db(_query)
+        by_status: Dict[str, int] = {}
+        by_direction: Dict[str, int] = {}
+        items: List[Dict[str, Any]] = []
+        bond_bought = 0
+        for doc in docs:
+            st = str(doc.get("status") or "unknown")
+            dr = str(doc.get("direction") or "unknown")
+            by_status[st] = by_status.get(st, 0) + 1
+            by_direction[dr] = by_direction.get(dr, 0) + 1
+            code = str(doc.get("stock_code") or "")
+            if dr == "buy" and code in {"511090", "511090.SH"} and st in {"pending", "partial", "filled", "partial_filled"}:
+                bond_bought += 1
+            # 逐笔明细也留下来：只有按状态/方向汇总的数字时，盘后日志看不出
+            # 今天到底生成了哪些单、被拒的原因、成交价量各是多少。
+            items.append({
+                "order_id": doc.get("order_id"),
+                "stock_code": doc.get("stock_code") or doc.get("code"),
+                "direction": doc.get("direction"),
+                "volume": doc.get("volume"),
+                "price_type": doc.get("price_type"),
+                "price": doc.get("price"),
+                "status": doc.get("status"),
+                "filled_volume": doc.get("filled_volume"),
+                "filled_price": doc.get("filled_price"),
+                "xt_order_id": doc.get("xt_order_id"),
+                "reject_reason": doc.get("reject_reason"),
+                "submitted_at": doc.get("submitted_at"),
+                "created_at": doc.get("created_at"),
+                "trade_date": doc.get("trade_date"),
+            })
+        log_payload(f"今日委托逐笔明细（共 {len(items)} 笔）", items)
+        out.update({
+            "available": True,
+            "total": len(docs),
+            "by_status": by_status,
+            "by_direction": by_direction,
+            "bond_bought": bond_bought,
+            "items": items,
+        })
+    except Exception as e:
+        out["error"] = str(e)[:300]
+        logger.warning("读取今日委托失败: %s", e)
+    return out
+
+
+def collect_shadow_snapshot() -> Dict[str, Any]:
+    """读本交易日影子账快照（与 09:15 早盘同一文件），供 AI 对照今日委托。"""
+    from zstock.monitor_management.collectors import calendar_today, collect_target_positions
+
+    shadow_day = calendar_today()
+    raw = collect_target_positions(required_trade_date=shadow_day)
+    holdings = raw.get("holdings") or []
+    out = {
+        "available": bool(raw.get("available")),
+        "required_trade_date": shadow_day,
+        "trade_date": raw.get("trade_date"),
+        "market_grade": raw.get("market_grade"),
+        "book_state": raw.get("book_state"),
+        "regime": raw.get("regime"),
+        "holdings": [
+            {"code": str(h.get("code") or ""), "weight": float(h.get("weight") or 0.0)}
+            for h in holdings if str(h.get("code") or "").strip()
+        ],
+        "error": raw.get("error"),
+    }
+    # 与早盘/盘中相同：读 shadow/{今天}.json；拿不到时告警。
+    if not out["available"]:
+        logger.warning("盘后复盘影子账不可用: %s", out["error"])
+    return out
+
+
+def build_prompt(tasks: Dict[str, Any], orders: Dict[str, Any],
+                 health: Dict[str, Any], news: Dict[str, Any],
+                 shadow: Optional[Dict[str, Any]] = None) -> str:
+    lines = [f"# 盘后复盘 {_now().strftime('%Y-%m-%d %H:%M')}", ""]
+
+    lines.append("## 1. 今天各定时任务执行情况")
+    for label, st in tasks.items():
+        if not st.get("available"):
+            lines.append(f"- {label}: ⚠️ {st.get('error')}")
+        elif st.get("ran_today"):
+            lines.append(
+                f"- {label}: 今日已跑 last_status={st.get('last_status')} "
+                f"last_message={st.get('last_message')}"
+            )
+        else:
+            lines.append(
+                f"- {label}: ⚠️ 今天没有运行记录（上次 {st.get('last_run') or '—'}，"
+                f"status={st.get('last_status')}），enabled={st.get('enabled')}"
+            )
+    lines.append("")
+
+    lines.append("## 2. 今日委托结果")
+    if not orders.get("available"):
+        lines.append(f"- ⚠️ 拿不到今日委托: {orders.get('error')}")
+    elif orders.get("total", 0) == 0:
+        lines.append("- 今天没有任何委托记录")
+    else:
+        lines.append(f"- 委托总数: {orders['total']}")
+        lines.append(f"- 按状态: {json.dumps(orders.get('by_status') or {}, ensure_ascii=False)}")
+        lines.append(f"- 按方向: {json.dumps(orders.get('by_direction') or {}, ensure_ascii=False)}")
+        lines.append(f"- 30 年国债(511090)买入笔数: {orders.get('bond_bought', 0)}")
+        items = orders.get("items") or []
+        if items:
+            lines.append(f"- 委托逐笔明细（{len(items)} 笔，最多列 50 笔）:")
+            for item in items[:50]:
+                lines.append(f"  - {json.dumps(item, ensure_ascii=False, default=str)}")
+            if len(items) > 50:
+                lines.append(f"  - ...其余 {len(items) - 50} 笔略")
+    lines.append("")
+
+    lines.append("## 3. 影子账目标（本交易日标签，早盘下单依据）")
+    shadow = shadow or {}
+    if not shadow.get("available"):
+        lines.append(f"- ⚠️ 拿不到影子账快照: {shadow.get('error')}")
+    else:
+        lines.append(f"- 快照交易日: {shadow.get('trade_date')}")
+        lines.append(
+            f"- 市场灯色/状态/风格: {shadow.get('market_grade')} / "
+            f"{shadow.get('book_state')} / {shadow.get('regime')}"
+        )
+        holdings = shadow.get("holdings") or []
+        lines.append(f"- 目标持仓 {len(holdings)} 只:")
+        for h in holdings:
+            lines.append(f"  - {h.get('code')}: {h.get('weight')}")
+    lines.append("")
+
+    lines.append("## 4. 系统运行状况（今日日志错误/警告）")
+    backend = health.get("web_backend_errors") or {}
+    if not backend.get("available"):
+        lines.append(f"- ⚠️ 拿不到 Web 后端日志: {backend.get('error')}")
+    elif backend.get("lines"):
+        lines.append("- Web 后端日志报错/警告：")
+        for line in backend["lines"][-15:]:
+            lines.append(f"  - {line}")
+    else:
+        lines.append("- Web 后端日志没有报错")
+    bridge = health.get("qmt_bridge") or {}
+    if not bridge.get("available"):
+        lines.append(f"- ⚠️ QMT 下单桥日志拿不到: {bridge.get('error')}")
+    elif bridge.get("events"):
+        lines.append("- QMT 下单桥异常事件：")
+        for ev in bridge["events"][-15:]:
+            lines.append(f"  - {json.dumps(ev, ensure_ascii=False)}")
+    else:
+        lines.append("- QMT 下单桥没有异常事件")
+    lines.append("")
+
+    lines.append("## 5. 国内外财经快讯")
+    if not news.get("available"):
+        lines.append(f"- ⚠️ 拿不到新闻: {news.get('error')}")
+    elif not news.get("items"):
+        lines.append("- 没有抓到新闻")
+    else:
+        for item in news["items"]:
+            lines.append(f"- [{item.get('published_at')}] {item.get('title')}：{item.get('summary')}")
+    return "\n".join(lines)
+
+
+def _format_wecom_message(analysis: Dict[str, Any]) -> str:
+    level = analysis.get("risk_level", "none")
+    label = _RISK_LABEL.get(level, level)
+    lines = [f"### 盘后复盘：{label}", f"**{analysis.get('summary') or ''}**", ""]
+    issues = analysis.get("issues") or []
+    if issues:
+        lines.append("**问题：**")
+        for issue in issues:
+            lines.append(f"- {issue}")
+        lines.append("")
+    if analysis.get("recommendation"):
+        lines.append(f"**建议：** {analysis['recommendation']}")
+    return "\n".join(lines)
+
+
+def _format_degraded_message(tasks: Dict[str, Any], orders: Dict[str, Any], reason: Optional[str],
+                             shadow: Optional[Dict[str, Any]] = None) -> str:
+    lines = ["### 盘后复盘：AI 不可用（降级告警）", f"> 原因：{reason or '未知'}", ""]
+    failed = [f"{k}({v.get('last_status')})" for k, v in tasks.items()
+              if v.get("available") and str(v.get("last_status") or "").lower() in {"error", "fail"}]
+    not_run = [k for k, v in tasks.items() if v.get("available") and not v.get("ran_today")]
+    if failed:
+        lines.append(f"- 今日失败任务: {', '.join(failed)}")
+    if not_run:
+        lines.append(f"- 今天无运行记录: {', '.join(not_run)}")
+    if not orders.get("available"):
+        lines.append(f"- ⚠️ 今日委托读取失败: {orders.get('error')}")
+    else:
+        lines.append(f"- 今日委托 {orders.get('total', 0)} 笔，状态 {json.dumps(orders.get('by_status') or {}, ensure_ascii=False)}")
+    if shadow and shadow.get("available"):
+        targets = ", ".join(f"{h['code']}:{h['weight']}" for h in shadow.get("holdings") or [])
+        lines.append(f"- 影子账（{shadow.get('trade_date')}）{len(shadow.get('holdings') or [])} 只：{targets}")
+    lines.append("")
+    lines.append("建议：人工查看 web_backend.log 与任务调度日志，检查 AI key 配置。")
+    return "\n".join(lines)
+
+
+def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
+    """盘后复盘执行入口（同步，供调度器线程池调用）。"""
+    from zstock.common.utils.db_utils import _load_project_env
+    from zstock.monitor_management.event_log import event_source
+
+    _load_project_env()
+    now = datetime.now()
+    with event_source("postmarket_review"):
+        return _run_collected(now, use_llm=use_llm, push=push)
+
+
+def _run_collected(now: datetime, *, use_llm: bool, push: bool) -> Dict[str, Any]:
+    from zstock.monitor_management import collectors
+    from zstock.monitor_management.event_log import record_event
+    from zstock.monitor_management.llm_client import LLMUnavailable, analyze
+    from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
+
+    cfg = _load_config()
+    logger.info("盘后复盘开始收集数据")
+    tasks = collect_task_states()
+    orders = collect_today_orders()
+    shadow = collect_shadow_snapshot()
+    health = collectors.collect_system_health(lookback_hours=int(cfg["log_lookback_hours"]))
+    news = collectors.collect_news(limit=int(cfg["news_limit"]))
+    # 与盘前体检同一套留痕：采集 → 给 AI → AI 返回 → 给企微，四步完整数据
+    # 都写进日志，否则只有"分析完成/已推送"概要，没法还原今天到底看了什么。
+    log_payload("步骤1 收集数据·定时任务状态", tasks)
+    log_payload("步骤1 收集数据·今日委托", orders)
+    log_payload("步骤1 收集数据·影子账户", shadow)
+    log_payload("步骤1 收集数据·系统运行状况", health)
+    log_payload("步骤1 收集数据·财经快讯", news)
+    prompt = build_prompt(tasks, orders, health, news, shadow=shadow)
+    log_payload("步骤2 给AI的数据 prompt", prompt)
+
+    result: Dict[str, Any] = {
+        "generated_at": now.isoformat(sep=" "),
+        # 基类只认 ok/no_orders 为成功；不带 status 会被记成 error，
+        # 连带「立即跑」抛 RuntimeError。复盘只要本地报告写出就算成功。
+        "status": "ok", "message": None,
+        "llm_skipped": False, "llm_skip_reason": None,
+        "analysis": None, "pushed": False, "push_skip_reason": None,
+    }
+
+    analysis: Optional[Dict[str, Any]] = None
+    if use_llm:
+        try:
+            analysis = analyze(prompt)
+            result["analysis"] = analysis
+            log_payload("步骤3 AI返回的数据 analysis", analysis)
+            logger.info("盘后复盘 AI 分析完成 risk_level=%s", analysis.get("risk_level"))
+        except LLMUnavailable as e:
+            result["llm_skipped"] = True
+            result["llm_skip_reason"] = str(e)
+            log_payload("步骤3 AI返回的数据 analysis（AI 不可用）",
+                        {"skipped": True, "reason": str(e)})
+            logger.warning("盘后复盘 AI 分析跳过: %s", e)
+    else:
+        result["llm_skipped"] = True
+        result["llm_skip_reason"] = "--no-llm"
+        log_payload("步骤3 AI返回的数据 analysis（--no-llm 跳过）",
+                    {"skipped": True, "reason": "--no-llm"})
+
+    if push and analysis:
+        threshold = str(cfg["risk_alert_threshold"])
+        level = analysis.get("risk_level", "none")
+        message = _format_wecom_message(analysis)
+        will_push = _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2)
+        logger.info("盘后复盘推送判定 risk_level=%s threshold=%s will_push=%s",
+                    level, threshold, will_push)
+        log_payload("步骤4 给企微的数据 message", message)
+        if will_push:
+            try:
+                send_markdown(message)
+                result["pushed"] = True
+                logger.info("盘后复盘已推送企微 risk_level=%s", level)
+            except WeComUnavailable as e:
+                result["push_skip_reason"] = str(e)
+                logger.warning("盘后复盘推送跳过: %s", e)
+        else:
+            result["push_skip_reason"] = f"risk_level={level} 低于阈值 {threshold}，不推送"
+            record_event("wecom", "skipped", result["push_skip_reason"], detail={"content": message})
+    elif push:
+        if result.get("llm_skip_reason") == "--no-llm":
+            result["push_skip_reason"] = "AI 分析跳过（--no-llm），只写本地报告"
+        else:
+            message = _format_degraded_message(tasks, orders, result.get("llm_skip_reason"), shadow=shadow)
+            log_payload("步骤4 给企微的数据 message（降级告警）", message)
+            try:
+                send_markdown(message)
+                result["pushed"] = True
+                logger.warning("盘后复盘 AI 不可用，已推送降级复盘告警")
+            except WeComUnavailable as e:
+                result["push_skip_reason"] = str(e)
+                logger.warning("盘后复盘降级告警推送跳过: %s", e)
+
+    try:
+        from web.backend.daily_trading_summary import build_daily_summary, write_daily_summary_file
+
+        day = now.strftime("%Y-%m-%d")
+        summary = build_daily_summary(day, tasks=tasks, orders=orders, shadow=shadow)
+        summary_path = write_daily_summary_file(day, summary)
+        result["daily_summary_path"] = str(summary_path)
+        log_payload("日结摘要 daily_summary", summary)
+    except Exception as e:
+        logger.warning("日结摘要写入失败: %s", e)
+
+    _write_report(now, prompt, result)
+    # 状态栏要能看出复盘结论与降级情况，不要只剩「完成 status=ok」。
+    # AI 不可用、企微未达阈值、今日委托读取失败都是降级，不冒充任务失败。
+    level = (analysis or {}).get("risk_level")
+    bits = [
+        f"报告已生成，AI结论={level or '跳过'}",
+        "企微已推送" if result["pushed"]
+        else f"企微未推送（{result.get('push_skip_reason') or '未达阈值/AI 跳过'}）",
+    ]
+    if not orders.get("available"):
+        bits.append(f"今日委托读取失败: {str(orders.get('error'))[:80]}")
+    if result.get("llm_skipped"):
+        bits.append(f"AI跳过原因: {str(result.get('llm_skip_reason'))[:80]}")
+    result["message"] = "，".join(bits)
+    return result
+
+
+def _write_report(now: datetime, prompt: str, result: Dict[str, Any]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    day = now.strftime("%Y-%m-%d")
+    json_path = OUTPUT_DIR / f"{day}.json"
+    json_path.write_text(
+        json.dumps({**result, "prompt": prompt}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    analysis = result.get("analysis")
+    lines = [prompt, "", "---", ""]
+    if analysis:
+        level = analysis.get("risk_level", "none")
+        lines.append(f"## AI 分析结果：{_RISK_LABEL.get(level, level)}")
+        lines.append(analysis.get("summary") or "")
+        if analysis.get("issues"):
+            lines.append("")
+            lines.append("问题：")
+            for issue in analysis["issues"]:
+                lines.append(f"- {issue}")
+        if analysis.get("recommendation"):
+            lines.append("")
+            lines.append(f"建议：{analysis['recommendation']}")
+    else:
+        lines.append(f"## AI 分析：跳过（{result.get('llm_skip_reason')}）")
+    lines.append("")
+    lines.append("已推送企微。" if result.get("pushed") else f"未推送企微：{result.get('push_skip_reason')}")
+    # md 报告与另外 6 个任务共用 _base.write_task_report，保证读写同源。
+    md_path = write_task_report("postmarket", day, "\n".join(lines))
+    logger.info("盘后复盘报告已写入 %s / %s", md_path, json_path)
+
+
+_DEFAULT_HHMM = default_hhmm("postmarket", (18, 0))
+
+scheduler = JobScheduler(
+    key="postmarket",
+    task_name="ZStockPostmarketReview",
+    cn_name="18:00盘后复盘",
+    hour=_DEFAULT_HHMM[0], minute=_DEFAULT_HHMM[1],
+    log_name="postmarket_review",
+    executor=run,
+)
+
+
+def main(argv=None) -> int:
+    from zstock.common.logging_setup import setup_logging
+
+    p = argparse.ArgumentParser(description="盘后复盘：今日任务执行情况 -> AI 分析 -> 企微")
+    p.add_argument("--no-llm", action="store_true", help="跳过 AI 分析，只收集数据写本地报告")
+    p.add_argument("--no-push", action="store_true", help="不发企微，只写本地报告")
+    # 复用 run_standalone 的通用参数（--time/--run-once/--disable），这里额外加 no-llm/no-push。
+    args, rest = p.parse_known_args(argv)
+    log_path = _setup_logging("postmarket_review")
+    logger.info("日志文件: %s", log_path)
+    if args.no_llm or args.no_push:
+        result = run(use_llm=not args.no_llm, push=not args.no_push)
+        logger.info("盘后复盘结束 risk_level=%s pushed=%s",
+                    (result.get("analysis") or {}).get("risk_level"), result.get("pushed"))
+        return 0
+    return run_standalone(scheduler, description="ZStock 18:00 盘后复盘", argv=rest)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

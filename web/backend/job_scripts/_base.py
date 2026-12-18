@@ -1,0 +1,881 @@
+"""job_scripts 共享底座：调度器基类 + 公共工具。
+
+web/backend/job_scripts/ 下 6 个定时调度 + 午盘调试 CLI（盘前 / 早盘 /
+盘中含 14:00 撤挂 / 盘尾 / 复盘 / 夜跑）共用这里的 ``JobScheduler``，行为与原来的
+premarket_scheduler.py / nightly_scheduler.py / trading_scheduler.py 完全一致：
+enable/disable + 定点触发 + state.json 持久化 + attach_file_log + main 入口。
+
+关键点：state 文件路径、日志名都刻意沿用旧实现的路径，这样
+- 前端「任务与夜跑」页的日志预览（routers/jobs.py::_tail_*_logs）照常可读；
+- 18:00 盘后复盘（collect_task_states）依旧能读到各任务当天的执行状态。
+
+各 job 脚本只需定义自己的执行函数并实例化一个 ``JobScheduler``。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+logger = logging.getLogger(__name__)
+
+# 交易时段任务的 state 根目录（随 job 脚本一起放进 web 层）。
+OUTPUT_ROOT = Path(__file__).resolve().parent / "output"
+# 影子账快照目录：夜跑写入 shadow/<执行标签日>.json，早盘/盘中共读当天标签文件。
+SHADOW_DIR = PROJECT_ROOT / "zstock" / "strategy_management" / "script" / "output" / "shadow"
+# 调仓回执目录：早盘任务按「快照交易日」写一份，记录目标各标的当天是否完成调仓。
+# 放 web 层（执行产物），不写回 zstock，保持单向依赖。
+REBALANCE_DIR = OUTPUT_ROOT / "rebalance"
+# 盘前体检 / 夜跑的 state 文件（与旧调度器一致，不能改，前端与复盘都读这里）。
+PREMARKET_STATE_PATH = PROJECT_ROOT / "zstock" / "monitor_management" / "script" / "output" / "scheduler_state.json"
+NIGHTLY_STATE_PATH = PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly" / "scheduler_state.json"
+
+# 7 个调度器 + 独立 CLI 可能并发读写 state（_execute 在线程池、_loop 在主循环）。
+# 进程内用同一把锁串行化读写；跨进程靠"临时文件 + os.replace 原子替换"保证
+# 读到的永远是一份完整 JSON，不会读到写了一半的内容。
+_STATE_LOCK = threading.RLock()
+# 关闭时等待线程池里正在跑的执行体收口的上限（秒），超时只告警不无限阻塞。
+_STOP_WAIT_SECONDS = 30
+# 「立即跑」占位后一直没真正启动（排队被终止/放弃）的自愈超时（秒）。
+_CLAIM_TIMEOUT_SECONDS = 600
+
+
+# ---------------------------------------------------------------------------
+# 公共工具（各 job 脚本 import 使用）
+# ---------------------------------------------------------------------------
+def _now() -> datetime:
+    return datetime.now().replace(microsecond=0)
+
+
+def _parse_hhmm(value: str, default: Tuple[int, int]) -> Tuple[int, int]:
+    parts = (value or "").strip().split(":")
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1]) if len(parts) > 1 else 0
+    except (IndexError, ValueError):
+        return default
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"非法时间: {value}")
+    return hour, minute
+
+
+def default_hhmm(key: str, default: Tuple[int, int]) -> Tuple[int, int]:
+    """读 strategy_params.json 的 trading_schedule 作为调度器默认时间。
+
+    只在首次生成 state 文件时起作用：已有 state 的 hour/minute 优先（见
+    _load），与配置注释「实际时间以 scheduler_state.json 为准，CLI --time
+    可覆盖」一致。这样 trading_schedule 不再是改了不生效的死配置。
+    """
+    try:
+        from zstock.common.config.strategy_config import load_strategy_params
+
+        value = (load_strategy_params().get("trading_schedule") or {}).get(key)
+        if isinstance(value, str) and ":" in value:
+            # intraday 配的是 "09:30-14:55" 区间，取起点作为展示用 hour/minute
+            return _parse_hhmm(value.split("-")[0].strip(), default)
+    except Exception as e:
+        logger.warning("读取 trading_schedule.%s 失败，用默认 %s: %s", key, default, e)
+    return default
+
+
+def _next_weekday(hour: int, minute: int, after: Optional[datetime] = None) -> datetime:
+    """下一个定点（工作日）；周六/周日顺延到周一。"""
+    base = after or _now()
+    candidate = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= base:
+        candidate = candidate + timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate = candidate + timedelta(days=1)
+    return candidate
+
+
+def _load_env() -> None:
+    """QMT / Mongo / AI / 企微的凭据都在 .env 里，这条链路不连库时不会自动加载。"""
+    from zstock.common.utils.db_utils import _load_project_env
+
+    _load_project_env()
+
+
+def run_async_with_isolated_db(coro_factory: Callable[[], Awaitable[Any]]) -> Any:
+    """在新建事件循环里跑 job 协程，并为这个循环单独开 Mongo 会话。
+
+    JobScheduler 把同步 executor 放进线程池，job 脚本内部再 ``asyncio.run``
+    开自己的循环。如果从 Web「立即跑」进来，外层 job_store 已经用 ContextVar
+    注入了属于外层循环的 Mongo client，内层循环直接复用就会报
+    ``attached to a different loop``（2026-12-16 早盘订单落库就是这个错）。
+    这里先清空外层 override，再在内层循环里建自己的隔离会话。
+    """
+    from zstock.common.utils.db_utils import _db_override, isolated_mongo_session
+
+    async def _runner() -> Any:
+        outer = _db_override.set(None)
+        try:
+            async with isolated_mongo_session(max_pool=8, min_pool=1):
+                return await coro_factory()
+        finally:
+            _db_override.reset(outer)
+
+    return asyncio.run(_runner())
+
+
+def task_report_path(key: str, day: str) -> Path:
+    """最近一份任务报告路径：output/<key>/<YYYY-MM-DD>.md。
+
+    与 state 文件同目录，按交易日命名、同日重跑覆盖，保证「最近一份报告」
+    永远对应最近一次执行，不会像按天追加的日志那样混进旧运行的明细。
+    """
+    return OUTPUT_ROOT / key / f"{day}.md"
+
+
+def write_task_report(key: str, day: str, text: str) -> Optional[Path]:
+    """落一份任务报告；写失败只告警，绝不影响下单/撤单主流程。"""
+    path = task_report_path(key, day)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+    except Exception as e:  # pragma: no cover - 磁盘异常不该拖垮任务
+        logger.warning("任务报告写入失败 %s: %s", path, e)
+        return None
+
+
+def latest_task_report(key: str) -> str:
+    """最近一份任务报告（文件名即交易日，升序取最后一份），供页面卡片展示。"""
+    out_dir = OUTPUT_ROOT / key
+    if not out_dir.is_dir():
+        return ""
+    files = sorted(out_dir.glob("*.md"), key=lambda p: p.name)
+    if not files:
+        return ""
+    try:
+        return files[-1].read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        return f"读取 {files[-1].name} 失败: {e}"
+
+
+def log_payload(title: str, payload: Any, log: Optional[logging.Logger] = None) -> None:
+    """把某一步的完整输入/输出写进任务日志，便于事后还原现场。
+
+    定时任务日志里只有"收集完成/共 N 单/已推送"这类概要时，出问题没法判断
+    到底读到了哪份影子账、生成了哪些订单、给 AI 喂了什么、企微推了什么。
+    dict/list 用缩进 JSON 打印，字符串原样打印；序列化失败也不能影响主流程，
+    兜底用 repr。和 zstock/monitor_management/script/premarket_review.py 的
+    _log_payload 保持同一格式（----- 标题 ----- 分隔）。
+    """
+    if isinstance(payload, str):
+        body = payload
+    else:
+        try:
+            body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        except Exception as e:  # pragma: no cover - 仅极端不可序列化对象
+            body = f"<序列化失败: {e}> {payload!r}"
+    (log or logger).info("\n----- %s -----\n%s\n----- %s 结束 -----", title, body, title)
+
+
+def _setup_logging(name: str) -> Path:
+    """CLI 独立运行时落专属日志文件；Web 进程内不要调用（会拆掉 web handler）。"""
+    from zstock.common.logging_setup import default_log_path, setup_logging
+
+    path = default_log_path(name)
+    return setup_logging(
+        name,
+        log_file=path,
+        file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+        console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+    )
+
+
+# 实盘提交：早盘 / 订单页 / 全天下单会话共用（不在管道内对账，批次间不等待）。
+SHADOW_LIVE_SUBMIT_STRATEGY = "twap_buy"
+
+# 早盘 9:15 集合竞价宽价报价：卖报跌停、买报涨停，统一按开盘价撮合。
+# 仅早盘定时任务启用；订单页手动下单不传这个参数，保持按现价报单。
+MORNING_AUCTION_WIDE_PRICE = True
+
+
+def execution_strategy_for_shadow_live(
+    *,
+    open_auction_mode: bool = True,
+    auction_wide_price: bool = False,
+    buy_cap_at_open: bool = False,
+):
+    """小资金单笔提交：不拆 TWAP 批；早盘 9:15 用 open_auction_mode=True。
+
+    auction_wide_price / buy_cap_at_open 默认关闭，只有早盘任务与补发路径显式开启。
+    """
+    from zstock.order_management.timing import ExecutionStrategy
+
+    return ExecutionStrategy(
+        twap_slices=1,
+        twap_interval_seconds=0,
+        open_auction_mode=open_auction_mode,
+        auction_wide_price=auction_wide_price,
+        buy_cap_at_open=buy_cap_at_open,
+    )
+
+
+def pipeline_for_shadow_live_submit(
+    *, auction_wide_price: bool = False, xtquant_executor=None
+):
+    """OrderManagementPipeline 实盘口径：只判定委托提交；对账在 18:00 复盘 + 日结。
+
+    auction_wide_price=True 时早盘按集合竞价宽价定价（仅定时任务传），默认 False 保持现价。
+    xtquant_executor 可注入盘中任务已建好、已 poll 过回报的执行器，避免重复建连；
+    不传则 pipeline 自建（独立 CLI / 订单页行为不变）。
+    """
+    from zstock.order_management.pipeline import OrderManagementPipeline
+
+    return OrderManagementPipeline(
+        reconcile_after_execution=False,
+        suppress_failure_alerts=True,
+        xtquant_executor=xtquant_executor,
+        execution_strategy=execution_strategy_for_shadow_live(
+            open_auction_mode=True, auction_wide_price=auction_wide_price
+        ),
+    )
+
+
+def load_shadow_for_calendar_day(
+    trade_date: str,
+    *,
+    require_non_empty_holdings: bool = False,
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """按自然日读 shadow/{trade_date}.json，校验 trade_date 字段与文件名一致。
+
+    与 09:15 早盘同一规则。成功返回 (snapshot, None)；失败返回 ({}, 错误说明)。
+    require_non_empty_holdings=True 时，持仓列表为空也算失败（早盘下单用）。
+    """
+    from zstock.monitor_management.collectors import load_shadow_payload_for_date
+
+    required_day = str(trade_date or "").strip()[:10]
+    if not required_day:
+        return {}, "缺少交易日"
+    snapshot = load_shadow_payload_for_date(required_day)
+    if not snapshot:
+        return {}, (
+            f"缺少当天（{required_day}）的影子账快照 shadow/{required_day}.json"
+        )
+    snapshot_date = str(snapshot.get("trade_date") or "").strip()[:10]
+    if not snapshot_date:
+        return {}, f"当天（{required_day}）影子账缺少 trade_date 字段"
+    if snapshot_date != required_day:
+        return {}, (
+            f"影子账 {required_day}.json 内 trade_date={snapshot_date}，"
+            f"与要求的 {required_day} 不一致"
+        )
+    holdings = snapshot.get("holdings") or []
+    if require_non_empty_holdings and not holdings:
+        return {}, f"当天（{required_day}）影子账目标为空"
+    return snapshot, None
+
+
+def _latest_shadow_snapshot() -> Dict[str, Any]:
+    """读 shadow 目录里文件名排序后最新一份快照（历史兼容，新任务请用 load_shadow_for_calendar_day）。
+
+    读不到返回空 dict。
+    """
+    if not SHADOW_DIR.is_dir():
+        logger.error("影子账目录不存在: %s", SHADOW_DIR)
+        return {}
+    files = sorted(SHADOW_DIR.glob("*.json"), key=lambda p: p.name)
+    if not files:
+        logger.error("影子账目录没有快照: %s", SHADOW_DIR)
+        return {}
+    latest = files[-1]
+    try:
+        payload = json.loads(latest.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.error("读取影子账 %s 失败: %s", latest.name, e)
+        return {}
+    # 早盘/盘中/午盘/盘尾都从这里取目标；成功读取必须显式落到日志，
+    # 否则「影子账目标来自哪份快照、几个标的」在执行日志里完全看不到。
+    holdings = payload.get("holdings") or []
+    targets = ", ".join(
+        f"{h.get('code')}:{h.get('weight')}" for h in holdings
+    )
+    logger.info(
+        "影子账快照 %s trade_date=%s 灯色=%s 状态=%s 风格=%s 目标=%d 只 [%s]",
+        latest.name,
+        payload.get("trade_date"),
+        payload.get("market_grade"),
+        payload.get("book_state"),
+        payload.get("regime"),
+        len(holdings),
+        targets,
+    )
+    # 概要之外再落一份完整快照：盘中/盘后复盘要能核对影子账户的全部字段
+    # （交易日、灯色、状态、风格、逐只目标权重），不能只看到一行拼接串。
+    log_payload(f"影子账户快照 {latest.name} 完整内容", payload)
+    return payload
+
+
+def _latest_shadow_holdings() -> List[Dict[str, Any]]:
+    """读最新影子账快照的目标持仓（code + weight）。拿不到返回空列表。"""
+    # 详细日志（来源文件 / trade_date / 灯色 / 目标明细）统一在
+    # _latest_shadow_snapshot() 里打，这里不再重复，避免盘中任务刷两遍。
+    return (_latest_shadow_snapshot().get("holdings") or [])
+
+
+def _new_executor():
+    """QMT 桥执行器。"""
+    from zstock.order_management.broker import XtQuantExecutor
+
+    return XtQuantExecutor()
+
+
+# 撤单已发出、等券商回执 / 撤单调用失败但券商侧活委托可能仍在场。
+# 这两种状态不是"可以再撤再挂的未成交委托"：重复撤只会刷 ERROR、把本地
+# 账本和券商侧越拉越远，交给 broker 回报或收盘对账处理。
+_CANCEL_FLOW_STATUSES = frozenset({"pending_cancel", "cancel_failed"})
+
+
+def classify_submit(result: Any) -> str:
+    """把 submit_order 的返回值归类为 submitted / reused / failed。
+
+    broker 的幂等守卫命中"已有桥序号，跳过重发"时会返回那个（负数）队列
+    序号，用 ``if result`` 判断会把它当成一次新的成功提交，重复触发任务就
+    出现"提交 40 笔"这类虚报。这里按 broker 暴露的上下文标记把复用单独
+    归类；注入的测试桩没有该标记时行为与原来一致。
+    """
+    try:
+        from zstock.order_management.broker import last_submit_was_reused
+
+        if last_submit_was_reused():
+            return "reused"
+    except ImportError:
+        pass
+    return "submitted" if result else "failed"
+
+
+def _rows_from_docs(
+    docs: Optional[List[Dict[str, Any]]],
+    *,
+    today_only: bool = True,
+    stats: Optional[Dict[str, int]] = None,
+    skipped_rows: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """把 query_all_orders 的原始 doc 转成撤单字段，终态单跳过。
+
+    ``pending_cancel`` / ``cancel_failed`` 属于"撤单在途/待回执"，不再作为
+    待撤挂委托返回：数量通过 ``stats``、逐笔明细通过 ``skipped_rows`` 回传给
+    调用方记日志，避免收口只报"跳过 42 笔"却不知道是哪 42 笔。
+    """
+    terminal = {"filled", "cancelled", "rejected"}
+    rows: List[Dict[str, Any]] = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    skipped: Dict[str, int] = {"pending_cancel": 0, "cancel_failed": 0}
+
+    def _row(doc: Dict[str, Any], status: str, ref: str) -> Dict[str, Any]:
+        return {
+            "code": doc.get("code") or doc.get("stock_code"),
+            "order_id": doc.get("order_id"),
+            "side": doc.get("side") or doc.get("direction"),
+            "volume": doc.get("volume") or 0,
+            "filled_volume": doc.get("filled_volume") or 0,
+            "status": status,
+            "xt_order_id": doc.get("xt_order_id"),
+            "price": doc.get("price"),
+            "submitted_at": ref,
+        }
+
+    for doc in docs or []:
+        status = str(doc.get("status") or "")
+        if status in terminal:
+            continue
+        ref = str(doc.get("submitted_at") or doc.get("trade_date")
+                  or doc.get("created_at") or "")
+        if today_only and ref[:10] and ref[:10] != today:
+            continue
+        if status in _CANCEL_FLOW_STATUSES:
+            skipped[status] += 1
+            if skipped_rows is not None:
+                skipped_rows.append(_row(doc, status, ref))
+            continue
+        rows.append(_row(doc, status, ref))
+    if stats is not None:
+        stats.update(skipped)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 通用调度器
+# ---------------------------------------------------------------------------
+class JobScheduler:
+    """单例调度器：每日定点，或盘中交易时段每分钟跑一个任务。
+
+    行为与原来的 TradingScheduler / PremarketScheduler / NightlyScheduler 一致。
+    执行体 ``executor`` 是同步函数（内部自己 asyncio.run），在线程池里调用，
+    避免阻塞 Web 的事件循环。
+    """
+
+    def __init__(
+        self,
+        *,
+        key: str,
+        task_name: str,
+        cn_name: str,
+        hour: int,
+        minute: int,
+        log_name: str,
+        executor: Callable[[], Dict[str, Any]],
+        state_path: Optional[Path] = None,
+        interval_minutes: bool = False,
+        poll_seconds: int = 20,
+    ) -> None:
+        self.key = key
+        # 「异步任务」列表（zstock_jobs）的 kind，与 routers/jobs.py 的「立即跑」
+        # 及前端 JOB_LABEL 保持一致，定时触发与手动触发才能在同一个列表里对上。
+        self.job_kind = (
+            f"scheduler:{key}" if key in ("premarket", "nightly")
+            else f"scheduler:trading/{key}"
+        )
+        self.task_name = task_name
+        self.cn_name = cn_name
+        self.hour = hour
+        self.minute = minute
+        self.log_name = log_name
+        self._executor = executor
+        self.interval_minutes = interval_minutes
+        self.poll_seconds = poll_seconds
+
+        # state 文件：交易任务默认 OUTPUT_ROOT/<key>/scheduler_state.json；
+        # 盘前体检 / 夜跑沿用各自固定的单文件路径（前端与复盘都读它们）。
+        self.state_path = state_path if state_path is not None else OUTPUT_ROOT / key / "scheduler_state.json"
+        self.state_dir = self.state_path.parent
+
+        self.enabled = True
+        self.last_run: Optional[str] = None
+        self.last_status: Optional[str] = None
+        self.last_message: str = ""
+        self.next_run: Optional[str] = None
+        self.running = False
+        self.last_log_file: Optional[str] = None
+        self._task: Optional[asyncio.Task] = None
+        self._stopping = False
+        # 线程池里执行体的 Future：stop() 靠它等待收口，避免 Web 关闭后仍下单。
+        self._exec_future: Optional[asyncio.Future] = None
+        # 「立即跑」占位后是否仍未真正启动（供 _loop 超时自愈）。
+        self._claim_pending = False
+        self._claim_at = 0.0
+        self._load()
+
+    # ---- 状态持久化 ----
+    def _load(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if not self.state_path.is_file():
+            self._recompute_next()
+            self._save()
+            return
+        try:
+            with _STATE_LOCK:
+                data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            self.enabled = bool(data.get("enabled", True))
+            # state 文件里的 hour/minute 优先，和原调度器一致（改名/改时间时改的是这个文件）。
+            self.hour = int(data.get("hour", self.hour))
+            self.minute = int(data.get("minute", self.minute))
+            self.last_run = data.get("last_run")
+            self.last_status = data.get("last_status")
+            self.last_message = str(data.get("last_message") or "")
+            self.next_run = data.get("next_run")
+            if self.last_status == "running":
+                self.last_status = "error"
+                self.last_message = "进程重启，上次任务已中断"
+        except Exception as e:
+            logger.warning("读取 %s 调度状态失败，使用默认: %s", self.cn_name, e)
+        self._recompute_next()
+        self._save()
+
+    def _save(self) -> None:
+        payload = {
+            "enabled": self.enabled,
+            "task_name": self.task_name,
+            "hour": self.hour,
+            "minute": self.minute,
+            "last_run": self.last_run,
+            "last_status": self.last_status,
+            "last_message": self.last_message,
+            "next_run": self.next_run,
+        }
+        with _STATE_LOCK:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            # 原子替换：并发写/跨进程读都不会看到写了一半的 JSON。
+            tmp = self.state_path.with_name(
+                f"{self.state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                tmp.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                os.replace(tmp, self.state_path)
+            finally:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+
+    def _recompute_next(self) -> None:
+        if not self.enabled:
+            self.next_run = None
+            return
+        nxt = self._next_intraday_minute() if self.interval_minutes else _next_weekday(self.hour, self.minute)
+        # 只有"已存的 next_run 恰好等于按当前规则算出的下一拍"才保留。
+        # 旧实现是 `saved > now and saved >= nxt` 就 return（只会推远不会拉近）：
+        # set_time 把时间改早、盘中任务在交易时段重启、state 里存着收盘后写入的
+        # "下一交易日 9:30" 时，都会保留一个过远的 next_run 导致整天漏跑。
+        if self.next_run:
+            try:
+                saved = datetime.strptime(self.next_run, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                saved = None
+            if saved == nxt:
+                return
+        self.next_run = nxt.isoformat(sep=" ")
+
+    def _next_intraday_minute(self, after: Optional[datetime] = None) -> datetime:
+        """盘中任务下一个触发点：交易时段内每分钟；否则下一交易时段起点。
+
+        起点 9:15：早盘 9:15 集合竞价报单已并入本任务首拍（原独立早盘任务已撤销），
+        9:25 补发第一批、9:30 进柜台核对 + 补发第二批；9:30 前只做这几件定时事，
+        浮盈保护从 9:30 连续竞价开始才跑。9:15~9:25 集合竞价、9:25~9:30 静默期
+        都按分钟轮询，保证三个时点都能踩到。
+        """
+        base = after or _now()
+        if base.weekday() >= 5:
+            return _next_weekday(9, 15, base)
+        t = base.time()
+        morning_open = base.replace(hour=9, minute=15, second=0, microsecond=0)
+        morning_close = base.replace(hour=11, minute=30, second=0, microsecond=0)
+        afternoon_open = base.replace(hour=13, minute=0, second=0, microsecond=0)
+        # 14:55 是盘中最后一拍：盘尾避险（撤单 + 全现金买 511090）已并入这一拍，
+        # 不再单列 14:56 任务；与 status() 的 "09:15-14:55 每分钟" 一致。
+        afternoon_close = base.replace(hour=14, minute=55, second=0, microsecond=0)
+        if morning_open <= base < morning_close:
+            return (base + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        if afternoon_open <= base < afternoon_close:
+            return (base + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        if base < morning_open:
+            return morning_open
+        if morning_close <= base < afternoon_open:
+            return afternoon_open
+        return _next_weekday(9, 15, base)
+
+    # ---- 对外接口 ----
+    def status(self) -> Dict[str, Any]:
+        if self.running:
+            st = "Running"
+        elif not self.enabled:
+            st = "Disabled"
+        else:
+            st = "Ready"
+        schedule = "09:15-14:55 每分钟" if self.interval_minutes else f"{self.hour:02d}:{self.minute:02d}"
+        return {
+            "task_name": self.task_name,
+            "cn_name": self.cn_name,
+            "exists": True,
+            "backend": "python",
+            "enabled": self.enabled,
+            "status": st,
+            "next_run": self.next_run,
+            "last_run": self.last_run,
+            "last_status": self.last_status,
+            "last_message": self.last_message,
+            "schedule": schedule,
+        }
+
+    def set_enabled(self, enabled: bool) -> Dict[str, Any]:
+        self.enabled = bool(enabled)
+        self._recompute_next()
+        self._save()
+        return self.status()
+
+    def set_time(self, hour: int, minute: int) -> Dict[str, Any]:
+        self.hour = int(hour)
+        self.minute = int(minute)
+        self._recompute_next()
+        self._save()
+        return self.status()
+
+    def claim(self) -> bool:
+        """给「立即跑」提前占位：job_store 排队等并发名额期间也要挡住定时循环。
+
+        之前路由只在提交前检查一次 sched.running，isolated 任务排队时 running
+        仍为 False，定时循环可以插进来并发跑同一个任务（重复下单/重复推企微）。
+        """
+        if self.running or self._stopping:
+            return False
+        self.running = True
+        self.last_run = _now().isoformat(sep=" ")
+        self.last_status = "running"
+        self.last_message = f"{self.cn_name}已提交，等待并发名额"
+        self._claim_pending = True
+        self._claim_at = time.monotonic()
+        self._save()
+        return True
+
+    def release_claim(self) -> None:
+        """释放占位并收口状态（路由 finally 调用，幂等）。"""
+        self._claim_pending = False
+        if not self.running:
+            return
+        self.running = False
+        if self.last_status == "running":
+            self.last_status = "error"
+            self.last_message = "异常退出"
+        self._recompute_next()
+        self._save()
+
+    async def run_now(self) -> Dict[str, Any]:
+        if self.running:
+            return {**self.status(), "message": f"{self.cn_name}已在执行中", "accepted": False}
+        await self._execute()
+        return self.status()
+
+    async def _execute(self, *, claimed: bool = False) -> None:
+        from zstock.common.logging_setup import (
+            attach_file_log,
+            reset_active_log_script,
+            set_active_log_script,
+        )
+        from zstock.monitor_management.alerts import alert_session, flush_current
+
+        if self._stopping and not claimed:
+            return
+        # claimed=True：路由已用 claim() 提前占位（含 job_store 排队期），
+        # 不要再检查/设置 running，否则会把自己挡掉或覆盖提交时间。
+        if not claimed:
+            if self.running:
+                return
+            self.running = True
+            self.last_run = _now().isoformat(sep=" ")
+        self.last_status = "running"
+        self.last_message = f"{self.cn_name}执行中"
+        self._save()
+        # 标记当前任务的日志脚本名：root 上挂着的各任务 FileHandler 只放行
+        # 属于自己的记录，避免并发/多个任务共存时日志串进别的文件（如盘中
+        # 每分钟报错刷进盘后复盘日志）。ContextVar 会随 asyncio.to_thread
+        # 传播到 executor 线程，任务内部的日志同样正确归属。
+        # 一次任务只发一条企微：执行期间的告警（pipeline 异常等）先缓冲，
+        # 任务收口时合并成一条汇总再推。ContextVar 会随 to_thread 传播。
+        async with alert_session(f"{self.cn_name} ({self.key})"):
+            script_token = set_active_log_script(self.log_name)
+            try:
+                log_path = attach_file_log(self.log_name)
+                self.last_log_file = str(log_path)
+                logger.info("%s日志文件: %s", self.cn_name, log_path)
+                # 任务级起止锚点：一次运行在自己的日志文件里有明确的开始与结束，
+                # 带上最终 status/message，排查时不用从几十行执行体细节里翻。
+                logger.info("%s开始执行 at=%s", self.cn_name, self.last_run)
+                # shield：stop() 取消调度循环时不会打断线程池里的执行体，
+                # 由 stop() 等待它真正收口，避免「Web 已关闭、线程仍在下单」。
+                fut = asyncio.ensure_future(asyncio.to_thread(self._executor))
+                self._exec_future = fut
+                result = await asyncio.shield(fut)
+                self._exec_future = None
+                status = str(result.get("status") or "")
+                self.last_status = "ok" if status in {"ok", "no_orders"} else "error"
+                self.last_message = self._summarize(result)
+            except asyncio.CancelledError:
+                self.last_status = "error"
+                self.last_message = "任务被取消（调度关闭）"
+                raise
+            except Exception as e:
+                self.last_status = "error"
+                self.last_message = str(e)[:240]
+                logger.exception("%s执行失败", self.cn_name)
+            finally:
+                # 在 reset_active_log_script 之前 flush，汇总推送的日志仍归属
+                # 本任务文件；发送失败由 alerts 自己吞掉，不影响任务状态。
+                try:
+                    await flush_current()
+                except Exception:
+                    logger.exception("企微告警汇总推送异常（不影响主流程）")
+                # 结束日志必须在 reset 之前打：此时 active script 仍是本任务，
+                # 记录只会落进本任务文件，不会串到别的任务日志里。
+                logger.info("%s执行结束 status=%s message=%s",
+                            self.cn_name, self.last_status, self.last_message)
+                reset_active_log_script(script_token)
+                self.running = False
+                self._recompute_next()
+                self._save()
+
+    @staticmethod
+    def _summarize(result: Dict[str, Any]) -> str:
+        bits: List[str] = []
+        for key in ("target_count", "orders_submitted", "sells", "cancelled",
+                    "resubmitted", "resubmitted_reused", "resubmit_failed",
+                    "resubmit_skipped", "cancel_flow_skipped", "bond_volume"):
+            if key in result and result[key]:
+                bits.append(f"{key}={result[key]}")
+        err = result.get("error")
+        if err:
+            one_line = str(err).replace("\n", " ").strip()
+            bits.append(f"error={one_line[:160]}")
+        # 任务正常跳过时给出的说明（如盘尾"现金不足一手"），让状态栏也能
+        # 看到具体原因，而不是只有"完成 status=no_orders"。
+        msg = result.get("message")
+        if msg:
+            bits.append(str(msg)[:160])
+        return " ".join(bits) or f"完成 status={result.get('status')}"
+
+    async def _execute_scheduled(self) -> None:
+        """定时到点：先落一条 zstock_jobs 执行记录，再执行 ``_execute``。
+
+        之前 ``_loop`` 直接 ``await self._execute()``，只写本地
+        ``scheduler_state.json``，页面「异步任务」列表（数据源 zstock_jobs）
+        看不到定时触发，容易被误判成「任务没运行」。这里走 job_store.run
+        的 wait=True 分支，与「立即跑」复用同一套记录/日志/持久化，7 个任务
+        统一留痕；wait=True 保证跑完才进下一拍，语义与原来一致。
+
+        与「立即跑」必须完全同一条执行路径：
+        - claim() 先占位：孤立任务排队等并发名额期间也挡住「立即跑」并发触发
+          （两边都靠 running 互斥，否则同一天可以同时下一遍单）。
+        - isolated=True：和手动触发一样在隔离线程 + 独立事件循环 + 临时 Mongo
+          会话里跑 ``_execute``。之前这里是 isolated=False，定时任务跑在
+          uvicorn 主循环和全局 db_manager 上：夜跑收尾的
+          ``db_manager.close_connections()`` 只会在隔离会话里被跳过，
+          20:00 定时跑完就会把 Web 后端共用的全局 Mongo 连接一起关掉，
+          而「立即跑」没有这个问题——两条路径行为不一致。
+        """
+        from web.backend.job_store import job_store
+
+        scheduled_at = self.next_run
+        # 与路由「立即跑」同一套占位：claim 失败说明已有执行在跑/在排队。
+        if not self.claim():
+            return
+
+        async def _run(job):
+            job_store.log(job.id, f"{self.job_kind} 开始（定时触发）")
+            await self._execute(claimed=True)
+            job_store.log(
+                job.id,
+                f"结束 last_status={self.last_status} {self.last_message}",
+            )
+            if self.last_status != "ok":
+                raise RuntimeError(self.last_message or f"{self.cn_name}失败")
+            return {
+                "ok": True,
+                "trigger": "scheduled",
+                "last_status": self.last_status,
+                "last_message": self.last_message,
+                "last_run": self.last_run,
+                "log_file": self.last_log_file,
+                "status": self.status(),
+            }
+
+        try:
+            await job_store.run(
+                self.job_kind,
+                _run,
+                message=f"定时触发{self.cn_name}",
+                isolated=True,
+                params={"trigger": "scheduled", "scheduled_at": scheduled_at},
+                wait=True,
+            )
+        finally:
+            self.release_claim()
+
+    async def _loop(self) -> None:
+        logger.info(
+            "%s调度已启动 enabled=%s schedule=%s next=%s",
+            self.cn_name, self.enabled, self.status()["schedule"], self.next_run,
+        )
+        while True:
+            try:
+                # 占位后排队被终止/放弃时 job_store 不会再调 _run，占位会永久
+                # 卡住定时循环；超时自愈（正常执行时 last_message 已被覆盖）。
+                if (self._claim_pending
+                        and self.last_status == "running"
+                        and self.last_message == f"{self.cn_name}已提交，等待并发名额"
+                        and time.monotonic() - self._claim_at > _CLAIM_TIMEOUT_SECONDS):
+                    logger.warning("%s 立即跑占位超时未启动，自动释放", self.cn_name)
+                    self.release_claim()
+                if self.enabled and not self.running and not self._stopping and self.next_run:
+                    due = datetime.strptime(self.next_run, "%Y-%m-%d %H:%M:%S")
+                    if _now() >= due:
+                        await self._execute_scheduled()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("%s调度循环异常", self.cn_name)
+            await asyncio.sleep(self.poll_seconds)
+
+    def start(self) -> None:
+        if self._task and not self._task.done():
+            return
+        self._task = asyncio.create_task(self._loop(), name=f"zstock-job-{self.key}")
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._task and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._task = None
+        # 线程池里的同步执行体无法被中断，只能等它自己跑完再让进程退出。
+        # 之前 stop() 只 cancel _loop，关闭后仍可能继续委托。
+        fut = self._exec_future
+        if fut is not None and not fut.done():
+            logger.info("%s 等待执行体收口（最多 %ss）", self.cn_name, _STOP_WAIT_SECONDS)
+            await asyncio.wait([fut], timeout=_STOP_WAIT_SECONDS)
+            if not fut.done():
+                logger.warning(
+                    "%s 执行体仍在线程池中且无法中断，进程退出时会被强制结束",
+                    self.cn_name,
+                )
+        self._exec_future = None
+
+
+def run_standalone(
+    sched: JobScheduler,
+    *,
+    description: str,
+    argv: Optional[List[str]] = None,
+) -> int:
+    """各 job 脚本 main() 共用的 CLI：--run-once / --time / --disable / 常驻。"""
+    setup_logging_name = f"zstock_{sched.key}"
+    from zstock.common.logging_setup import setup_logging
+
+    setup_logging(
+        setup_logging_name,
+        stamped=False,
+        file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+        console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
+    )
+    p = argparse.ArgumentParser(description=description)
+    p.add_argument("--time", default=None, help="每日运行时间 HH:MM（覆盖默认）")
+    p.add_argument("--run-once", action="store_true", help="立即跑一次后退出")
+    p.add_argument("--disable", action="store_true", help="禁用定时（仅写状态）")
+    args = p.parse_args(argv)
+    if args.time:
+        hour, minute = _parse_hhmm(args.time, (sched.hour, sched.minute))
+        sched.set_time(hour, minute)
+    if args.disable:
+        sched.set_enabled(False)
+        print(sched.status())
+        return 0
+    sched.set_enabled(True)
+    if args.run_once:
+        return 0 if asyncio.run(sched.run_now()).get("last_status") == "ok" else 1
+
+    async def _serve():
+        sched.start()
+        while True:
+            await asyncio.sleep(3600)
+
+    asyncio.run(_serve())
+    return 0

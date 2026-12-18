@@ -88,7 +88,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action }),
     }),
-  // 交易时段定时任务：早盘/盘中/午盘/盘尾/盘后复盘，共用同一套路由。
+  // 交易时段定时任务：盘中（含 9:15 集合竞价报单、午盘撤挂与盘尾避险）/盘后复盘，共用同一套路由。
   tradingStatus: (key: TradingTaskKey) =>
     request<NightlyStatus & { key?: string; cn_name?: string }>(
       `/api/jobs/scheduler/trading/${encodeURIComponent(key)}`,
@@ -115,11 +115,6 @@ export const api = {
   },
   executeOrders: (body?: { trade_date?: string; prefer_precomputed?: boolean }) =>
     request<{ job_id: string; status: string; trade_date: string }>('/api/orders/execute', {
-      method: 'POST',
-      body: JSON.stringify(body || {}),
-    }),
-  runOrderSession: (body?: { trade_date?: string; prefer_precomputed?: boolean }) =>
-    request<{ job_id: string; status: string; trade_date: string }>('/api/orders/run_session', {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
@@ -369,7 +364,7 @@ export type NightlyStatus = {
   raw?: string
 }
 
-export type TradingTaskKey = 'morning' | 'intraday' | 'noon' | 'tail' | 'postmarket'
+export type TradingTaskKey = 'intraday' | 'postmarket'
 
 export type OrderRow = Record<string, unknown> & { id: string }
 

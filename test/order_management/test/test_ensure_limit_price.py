@@ -1,4 +1,4 @@
-"""XtQuantExecutor._ensure_limit_price：涨跌停裁剪 + 允许涨停价排队买/跌停价排队卖。"""
+"""XtQuantExecutor._ensure_limit_price：涨跌停裁剪 + 跌停不买 + 涨停不卖。"""
 
 from __future__ import annotations
 
@@ -42,9 +42,8 @@ class _RealShapedQMT:
 @pytest.fixture
 def executor():
     qmt = _RealShapedQMT({})
-    ex = XtQuantExecutor(qmt_util=qmt, allow_mock=True)
+    ex = XtQuantExecutor(qmt_util=qmt)
     ex._db_service = FakeDB()
-    ex.mock_mode = True
     return ex, qmt
 
 
@@ -105,5 +104,29 @@ def test_stale_quote_refuses_regardless_of_price(executor):
     stale_day = _now_ms() - 3 * 24 * 3600 * 1000
     qmt._tick = {"lastClose": 8.9, "time": stale_day}
     order = Order("o-stale", "601398", "buy", 100, price_type="limit", price=8.81)
+    ex._ensure_limit_price(order, "601398.SH")
+    assert order.price is None
+
+
+def test_sell_at_limit_up_open_refused(executor):
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "open": 9.79, "lastPrice": 9.5, "time": _now_ms()}
+    order = Order("o-up", "601398", "sell", 100, price_type="limit", price=9.78)
+    ex._ensure_limit_price(order, "601398.SH")
+    assert order.price is None
+
+
+def test_sell_near_limit_up_but_not_open_accepted_if_last_below_limit(executor):
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "open": 9.0, "lastPrice": 9.5, "time": _now_ms()}
+    order = Order("o-sell-ok", "601398", "sell", 100, price_type="limit", price=9.48)
+    ex._ensure_limit_price(order, "601398.SH")
+    assert order.price == 9.48
+
+
+def test_sell_at_limit_up_last_refused(executor):
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "open": 9.0, "lastPrice": 9.79, "time": _now_ms()}
+    order = Order("o-up2", "601398", "sell", 100, price_type="limit", price=9.7)
     ex._ensure_limit_price(order, "601398.SH")
     assert order.price is None

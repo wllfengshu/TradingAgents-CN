@@ -40,7 +40,7 @@ function logsLabel(total: number): string {
   return `日志最近 ${LOG_PREVIEW_LINES} 条（共 ${total} 条，完整记录见下方文件路径）`
 }
 
-// execute_orders / run_order_session 在 signal_service.py 里把日志文件的
+// execute_orders 在 signal_service.py 里把日志文件的
 // 完整路径放进了 job.result.log_file（成功时），失败时这行路径也会作为一条
 // 普通日志出现在 job.logs 里（"日志文件: ..."），所以这里兜底从日志行里提取。
 function logFileOf(job: JobInfo): string | null {
@@ -94,13 +94,6 @@ export default function OrdersPage() {
   const [execBusy, setExecBusy] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
-  // 全天 run_session：会一直跑到 14:50/15:00 才完成，用独立的 job 状态和
-  // 独立的轮询定时器，不跟上面 execJob 混用——两个任务可能前后都触发过，
-  // 混用会导致后触发的覆盖前一个还没看完的状态。
-  const [sessionJob, setSessionJob] = useState<JobInfo | null>(null)
-  const [sessionBusy, setSessionBusy] = useState(false)
-  const sessionPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
-
   async function load() {
     setLoading(true)
     try {
@@ -126,14 +119,7 @@ export default function OrdersPage() {
     }
   }
 
-  function stopSessionPolling() {
-    if (sessionPollRef.current) {
-      clearInterval(sessionPollRef.current)
-      sessionPollRef.current = null
-    }
-  }
-
-  // 两个按钮（立即下单 / 全天下单+风控）共用这一套"盯住一个 job 直到终态"
+  // "立即下单"：盯住 job 直到终态
   // 的逻辑，只是轮询间隔、结果字段名（execution / session）和提示文案不同。
   // 2026-12-10 新增：之前这段逻辑各写一份，刷新页面后 execJob/sessionJob
   // 状态清空，之前点的任务结果就看不到了——job 本身在后端一直保留（内存 +
@@ -147,7 +133,7 @@ export default function OrdersPage() {
     setJob: (j: JobInfo | null) => void,
     setBusy: (b: boolean) => void,
     pollRefObj: typeof pollRef,
-    resultKey: 'execution' | 'session',
+    resultKey: 'execution',
     label: string,
     intervalMs: number,
     silentIfTerminal: boolean,
@@ -223,22 +209,6 @@ export default function OrdersPage() {
     }
   }
 
-  async function runOrderSession() {
-    stopSessionPolling()
-    setSessionBusy(true)
-    setSessionJob(null)
-    try {
-      const res = await api.runOrderSession({})
-      message.info(`已提交全天下单+风控任务 · job ${res.job_id}（会跑到今天收盘前后）`)
-      // 这个任务要阻塞到 14:50/15:00 才会结束，轮询间隔拉长到 15s，
-      // 不用 1.5s 那种适合"几秒钟就返回"的任务的节奏去压后端。
-      attachJob(res.job_id, setSessionJob, setSessionBusy, sessionPollRef, 'session', '全天下单+风控', 15000, false)
-    } catch (e) {
-      setSessionBusy(false)
-      setError(e instanceof Error ? e.message : String(e))
-    }
-  }
-
   async function restoreLastOrderJobs() {
     try {
       const res = await api.listJobs()
@@ -248,12 +218,8 @@ export default function OrdersPage() {
           .filter((j) => j.kind === kind)
           .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))[0]
       const lastExec = latestOf('order_execute')
-      const lastSession = latestOf('order_run_session')
       if (lastExec) {
         attachJob(lastExec.id, setExecJob, setExecBusy, pollRef, 'execution', '下单', 1500, true)
-      }
-      if (lastSession) {
-        attachJob(lastSession.id, setSessionJob, setSessionBusy, sessionPollRef, 'session', '全天下单+风控', 15000, true)
       }
     } catch {
       // 恢复不到历史任务就当没有，不弹错误打扰用户——这只是"锦上添花"的
@@ -266,7 +232,6 @@ export default function OrdersPage() {
     void restoreLastOrderJobs()
     return () => {
       stopPolling()
-      stopSessionPolling()
     }
   }, [])
 
@@ -370,8 +335,8 @@ export default function OrdersPage() {
             夜跑（20:00）按最新行情算策略，写入{' '}
             <Text code>shadow/&#123;下一工作日&#125;.json</Text>；当天盘前/早盘/盘中读{' '}
             <Text code>shadow/&#123;今天&#125;.json</Text>（即「今天」要执行的那份影子账）。定时{' '}
-            <Text strong>9:25 早盘任务</Text>{' '}
-            是推荐的主链路。本页「立即下单 / 全天下单」与 09:25 早盘相同，只读当天影子文件下单，缺文件时请先完成夜跑。
+            <Text strong>9:15 早盘任务</Text>{' '}
+            是推荐的主链路。本页「立即下单」与 09:15 早盘相同，只读当天影子文件下单，缺文件时请先完成夜跑；日内风控与 14:00 午盘撤挂由定时盘中任务承担。
           </>
         }
       />
@@ -445,87 +410,6 @@ export default function OrdersPage() {
                     label: '执行结果详情',
                     children: (
                       <pre className="mono job-pre">{JSON.stringify(execJob.result, null, 2)}</pre>
-                    ),
-                  },
-                ]}
-              />
-            )}
-          </div>
-        )}
-      </Card>
-
-      <Card className="panel-card" title="全天下单 + 日内风控">
-        <Paragraph type="secondary" style={{ marginTop: 0 }}>
-          开盘按时段策略下单，之后每 5 分钟做浮盈保护，14:00 把未成交委托按最新价重挂，
-          14:50 撤光剩余未成交并把当天被风控卖掉的买回来——一次点击覆盖到收盘前后，
-          不用再分别点开盘和尾盘。会阻塞到 14:50/15:00 左右才返回，建议在 9:25-9:30
-          左右点一次。
-        </Paragraph>
-        <Popconfirm
-          title="确认启动今天的全天下单+风控？"
-          description="会通过 QMT 桥发出真实委托（模拟盘账户），并一直跑到收盘前后。"
-          okText="确认启动"
-          cancelText="取消"
-          onConfirm={() => void runOrderSession()}
-        >
-          <Button type="primary" danger icon={<PlayCircleOutlined />} loading={sessionBusy}>
-            启动全天下单+风控
-          </Button>
-        </Popconfirm>
-
-        {sessionJob && (
-          <div style={{ marginTop: 16 }}>
-            <Space wrap>
-              <Tag color={execJobTagColor(sessionJob.status)}>任务 {sessionJob.status}</Tag>
-              {(() => {
-                const sessionResult = (sessionJob.result as { session?: { status?: string } } | undefined)
-                  ?.session
-                return sessionResult?.status ? (
-                  <Tag color={execStatusTagColor(sessionResult.status)}>执行 {sessionResult.status}</Tag>
-                ) : null
-              })()}
-              <Text type="secondary">job {sessionJob.id}</Text>
-              <Text type="secondary">{formatDateTime(sessionJob.finished_at || sessionJob.created_at)}</Text>
-            </Space>
-            <div style={{ marginTop: 4 }}>
-              <Text type={sessionJob.status === 'error' ? 'danger' : undefined}>
-                {sessionJob.message || (sessionJob.status === 'running' ? '执行中…（会持续到收盘前后）' : '—')}
-              </Text>
-            </div>
-            {logFileOf(sessionJob) && (
-              <div style={{ marginTop: 4 }}>
-                <Text type="secondary">完整日志文件：</Text>
-                <Text code copyable style={{ fontSize: 12 }}>
-                  {logFileOf(sessionJob)}
-                </Text>
-              </div>
-            )}
-            {sessionJob.logs?.length ? (
-              <Collapse
-                size="small"
-                style={{ marginTop: 8 }}
-                defaultActiveKey={sessionJob.status === 'error' ? ['logs'] : undefined}
-                items={[
-                  {
-                    key: 'logs',
-                    label: logsLabel(sessionJob.logs.length),
-                    children: (
-                      <pre className="mono job-pre">{sessionJob.logs.slice(-LOG_PREVIEW_LINES).join('\n')}</pre>
-                    ),
-                  },
-                ]}
-              />
-            ) : null}
-            {sessionJob.result != null && (
-              <Collapse
-                size="small"
-                style={{ marginTop: 8 }}
-                items={[
-                  {
-                    key: 'result',
-                    label: '执行结果详情',
-                    children: (
-                      <pre className="mono job-pre">{JSON.stringify(sessionJob.result, null, 2)}</pre>
                     ),
                   },
                 ]}

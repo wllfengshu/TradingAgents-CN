@@ -89,10 +89,7 @@ function kindLabel(kind: string) {
     'data:style_detector': '市场风格检测',
     'data:light_detector': '灯色检测',
     'scheduler:premarket': '8:00盘前体检',
-    'scheduler:trading/morning': '9:25早盘任务',
-    'scheduler:trading/intraday': '盘中任务',
-    'scheduler:trading/noon': '14:00午盘任务',
-    'scheduler:trading/tail': '14:56盘尾任务',
+    'scheduler:trading/intraday': '盘中任务（含9:15早盘报单/午盘撤挂/盘尾避险）',
     'scheduler:trading/postmarket': '18:00盘后复盘',
     backtest: '策略回测',
   }
@@ -253,10 +250,7 @@ export default function JobsPage() {
   const [nightly, setNightly] = useState<NightlyStatus | null>(null)
   const [premarket, setPremarket] = useState<NightlyStatus | null>(null)
   const [trading, setTrading] = useState<Record<TradingTaskKey, NightlyStatus | null>>({
-    morning: null,
     intraday: null,
-    noon: null,
-    tail: null,
     postmarket: null,
   })
   const [jobs, setJobs] = useState<JobInfo[]>([])
@@ -279,20 +273,17 @@ export default function JobsPage() {
   const refresh = useCallback(async () => {
     try {
       setError('')
-      const [n, p, j, e, morning, intraday, noon, tail, postmarket] = await Promise.all([
+      const [n, p, j, e, intraday, postmarket] = await Promise.all([
         api.nightlyStatus(),
         api.premarketStatus(),
         api.listJobs(),
         api.listFactorEvals().catch(() => ({ items: [] as FactorEvalSummary[] })),
-        api.tradingStatus('morning').catch(() => null),
         api.tradingStatus('intraday').catch(() => null),
-        api.tradingStatus('noon').catch(() => null),
-        api.tradingStatus('tail').catch(() => null),
         api.tradingStatus('postmarket').catch(() => null),
       ])
       setNightly(n)
       setPremarket(p)
-      setTrading({ morning, intraday, noon, tail, postmarket })
+      setTrading({ intraday, postmarket })
       setJobs(j.items)
       setEvals(e.items)
     } catch (err) {
@@ -374,10 +365,7 @@ export default function JobsPage() {
     try {
       const res = await api.tradingAction(key, action)
       const cn: Record<TradingTaskKey, string> = {
-        morning: '早盘任务',
-        intraday: '盘中任务',
-        noon: '午盘任务',
-        tail: '盘尾任务',
+        intraday: '盘中任务（含9:15早盘报单/盘尾避险）',
         postmarket: '盘后复盘',
       }
       if (action === 'run') {
@@ -543,98 +531,54 @@ export default function JobsPage() {
   const nightlyOk = nightly?.status && !/disabled|error|fail/i.test(String(nightly.status))
   const premarketOk = premarket?.status && !/disabled|error|fail/i.test(String(premarket.status))
 
-  // 交易时段 5 张卡片：有报告产物的才展开「最近一份报告」折叠项，标题按任务区分。
+  // 交易时段 4 张卡片：有报告产物的才展开「最近一份报告」折叠项，标题按任务区分。
   // 7 个定时任务同一做法：任务收口写 output/<key>/<交易日>.md，状态接口
   // 统一返回 latest_report，卡片统一折叠展示（盘前/夜跑卡片见下方各自 Collapse）。
-  // 早盘不再挂 8:00 盘前体检报告，那份只在盘前体检任务卡片展示。
   const reportLabels: Partial<Record<TradingTaskKey, string>> = {
-    morning: '最近一份早盘报告',
-    intraday: '最近一份盘中报告',
-    noon: '最近一份午盘报告',
-    tail: '最近一份盘尾报告',
+    intraday: '最近一份盘中报告（含 9:15 集合竞价报单概要；集合竞价明细见 output/morning/、午盘撤挂见 output/noon/）',
     postmarket: '最近一份复盘报告',
   }
 
   // 交易时段定时任务的「立即跑」确认弹窗内容，样式与夜跑/盘前一致。
   const tradingRunConfigs: Record<TradingTaskKey, TradingRunConfig> = {
-    morning: {
-      title: '立即跑9:25早盘任务？',
-      intro:
-        '读取当天影子账目标持仓（shadow/{今天}.json，由前一交易日 20:00 夜跑写入），生成订单并提交全部委托（走与「下单执行」相同的执行层，allow_mock=False，会真实调用 QMT 桥）。',
-      params: [
-        { label: '目标来源', value: '当天影子账 holdings（trade_date=今天）' },
-        { label: '交易日', value: '今天（与文件标签一致）' },
-      ],
-      steps: [
-        '读取 shadow/{今天}.json 的目标持仓（code + weight）',
-        '按目标 vs 券商持仓生成买卖订单（含硬风控上限）',
-        '订单落库 created 后提交到 QMT 桥（买单分 5 批、批次间不等待）',
-        '记录提交结果并落调仓回执（不做成交对账，收盘后核对）',
-      ],
-      warning: '这会真实下单。若当天影子账缺失或夜跑未成功，任务会直接失败。',
-      footer: '提交后会出现在下方「执行结果」；完整日志落 logs/trading_morning/<日期>.log。',
-    },
     intraday: {
-      title: '立即跑一次盘中风控？',
-      intro: '执行 intraday.py 的日内决策逻辑（浮盈保护）：按券商持仓与最新价，浮盈激活后从峰值回撤即卖出，锁定利润。每分钟一拍，未成交委托和现价实时拉取。',
-      params: [
-        { label: '触发频率', value: '交易时段每分钟一次（09:30~14:55）' },
-        { label: '风控内容', value: '浮盈保护卖出' },
-      ],
-      steps: [
-        '从当天影子账（shadow/{今天}.json）读取目标代码',
-        '同步券商持仓到日内账本（新交易日自动重置）',
-        '拉取持仓/目标的最新价',
-        '轮询券商回报推进订单状态',
-        '09:30 首拍核对 9:25 委托是否进柜台（3 次短查，缺口告警不自动补发）',
-        '浮盈保护触发时提交卖出委托',
-      ],
-      footer: '14:00 重挂、14:56 避险已拆成独立任务，这里不重复执行。完整日志 logs/trading_intraday/<日期>.log。',
-    },
-    noon: {
-      title: '立即跑14:00午盘任务？',
+      title: '立即跑一次盘中任务？',
       intro:
-        '拉取今天所有尚未成交的委托，全部撤销，然后以限价重新提交剩余未成交量（买略低于现价、卖略高于现价）。撤单失败的单据不重挂，避免新旧两笔并存超买超卖。',
+        '09:15~14:55 每分钟一拍，含原 9:15 早盘任务。9:15~9:25 首拍：读影子账校验 signal 后，在开盘集合竞价用宽价报单（卖报跌停、买报涨停，按开盘价成交；现金不足的买单只落库 created）。9:25 首拍补发现金不足买单第一批（静默期柜台预埋），9:30 开盘后再补第二批（回款到位、行情更准），之后 09:25~11:30 每拍按权重补发、退避重试、失败告警。9:30 起浮盈保护卖出。14:00~14:55 首拍午盘撤挂；14:55 末拍盘尾避险（撤全部未成交单 + 全现金买 511090）。跑完推企微。',
       params: [
-        { label: '处理范围', value: '今日未终态委托' },
-        { label: '重挂价格', value: '限价：买 Last×(1−0.2%)、卖 Last×(1+0.2%)' },
+        { label: '触发频率', value: '09:15~14:55 每分钟' },
+        { label: '9:15 首拍', value: '集合竞价宽价报单（卖跌停/买涨停，按开盘价成交）' },
+        { label: '9:25 首批', value: '补 created 早盘买单（静默期柜台预埋）' },
+        { label: '9:30', value: '进柜台核对 + 补发第二批（再按权重重试至 11:30）' },
+        { label: '14:00 首拍', value: '午盘撤挂（未成交撤单 + 限价重挂）' },
+        { label: '14:55 末拍', value: '盘尾避险：撤全部未成交单 + 全现金买 511090（每天一次）' },
+        { label: '常驻', value: '9:30 起浮盈保护卖出（INTRADAY- 订单号）' },
       ],
       steps: [
-        '轮询券商回报，更新订单状态',
-        '拉取今日未成交委托（跳过终态单）',
-        '逐笔撤销，失败则跳过其重挂',
-        '按剩余未成交量（委托量 − 已成交）以限价重挂（买−0.2%、卖+0.2%）',
+        '读影子账；同步持仓；轮询券商回报',
+        '【9:15~9:25 首拍】读影子账校验 → 集合竞价宽价报单；现金不足的买单落 created',
+        '【9:25 首批】补 created 早盘买单（静默期预埋），按权重排序',
+        '【9:30 首拍】9:15 进柜台核对 + 补发第二批；此后窗口内退避重试至 11:30',
+        '【14:00~14:55 首拍】午盘撤挂（noon_resubmit）',
+        '9:30 起浮盈保护触发则提交风控卖出',
+        '【14:55 末拍】撤销今日未成交委托 → 全现金按现价整手买入 511090',
+        '写本拍盘中报告（含集合竞价/补发/盘尾概要）；集合竞价报告另见 output/morning/',
       ],
-      warning: '撤单是异步的，重挂后请留意 QMT 里新旧委托是否并存。',
-      footer: '完整日志 logs/trading_noon/<日期>.log。',
-    },
-    tail: {
-      title: '立即跑14:56盘尾任务？',
-      intro: '拉取今天所有尚未成交的委托全部撤销，然后用账户全部可用现金以现价买入 30 年国债 ETF（511090）避险过夜。',
-      params: [
-        { label: '避险标的', value: '511090（30年国债ETF）' },
-        { label: '买入金额', value: '全部可用现金' },
-      ],
-      steps: [
-        '轮询券商回报，更新订单状态',
-        '拉取今日未成交委托并全部撤销',
-        '读取账户可用现金与 511090 现价',
-        '按整手股数（现金 ÷ 现价）现价买入 511090',
-      ],
-      warning: '这会真实下单，且用掉全部可用现金。请确保确实要在盘尾避险。',
-      footer: '完整日志 logs/trading_tail/<日期>.log。',
+      warning:
+        '9:15 报单在集合竞价：报价只决定能否成交、不决定成交价，开盘封板时可能不成交或按板价成交。9:15 报单与补发真实下单；同日重复「立即跑」走 order_id 幂等。14:00 后手动跑若当日未撤挂会顺带撤挂；14:55~15:00 手动跑若当日未盘尾避险会撤销未成交单并用掉全部可用现金买国债。切勿重复狂点。',
+      footer: '原 9:15 早盘、14:56 盘尾任务均已并入本任务。日志：logs/trading_intraday/<日期>.log；集合竞价明细另见 output/morning/、午盘见 output/noon/。',
     },
     postmarket: {
       title: '立即跑18:00盘后复盘？',
       intro:
         '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；本地报告始终写一份。',
       params: [
-        { label: '影子账', value: '当天 shadow/{今天}.json（与 9:25 早盘同一文件）' },
+        { label: '影子账', value: '当天 shadow/{今天}.json（与 9:15 早盘同一文件）' },
         { label: 'AI 判定', value: 'risk_level ≥ medium 才推企微' },
         { label: '报告', value: 'output/postmarket/<日期>.md / .json' },
       ],
       steps: [
-        '收集 8:00 / 9:25 / 9:30 / 14:00 / 14:56 各任务今日运行情况',
+        '收集 8:00 / 9:15~14:55 盘中（含集合竞价报单、9:25 补发、14:00 撤挂、14:55 盘尾避险）/ 18:00 各任务今日运行情况',
         '读取当天影子账目标持仓（对照今日委托）',
         '统计今日委托（状态/方向/国债买入笔数）',
         '收集系统报错与财经快讯',
@@ -984,7 +928,7 @@ export default function JobsPage() {
             任务与夜跑
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            API 进程里挂着完整交易日的闹钟：盘前体检 {premarket?.schedule || '08:00'}、早盘 09:25、盘中 09:30~14:55、午盘 14:00、盘尾 14:56、盘后复盘 18:00、夜间计算 {nightly?.schedule || '20:00'}。下面也可以按区间手动触发同步和测评。
+            API 进程里挂着完整交易日的闹钟：盘前体检 {premarket?.schedule || '08:00'}、盘中 09:15~14:55（含 9:15 集合竞价报单、9:25/9:30 补发、14:00 午盘撤挂与 14:55 盘尾避险）、盘后复盘 18:00、夜间计算 {nightly?.schedule || '20:00'}。下面也可以按区间手动触发同步和测评。
           </Paragraph>
         </div>
         <Button icon={<ReloadOutlined />} disabled={!!busy} onClick={() => void refresh()}>
@@ -1049,8 +993,14 @@ export default function JobsPage() {
         <Paragraph style={{ marginTop: 0 }}>
           同样挂在 API 进程里，默认 {premarket?.schedule || '08:00'}（早于开盘集合竞价）。
           到点读取<strong>当天</strong>影子账（<Text code>{'shadow/{当天}.json'}</Text>，由前一自然日 20:00
-          夜跑写入，文件名 trade_date 为当天）。系统日志读<strong>前一天</strong>的
-          <Text code>{'logs/nightly_pipeline/{前一天}.log'}</Text>（夜跑日志按<strong>执行当晚</strong>的日期命名，与影子账文件名无关），再配合 web/QMT 桥当日报错与财经快讯，交给 AI 判断；风险达到阈值才发企微。
+          夜跑写入，文件名 trade_date 为当天），并附带策略摘要与 <Text code>signal_trade_date</Text> 上下文。
+          系统健康采集含 web/QMT 桥当日报错、交易定时任务状态；夜跑日志读<strong>前一天</strong>
+          <Text code>{'logs/nightly_pipeline/{前一天}.log'}</Text>（按<strong>执行当晚</strong>日期命名），其中 ERROR/WARNING
+          仅展示<strong>最后一次「每晚流水线结束 ok=True」之后</strong>的段落，避免陈旧噪音。
+          先做<strong>规则引擎</strong>（pass/warn/fail，并给出 <Text code>risk_floor</Text> 下限），再结合财经快讯交给 AI；
+          AI 判定的风险等级不得低于 <Text code>risk_floor</Text>。分析成功后会<strong>一律推送企微</strong>（可用
+          <Text code>--no-push</Text> 关闭）；本地 Markdown/JSON 报告每次都会写。本任务只做开盘前体检与告警，
+          <strong>不代替</strong> 9:15 集合竞价报单与执行报告（后者并入「盘中任务」卡片，明细见 output/morning/）。
         </Paragraph>
         <div style={{ marginBottom: 12 }}>
           <Text type="secondary" style={{ marginRight: 8 }}>
@@ -1087,15 +1037,14 @@ export default function JobsPage() {
                   const shadowDay = dayjs().format('YYYY-MM-DD')
                   const logDay = dayjs().subtract(1, 'day').format('YYYY-MM-DD')
                   const newsLimit = 20
-                  const riskAlertThreshold = 'medium'
                   Modal.confirm({
                     title: '立即跑盘前体检？',
-                    width: 520,
+                    width: 560,
                     content: (
                       <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
                         <Text>
-                          用当前时刻立刻读取当天影子账、前一天系统日志与财经快讯，交给 AI 判断，
-                          会调用真实的 AI 接口；风险达到阈值会发真实企微。本地报告无论如何都会写一份。
+                          按当前时刻立即跑完整盘前体检流程，会调用真实 AI 与（默认）真实企微。
+                          本地报告无论如何都会写一份；不会触发 9:15 集合竞价报单。
                         </Text>
                         <div>
                           <Text strong>参数</Text>
@@ -1112,20 +1061,23 @@ export default function JobsPage() {
                             <Text code>{newsLimit} 条</Text>
                           </div>
                           <div className="kv-row">
-                            <Text type="secondary">企微推送阈值</Text>
-                            <Text code>risk_level ≥ {riskAlertThreshold}</Text>
+                            <Text type="secondary">企微推送</Text>
+                            <Text code>分析成功即全量推送（可配置 no-push）</Text>
                           </div>
                         </div>
                         <div>
                           <Text strong>将依次执行</Text>
                           <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
-                            <li>读取当天影子账调仓目标（shadow/{shadowDay}.json，缺文件则失败）</li>
                             <li>
-                              收集前一天夜跑日志（logs/nightly_pipeline/按执行当晚日期.log）及 web / QMT 桥报错
+                              读取当天影子账、策略摘要与 signal 交易日；缺影子文件则失败
                             </li>
-                            <li>收集当天财经快讯</li>
-                            <li>交给 AI 分析，判定风险等级</li>
-                            <li>风险达到阈值才推送企微；本地报告始终写一份</li>
+                            <li>
+                              采集系统健康（web/QMT 桥、交易定时任务状态）及夜跑日志 ERROR/WARNING
+                              （锚定在最后一次「每晚流水线结束 ok=True」之后）
+                            </li>
+                            <li>规则引擎评估（pass/warn/fail，产出 risk_floor）</li>
+                            <li>收集财经快讯并交给 AI；风险等级不得低于 risk_floor</li>
+                            <li>成功则推送企微；报告含 strategy_readout、rules、premarket_actions 等</li>
                           </ol>
                         </div>
                         <Text type="secondary" style={{ fontSize: 12 }}>
@@ -1197,28 +1149,10 @@ export default function JobsPage() {
 
       {([
         {
-          key: 'morning' as const,
-          title: '9:25早盘任务',
-          blurb:
-            '每个交易日 09:25 触发（开盘价已产生）：读取当天影子账（shadow/{当天}.json，前一晚 20:00 夜跑写入）目标持仓，生成订单后分 5 批连续提交全部委托（批次间不等待，真实调用 QMT 桥）。早盘只判定提交结果，不做成交对账。',
-        },
-        {
           key: 'intraday' as const,
-          title: '9:30到14:55盘中任务',
+          title: '9:15到14:55盘中任务（含早盘报单/盘尾避险）',
           blurb:
-            '交易时段内每分钟一次：按当天影子账目标代码执行 intraday.py 日内风控（浮盈保护卖出），持仓/委托/现价实时拉取，进程内保留浮盈峰值。09:30 首拍额外核对 9:25 早盘委托是否进了券商柜台，缺口发企微告警。',
-        },
-        {
-          key: 'noon' as const,
-          title: '14:00午盘任务',
-          blurb:
-            '每个交易日 14:00 触发：拉取今天所有未成交委托，全部撤销，再以限价重挂剩余量（买现价−0.2%、卖+0.2%）。',
-        },
-        {
-          key: 'tail' as const,
-          title: '14:56盘尾任务',
-          blurb:
-            '每个交易日 14:56 触发：拉取今天所有未成交委托全部撤销，然后用全部可用现金以现价买入 30 年国债 ETF（511090）避险。',
+            '09:15~14:55 每分钟一拍，原 9:15 早盘与 14:56 盘尾任务均已并入。9:15~9:25 首拍读影子账校验 signal，开盘集合竞价宽价报单（卖报跌停、买报涨停，按开盘价成交；现金不足的买单只落库 created）。9:25 首拍补发第一批（静默期预埋）、9:30 补第二批并核对进柜台，之后按权重补发至 11:30。9:30 起浮盈保护。14:00~14:55 首拍午盘撤挂（报告 output/noon/）；14:55 末拍盘尾避险（撤全部未成交单 + 全现金买 511090）。集合竞价明细见 output/morning/。',
         },
         {
           key: 'postmarket' as const,
@@ -1254,7 +1188,7 @@ export default function JobsPage() {
           这是挂在 API 进程里的<strong>闹钟</strong>（默认 {nightly?.schedule || '20:00'}）：
           到点后自动执行「夜跑流水线」。本任务日志写入{' '}
           <Text code>{'logs/nightly_pipeline/{执行当天}.log'}</Text>（例如 12-16 晚跑记 12-16.log）。影子账按库内最新行情日算策略，
-          落盘 <Text code>{'shadow/{下一工作日}.json'}</Text>（仅 JSON 的 trade_date / 文件名跳下一工作日）。次日 8:00 盘前与 9:25 早盘读次日标签影子账。启用/禁用只管会不会每天自动响；
+          落盘 <Text code>{'shadow/{下一工作日}.json'}</Text>（仅 JSON 的 trade_date / 文件名跳下一工作日）。次日 8:00 盘前与 9:15 盘中首拍读次日标签影子账。启用/禁用只管会不会每天自动响；
         </Paragraph>
         <div style={{ marginBottom: 12 }}>
           <Text type="secondary" style={{ marginRight: 8 }}>

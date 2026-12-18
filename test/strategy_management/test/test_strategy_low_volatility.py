@@ -3,11 +3,18 @@
 2026-12-13（用户确认）：银行不再是这档的备选——银行已经移进行业 ETF 轮动池
 （见 book_codes.py 的改动说明），低波这边黄金不达标时不再退而求其次看银行的
 双均线状态，直接平分给两只国债。
+
+2026-12-18：默认配置 strategy_params.json 里 gold_price_confirm_days 已改回 0
+（仅双均线金叉/死叉，关闭价格确认层）。下面「方案 A」那几组用例要覆盖价格层
+本身的实现，必须显式传 params 把该值开成 2，否则会跟着磁盘默认配置退化成
+仅双均线、断言失真；test_gold_price_confirm_days_zero_restores_dual_ma_only
+则专门验证配置关掉价格层时的对照行为。
 """
 
 import pytest
 
 from zstock.common.book_codes import BOND, BOND30, GOLD
+from zstock.factor_management.factors_low import LowFactors
 from zstock.strategy_management.strategy_low.allocation import (
     WEIGHT_10Y,
     WEIGHT_30Y,
@@ -18,6 +25,11 @@ from zstock.strategy_management.strategy_low.allocation import (
 
 def _up(n: int = 80) -> list[float]:
     return [float(i + 1) for i in range(n)]
+
+
+# 方案 A（价格确认层）开启时的配置：与磁盘默认配置（0，仅双均线）解耦，
+# 让下面几个用例测的是价格层实现本身，而不是当天 strategy_params.json 的值。
+_SCHEME_A_PARAMS = {"book_regime": {"gold_price_confirm_days": 2}}
 
 
 def _both_bonds() -> dict:
@@ -66,16 +78,73 @@ def test_excluded_gold_falls_back_to_bonds():
     assert weights[BOND] == pytest.approx(WEIGHT_10Y + WEIGHT_SLEEVE / 2.0)
 
 
-def test_dual_ma_state_ignores_single_day_close_dip_below_short_ma():
-    """2026-12-10 起趋势判断改成经典金叉/死叉双均线状态（20日均线>60日均线），
-    不再额外要求收盘站上20日均线——单日收盘大跳水、跌破20日均线但没把20日均线
-    拖到60日均线下方时，仍然算达标，不会因为这一天的回落被临时换出。"""
+def test_scheme_a_ignores_single_day_close_dip_below_short_ma():
+    """方案 A：仅 1 日收盘跌破 20 日均线、双均线仍多头 → 仍配黄金。"""
     series = [100.0]
     for _ in range(84):
         series.append(series[-1] * 1.01)
     series.append(series[-1] * 0.85)  # 单日大跳水，跌破20日均线，但20日均线仍远高于60日均线
 
-    weights = low_volatility_targets({**_both_bonds(), GOLD: series})
+    weights = low_volatility_targets(
+        {**_both_bonds(), GOLD: series}, params=_SCHEME_A_PARAMS
+    )
+    assert weights[GOLD] == WEIGHT_SLEEVE
+
+
+def test_scheme_a_exits_after_two_days_below_short_ma_while_dual_ma_holds():
+    """方案 A：均线仍多头时，连续 2 日收盘低于 20 日均线 → 机动档不配黄金。"""
+    series = [100.0]
+    for _ in range(84):
+        series.append(series[-1] * 1.01)
+    series.append(series[-1] * 0.82)
+    series.append(series[-1] * 0.96)
+
+    assert LowFactors.dual_ma_trend(series, len(series) - 1, 20, 60) is True
+    assert (
+        LowFactors.gold_sleeve_ok(series, len(series) - 1, 20, 60, 2) is False
+    )
+
+    weights = low_volatility_targets(
+        {**_both_bonds(), GOLD: series}, params=_SCHEME_A_PARAMS
+    )
+    assert GOLD not in weights
+    assert weights[BOND30] == pytest.approx(WEIGHT_30Y + WEIGHT_SLEEVE / 2.0)
+    assert weights[BOND] == pytest.approx(WEIGHT_10Y + WEIGHT_SLEEVE / 2.0)
+    assert abs(sum(weights.values()) - 1.0) < 1e-8
+
+
+def test_scheme_a_reentry_needs_two_days_above_short_ma():
+    """曾被价格规则踢出后，仅 1 日站上 20 日均线不足以重新配满机动档。"""
+    series = [100.0]
+    for _ in range(84):
+        series.append(series[-1] * 1.01)
+    series.append(series[-1] * 0.82)
+    series.append(series[-1] * 0.96)
+    series.append(series[-1] * 1.08)
+
+    i = len(series) - 1
+    assert LowFactors.dual_ma_trend(series, i, 20, 60) is True
+    assert LowFactors.gold_sleeve_ok(series, i, 20, 60, 2) is False
+
+    weights = low_volatility_targets(
+        {**_both_bonds(), GOLD: series}, params=_SCHEME_A_PARAMS
+    )
+    assert GOLD not in weights
+    assert weights[BOND30] == pytest.approx(WEIGHT_30Y + WEIGHT_SLEEVE / 2.0)
+    assert abs(sum(weights.values()) - 1.0) < 1e-8
+
+
+def test_gold_price_confirm_days_zero_restores_dual_ma_only():
+    """gold_price_confirm_days=0 时退化为仅双均线（对照/关停价格层）。"""
+    series = [100.0]
+    for _ in range(84):
+        series.append(series[-1] * 1.01)
+    series.append(series[-1] * 0.82)
+    series.append(series[-1] * 0.96)
+    params = {"book_regime": {"gold_price_confirm_days": 0}}
+    weights = low_volatility_targets(
+        {**_both_bonds(), GOLD: series}, params=params
+    )
     assert weights[GOLD] == WEIGHT_SLEEVE
 
 

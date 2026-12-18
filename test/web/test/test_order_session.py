@@ -96,20 +96,16 @@ def initial_capital(_params):
     return float(_params["backtest"]["initial_capital"])
 
 
-def _pipe(price_map, fake_db, positions=None, capital=10_000_000, allow_mock=True, mock_mode=None):
+def _pipe(price_map, fake_db, positions=None, capital=10_000_000):
     exe = XtQuantExecutor(
         qmt_util=FakeQMT(price_map, positions=positions or [], capital=capital),
-        allow_mock=allow_mock,
     )
     exe._db_service = fake_db
-    if mock_mode is not None:
-        exe.mock_mode = mock_mode
     return OrderManagementPipeline(
         order_generator=OrderGenerator(),
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
         execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
-        allow_mock=allow_mock,
         database_service=fake_db,
     )
 

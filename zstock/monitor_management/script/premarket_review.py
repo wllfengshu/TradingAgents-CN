@@ -1,5 +1,5 @@
-"""盘前体检：读取当天影子账 + 前一晚夜跑日志（按执行日命名）+ 财经快讯，交给 LLM 判断有没有问题，
-达到阈值才发企微。不管 AI/企微能不能用，本地报告每次都会写一份。
+"""盘前体检：读取当天影子账 + 策略摘要 + 前一晚夜跑日志 + 财经快讯，交给 LLM 结合策略与影子仓分析；
+分析完成即推送企微（可用 --no-push 关闭）。本地报告每次都会写一份。
 
 用法：
     python -m zstock.monitor_management.script.premarket_review
@@ -31,6 +31,32 @@ OUTPUT_DIR = Path(__file__).resolve().parent / "output" / "premarket"
 
 _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 _RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
+
+PREMARKET_SYSTEM_PROMPT = """你是量化交易系统「智股 ZStock」的盘前风控官。用户消息里包含：
+① 策略核心规则（红黄绿灯、影子账字段含义）；② 今日影子账目标（灯色、风格、持仓）；
+③ **§0.5 规则引擎硬结论**（优先）；④ 昨晚夜跑与 Web/QMT 日志摘要；⑤ 财经快讯（仅供参考，勿用盘中快讯时间判断数据是否新鲜）。
+
+你必须**先按策略规则解读影子仓**（例如红灯 defense 应对齐低波债基/黄金，不应重仓个股），再判断系统是否允许 09:25 安全下单。
+同一自然日日志文件里可能有白天手动重跑的 ERROR；**以「夜跑调度 last_status=ok + 当天 shadow 文件存在 + signal_trade_date 合理」为更高优先级**。
+
+只输出一个 JSON 对象，不要 Markdown 代码块包裹，字段严格如下：
+{
+  "risk_level": "none" | "low" | "medium" | "high",
+  "summary": "一两句话：策略姿态 + 系统是否可交易",
+  "strategy_readout": "结合灯色/regime/持仓，说明今日策略意图与是否自洽（2~4 句）",
+  "issues": ["可执行的具体问题，不要空泛"],
+  "recommendation": "开盘前给人操作的结论",
+  "premarket_actions": ["建议开盘前人工执行的检查项，3~6 条，即使 risk_level=none 也要列关键项"]
+}
+
+risk_level：
+- none：影子与策略一致，夜跑可信，无阻塞 09:25 的问题
+- low：轻微日志噪音或新闻扰动，不阻塞交易
+- medium：signal 偏旧、非致命桥错误、需关注但可先人工确认后交易
+- high：缺当天 shadow、signal 严重落后、夜跑失败且目标不可信、QMT 桥不可用且无法下单
+
+若用户消息 §0.5 给出 risk_floor，你输出的 risk_level **不得低于** risk_floor（可更高）。
+"""
 
 
 def _setup_logging() -> Path:
@@ -80,8 +106,25 @@ def _log_payload(title: str, payload: Any) -> None:
     logger.info("\n----- %s -----\n%s\n----- %s 结束 -----", title, body, title)
 
 
-def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str, Any]) -> str:
+def build_prompt(
+    targets: Dict[str, Any],
+    health: Dict[str, Any],
+    news: Dict[str, Any],
+    *,
+    rules: Optional[Dict[str, Any]] = None,
+) -> str:
+    from zstock.monitor_management.premarket_strategy_brief import (
+        build_strategy_brief,
+        describe_holdings_for_ai,
+        expected_posture_hint,
+    )
+    from zstock.monitor_management.premarket_rules import format_rules_for_prompt
+
     lines = [f"# 盘前体检 {datetime.now().strftime('%Y-%m-%d %H:%M')}", ""]
+    lines.append(build_strategy_brief())
+    lines.append("")
+    if rules:
+        lines.extend(format_rules_for_prompt(rules))
 
     lines.append("## 1. 当天影子账调仓目标（前一晚 20:00 夜跑写入）")
     if not targets.get("available"):
@@ -91,9 +134,20 @@ def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str
         stale_note = ""
         if stale is not None and stale > 1:
             stale_note = f"（⚠️ 距今 {stale} 天前的旧数据，不是最新交易日算出来的）"
-        lines.append(f"- 交易日: {targets.get('trade_date')} {stale_note}")
-        lines.append(f"- 市场灯色: {targets.get('market_grade')}  仓位状态: {targets.get('book_state')}  市场状态: {targets.get('regime')}")
-        lines.append(f"- 目标持仓: {_fmt_holdings(targets.get('holdings') or [])}")
+        lines.append(f"- 执行标签 trade_date: {targets.get('trade_date')} {stale_note}")
+        lines.append(
+            f"- signal_trade_date（行情截止日）: {targets.get('signal_trade_date') or '（JSON 未提供）'}"
+        )
+        lines.append(
+            f"- 市场灯色: {targets.get('market_grade')}  "
+            f"仓位状态: {targets.get('book_state')}  "
+            f"市场状态: {targets.get('regime')}"
+        )
+        lines.append(
+            f"- 策略一致性提示: {expected_posture_hint(targets.get('market_grade'), targets.get('book_state'), targets.get('holdings') or [])}"
+        )
+        lines.append("- 目标持仓明细:")
+        lines.extend(describe_holdings_for_ai(targets.get("holdings") or []))
     lines.append("")
 
     log_day = (health.get("log_date") or targets.get("trade_date") or "")
@@ -116,7 +170,12 @@ def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str
     elif nightly_log.get("stale"):
         lines.append(f"- ⚠️ 最新夜跑日志文件 {nightly_log.get('file')} 已经是 {nightly_log.get('mtime')} 的旧文件，今晚可能没跑")
     elif nightly_log.get("lines"):
-        lines.append(f"- 夜跑日志 {nightly_log.get('file')} 里的报错/警告：")
+        if nightly_log.get("filtered_after"):
+            lines.append(
+                f"- 夜跑日志 {nightly_log.get('file')}（仅 {nightly_log['filtered_after']} 之后，忽略更早的手动重跑噪音）报错/警告："
+            )
+        else:
+            lines.append(f"- 夜跑日志 {nightly_log.get('file')} 里的报错/警告：")
         for line in nightly_log["lines"][-15:]:
             lines.append(f"  - {line}")
     else:
@@ -132,6 +191,13 @@ def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str
     else:
         lines.append("- Web 后端日志没有报错")
 
+    if rules is not None and rules.get("qmt_ok") is False:
+        qmt_fail = next(
+            (c for c in (rules.get("checks") or []) if c.get("id") == "qmt_ping"),
+            None,
+        )
+        detail = (qmt_fail or {}).get("detail") or "connect 失败"
+        lines.append(f"- ❌ QMT HTTP 桥实时 ping 验证失败: {detail}")
     bridge = health.get("qmt_bridge") or {}
     if not bridge.get("available"):
         lines.append(f"- ⚠️ QMT 下单桥日志拿不到: {bridge.get('error')}")
@@ -139,11 +205,29 @@ def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str
         lines.append("- QMT 下单桥最近的异常事件：")
         for ev in bridge["events"][-15:]:
             lines.append(f"  - {json.dumps(ev, ensure_ascii=False)}")
+    elif rules is None or rules.get("qmt_ok") is not False:
+        lines.append("- QMT 下单桥日志没有异常事件（未做实时 ping 时以此为准）")
+
+    tt = health.get("trading_tasks") or {}
+    tasks = (tt.get("tasks") or {}) if tt.get("available") else {}
+    lines.append("")
+    lines.append("## 2.5 今日定时任务（09:25 早盘等）")
+    if not tasks:
+        lines.append("- ⚠️ 未读取到交易任务调度状态")
     else:
-        lines.append("- QMT 下单桥没有异常事件")
+        for key, st in tasks.items():
+            if not isinstance(st, dict):
+                continue
+            if not st.get("available"):
+                lines.append(f"- {key}: ⚠️ {st.get('error')}")
+            else:
+                lines.append(
+                    f"- {key}: enabled={st.get('enabled')} "
+                    f"last_run={st.get('last_run')} last_status={st.get('last_status')}"
+                )
     lines.append("")
 
-    lines.append("## 3. 国内外财经快讯")
+    lines.append("## 3. 国内外财经快讯（背景，勿替代系统/影子账事实）")
     if not news.get("available"):
         lines.append(f"- ⚠️ 拿不到新闻: {news.get('error')}")
     elif not news.get("items"):
@@ -155,14 +239,35 @@ def build_prompt(targets: Dict[str, Any], health: Dict[str, Any], news: Dict[str
     return "\n".join(lines)
 
 
-def _format_wecom_message(analysis: Dict[str, Any], prompt_summary: str) -> str:
+def _format_wecom_message(
+    analysis: Dict[str, Any],
+    prompt_summary: str,
+    *,
+    rules: Optional[Dict[str, Any]] = None,
+) -> str:
     level = analysis.get("risk_level", "none")
     label = _RISK_LABEL.get(level, level)
-    lines = [
-        f"### 盘前体检：{label}",
-        f"**{analysis.get('summary') or ''}**",
-        "",
-    ]
+    lines = [f"### 盘前体检：{label}"]
+    if analysis.get("risk_level_ai"):
+        ai_label = _RISK_LABEL.get(analysis["risk_level_ai"], analysis["risk_level_ai"])
+        floor = (rules or {}).get("risk_floor", "?")
+        lines.append(
+            f"> AI 原判 {ai_label}，规则下限抬升至 {label}（floor={floor}）"
+        )
+    if rules:
+        lines.append(
+            f"**规则引擎：** 通过 {rules.get('pass_count', 0)} / 警告 {rules.get('warn_count', 0)} / "
+            f"失败 {rules.get('fail_count', 0)}"
+        )
+    lines.extend(
+        [
+            f"**{analysis.get('summary') or ''}**",
+            "",
+        ]
+    )
+    if analysis.get("strategy_readout"):
+        lines.append(f"**策略解读：** {analysis['strategy_readout']}")
+        lines.append("")
     issues = analysis.get("issues") or []
     if issues:
         lines.append("**问题：**")
@@ -171,6 +276,12 @@ def _format_wecom_message(analysis: Dict[str, Any], prompt_summary: str) -> str:
         lines.append("")
     if analysis.get("recommendation"):
         lines.append(f"**建议：** {analysis['recommendation']}")
+    actions = analysis.get("premarket_actions") or []
+    if actions:
+        lines.append("")
+        lines.append("**开盘前检查：**")
+        for act in actions:
+            lines.append(f"- {act}")
     return "\n".join(lines)
 
 
@@ -178,6 +289,8 @@ def _format_degraded_message(
     health: Dict[str, Any],
     targets: Dict[str, Any],
     reason: Optional[str],
+    *,
+    rules: Optional[Dict[str, Any]] = None,
 ) -> str:
     """AI 不可用时的降级告警：只报采集到的客观事实，不做 AI 判断。
 
@@ -190,6 +303,15 @@ def _format_degraded_message(
         f"> 原因：{reason or '未知'}",
         "",
     ]
+    if rules:
+        lines.append(
+            f"- **规则引擎：** 通过 {rules.get('pass_count', 0)} / 警告 {rules.get('warn_count', 0)} / "
+            f"失败 {rules.get('fail_count', 0)}，risk_floor={rules.get('risk_floor')}"
+        )
+        for c in rules.get("checks") or []:
+            if c.get("status") in ("warn", "fail"):
+                lines.append(f"  - [{c.get('status')}] {c.get('name')}: {c.get('detail')}")
+        lines.append("")
     if not targets.get("available"):
         lines.append(f"- ⚠️ 调仓目标不可用：{targets.get('error') or '未知原因'}")
     else:
@@ -259,7 +381,19 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
         targets.get("available"), news.get("available"),
     )
 
-    prompt = build_prompt(targets, health, news)
+    import asyncio
+    from zstock.monitor_management.premarket_rules import (
+        apply_risk_floor,
+        evaluate_premarket_rules,
+    )
+
+    rules = asyncio.run(
+        evaluate_premarket_rules(targets, health, calendar_shadow_day=shadow_day)
+    )
+    rules["nightly_log_filter"] = health.get("nightly_log_errors") or {}
+    _log_payload("步骤1.5 规则引擎 rules", rules)
+
+    prompt = build_prompt(targets, health, news, rules=rules)
     # 交给 AI 的完整内容（prompt 就是 AI 看到的全部输入）。
     _log_payload("步骤2 给AI的数据 prompt", prompt)
 
@@ -267,6 +401,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
         "generated_at": now.isoformat(sep=" "),
         "targets": targets,
         "health": health,
+        "rules": rules,
         "news_count": len(news.get("items") or []),
         "llm_skipped": False,
         "llm_skip_reason": None,
@@ -278,11 +413,23 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
     analysis: Optional[Dict[str, Any]] = None
     if use_llm:
         try:
-            analysis = analyze(prompt)
+            analysis = analyze(prompt, system_prompt=PREMARKET_SYSTEM_PROMPT)
+            ai_level = str(analysis.get("risk_level") or "none").lower()
+            floor = str(rules.get("risk_floor") or "none").lower()
+            final_level = apply_risk_floor(ai_level, floor)
+            if final_level != ai_level:
+                analysis["risk_level_ai"] = ai_level
+                analysis["risk_level"] = final_level
+            else:
+                analysis["risk_level"] = final_level
             result["analysis"] = analysis
             # AI 返回的完整结构化结果。
             _log_payload("步骤3 AI返回的数据 analysis", analysis)
-            logger.info("AI 分析完成 risk_level=%s", analysis.get("risk_level"))
+            logger.info(
+                "AI 分析完成 risk_level=%s (floor=%s)",
+                analysis.get("risk_level"),
+                floor,
+            )
         except LLMUnavailable as e:
             result["llm_skipped"] = True
             result["llm_skip_reason"] = str(e)
@@ -298,30 +445,16 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
         )
 
     if push and analysis:
-        threshold = str(cfg["risk_alert_threshold"])
         level = analysis.get("risk_level", "none")
-        message = _format_wecom_message(analysis, prompt)
-        logger.info("企微推送阈值判断 risk_level=%s threshold=%s will_push=%s",
-                    level, threshold,
-                    _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2))
-        if _RISK_ORDER.get(level, 0) >= _RISK_ORDER.get(threshold, 2):
-            # 真正推送给企微的 Markdown 原文（阈值判断通过后）。
-            _log_payload("步骤4 给企微推送的数据 message", message)
-            try:
-                send_markdown(message)
-                result["pushed"] = True
-                logger.info("已推送企微 risk_level=%s", level)
-            except WeComUnavailable as e:
-                result["push_skip_reason"] = str(e)
-                logger.warning("推送跳过: %s", e)
-        else:
-            result["push_skip_reason"] = f"risk_level={level} 低于阈值 {threshold}，不推送"
-            record_event(
-                "wecom",
-                "skipped",
-                result["push_skip_reason"],
-                detail={"content": message, "error": result["push_skip_reason"]},
-            )
+        message = _format_wecom_message(analysis, prompt, rules=rules)
+        _log_payload("步骤4 给企微推送的数据 message", message)
+        try:
+            send_markdown(message)
+            result["pushed"] = True
+            logger.info("已推送企微 risk_level=%s（全量推送）", level)
+        except WeComUnavailable as e:
+            result["push_skip_reason"] = str(e)
+            logger.warning("推送跳过: %s", e)
     elif push:
         # 这里同时覆盖 analysis is None 和 analysis == {}（模型返回空对象/
         # 非 dict 被兜成空）：两种都等于"AI 没有给出结论"，都按降级告警处理。
@@ -339,7 +472,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
             )
         else:
             message = _format_degraded_message(
-                health, targets, result.get("llm_skip_reason")
+                health, targets, result.get("llm_skip_reason"), rules=rules
             )
             # 降级推送的内容同样要留痕（AI 不可用时唯一的对外输出）。
             _log_payload("步骤4 给企微推送的数据 message（降级）", message)
@@ -377,11 +510,24 @@ def _write_report(now: datetime, prompt: str, result: Dict[str, Any]) -> None:
     )
 
     analysis = result.get("analysis")
+    rules = result.get("rules")
     lines = [prompt, "", "---", ""]
+    if rules:
+        lines.append("## 规则引擎汇总（代码）")
+        lines.append(
+            f"通过 {rules.get('pass_count', 0)} / 警告 {rules.get('warn_count', 0)} / "
+            f"失败 {rules.get('fail_count', 0)}；risk_floor={rules.get('risk_floor')}"
+        )
+        for c in rules.get("checks") or []:
+            lines.append(f"- [{c.get('status')}] {c.get('name')}: {c.get('detail')}")
+        lines.append("")
     if analysis:
         level = analysis.get("risk_level", "none")
         lines.append(f"## AI 分析结果：{_RISK_LABEL.get(level, level)}")
         lines.append(analysis.get("summary") or "")
+        if analysis.get("strategy_readout"):
+            lines.append("")
+            lines.append(f"策略解读：{analysis['strategy_readout']}")
         if analysis.get("issues"):
             lines.append("")
             lines.append("问题：")
@@ -390,6 +536,11 @@ def _write_report(now: datetime, prompt: str, result: Dict[str, Any]) -> None:
         if analysis.get("recommendation"):
             lines.append("")
             lines.append(f"建议：{analysis['recommendation']}")
+        if analysis.get("premarket_actions"):
+            lines.append("")
+            lines.append("开盘前检查：")
+            for act in analysis["premarket_actions"]:
+                lines.append(f"- {act}")
     else:
         lines.append(f"## AI 分析：跳过（{result.get('llm_skip_reason')}）")
     lines.append("")

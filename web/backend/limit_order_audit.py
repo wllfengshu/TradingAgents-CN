@@ -1,0 +1,61 @@
+"""涨跌停/拒买拒卖等限价拦截留痕，供日结摘要汇总。"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from pathlib import Path
+from threading import Lock
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_LIMIT_LOG_DIR = _PROJECT_ROOT / "logs" / "limit_blocks"
+_LOCK = Lock()
+
+
+def record_limit_block(
+    *,
+    code: str,
+    side: str,
+    reason: str,
+    trade_date: Optional[str] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> None:
+    """追加一条拦截记录（JSONL，按自然日分文件）。"""
+    day = (trade_date or datetime.now().strftime("%Y-%m-%d"))[:10]
+    row = {
+        "at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "trade_date": day,
+        "code": str(code or "").strip(),
+        "side": str(side or "").lower(),
+        "reason": str(reason or "").strip(),
+    }
+    if extra:
+        row["extra"] = extra
+    _LIMIT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = _LIMIT_LOG_DIR / f"{day}.jsonl"
+    line = json.dumps(row, ensure_ascii=False) + "\n"
+    with _LOCK:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line)
+    logger.info("LIMIT_BLOCK %s", row)
+
+
+def load_limit_blocks(trade_date: str) -> List[Dict[str, Any]]:
+    path = _LIMIT_LOG_DIR / f"{trade_date[:10]}.jsonl"
+    if not path.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+

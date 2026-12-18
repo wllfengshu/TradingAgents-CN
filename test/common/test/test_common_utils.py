@@ -24,6 +24,8 @@ from zstock.common.utils.common_utils import (
     normalize_date,
     ohlcv_asof,
     passes_gate_value,
+    quote_at_limit_down_for_buy,
+    quote_at_limit_up_for_sell,
     select_top_k,
     to_float_or_none,
     to_yyyymmdd,
@@ -164,3 +166,20 @@ def test_to_float_and_passes_gate_matrix():
     assert passes_gate_value(1.0, {"op": "gte", "value": 1}) is True
     assert passes_gate_value(1.0, {"op": "eq", "value": 1}) is True
     assert passes_gate_value(1.0, {"op": "unknown"}) is True
+
+
+def test_quote_limit_blocks_for_buy_and_sell():
+    # 主板 601398 昨收 8.9 → 涨停 9.79 / 跌停 8.01
+    quote_dn = {"lastClose": 8.9, "open": 8.01, "lastPrice": 8.05, "lowLimit": 8.01, "highLimit": 9.79}
+    assert quote_at_limit_down_for_buy("601398.SH", quote_dn) is True
+    quote_dn2 = {"lastClose": 8.9, "open": 8.5, "lastPrice": 8.01, "lowLimit": 8.01, "highLimit": 9.79}
+    assert quote_at_limit_down_for_buy("601398", quote_dn2) is True
+    quote_ok_buy = {"lastClose": 8.9, "open": 8.5, "lastPrice": 8.55, "lowLimit": 8.01, "highLimit": 9.79}
+    assert quote_at_limit_down_for_buy("601398", quote_ok_buy) is False
+
+    quote_up = {"lastClose": 8.9, "open": 9.79, "lastPrice": 9.5, "lowLimit": 8.01, "highLimit": 9.79}
+    assert quote_at_limit_up_for_sell("601398.SH", quote_up) is True
+    quote_up2 = {"lastClose": 8.9, "open": 9.0, "lastPrice": 9.79, "lowLimit": 8.01, "highLimit": 9.79}
+    assert quote_at_limit_up_for_sell("601398", quote_up2) is True
+    quote_ok_sell = {"lastClose": 8.9, "open": 9.0, "lastPrice": 9.5, "lowLimit": 8.01, "highLimit": 9.79}
+    assert quote_at_limit_up_for_sell("601398", quote_ok_sell) is False

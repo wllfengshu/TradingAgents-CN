@@ -24,26 +24,33 @@ async def test_execute_orders_loads_shadow_not_live_strategy(monkeypatch):
         return {}
 
     class FakePipe:
-        def __init__(self, allow_mock=False):
-            pass
+        def __init__(self, **kwargs):
+            called["reconcile_after_execution"] = kwargs.get("reconcile_after_execution")
 
-        async def execute_full_pipeline(self, target_positions, trade_date):
+        async def execute_full_pipeline(self, target_positions, trade_date, strategy=None):
             called["pipeline"] = True
+            called["strategy"] = strategy
             assert len(target_positions) == 1
             return {"status": "success", "statistics": {"orders_submitted": 0}}
+
+    def _fake_pipeline_factory():
+        return FakePipe(reconcile_after_execution=False)
 
     monkeypatch.setattr(svc, "_targets_from_shadow_snapshot", _fake_targets)
     monkeypatch.setattr(svc, "get_daily_signals", _fake_get_daily_signals)
     monkeypatch.setattr(
-        "zstock.order_management.pipeline.OrderManagementPipeline", FakePipe
+        "web.backend.job_scripts._base.pipeline_for_shadow_live_submit",
+        _fake_pipeline_factory,
     )
     monkeypatch.setattr(
         "zstock.common.logging_setup.attach_file_log",
         lambda name: "/tmp/test-order.log",
     )
 
-    out = await svc.execute_orders("2026-12-17", allow_mock=False)
+    out = await svc.execute_orders("2026-12-17")
     assert called["pipeline"] and not called["signals"]
+    assert called["strategy"] == "twap_buy"
+    assert called["reconcile_after_execution"] is False
     assert out["execution"]["status"] == "success"
     assert out["signals"]["meta"]["source"] == "shadow"
 

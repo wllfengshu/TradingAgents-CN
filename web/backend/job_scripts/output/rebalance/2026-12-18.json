@@ -1,0 +1,11 @@
+{
+  "snapshot_date": "2026-12-18",
+  "execution_date": "2026-12-18",
+  "executed_at": "2026-12-18 10:44:01",
+  "status": "partial",
+  "orders_submitted": 1,
+  "by_code": {
+    "511090": "submitted",
+    "511260": "deferred"
+  }
+}

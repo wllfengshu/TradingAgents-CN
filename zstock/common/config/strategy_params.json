@@ -1,12 +1,14 @@
 {
   "strategy_name": "截面日频龙头策略",
   "description": "灯和风格一起放缩股票仓。4 个板块，每个板块 2 只龙头里留合力最高的 1 只。一个板块手里只留 1 只，满 4 只不再买。最高收盘回撤 5% 卖，买入价跌 8% 也卖。买入当天不能卖。红灯清零。行业 ETF 最多 20%，其余低波。",
-  "version": "1.37.0",
+  "version": "1.37.1",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
     "gold_ma_short": 20,
     "gold_ma_trend": 60,
+    "_comment_gold_price_confirm_days": "2026-12-18 曾开方案A(=2)；同日按用户偏收益改回0——仅双均线金叉/死叉，与改风控前黄金腿一致。要大2时再开。",
+    "gold_price_confirm_days": 0,
     "etf_hard_stop_enabled": true,
     "_comment_gold_hard_stop_pct": "2026-12-13：原来行业ETF轮动池和黄金共用同一个etf_hard_stop_pct止损比例，按用户要求拆成两个独立变量（本键只管行业ETF+银行，黄金单独见gold_hard_stop_pct）。默认值都还是-0.06，这次拆分本身不改变任何已验证过的历史回测结果，只是以后调整一个不会牵连另一个。",
     "etf_hard_stop_pct": -0.06,
@@ -18,6 +20,18 @@
     "industry_min_hold_days": 2,
     "industry_min_positive_mom": 2,
     "industry_narrow_max_weight": 0.3,
+    "_comment_industry_exit_below_ma20": "2026-12-18 曾开持有侧MA20出场；逐年回测2022/2025各少约4.5pp收益，用户偏收益故关。代码仍在，改true可灰度。",
+    "industry_exit_below_ma20": false,
+    "industry_exit_below_ma20_confirm_days": 2,
+    "_comment_industry_cluster_cap": "2026-12-18 曾开主题簇≤2；与MA20出场同属减回撤包，收益导向关闭。industry_etf_clusters 保留供日后开。",
+    "industry_cluster_cap_enabled": false,
+    "industry_cluster_max_per_group": 2,
+    "industry_etf_clusters": {
+      "finance": ["512880", "512800"],
+      "consumer_health": ["159928", "512010"],
+      "cycle": ["515220", "512400", "561360", "561170"],
+      "growth": ["512480", "512660"]
+    },
     "min_utilization": 0.9,
     "rebalance_band": 0.10,
     "_comment_rebalance_every_days": "0 = 不覆盖调仓节奏，交给 backtest.rebalance_freq（当前 1，即每日）。>0 时才表示固定每 N 个交易日调仓，此时 rebalance_freq 与 adaptive_rebalance 都会失效。",
@@ -370,7 +384,7 @@
     ]
   },
   "premarket_review": {
-    "_comment": "盘前体检（zstock/monitor_management）：risk_alert_threshold 是 AI 判定的 risk_level 达到这个级别才推企微，取值 none/low/medium/high；news_limit 是抓几条财经快讯；log_lookback_hours 是日志回看窗口；schedule_time 是每天自动跑的时间（盘前，早于 09:15 开盘集合竞价）。",
+    "_comment": "盘前体检（zstock/monitor_management）：2026-12-17 起 AI 分析完成即推企微（与 risk_alert_threshold 无关，字段保留兼容）；news_limit 财经快讯条数；log_lookback_hours 未指定 log_date 时的日志窗口；schedule_time 默认 08:00。",
     "risk_alert_threshold": "medium",
     "news_limit": 20,
     "log_lookback_hours": 16,
@@ -383,10 +397,9 @@
     "log_lookback_hours": 12
   },
   "trading_schedule": {
-    "_comment": "交易时段定时任务（web/backend/job_scripts/）的默认触发时间；实际时间以后端调度器 scheduler_state.json 为准，CLI --time 可覆盖。intraday 是 09:30~14:55 每分钟。",
-    "morning": "09:25",
-    "intraday": "09:30-14:55",
-    "noon": "14:00",
+    "_comment": "交易时段定时任务（web/backend/job_scripts/）的默认触发时间；实际时间以后端调度器 scheduler_state.json 为准，CLI --time 可覆盖。intraday 是 09:15~14:55 每分钟（含 9:15 集合竞价报单首拍）。morning 已并入 intraday，保留仅为兼容读档。",
+    "morning": "09:15",
+    "intraday": "09:15-14:55",
     "tail": "14:56",
     "postmarket": "18:00",
     "nightly": "20:00"

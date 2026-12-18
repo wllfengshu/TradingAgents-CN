@@ -8,7 +8,7 @@ from test.order_management.test.conftest import FakeDB, FakeQMT, make_position
 
 
 def _make_executor(price_map, fake_db, positions=None, capital=10_000_000):
-    exe = XtQuantExecutor(qmt_util=FakeQMT(price_map, positions=positions, capital=capital), allow_mock=True)
+    exe = XtQuantExecutor(qmt_util=FakeQMT(price_map, positions=positions, capital=capital))
     exe._db_service = fake_db
     return exe
 
@@ -78,7 +78,7 @@ def test_executor_error_paths(real_price_map, fake_db):
         def get_realtime_quote(self, codes):
             raise RuntimeError("down")
 
-    exe = XtQuantExecutor(qmt_util=Boom(real_price_map), allow_mock=True)
+    exe = XtQuantExecutor(qmt_util=Boom(real_price_map))
     exe._db_service = fake_db
     assert exe.get_account_info() is None
     assert exe.get_positions() is None

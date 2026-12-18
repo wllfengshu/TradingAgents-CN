@@ -6,15 +6,16 @@
 双均线防御选项，见 book_codes.py 的改动说明）；2026-12-10 起也不再买政金债
 （波动太小，对低波整体收益没有实质贡献）——黄金不达标，直接平分给 30 年/
 10 年国债（各 +15%，变成 50%/50%）。
-趋势：经典金叉/死叉双均线状态——20 日均线 > 60 日均线。不要求收盘同时站上
-20 日均线，只看两条均线谁在上面；20 日线从下方穿到上方那天开始算达标（金
-叉），直到 20 日线又跌回 60 日线下方（死叉）才不达标，不受收盘单日回落影响。
+黄金机动 30% 趋势（2026-12-18，方案 A）：
+  大方向 20 日均线 > 60 日均线（死叉出场）；均线仍多头时，收盘连续 N 日（默认
+  2，见 book_regime.gold_price_confirm_days）跌破 20 日均线也出场；重新进场需
+  连续 N 日收盘站上 20 日均线。单日跌破短均线不触发（N≥2）。
 
-双均线状态这个原始值来自 factor_management.factors_low（LowFactors）；本文件
+原始值来自 factor_management.factors_low（LowFactors.gold_sleeve_ok）；本文件
 只做"选哪个标的、配多少权重"这个决策。
 
-2026-12-10 去掉了黄金止损+买回冷却——没有任何回测依据支撑这条规则，黄金现在
-完全只看上面的双均线状态。
+2026-12-10 去掉了黄金止损+买回冷却——没有任何回测依据支撑那条规则；账户层仍
+保留 gold_hard_stop_pct 硬止损（pipeline），与本处趋势过滤并列。
 
 2026-12-12：三档权重改为可配置（`book_regime.low_vol_bond30_weight` /
 `low_vol_bond10_weight` / `low_vol_sleeve_weight`），之前硬编码在下面这三个
@@ -60,7 +61,7 @@ def _defense_trend_ok(
     code: str,
     params: Optional[dict] = None,
 ) -> bool:
-    """经典金叉/死叉双均线状态：20 日均线 > 60 日均线。历史不够则不达标。"""
+    """低波机动仓黄金是否达标：双均线多头 + 连续 N 日价在短均线上方（方案 A）。"""
     from zstock.strategy_management.market_book import is_ready, resolve_book_cfg
 
     series = list(closes.get(code) or [])
@@ -70,7 +71,13 @@ def _defense_trend_ok(
     cfg = resolve_book_cfg(params)
     short_n = int(cfg.get("gold_ma_short", 20) or 20)
     trend_n = int(cfg.get("gold_ma_trend", 60) or 60)
-    return LowFactors.dual_ma_trend(series, i, short_n, trend_n) is True
+    confirm = int(cfg.get("gold_price_confirm_days", 2) or 0)
+    return (
+        LowFactors.gold_sleeve_ok(
+            series, i, short_n, trend_n, price_confirm_days=confirm
+        )
+        is True
+    )
 
 
 def _has_price_history(closes: Dict[str, Sequence[float]], code: str) -> bool:

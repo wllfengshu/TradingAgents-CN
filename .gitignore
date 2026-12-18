@@ -33,7 +33,6 @@ frontend/.env*
 !frontend/tsconfig*.json
 !frontend/.eslintrc*
 !frontend/.prettier*
-backend
 
 # 系统文件
 .DS_Store
@@ -290,3 +289,9 @@ zstock/data_management/script/output/**/scheduler_state.json
 zstock/monitor_management/script/output/**/scheduler_state.json
 zstock/strategy_management/script/output/runtime_state.json
 web/backend/job_scripts/output/**/scheduler_state.json
+/.tmp_list_all_orders.py
+/.tmp_mongo_orders_audit_cleanup.py
+/.tmp_query_orders.py
+/.tmp_cleanup_zombie_orders.py
+/.tmp_clear_all_orders.py
+/.tmp_delete_today_orders.py

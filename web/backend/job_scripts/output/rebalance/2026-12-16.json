@@ -1,0 +1,11 @@
+{
+  "snapshot_date": "2026-12-16",
+  "execution_date": "2026-12-16",
+  "executed_at": "2026-12-16 18:31:12",
+  "status": "failed",
+  "orders_submitted": 0,
+  "by_code": {
+    "511090": "failed",
+    "511260": "failed"
+  }
+}

@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple
 
 import pandas as pd
+from pymongo.errors import DuplicateKeyError
 
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 
@@ -425,6 +426,13 @@ class DataQueryService:
             changed = int(result.modified_count or 0) + (1 if result.upserted_id is not None else 0)
             logger.debug(f"更新 {collection}: {changed} 条 (upsert={upsert})")
             return changed
+        except DuplicateKeyError as e:
+            logger.info(
+                "更新冲突（多为 order_id 幂等/并发 upsert） %s: %s",
+                collection,
+                str(e)[:240],
+            )
+            raise
         except Exception as e:
             logger.error(f"更新失败 {collection}: {e}")
             raise

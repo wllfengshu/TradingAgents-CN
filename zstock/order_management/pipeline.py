@@ -16,7 +16,7 @@
 1. 订单生成：目标持仓 → 订单列表（自动补行情/持仓/资金）
 2. 策略执行：根据时间选择执行策略
 3. 订单提交：通过 XtQuant 提交订单
-4. 对账：目标股数 vs 券商实际持仓
+4. （可选）目标股数 vs 券商对账；默认关闭，收盘后由 Web 盘后复盘 + 日结摘要做影子跟踪
 
 职责边界：本层只做"单次下单执行"。"开盘后每 5 分钟日内风控、14:00 重挂、
 14:50 撤单买回直到收盘"这套**日内编排**在 web/backend/order_session.py，
@@ -34,6 +34,44 @@ from .broker import XtQuantExecutor
 from .timing import ExecutionStrategy
 
 logger = logging.getLogger(__name__)
+
+_EXEC_MODE_LABEL = {
+    "twap_buy": "连续竞价 TWAP（先卖后买、买单拆多批）",
+    "auction_sell": "开盘集合竞价",
+    "final_buy": "收盘集合竞价",
+    "closed": "休市/静默期（不接收申报）",
+}
+
+
+def _format_submission_error(
+    *,
+    exec_report: Dict,
+    current_strategy: str,
+    submitted_count: int,
+    reused_count: int,
+    deferred_count: int,
+    failed_count: int,
+    orders_generated: int,
+) -> str:
+    """给人看的提交失败说明（避免仅露出 twap_buy 等内部代号）。"""
+    mode = _EXEC_MODE_LABEL.get(current_strategy, current_strategy)
+    details = list(exec_report.get("failure_details") or [])
+    if failed_count > 0:
+        lines = [
+            f"有 {failed_count} 只标的未完整提交委托（执行方式：{mode}）",
+            f"本轮统计：新提交 {submitted_count} 笔、复用已有委托 {reused_count} 笔、"
+            f"推迟 {deferred_count} 笔",
+        ]
+        if details:
+            lines.append("原因：")
+            lines.extend(f"- {d}" for d in details[:8])
+        return "\n".join(lines)
+    if deferred_count > 0:
+        return (
+            f"本时段推迟 {deferred_count} 笔委托未提交（{mode}）；"
+            f"已新提交 {submitted_count} 笔"
+        )
+    return f"已生成 {orders_generated} 笔订单但未新提交任何委托（{mode}）"
 
 
 def _volume_map(frame: pd.DataFrame) -> Dict[str, int]:
@@ -63,17 +101,17 @@ class OrderManagementPipeline:
         xtquant_executor=None,
         trade_settlement=None,
         execution_strategy=None,
-        allow_mock: bool = False,
         database_service=None,
         settle_poll_rounds: int = 2,
         settle_poll_interval_seconds: float = 2.0,
-        reconcile_after_execution: bool = True,
+        reconcile_after_execution: bool = False,
+        suppress_failure_alerts: bool = False,
     ):
         if order_generator is None:
             order_generator = OrderGenerator()
 
         if xtquant_executor is None:
-            xtquant_executor = XtQuantExecutor(allow_mock=allow_mock)
+            xtquant_executor = XtQuantExecutor()
 
         if trade_settlement is None:
             trade_settlement = TradeSettlement()
@@ -81,7 +119,6 @@ class OrderManagementPipeline:
         if execution_strategy is None:
             execution_strategy = ExecutionStrategy()
 
-        self.allow_mock = allow_mock
         self._database_service = database_service
         self._order_generator = order_generator
         self._xtquant_executor = xtquant_executor
@@ -97,13 +134,11 @@ class OrderManagementPipeline:
         # 给成交回报一点时间落地（测试传0跳过，不受真实sleep拖慢既有用例）。
         self._settle_poll_rounds = int(settle_poll_rounds)
         self._settle_poll_interval_seconds = float(settle_poll_interval_seconds)
-        # 2026-12-17 新增：早盘定点任务（09:25）只负责"生成订单 + 提交委托"，
-        # 判定标准是委托提交结果；成交是否落地交给收盘后的复盘/对账链路。
-        # 传 False 时跳过第五步对账，同时跳过仅为对账服务的成交回报等待，
-        # 对账状态标 skipped——否则刚提交、还没成交的持仓偏差必然把一次
-        # 正常下单判成 failed 并触发实时告警（见 _alert_if_needed）。
-        # 默认 True：「订单」页等其它调用方仍保留原来的对账口径。
+        # 默认 False：提交后立刻按股数对账会在未成交时误报偏差；收盘核对由
+        # 18:00 盘后复盘（影子权重 vs 实盘）承担。仅测试或特殊场景传 True。
         self._reconcile_after_execution = bool(reconcile_after_execution)
+        # 早盘等场景由任务自己的企微收口推送，避免与 alert_session 汇总重复一条。
+        self._suppress_failure_alerts = bool(suppress_failure_alerts)
 
         logger.info("OrderManagementPipeline 初始化完成")
 
@@ -151,6 +186,8 @@ class OrderManagementPipeline:
         return summary
 
     async def _alert_if_needed(self, summary: Dict) -> None:
+        if getattr(self, "_suppress_failure_alerts", False):
+            return
         status = summary.get("status")
         stats = summary.get("statistics") or {}
         reconcile_status = stats.get("reconciliation_status")
@@ -199,12 +236,6 @@ class OrderManagementPipeline:
             return {"status": "no_target", "error": "目标持仓为空"}
 
         try:
-            if getattr(self._xtquant_executor, "mock_mode", False) and not self.allow_mock:
-                return {
-                    "status": "failed",
-                    "error": "当前为 Mock 客户端，拒绝下单。纸面测试请 OrderManagementPipeline(allow_mock=True)",
-                }
-
             account_info = self._xtquant_executor.get_account_info() or {}
             available_cash = None
             if total_capital is None:
@@ -451,17 +482,28 @@ class OrderManagementPipeline:
 
             cash = float((account_info or {}).get("cash", 0.0) or 0.0)
             total_value = float((account_info or {}).get("total_value", 0.0) or 0.0)
+            exec_report = results.get("execution_report") or exec_report
             if failed_count > 0:
                 status = "failed"
-                error = (
-                    f"有 {failed_count} 笔订单提交失败（策略={current_strategy}，"
-                    f"提交 {submitted_count}，推迟 {deferred_count}）"
+                error = _format_submission_error(
+                    exec_report=exec_report,
+                    current_strategy=current_strategy,
+                    submitted_count=submitted_count,
+                    reused_count=reused_count,
+                    deferred_count=deferred_count,
+                    failed_count=failed_count,
+                    orders_generated=len(orders),
                 )
             elif deferred_count > 0:
                 status = "partial"
-                error = (
-                    f"本时段推迟 {deferred_count} 笔订单未提交（策略={current_strategy}，"
-                    f"已提交 {submitted_count}），需连续竞价或尾盘再跑"
+                error = _format_submission_error(
+                    exec_report=exec_report,
+                    current_strategy=current_strategy,
+                    submitted_count=submitted_count,
+                    reused_count=reused_count,
+                    deferred_count=deferred_count,
+                    failed_count=0,
+                    orders_generated=len(orders),
                 )
             elif submitted_count > 0 or reused_count > 0 or len(orders) == 0:
                 # 幂等重跑：全部命中已有委托时 submitted=0、reused>0，含义是
@@ -470,7 +512,15 @@ class OrderManagementPipeline:
                 error = None
             else:
                 status = "failed"
-                error = f"已生成 {len(orders)} 笔订单但提交 0 笔（策略={current_strategy}）"
+                error = _format_submission_error(
+                    exec_report=exec_report,
+                    current_strategy=current_strategy,
+                    submitted_count=submitted_count,
+                    reused_count=reused_count,
+                    deferred_count=deferred_count,
+                    failed_count=0,
+                    orders_generated=len(orders),
+                )
 
             reconcile = results.get("reconciliation") or {}
             reconciliation_status = reconcile.get("status", "error")

@@ -7,9 +7,9 @@
 
 买入没有宽限：新候选当天不达标（动量转负/跑输指数）就不能入选。已经持有的
 有 `industry_exit_confirm_days`（默认 2）天确认期：要连续不达标满这个天数才
-真退出，避免一天的噪音就被换出去又换回来，白出一笔手续费。这个确认期只看
-动量和相对强度，不影响 `industry_exit_below_ma20`（默认关闭）那条独立的
-均线检查。
+真退出。持有侧 `industry_exit_below_ma20`：均线仍多头时，收盘连续 N 日跌破
+MA20 也退出（新仓不要求站上 MA20 才买）。`industry_cluster_cap_enabled`：
+粗分主题簇内同时持有不超过 `industry_cluster_max_per_group` 只。
 
 2026-12-10 删除了这里曾经算的"国债兜底"：调用方 combine_by_light 只认
 INDUSTRY_ETFS 这个集合里的代码，国债不在其中，之前这里算出的国债权重从来没
@@ -30,9 +30,56 @@ from zstock.common.book_codes import BOOK_OHLCV_CODES
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 from zstock.data_management.query_service import get_data_query_service
 from zstock.factor_management.factors_etf import EtfFactors
+from zstock.strategy_management.strategy_etf.clusters import (
+    apply_cluster_cap,
+    resolve_cluster_of,
+)
 from zstock.strategy_management.strategy_etf.rankers import combo_rank_scores
 
 logger = logging.getLogger(__name__)
+
+
+def _consecutive_close_below_ma(
+    series: Sequence[float],
+    i: int,
+    ma_window: int,
+    confirm_days: int,
+) -> bool:
+    """截至 i（含）是否已连续 confirm_days 日收盘低于 ma_window 日均线。"""
+    if confirm_days <= 0 or i < 0:
+        return False
+    streak = 0
+    for j in range(i, -1, -1):
+        above = EtfFactors.etf_above_ma(series, j, ma_window)
+        if above is False:
+            streak += 1
+            if streak >= confirm_days:
+                return True
+        elif above is True:
+            break
+        else:
+            break
+    return False
+
+
+def _held_ma20_exit_triggered(
+    closes: Dict[str, Sequence[float]],
+    code: str,
+    *,
+    held_set: set,
+    ma_window: int,
+    confirm_days: int,
+    enabled: bool,
+) -> bool:
+    if not enabled or confirm_days <= 0 or code not in held_set:
+        return False
+    series = closes.get(code) or []
+    from zstock.strategy_management.market_book import end_i
+
+    i = end_i(closes, code)
+    if i < 0:
+        return False
+    return _consecutive_close_below_ma(series, i, ma_window, confirm_days)
 
 
 def _mom_rel_gate_passed(
@@ -134,6 +181,10 @@ def industry_targets(
     # 不用动。
     narrow_cap = float(cfg.get("industry_narrow_max_weight", 0.30))
     exit_ma20 = bool(cfg.get("industry_exit_below_ma20", False))
+    ma20_window = int(cfg.get("gold_ma_short", 20) or 20)
+    ma20_confirm = int(cfg.get("industry_exit_below_ma20_confirm_days", 2) or 0)
+    cluster_of = resolve_cluster_of(params)
+    cluster_cap = int(cfg.get("industry_cluster_max_per_group", 2) or 2)
     index_code = str(cfg.get("index_code") or "399300")
     # 2026-12-12 新增（默认关闭，不改变现有生产行为）：排序分改用"等权排名
     # 组合分"（纯动量 + 风险调整动量 + 趋势稳定度，三者当天横截面百分位排名
@@ -159,7 +210,8 @@ def industry_targets(
     )
     if not any(closes.get(code) for code in industry_etfs):
         return {}
-    held_set = [code for code in (held or []) if code in industry_etfs]
+    held_list = [code for code in (held or []) if code in industry_etfs]
+    held_set = set(held_list)
     index_series = closes.get(index_code) or []
     index_i = end_i(closes, index_code)
     index_ret = (
@@ -184,6 +236,15 @@ def industry_targets(
             continue
         if not is_ready(closes, code, i, params=params):
             continue
+        if _held_ma20_exit_triggered(
+            closes,
+            code,
+            held_set=held_set,
+            ma_window=ma20_window,
+            confirm_days=ma20_confirm,
+            enabled=exit_ma20,
+        ):
+            continue
         etf_ret = EtfFactors.etf_mom(series, i, mom_window)
         mom_positive = etf_ret is not None and etf_ret > 0
         if mom_positive:
@@ -207,33 +268,47 @@ def industry_targets(
                 if fail_streak < exit_confirm_days:
                     ranked.append((0.0, code))
             continue
-        if exit_ma20:
-            above = EtfFactors.etf_above_ma(series, i, 20)
-            if above is False:
-                continue
         score = combo_rank.get(code, 0.0) if rank_score_mode == "combo" else float(etf_ret)
         ranked.append((score, code))
     ranked.sort(reverse=True)
     chosen = pick_codes(
-        ranked, held_set, top_n=top_n, rank_buffer=rank_buffer
+        ranked, held_list, top_n=top_n, rank_buffer=rank_buffer
     )
-    if exit_ma20:
-        filtered = []
-        for code in chosen:
-            series = closes.get(code) or []
-            i = end_i(closes, code)
-            above = EtfFactors.etf_above_ma(series, i, 20)
-            if above is False:
-                continue
-            filtered.append(code)
-        chosen = filtered
+    if cluster_of:
+        chosen = apply_cluster_cap(
+            chosen,
+            ranked,
+            top_n=top_n,
+            cluster_of=cluster_of,
+            max_per_cluster=cluster_cap,
+        )
     if protected_set:
-        # 最短持有：不管门槛/排名/exit_ma20 判断的结果如何，强制留住——这里
-        # 是唯一一处无条件覆盖，和 exclude（止损）互不冲突（protected_set
-        # 已经在上面和排除止损后的 industry_etfs 做过交集）。
+        # 最短持有：强制留住；但持有侧 MA20 连续下破已触发则不再保护（同止损
+        # 优先级：风控出场 > 最短持有）。
+        ma20_exited = {
+            code
+            for code in held_set
+            if _held_ma20_exit_triggered(
+                closes,
+                code,
+                held_set=held_set,
+                ma_window=ma20_window,
+                confirm_days=ma20_confirm,
+                enabled=exit_ma20,
+            )
+        }
+        protected_set -= ma20_exited
         for code in protected_set:
             if code not in chosen:
                 chosen.append(code)
+        if cluster_of:
+            chosen = apply_cluster_cap(
+                chosen,
+                ranked,
+                top_n=top_n,
+                cluster_of=cluster_of,
+                max_per_cluster=cluster_cap,
+            )
     if not chosen:
         return {}
 

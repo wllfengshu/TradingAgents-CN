@@ -177,21 +177,14 @@ class QMTClientFactory:
 class XtQuantExecutor:
     """XtQuant 执行器：提交/查询/撤单，代码统一转为 QMT 格式。"""
 
-    def __init__(self, qmt_util=None, allow_mock: bool = False):
+    def __init__(self, qmt_util=None):
         self._db_service = None
-        self.allow_mock = allow_mock
 
         if qmt_util is None:
             qmt_util = QMTClientFactory.create()
 
         self._qmt_util = qmt_util
-        from zstock.common.utils.qmt_util import QMTUtil
-
-        # 注入的测试客户端默认视为纸面；真 QMTUtil 只有显式 mock_mode 才是纸面。
-        self.mock_mode = (not isinstance(qmt_util, QMTUtil)) or bool(
-            getattr(qmt_util, "mock_mode", False)
-        )
-        logger.info("XtQuantExecutor 初始化完成 mock=%s", self.mock_mode)
+        logger.info("XtQuantExecutor 初始化完成")
 
     def _db(self):
         if self._db_service is None:
@@ -204,7 +197,11 @@ class XtQuantExecutor:
         return to_qmt_code(normalize_code(stock_code))
 
     def _ensure_limit_price(self, order: Order, broker_code: str) -> None:
-        """所有申报都用限价。缺价时用最新价；价格裁剪到涨跌停区间（含涨停价排队买/跌停价排队卖）。"""
+        """所有申报都用限价。缺价时用最新价；价格裁剪到涨跌停区间。
+
+        实盘风控（09:25 早盘 / 盘中 / 14:00 午盘 / 14:56 盘尾 / 控制台下单共用）：
+        跌停不买（买）、涨停不卖（卖）。封板时拒绝申报并在 limit_blocks 留痕。
+        """
         from zstock.common.utils.common_utils import clamp_price_to_limits
 
         order.price_type = "limit"
@@ -243,6 +240,38 @@ class XtQuantExecutor:
                             "open": open_px,
                             "last": last_px,
                             "lowLimit": quote.get("lowLimit"),
+                            "order_id": order.order_id,
+                        },
+                    )
+                except Exception:
+                    logger.debug("LIMIT_BLOCK 落盘失败", exc_info=True)
+                order.price = None
+                return
+        elif order.direction == "sell":
+            from zstock.common.utils.common_utils import quote_at_limit_up_for_sell
+
+            if quote_at_limit_up_for_sell(broker_code, quote):
+                open_px = quote.get("open")
+                last_px = quote.get("lastPrice")
+                logger.error(
+                    "❌ %s 开盘/现价在涨停（open=%s last=%s high=%s），拒绝卖出",
+                    broker_code,
+                    open_px,
+                    last_px,
+                    quote.get("highLimit"),
+                )
+                try:
+                    from web.backend.limit_order_audit import record_limit_block
+
+                    pure = normalize_code(order.stock_code or broker_code.split(".")[0])
+                    record_limit_block(
+                        code=pure,
+                        side="sell",
+                        reason="涨停不卖",
+                        extra={
+                            "open": open_px,
+                            "last": last_px,
+                            "highLimit": quote.get("highLimit"),
                             "order_id": order.order_id,
                         },
                     )
@@ -332,7 +361,16 @@ class XtQuantExecutor:
             # 并发抢占冲突（撞唯一索引）或其它写入异常，都当"没抢到"处理，
             # 不能把这类异常当成"提交异常"直接吞掉返回 None——那样会掩盖
             # 真实的并发冲突信号。
-            logger.warning("⚠️ 抢占订单 %s 失败，按已被占用处理: %s", order.order_id, e)
+            msg = str(e)
+            if "duplicate key" in msg.lower() or "E11000" in msg:
+                logger.info(
+                    "订单 %s 当日记录已存在（幂等复用），按已被占用处理",
+                    order.order_id,
+                )
+            else:
+                logger.warning(
+                    "⚠️ 抢占订单 %s 失败，按已被占用处理: %s", order.order_id, e
+                )
             claimed = 0
 
         if not claimed:
@@ -342,6 +380,14 @@ class XtQuantExecutor:
             if existing:
                 xt_id = existing.get("xt_order_id")
                 existing_status = existing.get("status")
+                if existing_status in ("pending_cancel", "cancel_failed"):
+                    logger.error(
+                        "订单 %s 状态为 %s，不可复用为有效委托",
+                        order.order_id,
+                        existing_status,
+                    )
+                    _submit_reused.set(False)
+                    return None
                 if xt_id not in (None, "", 0):
                     logger.warning(
                         "⚠️ 订单 %s 已有桥序号 %s (status=%s)，跳过重发",
@@ -1004,12 +1050,15 @@ class XtQuantExecutor:
                 last = float(tick.get("lastPrice") or 0.0)
                 high = float(tick.get("highLimit") or 0.0)
                 low = float(tick.get("lowLimit") or 0.0)
+                # 开盘价：早盘首拍/补发按开盘价定限价时需要
+                open_px = float(tick.get("open") or 0.0)
             except (TypeError, ValueError):
                 continue
             out[normalize_code(pure)] = {
                 "lastPrice": last,
                 "highLimit": high,
                 "lowLimit": low,
+                "open": open_px,
             }
         return out
 

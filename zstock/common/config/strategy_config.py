@@ -180,8 +180,21 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "industry_min_positive_mom": int(br.get("industry_min_positive_mom", 2)),
         "industry_narrow_max_weight": float(br.get("industry_narrow_max_weight", 0.30)),
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
+        "industry_exit_below_ma20_confirm_days": int(
+            br.get("industry_exit_below_ma20_confirm_days", 2) or 0
+        ),
+        "industry_cluster_cap_enabled": bool(
+            br.get("industry_cluster_cap_enabled", False)
+        ),
+        "industry_cluster_max_per_group": int(
+            br.get("industry_cluster_max_per_group", 2) or 2
+        ),
+        "industry_etf_clusters": br.get("industry_etf_clusters"),
         "gold_ma_short": int(br.get("gold_ma_short", 20) or 20),
         "gold_ma_trend": int(br.get("gold_ma_trend", 60) or 60),
+        # 2026-12-18：低波黄金 30% 机动档——收盘连续 N 日跌破/站上短均线才
+        # 出场/进场（方案 A）；0 表示仅双均线、不做价格确认。
+        "gold_price_confirm_days": int(br.get("gold_price_confirm_days", 2) or 0),
         "etf_hard_stop_enabled": bool(br.get("etf_hard_stop_enabled", True)),
         "etf_hard_stop_pct": float(br.get("etf_hard_stop_pct", -0.06) or -0.06),
         "rebalance_every_days": int(br.get("rebalance_every_days", 0) or 0),

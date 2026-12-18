@@ -12,6 +12,59 @@ from zstock.monitor_management.script import premarket_review as pr
 
 # --------------------------------------------------------------- build_prompt --
 
+def test_build_prompt_includes_strategy_and_signal_date():
+    text = pr.build_prompt(
+        {
+            "available": True,
+            "trade_date": "2026-12-17",
+            "signal_trade_date": "2026-12-16",
+            "market_grade": "red",
+            "book_state": "defense",
+            "regime": "reversal",
+            "holdings": [{"code": "511090", "weight": 0.5}, {"code": "511260", "weight": 0.5}],
+            "stale_days": 1,
+        },
+        {
+            "nightly_scheduler": {"available": True, "enabled": True, "last_run": "t", "last_status": "ok", "last_message": ""},
+            "nightly_log_errors": {"available": True, "file": "a.log", "stale": False, "lines": []},
+            "web_backend_errors": {"available": True, "lines": []},
+            "qmt_bridge": {"available": True, "events": []},
+            "trading_tasks": {"available": True, "tasks": {"morning": {"available": True, "enabled": True}}},
+            "log_date": "2026-12-16",
+        },
+        {"available": True, "items": []},
+    )
+    assert "策略核心" in text
+    assert "signal_trade_date" in text
+    assert "511090" in text
+    assert "2.5 今日定时任务" in text
+
+
+
+def test_build_prompt_includes_rules_section():
+    rules = {
+        "pass_count": 1,
+        "warn_count": 0,
+        "fail_count": 1,
+        "risk_floor": "high",
+        "checks": [{"status": "fail", "name": "signal", "detail": "落后"}],
+        "nightly_log_filter": {"filtered_after": "2026-12-16 20:00:00"},
+    }
+    text = pr.build_prompt(
+        {"available": True, "trade_date": "2026-12-17", "holdings": []},
+        {"nightly_scheduler": {"available": False, "error": "x"},
+         "nightly_log_errors": {"available": True, "file": "n.log", "stale": False,
+                                  "lines": [], "filtered_after": "2026-12-16 20:00:00"},
+         "web_backend_errors": {"available": False, "error": "x"},
+         "qmt_bridge": {"available": False, "error": "x"}},
+        {"available": True, "items": []},
+        rules=rules,
+    )
+    assert "0.5 规则引擎" in text
+    assert "risk_floor=high" in text
+    assert "2026-12-16 20:00:00" in text
+
+
 def test_build_prompt_flags_missing_targets():
     text = pr.build_prompt(
         {"available": False, "error": "没有影子账"},
@@ -126,7 +179,7 @@ def test_run_pushes_when_risk_above_threshold(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         llm_client, "analyze",
-        lambda prompt, timeout=60.0: {
+        lambda prompt, timeout=60.0, system_prompt=None: {
             "risk_level": "high", "summary": "s", "issues": ["i"], "recommendation": "r",
         },
     )
@@ -140,7 +193,8 @@ def test_run_pushes_when_risk_above_threshold(tmp_path, monkeypatch):
     assert (tmp_path / f"{result['generated_at'][:10]}.md").is_file()
 
 
-def test_run_skips_push_when_risk_below_threshold(tmp_path, monkeypatch):
+def test_run_pushes_when_risk_low(tmp_path, monkeypatch):
+    """2026-12-17：盘前体检分析成功即推企微，不再按 risk_level 阈值过滤。"""
     monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(
         pr, "_load_config",
@@ -153,17 +207,22 @@ def test_run_skips_push_when_risk_below_threshold(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         llm_client, "analyze",
-        lambda prompt, timeout=60.0: {
-            "risk_level": "low", "summary": "s", "issues": [], "recommendation": "一切正常",
+        lambda prompt, timeout=60.0, system_prompt=None: {
+            "risk_level": "low",
+            "summary": "s",
+            "issues": [],
+            "recommendation": "一切正常",
+            "strategy_readout": "红灯防守对齐债基",
+            "premarket_actions": ["确认 QMT 桥"],
         },
     )
     sent = []
     monkeypatch.setattr(wecom_sender, "send_markdown", lambda content: sent.append(content))
 
     result = pr.run()
-    assert result["pushed"] is False
-    assert sent == []
-    assert "低于阈值" in result["push_skip_reason"]
+    assert result["pushed"] is True
+    assert sent
+    assert "策略解读" in sent[0]
 
 
 def test_run_skips_llm_gracefully_when_unavailable(tmp_path, monkeypatch):
@@ -176,7 +235,7 @@ def test_run_skips_llm_gracefully_when_unavailable(tmp_path, monkeypatch):
 
     import zstock.monitor_management.llm_client as llm_client
 
-    def _raise(prompt, timeout=60.0):
+    def _raise(prompt, timeout=60.0, system_prompt=None):
         raise llm_client.LLMUnavailable("未配置 DEEPSEEK_API_KEY")
 
     monkeypatch.setattr(llm_client, "analyze", _raise)
@@ -245,7 +304,7 @@ def test_run_logs_every_step_payload(tmp_path, monkeypatch, caplog):
 
     monkeypatch.setattr(
         llm_client, "analyze",
-        lambda prompt, timeout=60.0: {
+        lambda prompt, timeout=60.0, system_prompt=None: {
             "risk_level": "high", "summary": "AI摘要",
             "issues": ["一个问题"], "recommendation": "建议",
         },
@@ -284,7 +343,7 @@ def test_run_no_push_flag_skips_wecom_even_with_high_risk(tmp_path, monkeypatch)
 
     monkeypatch.setattr(
         llm_client, "analyze",
-        lambda prompt, timeout=60.0: {"risk_level": "high", "summary": "s", "issues": [], "recommendation": "r"},
+        lambda prompt, timeout=60.0, system_prompt=None: {"risk_level": "high", "summary": "s", "issues": [], "recommendation": "r"},
     )
 
     def _should_not_be_called(content):

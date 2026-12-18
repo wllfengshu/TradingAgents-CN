@@ -10,21 +10,17 @@ from zstock.order_management.broker import XtQuantExecutor
 from test.order_management.test.conftest import FakeQMT, make_position
 
 
-def _pipe(price_map, fake_db, positions=None, capital=10_000_000, allow_mock=True, mock_mode=None):
+def _pipe(price_map, fake_db, positions=None, capital=10_000_000):
     gen = OrderGenerator()
     exe = XtQuantExecutor(
         qmt_util=FakeQMT(price_map, positions=positions or [], capital=capital),
-        allow_mock=allow_mock,
     )
     exe._db_service = fake_db
-    if mock_mode is not None:
-        exe.mock_mode = mock_mode
     return OrderManagementPipeline(
         order_generator=gen,
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
         execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
-        allow_mock=allow_mock,
         database_service=fake_db,
     )
 
@@ -34,14 +30,6 @@ async def test_empty_target_is_no_target(real_price_map, fake_db):
     pipe = _pipe(real_price_map, fake_db)
     out = await pipe.execute_full_pipeline(pd.DataFrame())
     assert out["status"] == "no_target"
-
-
-@pytest.mark.asyncio
-async def test_mock_without_allow_is_failed(real_price_map, fake_db, target_holdings):
-    pipe = _pipe(real_price_map, fake_db, allow_mock=False, mock_mode=True)
-    out = await pipe.execute_full_pipeline(target_holdings, trade_date="2024-01-02")
-    assert out["status"] == "failed"
-    assert "Mock" in out["error"]
 
 
 @pytest.mark.asyncio
@@ -155,14 +143,13 @@ async def test_broker_positions_none_stops(target_holdings, real_price_map, fake
             return None
 
     gen = OrderGenerator()
-    exe = XtQuantExecutor(qmt_util=NonePos(real_price_map), allow_mock=True)
+    exe = XtQuantExecutor(qmt_util=NonePos(real_price_map))
     exe._db_service = fake_db
     pipe = OrderManagementPipeline(
         order_generator=gen,
         xtquant_executor=exe,
         trade_settlement=TradeSettlement(),
         execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
-        allow_mock=True,
         database_service=fake_db,
     )
     out = await pipe.execute_full_pipeline(target_holdings, trade_date="2024-01-02")
@@ -176,10 +163,8 @@ def test_default_ctor_uses_injected_deps(monkeypatch, real_price_map, fake_db):
     )
     monkeypatch.setattr(
         "zstock.order_management.pipeline.XtQuantExecutor",
-        lambda allow_mock=False: XtQuantExecutor(
-            qmt_util=FakeQMT(real_price_map), allow_mock=True
-        ),
+        lambda: XtQuantExecutor(qmt_util=FakeQMT(real_price_map)),
     )
-    pipe = OrderManagementPipeline(allow_mock=True)
+    pipe = OrderManagementPipeline()
     assert pipe._order_generator is not None
     assert pipe._xtquant_executor is not None

@@ -59,7 +59,12 @@ def _dashscope_config() -> Optional[Dict[str, str]]:
     return {"api_key": api_key, "base_url": base_url, "model": model}
 
 
-def analyze(prompt: str, *, timeout: float = 60.0) -> Dict[str, Any]:
+def analyze(
+    prompt: str,
+    *,
+    timeout: float = 60.0,
+    system_prompt: Optional[str] = None,
+) -> Dict[str, Any]:
     """调一次阿里百炼 chat completion，解析出固定结构的 JSON。
 
     没配置 DASHSCOPE_API_KEY、请求失败、或者模型没按格式回复，都抛
@@ -103,7 +108,7 @@ def analyze(prompt: str, *, timeout: float = 60.0) -> Dict[str, Any]:
     body = {
         "model": cfg["model"],
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.2,
@@ -185,6 +190,8 @@ def analyze(prompt: str, *, timeout: float = 60.0) -> Dict[str, Any]:
         "summary": str(parsed.get("summary") or ""),
         "issues": [str(x) for x in (parsed.get("issues") or [])],
         "recommendation": str(parsed.get("recommendation") or ""),
+        "strategy_readout": str(parsed.get("strategy_readout") or ""),
+        "premarket_actions": [str(x) for x in (parsed.get("premarket_actions") or [])],
     }
     _record_ai(
         status="ok",

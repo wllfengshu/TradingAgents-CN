@@ -12,7 +12,7 @@
 | 维度 | 评级 | 说明 |
 |------|------|------|
 | 架构分层 | **A-** | 数据→因子→策略→执行清晰；Web 编排与 `zstock` 核心边界明确 |
-| 实盘一致性 | **B+** | 影子账为下单单一数据源；API 与 09:27 路径已对齐；仍依赖夜跑成功与日历语义 |
+| 实盘一致性 | **B+** | 影子账为下单单一数据源；API 与 09:25 早盘路径已对齐（`pipeline_for_shadow_live_submit`）；仍依赖夜跑成功与日历语义 |
 | 数据管道 | **B** | 夜跑链路完整；stockdb GUI 与 Windows 特化较强 |
 | 风控与执行 | **B+** | 涨跌停钳制、跌停不买、日内浮盈保护、午盘限价偏移；QMT 状态码需实盘核对 |
 | Web/运维 | **B** | 七任务内嵌调度；**无 API 鉴权**，局域网暴露有风险 |
@@ -171,7 +171,7 @@ web.backend              → FastAPI、7 定时任务、控制台
 | 时刻 | 行为 |
 |------|------|
 | T 日 20:00 夜跑 | 日志 `logs/nightly_pipeline/{T}.log`；影子文件 **`shadow/{下一工作日}.json`**，`signal_trade_date=T` |
-| T+1 日 08:00/09:27/盘中 | 读 **`shadow/{T+1自然日}.json`**，校验 `trade_date` 与文件名一致 |
+| T+1 日 08:00/09:25/盘中 | 读 **`shadow/{T+1自然日}.json`**，校验 `trade_date` 与文件名一致 |
 | 盘前系统日志 | **昨晚** `logs/nightly_pipeline/{T}.log`（`calendar_yesterday`） |
 
 实现锚点：`collectors.py`（`calendar_today` / `label_day_after_signal_day`）、`_base.load_shadow_for_calendar_day`、`signal_service._targets_from_shadow_snapshot`（拒绝 signal 落后于最新行情日）。
@@ -181,8 +181,8 @@ web.backend              → FastAPI、7 定时任务、控制台
 | 任务 | 脚本 | 要点 |
 |------|------|------|
 | 08:00 盘前 | `premarket_0800.py` | `premarket_review`：当天 shadow + 昨晚夜跑日志 + AI/企微 |
-| 09:27 早盘 | `morning_0927.py` | shadow 下单 + rebalance 回执 |
-| 09:30–14:55 | `intraday_0930.py` | 每分钟浮盈保护；缺 shadow 则本 tick 不交易 |
+| 09:25 早盘 | `morning_0927.py`（历史文件名） | shadow 下单、不对账提交、`output/morning/<日>.md` 报告 + rebalance 回执 |
+| 09:30–14:55 | `intraday_0930.py` | 每分钟浮盈保护；**9:30–9:36 首拍** `morning_broker_check` 核对 9:25 单是否进柜台 |
 | 14:00 午盘 | `noon_1400.py` | 撤未成交 + 限价重挂 |
 | 14:56 尾市 | `tail_1456.py` | 避险/撤单逻辑（与文档一致） |
 | 18:00 盘后 | `postmarket_1800.py` | 复盘：shadow + 当日订单 → AI |
@@ -243,9 +243,9 @@ web.backend              → FastAPI、7 定时任务、控制台
 ### 9.1 必须（P0）
 
 - [ ] 连续 **3 个交易日** 夜跑成功：影子文件日期、`signal_trade_date`、持仓非空抽检。
-- [ ] 08:00 / 09:27 在**缺 shadow** 时明确失败且**不下单**（日志可检索）。
-- [ ] 模拟盘跑通：早盘 + 至少一次 `poll_broker_reports` + 对账；核对 xtquant 状态码表。
-- [ ] Web 监听 **127.0.0.1** 或前置鉴权；关闭对公网裸奔的 `mongo_browser` 或加网段限制。
+- [ ] 08:00 / 09:25 在**缺 shadow** 时明确失败且**不下单**（日志 + `output/morning/<日>.md` 可检索）。
+- [ ] 模拟盘跑通：9:25 早盘提交 + **9:30 首拍** `morning_broker_check`；收盘后复盘核对成交；核对 xtquant 状态码表。
+- [ ] Web 建议仅 **127.0.0.1** 监听（鉴权按产品决策可选）。
 - [ ] `python -m pytest test/ -q` **0 failed**（flake 项已修）。
 - [ ] `.env`：Mongo、QMT 桥、企微、LLM 密钥不入库；`.gitignore` 覆盖 `scheduler_state.json` / `runtime_state.json` / web job output。
 
@@ -254,7 +254,7 @@ web.backend              → FastAPI、7 定时任务、控制台
 - [ ] 夜跑与 Web 20:00 **仅单实例**（锁 + 勿重复启动 uvicorn 多进程各启调度器）。
 - [ ] stockdb `数据更新.exe` 超时与告警接入盘前体检关键词。
 - [ ] 跌停不买、涨停排队买：用 `limit_order_audit` JSONL 抽检一周。
-- [ ] 制定「夜跑失败次日」人工 SOP：是否禁止 09:27、是否用手动 shadow 覆盖（当前设计为禁止在线重算下单）。
+- [ ] 制定「夜跑失败次日」人工 SOP：是否禁止 09:25 早盘、是否用手动 shadow 覆盖（当前设计为禁止在线重算下单）。
 
 ### 9.3 目标指标对齐
 
@@ -264,10 +264,12 @@ web.backend              → FastAPI、7 定时任务、控制台
 
 ## 10. 代码层问题（审查发现）
 
+**2026-12-17 已修**：影子账实盘提交统一 `web/backend/job_scripts/_base.pipeline_for_shadow_live_submit`（`reconcile_after_execution=False`、`strategy=twap_buy`、批次间隔 0）；早盘与 `signal_service.execute_orders` 共用；`morning_0927` 按 `run(trade_date)` / 默认日与 **`shadow/{同日}.json`** 一致。
+
 | # | 严重度 | 项 | 位置 |
 |---|--------|-----|------|
-| 1 | 高 | 无 API 鉴权；下单/触发夜跑/Mongo 任意查询 | `main.py` 路由全集 |
-| 2 | 中 | `morning_0927.run(trade_date=...)` 入参未用于读 shadow，仍用 `calendar_today()` | `morning_0927.py` |
+| 1 | 高 | 无 API 鉴权；下单/触发夜跑/Mongo 任意查询（产品决策可不做） | `main.py` 路由全集 |
+| 2 | ~~中~~ | ~~早盘 trade_date 与读 shadow 不一致~~ **已修** | `morning_0927.py` |
 | 3 | 中 | 七任务 cron 与 `OrderSessionRunner`/`POST run_session` 行为重叠，勿双开 | `order_session.py` |
 | 4 | 低 | 夜跑 `NightlyScheduler` 在主事件循环 await，长任务可能拖慢 API | `nightly_2000.py` |
 | 5 | 低 | `_latest_shadow_snapshot` 等 legacy 辅助函数未再被任务调用 | `_base.py` |
@@ -299,7 +301,7 @@ zstock/order_management/broker.py
 zstock/monitor_management/collectors.py
 web/backend/main.py
 web/backend/signal_service.py
-web/backend/job_scripts/_base.py
+web/backend/job_scripts/_base.py（`pipeline_for_shadow_live_submit`）
 web/backend/job_scripts/{premarket_0800,morning_0927,intraday_0930,noon_1400,nightly_2000}.py
 web/backend/routers/{orders,jobs,mongo_browser,data}.py
 ```

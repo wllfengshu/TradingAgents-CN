@@ -63,6 +63,9 @@ class ExecutionStrategy:
         twap_interval_seconds: int = 30,
         settle_poll_rounds: int = 3,
         settle_poll_interval_seconds: float = 2.0,
+        open_auction_mode: bool = False,
+        auction_wide_price: bool = False,
+        buy_cap_at_open: bool = False,
     ):
         """初始化执行策略管理器
 
@@ -80,11 +83,20 @@ class ExecutionStrategy:
                 刚提交的卖单一个机会真正成交，而不是假设立即成交。默认
                 3 轮（测试传 0 跳过，保持既有用例确定性、不受真实sleep拖慢）。
             settle_poll_interval_seconds: 每轮轮询之间的等待秒数，默认 2 秒。
+            open_auction_mode: 早盘 09:15 集合竞价经柜台报单：不轮询等卖单成交，买单不足现金时记推迟。
+            auction_wide_price: 集合竞价宽价报价（09:15~09:25 用）。集合竞价是统一价撮合，
+                报价只决定能否成交、不决定成交价，所以卖单报跌停价、买单报涨停价以保证
+                以开盘价成交（只要开盘价没封死在板上）。缺涨跌停价时退回昨收±10%估算，
+                仍缺则不动原价。涨跌停裁剪由 broker._ensure_limit_price 兜底，不废单。
+            buy_cap_at_open: 买单限价不高于开盘价（min(开盘价, 现价)），用于 9:25 起补发不追高。
         """
+        self.auction_wide_price = bool(auction_wide_price)
+        self.buy_cap_at_open = bool(buy_cap_at_open)
         self.twap_slices = twap_slices
         self.twap_interval_seconds = twap_interval_seconds
         self.settle_poll_rounds = int(settle_poll_rounds)
         self.settle_poll_interval_seconds = float(settle_poll_interval_seconds)
+        self.open_auction_mode = bool(open_auction_mode)
         self.strategy_history = []
         self.execution_stats = {
             'auction_sell_count': 0,
@@ -108,6 +120,13 @@ class ExecutionStrategy:
         if now_dt is None:
             return None
         return now_dt.time()
+
+    def _in_open_auction_silent_window(self) -> bool:
+        """09:25-09:30 交易所主机不收买卖申报（券商柜台可能暂存）。"""
+        now = self._now_local()
+        if now is None:
+            return False
+        return self.MARKET_OPEN_AUCTION_END <= now < self.MARKET_OPEN
 
     def get_current_strategy(self) -> str:
         """
@@ -250,6 +269,65 @@ class ExecutionStrategy:
             pass
         return "submitted" if result else "failed"
 
+    def _reprice_from_open(self, orders: List, executor: object) -> None:
+        """订单重定限价（仅当调用方显式开启，早盘/补发互斥）：
+
+        - auction_wide_price：集合竞价宽价。集合竞价（09:15~09:25）是统一价撮合，
+          报价只决定能否成交、不决定成交价，故卖报跌停价、买报涨停价，保证以开盘价
+          成交（开盘价没封死在板上时）。涨跌停价取行情 highLimit/lowLimit；缺则用
+          昨收×(1±10%) 估算（科创/创业板按 20%，见 limit_ratio）；仍缺则不动原价。
+        - buy_cap_at_open：买单限价封顶 min(开盘价, 现价)，9:25 起补发不追高。
+
+        涨跌停裁剪统一交给 broker._ensure_limit_price（clamp_price_to_limits），
+        这里不裁，避免两处规则不一致；超涨跌停的价会被截到边界，不会变废单。
+        """
+        if not self.auction_wide_price and not self.buy_cap_at_open:
+            return
+        get_quotes = getattr(executor, "get_quote_map", None)
+        if not callable(get_quotes):
+            return
+        codes = sorted({str(getattr(o, "stock_code", "")) for o in orders if getattr(o, "stock_code", "")})
+        if not codes:
+            return
+        try:
+            quotes = get_quotes(codes) or {}
+        except Exception:
+            logger.exception("开盘价重定价取行情失败，沿用订单原价")
+            return
+
+        from zstock.common.utils.common_utils import limit_price, limit_ratio
+
+        for o in orders:
+            code = str(getattr(o, "stock_code", ""))
+            q = quotes.get(code) or {}
+            op = float(q.get("open") or 0.0)
+            last = float(q.get("lastPrice") or 0.0)
+            pre_close = float(q.get("lastClose") or 0.0)
+            high_limit = float(q.get("highLimit") or 0.0)
+            low_limit = float(q.get("lowLimit") or 0.0)
+            direction = str(getattr(o, "direction", "")).lower()
+            if direction == "buy" and self.buy_cap_at_open:
+                # 补发不追高：有开盘价就用 min(open, last)，否则用现价，都没有则不动
+                candidates = [p for p in (op, last) if p > 0]
+                if candidates:
+                    o.price = round(min(candidates), 3)
+                    logger.info("补发买单限价封顶 %s %.3f（开盘 %.3f/现价 %.3f）",
+                                code, o.price, op, last)
+            elif self.auction_wide_price:
+                # 集合竞价宽价：报价只决定能否成交，按开盘价撮合 → 报边界价保成交
+                if direction == "buy":
+                    px = high_limit or (
+                        limit_price(pre_close, limit_ratio(code), up=True) if pre_close > 0 else 0.0
+                    )
+                else:
+                    px = low_limit or (
+                        limit_price(pre_close, limit_ratio(code), up=False) if pre_close > 0 else 0.0
+                    )
+                if px and px > 0:
+                    o.price = round(px, 3)
+                    logger.info("集合竞价宽价报价 %s %s %.3f（涨停 %.3f/跌停 %.3f/昨收 %.3f）",
+                                code, direction, o.price, high_limit, low_limit, pre_close)
+
     @staticmethod
     def _prefill_buy_prices(buy_orders: List, executor: object) -> None:
         """订单生成阶段限价常为空（日志里的 "limit价 None"），批次订单继承
@@ -325,7 +403,22 @@ class ExecutionStrategy:
 
         sell_orders = [o for o in orders if o.direction == "sell"]
         buy_orders = [o for o in orders if o.direction == "buy"]
-        report = {"submitted": 0, "reused": 0, "deferred": 0, "failed": 0}
+        report = {
+            "submitted": 0,
+            "reused": 0,
+            "deferred": 0,
+            "failed": 0,
+            "failure_details": [],
+        }
+
+        # 开盘价定价（仅调用方显式开启时生效）：早盘抢成交用 ±bps，补发用封顶开盘价。
+        self._reprice_from_open(orders, executor)
+
+        def _fail(detail: str) -> None:
+            report["failure_details"].append(detail)
+
+        def _defer(detail: str) -> None:
+            report["failure_details"].append(detail)
 
         for order in sell_orders:
             outcome = await self._submit(executor, order)
@@ -336,6 +429,7 @@ class ExecutionStrategy:
                 report["reused"] += 1
             else:
                 report["failed"] += 1
+                _fail(f"{order.stock_code} 卖单未能提交到 QMT（见上方 broker 日志）")
 
         # 只有本轮真的新提交了卖单，才有"先卖后买等成交回报"这层顺序依赖；
         # 重复触发时卖单全部命中已有桥序号、跳过重发，不必白等 3 轮 × 2 秒。
@@ -349,9 +443,15 @@ class ExecutionStrategy:
             logger.info("无买入订单")
             return report
 
+        # 9:15 集合竞价不再一刀切推迟全部买单：现金足以覆盖的买单在首拍一并报出，
+        # 抢开盘时间优先；只有现金不足、依赖卖单回款的买单才留到 9:25 起补发
+        # （集合竞价成交当日回款即可用，仅成交回报推送有秒级延迟）。
+        # 判断依据就是下面逐笔的 real_cash 检查（sell_not_settled / skip_sell_wait）。
         self._prefill_buy_prices(buy_orders, executor)
-        if new_sell_submits > 0:
+        skip_sell_wait = self.open_auction_mode or self._in_open_auction_silent_window()
+        if new_sell_submits > 0 and not skip_sell_wait:
             await self._wait_for_sell_settlement(executor)
+        had_sell_batch = bool(sell_orders)
         real_cash = self._real_time_cash(executor)
         if real_cash is not None:
             logger.info("买入前实时现金检查：%.0f", real_cash)
@@ -368,19 +468,50 @@ class ExecutionStrategy:
                     order.volume,
                 )
                 report["failed"] += 1
+                _fail(
+                    f"{order.stock_code} 买单未提交：数量 {order.volume} 无法拆成 100 股整手"
+                )
                 continue
 
             all_ok = True
+            deferred_order = False
             for batch_idx, batch_qty in enumerate(batches):
-                batch_order = self._create_batch_order(order, batch_idx, batch_qty)
+                # 不拆批时直接用父单 order_id 报柜台，避免库里 created 父单 + _B0 pending 双行。
+                if len(batches) == 1:
+                    batch_order = order
+                else:
+                    batch_order = self._create_batch_order(order, batch_idx, batch_qty)
                 if real_cash is not None:
                     px = float(batch_order.price or 0.0)
                     cost = batch_order.volume * px
                     if px > 0 and cost > real_cash + 1e-6:
+                        sell_not_settled = had_sell_batch and (
+                            new_sell_submits > 0 or report["reused"] > 0
+                        )
+                        if sell_not_settled or skip_sell_wait:
+                            logger.warning(
+                                "%s 第 %s 批金额 %.0f 超过实时可用现金 %.0f，"
+                                "卖单回款未到或静默期不等待成交，推迟该标的买单",
+                                order.stock_code, batch_idx, cost, real_cash,
+                            )
+                            report["deferred"] += 1
+                            _defer(
+                                f"{order.stock_code} 买单推迟：第 {batch_idx + 1} 批约需 "
+                                f"{cost:.0f} 元，可用现金 {real_cash:.0f} 元"
+                                f"（成交回报可能尚未推送/现金不足；9:25~11:30 窗口内下一拍再试）"
+                            )
+                            deferred_order = True
+                            all_ok = True
+                            break
                         logger.error(
                             "%s 第 %s 批金额 %.0f 超过实时可用现金 %.0f"
                             "（卖单可能未完全成交/资金不足），跳过该标的剩余分批",
                             order.stock_code, batch_idx, cost, real_cash,
+                        )
+                        _fail(
+                            f"{order.stock_code} 买单未提交：第 {batch_idx + 1} 批约需 "
+                            f"{cost:.0f} 元，账户可用现金仅 {real_cash:.0f} 元"
+                            f"（卖单回款可能尚未到账或已被冻结）"
                         )
                         all_ok = False
                         break
@@ -404,6 +535,9 @@ class ExecutionStrategy:
                         "%s 第 %s 批失败，停止该标的后续分批",
                         order.stock_code, batch_idx,
                     )
+                    _fail(
+                        f"{order.stock_code} 买单第 {batch_idx + 1} 批提交失败（见 broker 日志）"
+                    )
                     break
 
                 if batch_idx < len(batches) - 1 and TWAP_INTERVAL > 0:
@@ -415,12 +549,15 @@ class ExecutionStrategy:
                         all_ok = False
                         break
 
-            if not all_ok:
+            if not all_ok and not deferred_order:
                 report["failed"] += 1
 
         logger.info(
-            "TWAP 结束: 提交 %s / 复用 %s / 失败 %s",
-            report["submitted"], report["reused"], report["failed"],
+            "TWAP 结束: 提交 %s / 复用 %s / 推迟 %s / 失败 %s",
+            report["submitted"],
+            report["reused"],
+            report["deferred"],
+            report["failed"],
         )
         return report
 

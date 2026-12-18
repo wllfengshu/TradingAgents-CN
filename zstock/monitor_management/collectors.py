@@ -102,6 +102,7 @@ def collect_target_positions(
     out: Dict[str, Any] = {
         "available": False,
         "trade_date": None,
+        "signal_trade_date": None,
         "market_grade": None,
         "book_state": None,
         "regime": None,
@@ -130,6 +131,7 @@ def collect_target_positions(
             {
                 "available": True,
                 "trade_date": trade_date,
+                "signal_trade_date": str(payload.get("signal_trade_date") or "")[:10] or None,
                 "market_grade": payload.get("market_grade"),
                 "book_state": payload.get("book_state"),
                 "regime": payload.get("regime"),
@@ -161,6 +163,7 @@ def collect_target_positions(
         {
             "available": True,
             "trade_date": trade_date,
+            "signal_trade_date": str(payload.get("signal_trade_date") or "")[:10] or None,
             "market_grade": payload.get("market_grade"),
             "book_state": payload.get("book_state"),
             "regime": payload.get("regime"),
@@ -169,6 +172,88 @@ def collect_target_positions(
         }
     )
     return out
+
+
+def _read_trading_scheduler_state(key: str) -> Dict[str, Any]:
+    path = (
+        PROJECT_ROOT
+        / "web"
+        / "backend"
+        / "job_scripts"
+        / "output"
+        / key
+        / "scheduler_state.json"
+    )
+    if not path.is_file():
+        return {"available": False, "error": f"无调度状态: {path.name}"}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"available": False, "error": str(e)[:200]}
+    return {
+        "available": True,
+        "enabled": data.get("enabled"),
+        "schedule": data.get("schedule"),
+        "last_run": data.get("last_run"),
+        "last_status": data.get("last_status"),
+        "last_message": data.get("last_message"),
+        "next_run": data.get("next_run"),
+    }
+
+
+def collect_trading_task_states() -> Dict[str, Any]:
+    """盘前关注 9:25 早盘等定时任务是否启用。"""
+    tasks = {k: _read_trading_scheduler_state(k) for k in ("morning", "intraday", "noon", "tail", "postmarket")}
+    return {"available": True, "tasks": tasks}
+
+
+_NIGHTLY_SUCCESS_MARKER = "每晚流水线结束  ok=True"
+_NIGHTLY_END_MARKER = "每晚流水线结束"
+
+
+def _log_line_timestamp(line: str) -> Optional[str]:
+    """logging_setup file_fmt：行首 YYYY-MM-DD HH:MM:SS。"""
+    if len(line) < 19:
+        return None
+    prefix = line[:19]
+    try:
+        datetime.strptime(prefix, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return prefix
+
+
+def _normalize_scheduler_last_run(value: Any) -> Optional[str]:
+    text = str(value or "").strip()
+    if len(text) >= 19 and text[4] == "-" and text[10] == " ":
+        return text[:19]
+    return None
+
+
+def nightly_log_filter_anchor(
+    log_path: Path,
+    nightly_scheduler: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """盘前日志截断锚点：优先「最后一次成功夜跑」时间戳，避免白天手搓失败混入。"""
+    if log_path.is_file():
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            lines = []
+        for line in reversed(lines):
+            if _NIGHTLY_SUCCESS_MARKER in line:
+                ts = _log_line_timestamp(line)
+                if ts:
+                    return ts
+        for line in reversed(lines):
+            if _NIGHTLY_END_MARKER in line:
+                ts = _log_line_timestamp(line)
+                if ts:
+                    return ts
+    sched = nightly_scheduler or {}
+    if sched.get("available") and str(sched.get("last_status") or "").lower() == "ok":
+        return _normalize_scheduler_last_run(sched.get("last_run"))
+    return None
 
 
 def collect_system_health(
@@ -183,10 +268,15 @@ def collect_system_health(
     落盘的下一工作日无关；web/桥日志也只保留该自然日的 ERROR/WARNING 行。否则用 lookback_hours 窗口。
     """
     day = str(log_date or "").strip()[:10] if log_date else None
+    nightly_scheduler = _read_nightly_scheduler_state()
     if day:
+        log_path = LOGS_DIR / "nightly_pipeline" / f"{day}.log"
+        anchor = nightly_log_filter_anchor(log_path, nightly_scheduler)
         nightly_log = _tail_errors_in_file(
-            LOGS_DIR / "nightly_pipeline" / f"{day}.log", None, max_lines=80
+            log_path, None, max_lines=80, min_time_str=anchor
         )
+        if anchor:
+            nightly_log["filtered_after"] = anchor
         web_backend = _tail_errors_in_file(WEB_BACKEND_LOG, None, max_lines=80, date_prefix=day)
         bridge = _tail_bridge_errors(None, date_prefix=day)
     else:
@@ -197,10 +287,11 @@ def collect_system_health(
         web_backend = _tail_errors_in_file(WEB_BACKEND_LOG, cutoff)
         bridge = _tail_bridge_errors(cutoff)
     out: Dict[str, Any] = {
-        "nightly_scheduler": _read_nightly_scheduler_state(),
+        "nightly_scheduler": nightly_scheduler,
         "nightly_log_errors": nightly_log,
         "web_backend_errors": web_backend,
         "qmt_bridge": bridge,
+        "trading_tasks": collect_trading_task_states(),
         "log_date": day,
     }
     return out
@@ -251,6 +342,7 @@ def _tail_errors_in_file(
     max_lines: int = 50,
     *,
     date_prefix: Optional[str] = None,
+    min_time_str: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not path.is_file():
         return {"available": False, "error": f"日志文件不存在: {path}", "lines": []}
@@ -259,14 +351,21 @@ def _tail_errors_in_file(
     except OSError:
         mtime = None
     lines = _grep_error_lines(
-        path, max_lines, cutoff=cutoff, date_prefix=date_prefix
+        path,
+        max_lines,
+        cutoff=cutoff,
+        date_prefix=date_prefix,
+        min_time_str=min_time_str,
     )
-    return {
+    out = {
         "available": True,
         "file": path.name,
         "mtime": mtime.isoformat(sep=" ") if mtime else None,
         "lines": lines,
     }
+    if min_time_str:
+        out["filtered_after"] = min_time_str
+    return out
 
 
 def _grep_error_lines(
@@ -275,6 +374,7 @@ def _grep_error_lines(
     cutoff: Optional[datetime] = None,
     *,
     date_prefix: Optional[str] = None,
+    min_time_str: Optional[str] = None,
 ) -> List[str]:
     """日志行格式固定是 "<asctime>  <levelname>  <message>"（logging_setup.py
     的 file_fmt），asctime 现在带完整日期，所以能直接按时间字符串比较，不用
@@ -292,6 +392,11 @@ def _grep_error_lines(
         if day and len(line) >= 10 and not line.startswith(day):
             continue
         if cutoff_str and len(line) >= 19 and line[:19] < cutoff_str:
+            continue
+        if min_time_str and len(line) >= 19:
+            if line[:19] < min_time_str[:19]:
+                continue
+        elif min_time_str:
             continue
         hits.append(line.strip())
     return hits[-max_lines:]

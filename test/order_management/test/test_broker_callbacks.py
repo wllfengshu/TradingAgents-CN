@@ -13,9 +13,8 @@ from test.order_management.test.conftest import FakeDB, FakeQMT
 def executor(real_price_map, initial_capital):
     db = FakeDB()
     qmt = FakeQMT(real_price_map, capital=initial_capital)
-    ex = XtQuantExecutor(qmt_util=qmt, allow_mock=True)
+    ex = XtQuantExecutor(qmt_util=qmt)
     ex._db_service = db
-    ex.mock_mode = True
     return ex, db, qmt
 
 

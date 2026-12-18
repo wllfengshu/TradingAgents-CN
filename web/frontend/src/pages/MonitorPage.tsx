@@ -327,7 +327,8 @@ export default function MonitorPage() {
           <Col xs={24} lg={12}>
             <Text strong>premarket_review.py</Text>
             <Paragraph type="secondary" style={{ margin: '4px 0 8px' }}>
-              读取当天影子账；前一天夜跑日志（logs/nightly_pipeline/按执行当晚日期）与 web/QMT 报错；财经快讯。完整试跑会调 AI，风险达到阈值会发企微。
+              读取当天影子账与策略摘要；规则引擎 + 系统健康（web/QMT、交易定时任务）；前一天夜跑日志仅取最后一次「每晚流水线结束
+              ok=True」之后的 ERROR/WARNING；财经快讯。完整试跑会调 AI，分析成功即推送企微（--no-push 可关）。
             </Paragraph>
             <Space wrap>
               <Button
@@ -337,7 +338,7 @@ export default function MonitorPage() {
                 onClick={() =>
                   confirmRun(
                     '完整试跑盘前体检？',
-                    '会调用 AI。若风险达到阈值，会向企微发一条消息。',
+                    '会调用 AI；规则引擎先产出 risk_floor。分析成功会向企微发一条全量摘要（非按风险阈值过滤）。',
                     'premarket_review',
                     'run',
                     'review-run',

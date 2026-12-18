@@ -20,6 +20,35 @@ def test_label_day_after_signal_day_skips_weekend():
     assert collectors.label_day_after_signal_day("2026-12-18") == "2026-12-21"
 
 
+
+def test_nightly_log_filter_anchor_prefers_success_marker(tmp_path):
+    log = tmp_path / "night.log"
+    log.write_text(
+        "2026-12-16 10:00:00  ERROR  daytime noise\n"
+        "2026-12-16 20:05:01  INFO  每晚流水线结束  ok=True\n"
+        "2026-12-16 21:00:00  ERROR  after ok\n",
+        encoding="utf-8",
+    )
+    anchor = collectors.nightly_log_filter_anchor(log)
+    assert anchor is not None
+    assert anchor.startswith("2026-12-16 20:05")
+
+
+def test_grep_error_lines_respects_min_time_str(tmp_path):
+    log = tmp_path / "a.log"
+    log.write_text(
+        "2026-12-16 10:00:00  ERROR  old\n"
+        "2026-12-16 20:10:00  ERROR  new\n",
+        encoding="utf-8",
+    )
+    hits = collectors._grep_error_lines(
+        log, 50, min_time_str="2026-12-16 20:05:00"
+    )
+    joined = "\n".join(hits)
+    assert "old" not in joined
+    assert "new" in joined
+
+
 # ---------------------------------------------------------------- targets ----
 
 def test_collect_target_positions_missing_dir(tmp_path, monkeypatch):
@@ -170,6 +199,7 @@ def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
         "nightly_log_errors",
         "web_backend_errors",
         "qmt_bridge",
+        "trading_tasks",
         "log_date",
     }
 

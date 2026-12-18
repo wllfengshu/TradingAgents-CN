@@ -115,7 +115,7 @@ export default function ShadowPage() {
         <Title level={3}>影子账户持仓</Title>
         <Paragraph type="secondary">
           每个交易日 20:00 夜跑：流水线日志记在 logs/nightly_pipeline/执行当晚日期.log；影子账 JSON 的
-          trade_date / 文件名为下一工作日（跨周末会跳日）。当天盘前与 9:25 早盘读取「今天」标签的影子账；此处按 trade_date 展示（只读，非券商持仓）。
+          trade_date / 文件名为下一工作日（跨周末会跳日）。当天盘前与 9:15 早盘读取「今天」标签的影子账；此处按 trade_date 展示（只读，非券商持仓）。
         </Paragraph>
       </div>
 
