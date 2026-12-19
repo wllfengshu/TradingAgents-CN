@@ -91,11 +91,13 @@ def _write_reports(
     summary_text: str,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    bt_cfg = (_load_strategy_meta().get("backtest") or {})
     payload = {
         "pass": verdict.pass_,
         "strategy_version": verdict.strategy_version,
         "start": verdict.start,
         "end": verdict.end,
+        "slippage_bps_per_side": float(bt_cfg.get("slippage_bps_per_side", 0.0)),
         "checks": verdict.checks,
         "metrics": verdict.metrics,
         "generated_at": datetime.now().isoformat(timespec="seconds"),

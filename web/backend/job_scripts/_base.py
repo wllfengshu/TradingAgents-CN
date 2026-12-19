@@ -374,7 +374,11 @@ def _rows_from_docs(
     """
     terminal = {"filled", "cancelled", "rejected"}
     rows: List[Dict[str, Any]] = []
-    today = datetime.now().strftime("%Y-%m-%d")
+    from zstock.common.utils.common_utils import shanghai_now_iso
+
+    # submitted_at / created_at 现在是上海时间 ISO，前 10 位就是上海自然日；
+    # 今日过滤必须用同一口径，不能混用本机 datetime.now()。
+    today = shanghai_now_iso()[:10]
     skipped: Dict[str, int] = {"pending_cancel": 0, "cancel_failed": 0}
 
     def _row(doc: Dict[str, Any], status: str, ref: str) -> Dict[str, Any]:

@@ -24,7 +24,14 @@ REBALANCE_DIR = Path(__file__).resolve().parents[3] / "web" / "backend" / "job_s
 
 _GRADE_LABEL = {"red": "红灯（防守）", "yellow": "黄灯（中性）", "green": "绿灯（进攻）"}
 _STATE_LABEL = {"defense": "防守", "attack": "进攻", "neutral": "中性", "balance": "均衡"}
-_REGIME_LABEL = {"reversal": "反转", "trend": "趋势", "shock": "震荡", "sideway": "横盘"}
+_REGIME_LABEL = {
+    "reversal": "反转",
+    "trend": "趋势",
+    "shock": "震荡",
+    "sideway": "横盘",
+    "momentum": "动量",
+    "neutral": "中性",
+}
 
 
 def _label(value: Any, table: Dict[str, str]) -> str:

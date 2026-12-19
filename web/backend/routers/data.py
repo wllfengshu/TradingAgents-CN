@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from web.backend.deps import get_db
 from web.backend.job_store import Job, job_store
+from web.backend.manual_task_runs import TASK_ACTIONS, TASK_LABELS, TASK_LOG_NAME
 from zstock.data_management.query_service import (
     COL_CAPITAL_FLOW,
     COL_FACTOR_DRAGON,
@@ -58,6 +59,8 @@ _ACTIONS = {
     "overnight_backtest",
     "style_detector",
     "light_detector",
+    # 「因子 / 流水线（手动）」按结束日期跑 4 个定时任务（见 manual_task_runs.py）
+    *TASK_ACTIONS,
 }
 
 
@@ -107,6 +110,8 @@ _ACTION_LOG_NAME = {
     "overnight_backtest": "overnight_backtest",
     "style_detector": "run_style_detector",
     "light_detector": "run_light_detector",
+    # 手动按结束日跑的 4 个任务共用各自调度器的日志名，不另起文件夹。
+    **TASK_LOG_NAME,
 }
 
 
@@ -345,6 +350,13 @@ async def trigger_sync(body: TriggerBody):
     async def _dispatch(job: Job):
         # 隔离任务由 job_store 注入 ContextVar Mongo；主循环任务用已有全局连接。
         # 勿在此再 init_mongodb，以免隔离线程 ping 到跨 loop 的全局客户端。
+
+        if action in TASK_ACTIONS:
+            # 「（结束时间）」按钮：只认 end，把它当作任务执行日；start 完全不参与。
+            from web.backend.manual_task_runs import run_manual_task
+
+            job_store.log(job.id, f"{TASK_LABELS[action]} 按结束日 {end} 手动执行")
+            return await run_manual_task(action, end)
 
         if action in _OHLCV_ACTIONS:
             freq = _OHLCV_ACTIONS[action]
@@ -682,7 +694,7 @@ async def trigger_sync(body: TriggerBody):
         "ohlcv_1m",
         "capital_flow",
         "lhb",
-    }
+    } | set(TASK_ACTIONS)
     # 详情页展示用：同步/预计算看行情区间，测评等同理写入起止
     range_start = sync_start
     range_end = end
@@ -690,24 +702,38 @@ async def trigger_sync(body: TriggerBody):
         range_start = factor_start
     elif action in ("style_detector", "light_detector"):
         range_start, range_end = style_start, style_end
-    params = {
-        "action": action,
-        "start": range_start,
-        "end": range_end,
-    }
-    if action in _OHLCV_ACTIONS:
-        params["freq"] = _OHLCV_ACTIONS[action]
-    if action == "factor_eval":
-        params["universe_mode"] = body.universe_mode
-        if body.layer:
-            params["layer"] = body.layer
-        if body.field:
-            params["field"] = body.field
+    if action in TASK_ACTIONS:
+        # 只用结束日，不写 start（写了会让人误以为区间生效）
+        params = {
+            "action": action,
+            "end": end,
+            "trade_date": end,
+            "note": "按结束日期手动执行，与开始日期无关",
+        }
+    else:
+        params = {
+            "action": action,
+            "start": range_start,
+            "end": range_end,
+        }
+        if action in _OHLCV_ACTIONS:
+            params["freq"] = _OHLCV_ACTIONS[action]
+        if action == "factor_eval":
+            params["universe_mode"] = body.universe_mode
+            if body.layer:
+                params["layer"] = body.layer
+            if body.field:
+                params["field"] = body.field
+    submit_message = (
+        f"{TASK_LABELS[action]} · 结束日 {end}"
+        if action in TASK_ACTIONS
+        else f"触发 {action} · {range_start}~{range_end}"
+    )
 
     job = await job_store.run(
         f"data:{action}",
         _run,
-        message=f"触发 {action} · {range_start}~{range_end}",
+        message=submit_message,
         isolated=action in heavy,
         params=params,
     )

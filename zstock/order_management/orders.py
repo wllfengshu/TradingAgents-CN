@@ -11,7 +11,12 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
-from zstock.common.utils.common_utils import buy_shares, normalize_code, sell_shares
+from zstock.common.utils.common_utils import (
+    buy_shares,
+    normalize_code,
+    sell_shares,
+    shanghai_now_iso,
+)
 from zstock.common.entity.order_entity import Order
 
 logger = logging.getLogger(__name__)
@@ -574,7 +579,7 @@ class OrderGenerator:
         order.status = status
         order.filled_volume = filled_volume
         order.filled_price = filled_price
-        order.updated_at = datetime.now(timezone.utc).isoformat()
+        order.updated_at = shanghai_now_iso()
         logger.info(f"📝 订单状态更新: {order_id} → {status}")
         return True
 
@@ -651,7 +656,7 @@ class OrderGenerator:
                     "$set": {
                         "status": "rejected",
                         "reject_reason": reason,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "updated_at": shanghai_now_iso(),
                     }
                 },
             )
@@ -716,7 +721,7 @@ class TradeSettlement:
                 'volume': filled_volume,
                 'price': filled_price,
                 'amount': filled_volume * filled_price,
-                'timestamp': datetime.now(timezone.utc).isoformat(),
+                'timestamp': shanghai_now_iso(),
             }
 
             self.trades[trade_id] = trade_info
@@ -837,7 +842,7 @@ class TradeSettlement:
             'matched': matched,
             'discrepancies': discrepancies,
             'status': status,
-            'timestamp': datetime.now(timezone.utc).isoformat(),
+            'timestamp': shanghai_now_iso(),
         }
 
         logger.info(f"✅ 对账完成: {result['matched_count']} 正常, "
@@ -927,7 +932,7 @@ class TradeSettlement:
             "matched": matched,
             "discrepancies": discrepancies,
             "status": status,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": shanghai_now_iso(),
         }
         logger.info(
             "✅ 目标对账: %d 一致, %d 偏差, status=%s",

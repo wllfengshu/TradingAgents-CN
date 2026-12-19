@@ -7,7 +7,64 @@ WAN_TO_YUAN = 10000.0
 # =========================== 通用工具 ===========================
 
 import math
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+except Exception:  # pragma: no cover - 老解释器兜底
+    _ZoneInfo = None
+
+# 全项目订单/委托/成交时间统一为上海时间（Asia/Shanghai，UTC+8）。
+# 2026-12-18 之前落库的是 UTC ISO（+00:00），前端靠浏览器本地时区补 8 小时，
+# 一旦浏览器不在东八区就显示错。现在统一写带 +08:00 偏移的 ISO，
+# 字符串前 10 位就是上海自然日，日期筛选/今日判断直接按前缀比较即可。
+_SHANGHAI_TZ = _ZoneInfo("Asia/Shanghai") if _ZoneInfo else timezone(timedelta(hours=8))
+
+
+def shanghai_now_iso() -> str:
+    """当前上海时间的 ISO8601（带 +08:00 偏移），[:10] 即上海自然日。"""
+    return datetime.now(_SHANGHAI_TZ).isoformat()
+
+
+def to_shanghai_iso(value, *, fallback_original: bool = True):
+    """把任意时间口径统一成上海 ISO8601；无法解析时保留原值或回退当前时间。
+
+    - 带偏移的 ISO 串：换算到上海（历史 UTC 数据也能安全读出上海时间）
+    - 不带偏移的 ISO / "YYYY-MM-DD HH:MM:SS"：视为上海本地时间
+    - epoch 秒 / 毫秒数值：按上海时区还原
+    - 其它脏值：原样返回（不凭空造时间），fallback_original=False 时给当前时间
+    """
+    if value is None or value == "":
+        return shanghai_now_iso() if not fallback_original else ""
+    raw = value
+    if isinstance(raw, (int, float)):
+        try:
+            ts = float(raw)
+            if ts >= 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, _SHANGHAI_TZ).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return str(raw) if fallback_original else shanghai_now_iso()
+    text = str(raw).strip()
+    if not text:
+        return shanghai_now_iso() if not fallback_original else ""
+    if text.isdigit() and len(text) >= 12:
+        try:
+            ts = float(text)
+            if ts >= 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, _SHANGHAI_TZ).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text if fallback_original else shanghai_now_iso()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_SHANGHAI_TZ)
+    return dt.astimezone(_SHANGHAI_TZ).isoformat()
+
 
 def normalize_code(symbol: str) -> str:
     """规范化股票代码为 6 位纯数字（去除 SH/SZ/BJ 前后缀和 .SH/.SZ 等后缀）。"""

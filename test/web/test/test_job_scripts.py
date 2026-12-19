@@ -34,9 +34,16 @@ class FakeBrokerOrders:
 
 
 class FakeExecutor:
+    """QMT 桥执行器桩：不连真实 QMT，可注入异常并记录调用顺序。
+
+    新增的 *_error / seq 参数只服务于盘中任务 UT 重设计；不传时行为与
+    原来完全一致，兼容文件里既有的所有用例。
+    """
+
     def __init__(self, *, orders=None, positions=None, prices=None, cash=100000.0,
                  cancel_ok=True, submit_id=123, broker_rows=None,
-                 submit_reused=False):
+                 submit_reused=False, poll_error=None, orders_error=None,
+                 submit_error=None, seq=None):
         self._orders = orders or []
         self._positions = positions or []
         self._prices = prices or {}
@@ -44,20 +51,31 @@ class FakeExecutor:
         self._cancel_ok = cancel_ok
         self._submit_id = submit_id
         self._submit_reused = submit_reused
+        self._poll_error = poll_error
+        self._orders_error = orders_error
+        self._submit_error = submit_error
         self._qmt_util = FakeBrokerOrders(broker_rows)
         self.cancelled: list = []
         self.submitted: list = []
         self.polled = 0
+        self.seq = seq if seq is not None else []
         self.account = {"cash": cash, "total_value": cash * 2, "frozen_cash": 0.0}
 
     async def poll_broker_reports(self):
+        self.seq.append("poll")
         self.polled += 1
+        if self._poll_error:
+            raise self._poll_error
         return {"status_updates": 0, "trade_updates": 0, "unresolved": 0}
 
     async def query_all_orders(self):
+        self.seq.append("query_all_orders")
+        if self._orders_error:
+            raise self._orders_error
         return self._orders
 
     async def cancel_order(self, order_id):
+        self.seq.append("cancel_order")
         self.cancelled.append(order_id)
         return self._cancel_ok
 
@@ -66,17 +84,22 @@ class FakeExecutor:
         # 返回负的桥队列序号，用真值判断会误当成一次新提交。
         from zstock.order_management.broker import _submit_reused
 
+        self.seq.append("submit_order")
         _submit_reused.set(False)
         self.submitted.append(order)
+        if self._submit_error:
+            raise self._submit_error
         if self._submit_reused:
             _submit_reused.set(True)
             return -1
         return self._submit_id
 
     def get_positions(self):
+        self.seq.append("get_positions")
         return self._positions
 
     def get_price_map(self, codes):
+        self.seq.append("get_price_map")
         return {c: self._prices.get(c, 0.0) for c in codes if self._prices.get(c, 0.0) > 0}
 
     def get_account_info(self):
@@ -89,13 +112,25 @@ def _load(name):
 
 @pytest.fixture(autouse=True)
 def _isolate_task_report_dir(tmp_path, monkeypatch):
-    """任务报告写进 tmp，避免跑测试时覆盖生产 output/<key>/<今天>.md。
+    """任务报告写进 tmp，并隔离盘后对账落库，避免 UT 污染生产 Mongo。
 
     scheduler 单例的 state_path 在模块导入时就已按 OUTPUT_ROOT 算好，这里
     只影响运行期写报告/读报告的路径，不改 state 文件位置。
+    postmarket 用例会真实走到 save_daily_reconciliation / reconcile_today_orders，
+    若不顶掉，跑一次 UT 就会往 daily_reconciliation 与 zstock_orders 写一条
+    「今日委托读取失败: test」的降级数据（页面因此冒出非交易日的对账记录）。
     """
     base = _load("_base")
     monkeypatch.setattr(base, "OUTPUT_ROOT", tmp_path / "output")
+    import importlib
+    import unittest.mock as mock
+
+    daily = importlib.import_module("web.backend.daily_reconciliation")
+    order_recon = importlib.import_module("web.backend.order_reconciliation")
+    monkeypatch.setattr(daily, "save_daily_reconciliation",
+                        mock.Mock(return_value={"available": True, "trade_date": "ut"}))
+    monkeypatch.setattr(order_recon, "reconcile_today_orders",
+                        mock.Mock(return_value={"available": True, "total": 0, "by_status": {}}))
 
 
 # ---------- 影子账读取：成功时必须在日志里留痕 ----------
@@ -486,11 +521,18 @@ def test_postmarket_run_no_llm_no_push_writes_report(tmp_path, monkeypatch):
     pm = _load("postmarket_1800")
     out = tmp_path / "output/postmarket"
     monkeypatch.setattr(pm, "OUTPUT_DIR", out)
-    monkeypatch.setattr(pm, "collect_task_states", lambda: {
+    monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {
         "9:15早盘任务": {"available": True, "ran_today": True, "last_status": "ok", "last_message": "done"},
     })
-    monkeypatch.setattr(pm, "collect_today_orders", lambda: {"available": True, "total": 0,
+    monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {"available": True, "total": 0,
         "by_status": {}, "by_direction": {}, "bond_bought": 0})
+    # 本用例只验证「无 LLM/无推送也能写报告」，需给一份可用影子账，
+    # 否则影子账缺失会把 status 记成 error（那是另一个用例的职责）。
+    monkeypatch.setattr(pm, "collect_shadow_snapshot", lambda day=None: {
+        "available": True, "required_trade_date": "2026-12-19", "trade_date": "2026-12-19",
+        "market_grade": "red", "book_state": "defense", "regime": "trend",
+        "holdings": [{"code": "511090", "weight": 1.0}], "error": None,
+    })
     monkeypatch.setattr("zstock.monitor_management.collectors.collect_system_health",
                         lambda **kw: {"web_backend_errors": {"available": True, "lines": []},
                                       "qmt_bridge": {"available": True, "events": []}})
@@ -505,22 +547,80 @@ def test_postmarket_run_no_llm_no_push_writes_report(tmp_path, monkeypatch):
     assert result["status"] == "ok" and result["message"]
     day = datetime.now().strftime("%Y-%m-%d")
     assert (out / f"{day}.md").is_file() and (out / f"{day}.json").is_file()
+    # 正常（含降级但 status=ok）的复盘仍要落库，跳过逻辑不能扩大化
+    import web.backend.daily_reconciliation as daily_mod
+    import web.backend.order_reconciliation as order_mod
+
+    assert daily_mod.save_daily_reconciliation.call_count == 1
+    assert order_mod.reconcile_today_orders.call_count == 1
+    assert "reconciliation_skipped" not in result
+
+
+def test_postmarket_shadow_missing_marks_status_error(tmp_path, monkeypatch, caplog):
+    """影子账缺失记 error，报告/日志照常写出，但**不生成对账数据**。
+
+    上游 20:00 夜跑没产出当天 shadow 时，早盘/盘中任务都因此停摆；复盘若还
+    显示 ok，页面和调度器会把整条断链误判成正常。影子侧为空时 L1 跟踪误差是
+    伪值，落进 daily_reconciliation 只会让页面出现「非交易日/失败当天」的假
+    对账记录，因此失败运行跳过订单回写与组合级落库，只保留报告与告警。
+    """
+    pm = _load("postmarket_1800")
+    out = tmp_path / "output/postmarket"
+    monkeypatch.setattr(pm, "OUTPUT_DIR", out)
+    monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {})
+    monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {"available": True, "total": 0,
+        "by_status": {}, "by_direction": {}, "bond_bought": 0})
+    # 让真实的 collect_shadow_snapshot 跑起来，才能验证它把缺失记成 ERROR 日志。
+    import unittest.mock as mock
+    shadow_err = "缺少 2026-12-19 的影子账快照 shadow/2026-12-19.json（需先成功跑 20:00 夜跑）"
+    monkeypatch.setattr("zstock.monitor_management.collectors.calendar_today",
+                        lambda: "2026-12-19")
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_target_positions",
+                        mock.Mock(return_value={"available": False, "error": shadow_err}))
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_system_health",
+                        lambda **kw: {"web_backend_errors": {"available": True, "lines": []},
+                                      "qmt_bridge": {"available": True, "events": []}})
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_news",
+                        lambda **kw: {"available": True, "items": []})
+    monkeypatch.setattr(pm, "_load_config", lambda: {"risk_alert_threshold": "medium",
+        "news_limit": 20, "log_lookback_hours": 12})
+
+    with caplog.at_level("INFO"):
+        result = pm.run(use_llm=False, push=False)
+
+    assert result["status"] == "error"
+    assert "影子账" in str(result.get("error") or "")
+    assert "影子账缺失" in result["message"]
+    # 采集阶段的 ERROR 日志 + 交给 AI 的 prompt 都要如实带上缺失信息。
+    assert "盘后复盘影子账不可用" in caplog.text
+    assert "拿不到影子账快照" in caplog.text
+    # 关键：状态记 error，但报告照常写出，不能像盘中那样直接停摆。
+    day = datetime.now().strftime("%Y-%m-%d")
+    assert (out / f"{day}.md").is_file() and (out / f"{day}.json").is_file()
+    assert json.loads((out / f"{day}.json").read_text(encoding="utf-8"))["status"] == "error"
+    # 失败运行不得生成对账数据：跳过原因写进返回体，两个落库入口一次都不调用
+    assert "跳过订单级回写与日结对账落库" in result["reconciliation_skipped"]
+    import web.backend.daily_reconciliation as daily_mod
+    import web.backend.order_reconciliation as order_mod
+
+    assert daily_mod.save_daily_reconciliation.call_count == 0
+    assert order_mod.reconcile_today_orders.call_count == 0
 
 
 def test_postmarket_logs_every_step_and_order_details(tmp_path, monkeypatch, caplog):
     """盘后复盘四步（采集 → AI → AI 返回 → 企微）+ 影子账户、逐笔委托都要进日志。"""
     pm = _load("postmarket_1800")
     monkeypatch.setattr(pm, "OUTPUT_DIR", tmp_path)
-    monkeypatch.setattr(pm, "collect_task_states", lambda: {
+    monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {
         "9:15早盘任务": {"available": True, "ran_today": True, "last_status": "ok", "last_message": "done"},
     })
-    monkeypatch.setattr(pm, "collect_today_orders", lambda: {
+    monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {
         "available": True, "total": 1, "by_status": {"rejected": 1},
         "by_direction": {"buy": 1}, "bond_bought": 0,
         "items": [{"order_id": "O-TEST-1", "stock_code": "511090", "direction": "buy",
                    "volume": 100, "price": 124.142, "status": "rejected"}],
     })
-    monkeypatch.setattr(pm, "collect_shadow_snapshot", lambda: {
+    monkeypatch.setattr(pm, "collect_shadow_snapshot", lambda day=None: {
         "available": True, "required_trade_date": "2026-12-15", "trade_date": "2026-12-15",
         "market_grade": "red", "book_state": "defense", "regime": "reversal",
         "holdings": [{"code": "511090", "weight": 0.5}], "error": None,
@@ -562,8 +662,8 @@ def test_postmarket_main_no_llm_no_push(tmp_path, monkeypatch):
     out = tmp_path / "output/postmarket"
     monkeypatch.setattr(pm, "OUTPUT_DIR", out)
     monkeypatch.setattr(pm, "_setup_logging", lambda name: tmp_path / "test.log")
-    monkeypatch.setattr(pm, "collect_task_states", lambda: {})
-    monkeypatch.setattr(pm, "collect_today_orders", lambda: {"available": False, "total": 0,
+    monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {})
+    monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {"available": False, "total": 0,
         "by_status": {}, "by_direction": {}, "bond_bought": 0, "error": "test"})
     monkeypatch.setattr("zstock.monitor_management.collectors.collect_system_health",
                         lambda **kw: {"web_backend_errors": {"available": True, "lines": []},
@@ -1357,6 +1457,8 @@ def _intraday_0930_stub(monkeypatch, *, check_result, positions=None):
     monkeypatch.setattr(intraday, "_morning_buy_complete_day", "")
     monkeypatch.setattr(intraday, "_morning_buy_incomplete_alert_day", "")
     monkeypatch.setattr(intraday, "_morning_buy_unresolved_alert_day", "")
+    monkeypatch.setattr(intraday, "_noon_resubmit_day", "")
+    monkeypatch.setattr(intraday, "_tail_hedge_day", "")
     monkeypatch.setattr(intraday, "_load_env", lambda: None)
     monkeypatch.setattr(
         intraday, "load_shadow_for_calendar_day",
@@ -2273,3 +2375,686 @@ async def test_intraday_resubmit_guard_closes_after_window_end(monkeypatch):
     await intraday._run_async(now=datetime(2026, 12, 17, 13, 30))
     await intraday._run_async(now=datetime(2026, 12, 17, 13, 31))
     assert len(queries) == n
+
+
+# ==========================================================================
+# 9:15~14:55 盘中任务 UT 重设计（行覆盖 >90%）
+#
+# 边界：QMT 桥 / 外部 IO 全部打桩，真跑的只有时间窗口守卫、按日守卫状态机、
+# 文案函数、IntradayBook 与 Order 构造。桩记录调用次数与参数，断言调用契约
+# 而不只是 result["status"]。
+# ==========================================================================
+class _TickCtx:
+    """一拍的桩观测点：告警、报告、各内核调用与 executor 调用序列。"""
+
+    def __init__(self):
+        self.alerts: list = []
+        self.reports: list = []
+        self.auctions: list = []
+        self.checks: list = []
+        self.buys: list = []
+        self.noons: list = []
+        self.tails: list = []
+        self.seq: list = []
+
+
+_ALL_TICK_GUARDS = (
+    "_intraday_book", "_intraday_book_day", "_morning_auction_day",
+    "_morning_check_day", "_morning_buy_925_day", "_morning_buy_complete_day",
+    "_morning_buy_incomplete_alert_day", "_morning_buy_unresolved_alert_day",
+    "_noon_resubmit_day", "_tail_hedge_day",
+)
+
+
+def _tick_stub(monkeypatch, *, ex=None, shadow=None, check=None, auction=None,
+               buy=None, noon=None, tail=None, report_error=None,
+               alert_error=None):
+    """盘中任务统一桩，返回 (intraday, ex, ctx)。
+
+    noon/tail 的 run_*_async 在 _run_async 内局部导入，桩必须打在源模块上；
+    其余内核是 intraday 顶层绑定，打在 intraday 上（勿重导入绕过 monkeypatch）。
+    """
+    import zstock.monitor_management.alerts as alerts_mod
+    import zstock.order_management.broker as broker_mod
+
+    intraday = _load("intraday_0930")
+    ctx = _TickCtx()
+    ex = ex or FakeExecutor(
+        positions=[{"code": "600000", "volume": 1000,
+                    "can_use_volume": 1000, "cost_price": 10.0}],
+        prices={"600000": 12.0},
+    )
+    ex.seq = ctx.seq
+    for name in _ALL_TICK_GUARDS:
+        monkeypatch.setattr(intraday, name, None if name == "_intraday_book" else "")
+    monkeypatch.setattr(intraday, "_load_env", lambda: None)
+    monkeypatch.setattr(intraday, "_new_executor", lambda: ex)
+    monkeypatch.setattr(intraday, "log_payload", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        intraday, "load_shadow_for_calendar_day",
+        lambda day, **kw: (
+            shadow if shadow is not None else
+            {"trade_date": day, "holdings": [{"code": "600000", "weight": 1.0}]},
+            None,
+        ),
+    )
+
+    # QMT 桥防逃逸哨兵：任何用例绕过桩触达真实执行器立即失败。
+    def _no_qmt(*a, **kw):
+        raise AssertionError("UT 不应触达真实 QMT 桥 XtQuantExecutor")
+
+    monkeypatch.setattr(broker_mod, "XtQuantExecutor", _no_qmt, raising=False)
+
+    def _no_db(factory):
+        raise AssertionError("_run_async 不应走 run() 的隔离 DB 包装")
+
+    monkeypatch.setattr(intraday, "run_async_with_isolated_db", _no_db)
+
+    async def _auction(day, *, executor, now=None):
+        ctx.auctions.append((day, now, executor))
+        return dict(auction or {"status": "ok", "target_count": 1,
+                                "orders_submitted": 1, "orders_reused": 0,
+                                "orders_deferred": 0, "error": None})
+
+    async def _check(executor, day):
+        ctx.checks.append((executor, day))
+        return dict(check if check is not None else {"status": "skipped", "missing": []})
+
+    async def _buy(executor, day, now=None):
+        ctx.buys.append((executor, day, now))
+        return dict(buy if buy is not None else
+                    {"status": "skipped", "pending_buys": 0, "submitted": 0,
+                     "reused": 0, "failed": 0, "error": "无待补"})
+
+    async def _noon(executor, now=None, poll_reports=None):
+        ctx.noons.append((executor, now, poll_reports))
+        return dict(noon or {"status": "ok", "cancelled": 1, "resubmitted": 1,
+                             "resubmit_failed": 0, "resubmit_skipped": 0})
+
+    async def _tail(executor, now=None, poll_reports=None):
+        ctx.tails.append((executor, now, poll_reports))
+        return dict(tail or {"status": "ok", "cancelled": 2, "cancel_failed": 0,
+                             "cancel_flow_skipped": 0, "cash": 12345.67,
+                             "bond_code": "511090", "bond_volume": 100})
+
+    async def _alert(content):
+        if alert_error:
+            raise alert_error
+        ctx.alerts.append(content)
+        return False
+
+    def _report(key, day, text):
+        if report_error:
+            raise report_error
+        ctx.reports.append((key, day, text))
+        return None
+
+    monkeypatch.setattr(intraday, "run_morning_auction_async", _auction)
+    monkeypatch.setattr(intraday, "check_morning_orders_reached_broker", _check)
+    monkeypatch.setattr(intraday, "submit_deferred_morning_buys", _buy)
+    # noon 的 run_*_async 在 _run_async 内局部导入 → 桩打在源模块；
+    # tail 的 run_tail_hedge_async 是 intraday 顶层绑定 → 桩打在 intraday。
+    monkeypatch.setattr(_load("noon_resubmit"), "run_noon_resubmit_async", _noon)
+    monkeypatch.setattr(intraday, "run_tail_hedge_async", _tail)
+    monkeypatch.setattr(alerts_mod, "send_alert_async", _alert, raising=False)
+    monkeypatch.setattr(intraday, "write_task_report", _report)
+    return intraday, ex, ctx
+
+
+def _full_result():
+    """报告文案用的「全字段 result」，覆盖 _intraday_report_text 所有可选段。"""
+    return {
+        "task": "intraday", "trade_date": "2026-12-18", "status": "ok",
+        "sells": 1, "orders_submitted": 1,
+        "actions": [{"code": "600000", "volume": 100, "price": 12.0, "reason": "止盈"}],
+        "orders": [{"order_id": "INTRADAY-2026-12-18-0001-600000",
+                    "stock_code": "600000", "direction": "sell", "volume": 100,
+                    "price": 12.0, "xt_order_id": 123, "reason": "止盈",
+                    "submit_error": "桥拒绝"}],
+        "morning_auction": {"status": "ok", "target_count": 2,
+                            "orders_submitted": 2, "orders_reused": 1,
+                            "orders_deferred": 1, "error": "部分推迟"},
+        "morning_broker_check": {"status": "ok", "morning_orders": 2,
+                                 "landed": ["a", "b"], "missing": [],
+                                 "broker_orders": 2, "attempts": 1},
+        "morning_deferred_buys": {"status": "partial", "pending_buys": 1,
+                                  "submitted": 1, "reused": 0, "failed": 1},
+        "morning_deferred_batch": "9:30 第二批",
+        "noon_resubmit": {"status": "ok", "cancelled": 1, "resubmitted": 1,
+                          "resubmit_failed": 0, "resubmit_skipped": 0},
+        "tail_hedge": {"status": "ok", "cancelled": 2, "cancel_failed": 0,
+                       "cancel_flow_skipped": 0, "cash": 12345.67,
+                       "bond_code": "511090", "bond_volume": 100,
+                       "message": "已避险", "error": "撤单失败1笔"},
+        "error": "本拍异常说明",
+    }
+
+
+# ---------- 文案函数：_morning_buy_complete_alert / _morning_check_alert ----------
+def test_tick_buy_alert_error_branch():
+    from web.backend.job_scripts.intraday_0930 import _morning_buy_complete_alert
+
+    msg = _morning_buy_complete_alert("2026-12-18", {"status": "error", "error": "桥不可用"}, "9:30 第二批")
+    assert "【早盘买单补发失败】" in msg and "桥不可用" in msg and "9:30 第二批" in msg
+    assert "未知" in _morning_buy_complete_alert("2026-12-18", {"status": "error"}, "手动补发")
+
+
+def test_tick_buy_alert_unfinished_branch():
+    from web.backend.job_scripts.intraday_0930 import _morning_buy_complete_alert
+
+    buy = {"status": "partial", "pending_buys": 9, "submitted": 2, "reused": 1,
+           "failed": 3, "order_ids": [f"ID{i}" for i in range(10)]}
+    msg = _morning_buy_complete_alert("2026-12-18", buy, "9:30 批次续补")
+    assert "【早盘买单补发未完成】" in msg and "待补 9 只" in msg
+    assert "仍失败 3" in msg and "ID5" in msg and "ID6" not in msg  # order_id 截断 6 个
+    assert "9:30 批次续补" in msg
+    # failed>0 但 status 不是 partial 也走未完成分支
+    assert "未完成" in _morning_buy_complete_alert(
+        "2026-12-18", {"status": "unresolved", "failed": 2, "order_ids": []}, "手动补发"
+    )
+
+
+@pytest.mark.parametrize("buy", [
+    {"status": "ok"}, {"status": "skipped"},
+    {"status": "unresolved", "failed": 0},
+    {"status": "other", "failed": 0, "order_ids": ["ID0"]},
+])
+def test_tick_buy_alert_returns_none(buy):
+    from web.backend.job_scripts.intraday_0930 import _morning_buy_complete_alert
+
+    assert _morning_buy_complete_alert("2026-12-18", buy, "9:25 首批预埋") is None
+
+
+def test_tick_buy_alert_partial_without_failed_still_alerts():
+    """status=partial 是独立于 failed>0 的告警条件。"""
+    from web.backend.job_scripts.intraday_0930 import _morning_buy_complete_alert
+
+    msg = _morning_buy_complete_alert(
+        "2026-12-18", {"status": "partial", "failed": 0, "order_ids": []}, "9:25 首批预埋"
+    )
+    assert "【早盘买单补发未完成】" in msg
+
+
+def test_tick_check_alert_error_and_missing_branches():
+    from web.backend.job_scripts.intraday_0930 import _morning_check_alert
+
+    err = _morning_check_alert("2026-12-18", {"status": "error", "error": "桥日志不可读"})
+    assert "【9:15 委托核对失败】" in err and "桥日志不可读" in err
+    assert "http_bridge.log" in err and "ORDER_QUEUED" in err
+
+    missing = [f"20261218-{i}-buy" for i in range(12)]
+    ok = _morning_check_alert("2026-12-18", {
+        "status": "ok", "morning_orders": 12, "missing": missing,
+        "broker_orders": 0, "attempts": 3,
+    })
+    assert "【9:15 委托未进柜台】" in ok and "12 笔委托" in ok
+    assert "12 笔在 9:30" in ok and "查了 3 次" in ok
+    assert "20261218-7-buy" in ok and "20261218-8-buy…" not in ok
+    assert "…" in ok and "14:00 本任务内午盘撤挂" in ok
+
+
+# ---------- 报告文案：_intraday_report_text / _write_intraday_report ----------
+def test_tick_report_text_all_sections():
+    from web.backend.job_scripts.intraday_0930 import _intraday_report_text
+
+    text = _intraday_report_text(datetime(2026, 12, 18, 10, 0), _full_result(), ["600000", "511090"])
+    assert "# 9:30~14:55 盘中任务报告 · 2026-12-18" in text
+    assert "本拍时间：2026-12-18 10:00:00" in text and "执行状态：ok" in text
+    assert "风控卖出动作 1 / 提交委托 1" in text
+    assert "影子账目标代码：600000, 511090" in text
+    assert "9:15 集合竞价报单：status=ok 目标=2 新提交=2 复用=1 推迟=1" in text
+    assert "说明：部分推迟" in text
+    assert "9:15 委托进柜台核对：status=ok 早盘委托=2 落柜台=2 缺口=0 券商委托=2 查询次数=1" in text
+    assert "早盘推迟买单补发（9:30 第二批）：status=partial 待补=1 新提交=1 复用=0 失败=1" in text
+    assert "14:00 午盘撤挂：status=ok 撤单=1 新挂=1 挂单失败=0 缺现价跳过=0" in text
+    assert "14:55 盘尾避险：status=ok 撤单=2 撤单失败=0 在途跳过=0" in text
+    assert "可用现金=12345.67" in text and "511090 x100" in text
+    assert "说明：已避险" in text and "错误：撤单失败1笔" in text
+    assert "错误：本拍异常说明" in text
+    assert "## 本拍风控卖出订单（1 笔）" in text
+    assert "submit_error=桥拒绝" in text
+    assert "最近一拍的结果（同日覆盖）" in text
+
+
+def test_tick_report_text_minimal_and_default_batch():
+    from web.backend.job_scripts.intraday_0930 import _intraday_report_text
+
+    text = _intraday_report_text(datetime(2026, 12, 18, 9, 20), {}, [])
+    assert "执行状态：None" in text and "影子账目标代码：-" in text
+    assert "（本拍无风控卖出订单）" in text
+    assert "9:15 集合竞价报单" not in text
+    # 有补发结果但没传批次标签时用默认区间
+    text2 = _intraday_report_text(
+        datetime(2026, 12, 18, 9, 30),
+        {"morning_deferred_buys": {"status": "skipped"}}, [],
+    )
+    assert "早盘推迟买单补发（9:25~11:30）" in text2
+
+
+@pytest.mark.asyncio
+async def test_tick_write_report_swallows_report_text_error(monkeypatch):
+    """报告文案自身抛错（tail.cash 非数值）被 _write_intraday_report 吞掉。"""
+    intraday, _ex, ctx = _tick_stub(monkeypatch)
+    result = _full_result()
+    result["tail_hedge"]["cash"] = "不是数字"
+    intraday._write_intraday_report(datetime(2026, 12, 18, 14, 55), result, [])
+    assert ctx.reports == []  # 没写出报告，但没抛异常
+
+
+@pytest.mark.asyncio
+async def test_tick_write_report_swallows_write_error(monkeypatch):
+    intraday, _ex, ctx = _tick_stub(monkeypatch, report_error=OSError("磁盘满"))
+    intraday._write_intraday_report(datetime(2026, 12, 18, 10, 0), {"status": "ok"}, [])
+    assert ctx.reports == []
+
+
+# ---------- run() 包装 / main() ----------
+def test_tick_run_wrapper_uses_isolated_db_and_event_source(monkeypatch):
+    """run() 只做 _load_env → event_source → 隔离 DB 包装，不直接跑协程。"""
+    import zstock.monitor_management.event_log as event_log
+
+    intraday, _ex, _ctx = _tick_stub(monkeypatch)
+    calls: list = []
+    monkeypatch.setattr(intraday, "_load_env", lambda: calls.append("env"))
+
+    class _CM:
+        def __enter__(self):
+            calls.append("enter")
+            return self
+
+        def __exit__(self, *a):
+            calls.append("exit")
+            return False
+
+    monkeypatch.setattr(event_log, "event_source",
+                        lambda name: (calls.append(name), _CM())[1])
+    monkeypatch.setattr(
+        intraday, "run_async_with_isolated_db",
+        lambda factory: (calls.append("db"), "RET")[1],
+    )
+    assert intraday.run(now=datetime(2026, 12, 18, 10, 0)) == "RET"
+    assert calls == ["env", "trading_intraday", "enter", "db", "exit"]
+
+
+def test_tick_main_passes_scheduler_and_description(monkeypatch):
+    intraday = _load("intraday_0930")
+    seen: dict = {}
+
+    def _standalone(sched, description, argv=None):
+        seen.update(sched=sched, description=description, argv=argv)
+        return 0
+
+    monkeypatch.setattr(intraday, "run_standalone", _standalone)
+    assert intraday.main(["--run-once"]) == 0
+    assert seen["sched"] is intraday.scheduler
+    assert seen["argv"] == ["--run-once"]
+    assert "9:15" in seen["description"] and "14:55" in seen["description"]
+
+
+# ---------- 异常与降级路径 ----------
+@pytest.mark.asyncio
+async def test_tick_poll_error_continues_with_old_state(monkeypatch):
+    ex = FakeExecutor(poll_error=RuntimeError("桥回报不可用"))
+    intraday, ex, _ctx = _tick_stub(monkeypatch, ex=ex)
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
+    assert r["status"] == "ok"
+    assert ex.polled == 1
+    # 每拍固定动作顺序：影子账 → 持仓同步 → 行情 → poll 回报 → 后续守卫/下单
+    assert ex.seq[:3] == ["get_positions", "get_price_map", "poll"]
+    assert ex.seq.index("poll") < ex.seq.index("query_all_orders")
+
+
+@pytest.mark.parametrize("auction", [
+    {"status": "error", "error": "桥未就绪"},
+    {"status": "skipped", "error": "影子账校验未过"},
+    {"status": "no_orders", "error": "无目标"},
+])
+@pytest.mark.asyncio
+async def test_tick_auction_non_ok_retries_next_tick(monkeypatch, auction):
+    """集合竞价守卫只认 status=ok；其它状态窗口内下一拍重试。"""
+    intraday, _ex, ctx = _tick_stub(monkeypatch, auction=auction)
+    r1 = await intraday._run_async(now=datetime(2026, 12, 18, 9, 15))
+    assert r1["morning_auction"]["status"] == auction["status"]
+    assert intraday._morning_auction_day == ""
+    await intraday._run_async(now=datetime(2026, 12, 18, 9, 16))
+    assert len(ctx.auctions) == 2
+    assert ctx.auctions[0][2] is ctx.auctions[1][2]  # 复用同一 executor
+    assert ctx.auctions[1][1] == datetime(2026, 12, 18, 9, 16)
+
+
+@pytest.mark.asyncio
+async def test_tick_auction_ok_closes_guard(monkeypatch):
+    intraday, _ex, ctx = _tick_stub(monkeypatch)
+    await intraday._run_async(now=datetime(2026, 12, 18, 9, 15))
+    assert intraday._morning_auction_day == "2026-12-18"
+    await intraday._run_async(now=datetime(2026, 12, 18, 9, 16))
+    assert len(ctx.auctions) == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_query_all_orders_error_skips_resubmit(monkeypatch):
+    ex = FakeExecutor(orders_error=RuntimeError("本地订单表不可读"))
+    intraday, _ex, ctx = _tick_stub(monkeypatch, ex=ex)
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 9, 30))
+    assert r["status"] == "ok"
+    assert r["morning_deferred_buys"]["status"] == "error"
+    assert "读取本地订单失败" in r["morning_deferred_buys"]["error"]
+    assert ctx.buys == []  # 跳过补发，不误报单
+    assert len(ctx.reports) == 1  # finally 仍落报告
+
+
+@pytest.mark.asyncio
+async def test_tick_invalid_actions_are_skipped(monkeypatch):
+    """on_prices 返回无效动作时不生成订单（code 空 / volume<=0 / price<=0）。"""
+    from web.backend.job_scripts.intraday_book import IntradayBook
+
+    intraday, ex, _ctx = _tick_stub(monkeypatch)
+    monkeypatch.setattr(IntradayBook, "on_prices", lambda self, now, prices: [
+        {"code": "", "volume": 100, "price": 12.0, "reason": "空代码"},
+        {"code": "600000", "volume": 0, "price": 12.0, "reason": "零数量"},
+        {"code": "600000", "volume": 100, "price": 0.0, "reason": "零价格"},
+    ])
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
+    assert r["status"] == "ok" and r["orders"] == [] and r["sells"] == 0
+    assert ex.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_tick_submit_order_error_marks_result_error(monkeypatch, caplog):
+    """提交异常 raise → 外层 except 收口；汇总赋值被跳过，明细只留在日志里。"""
+    from web.backend.job_scripts.intraday_book import IntradayBook
+
+    ex = FakeExecutor(submit_error=RuntimeError("桥拒单"))
+    intraday, ex, ctx = _tick_stub(monkeypatch, ex=ex)
+    monkeypatch.setattr(IntradayBook, "on_prices", lambda self, now, prices: [
+        {"code": "600000", "volume": 100, "price": 12.0, "reason": "止盈"},
+    ])
+    with caplog.at_level("INFO"):
+        r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
+    assert r["status"] == "error" and "桥拒单" in r["error"]
+    assert r["orders"] == []  # 汇总在循环后赋值，异常时未写入；明细只在日志
+    assert "盘中订单 INTRADAY-2026-12-18-0001-600000 提交失败" in caplog.text
+    assert len(ctx.reports) == 1  # finally 仍落报告
+    assert "（本拍无风控卖出订单）" in ctx.reports[0][2]
+
+
+@pytest.mark.asyncio
+async def test_tick_valid_action_builds_order_and_submits(monkeypatch):
+    """有效动作 → Order 构造 → 提交成功 → 汇总字段。"""
+    from web.backend.job_scripts.intraday_book import IntradayBook
+
+    intraday, ex, _ctx = _tick_stub(monkeypatch)
+    monkeypatch.setattr(IntradayBook, "on_prices", lambda self, now, prices: [
+        {"code": "600000", "volume": 100, "price": 12.0, "reason": "止盈"},
+        {"code": "600001", "volume": 200, "price": 8.5, "reason": "止损"},
+    ])
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
+    assert r["status"] == "ok" and r["sells"] == 2 and r["orders_submitted"] == 2
+    assert [d["order_id"] for d in r["orders"]] == [
+        "INTRADAY-2026-12-18-0001-600000", "INTRADAY-2026-12-18-0002-600001",
+    ]
+    assert all(d["direction"] == "sell" and d["price_type"] == "limit" for d in r["orders"])
+    assert all(d["xt_order_id"] == 123 for d in r["orders"])
+    assert [o.stock_code for o in ex.submitted] == ["600000", "600001"]
+
+
+# ---------- 11:30 窗口结束：终局告警与守卫收口 ----------
+@pytest.mark.asyncio
+async def test_tick_window_end_terminal_alert_marks_unresolved_day(monkeypatch):
+    """≥11:30 仍有 pending：本拍跑一次终局补发 + 终局告警，并置终局守卫。"""
+    mdb = _load("morning_deferred_buys")
+    monkeypatch.setattr(mdb, "list_pending_morning_buy_orders",
+                        lambda docs, day: [{"order_id": "X"}])
+    intraday, _ex, ctx = _tick_stub(
+        monkeypatch,
+        buy={"status": "partial", "pending_buys": 1, "submitted": 0,
+             "reused": 0, "failed": 1, "order_ids": ["X"]},
+    )
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 11, 30))
+    assert len(ctx.buys) == 1 and ctx.buys[0][2] == datetime(2026, 12, 18, 11, 30)
+    assert r["morning_deferred_batch"] == "手动补发"
+    assert intraday._morning_buy_complete_day == "2026-12-18"  # window_ended 直接收口
+    assert intraday._morning_buy_unresolved_alert_day == "2026-12-18"
+    assert len(ctx.alerts) == 1 and "order_id：X" in ctx.alerts[0]
+
+
+@pytest.mark.asyncio
+async def test_tick_window_end_alert_day_suppresses_second_attempt(monkeypatch):
+    """终局告警已发过 → 即使外层守卫未收口也不再补发/告警。"""
+    mdb = _load("morning_deferred_buys")
+    monkeypatch.setattr(mdb, "list_pending_morning_buy_orders",
+                        lambda docs, day: [{"order_id": "X"}])
+    intraday, _ex, ctx = _tick_stub(monkeypatch)
+    monkeypatch.setattr(intraday, "_morning_buy_unresolved_alert_day", "2026-12-18")
+    await intraday._run_async(now=datetime(2026, 12, 18, 11, 31))
+    assert ctx.buys == [] and ctx.alerts == []
+    assert intraday._morning_buy_complete_day == "2026-12-18"
+
+
+# ---------- 14:00 午盘撤挂 ----------
+@pytest.mark.asyncio
+async def test_tick_noon_ok_closes_guard(monkeypatch):
+    intraday, ex, ctx = _tick_stub(monkeypatch)
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 14, 0))
+    assert r["noon_resubmit"]["status"] == "ok"
+    assert intraday._noon_resubmit_day == "2026-12-18"
+    assert ctx.noons[0][0] is ex
+    assert ctx.noons[0][1] == datetime(2026, 12, 18, 14, 0)
+    assert ctx.noons[0][2] is False  # poll_reports=False，不重复 poll
+    assert "14:00 午盘撤挂" in ctx.reports[0][2]
+    await intraday._run_async(now=datetime(2026, 12, 18, 14, 1))
+    assert len(ctx.noons) == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_noon_error_retries_next_tick(monkeypatch):
+    intraday, _ex, ctx = _tick_stub(monkeypatch, noon={"status": "error", "error": "撤挂失败"})
+    await intraday._run_async(now=datetime(2026, 12, 18, 14, 0))
+    await intraday._run_async(now=datetime(2026, 12, 18, 14, 1))
+    assert intraday._noon_resubmit_day == ""
+    assert len(ctx.noons) == 2
+
+
+# ---------- 14:55 盘尾避险 ----------
+@pytest.mark.parametrize("status", ["ok", "no_orders"])
+@pytest.mark.asyncio
+async def test_tick_tail_ok_or_no_orders_closes_guard(monkeypatch, status):
+    intraday, ex, ctx = _tick_stub(monkeypatch, tail={"status": status})
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 14, 55))
+    assert r["tail_hedge"]["status"] == status
+    assert intraday._tail_hedge_day == "2026-12-18"
+    assert ctx.tails[0][0] is ex and ctx.tails[0][2] is False
+    assert "14:55 盘尾避险" in ctx.reports[0][2]
+    # 顶层概要供 JobScheduler._summarize
+    assert r["bond_volume"] == 0 and "cancelled" in r and "cancel_flow_skipped" in r
+    await intraday._run_async(now=datetime(2026, 12, 18, 14, 56))
+    assert len(ctx.tails) == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_tail_error_message_and_no_guard(monkeypatch):
+    intraday, _ex, ctx = _tick_stub(
+        monkeypatch, tail={"status": "error", "error": "买国债失败"},
+    )
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 14, 55))
+    assert intraday._tail_hedge_day == ""  # error 不收口（当日已无下拍）
+    assert r["message"] == "盘尾避险失败：买国债失败"
+    assert "14:55 盘尾避险：status=error" in ctx.reports[0][2]
+    assert "错误：买国债失败" in ctx.reports[0][2]
+
+
+@pytest.mark.asyncio
+async def test_tick_tail_message_is_forwarded_to_result(monkeypatch):
+    intraday, _ex, _ctx = _tick_stub(
+        monkeypatch,
+        tail={"status": "ok", "cancelled": 3, "cancel_failed": 1,
+              "cancel_flow_skipped": 2, "cash": 5000.0, "bond_code": "511090",
+              "bond_volume": 50, "message": "现金不足，仅部分避险"},
+    )
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 14, 55))
+    assert r["message"] == "现金不足，仅部分避险"
+    assert r["bond_volume"] == 50 and r["cancelled"] == 3
+    assert r["cancel_flow_skipped"] == 2
+
+
+@pytest.mark.asyncio
+async def test_tick_tail_runs_after_current_tick_sells(monkeypatch):
+    """盘尾避险放在当拍风控卖单提交之后，才能把未成交卖单一并撤掉。"""
+    from web.backend.job_scripts.intraday_book import IntradayBook
+
+    intraday, ex, _ctx = _tick_stub(monkeypatch)
+    monkeypatch.setattr(IntradayBook, "on_prices", lambda self, now, prices: [
+        {"code": "600000", "volume": 100, "price": 12.0, "reason": "止盈"},
+    ])
+    seen: dict = {}
+
+    async def _tail(executor, now=None, poll_reports=None):
+        seen["submitted_at_tail"] = list(executor.submitted)
+        return {"status": "ok", "cancelled": 1, "cancel_failed": 0,
+                "cancel_flow_skipped": 0, "cash": 1000.0,
+                "bond_code": "511090", "bond_volume": 10}
+
+    monkeypatch.setattr(intraday, "run_tail_hedge_async", _tail)
+    await intraday._run_async(now=datetime(2026, 12, 18, 14, 55))
+    assert len(seen["submitted_at_tail"]) == 1
+    assert ex.submitted == seen["submitted_at_tail"]
+
+
+# ---------- 设计兑现：告警聚合 / 时间口径 / 输入构造 / 跨日 / result 契约 ----------
+@pytest.mark.asyncio
+async def test_tick_alerts_merge_into_one_wecom_message(monkeypatch):
+    """同一拍 check + buy 两条告警经 alert_session 缓冲，flush 后合并成一条企微。
+
+    口径：mock send_alert_async 收集的是「告警产生次数」，不是「企微推送条数」。
+    """
+    import zstock.monitor_management.alerts as alerts_mod
+
+    real_send_alert = alerts_mod.send_alert_async
+    intraday, _ex, _ctx = _tick_stub(
+        monkeypatch,
+        check={"status": "ok", "missing": ["20261218-600000-sell"],
+               "morning_orders": 1, "broker_orders": 0, "attempts": 2},
+        buy={"status": "partial", "pending_buys": 1, "submitted": 0,
+             "reused": 0, "failed": 1, "order_ids": ["ID1"]},
+    )
+    monkeypatch.setattr(alerts_mod, "send_alert_async", real_send_alert)
+    sent: list = []
+
+    async def _fake_send(content):
+        sent.append(content)
+        return True
+
+    monkeypatch.setattr(alerts_mod, "_send", _fake_send)
+    async with alerts_mod.alert_session("ZStockIntradayRisk"):
+        await intraday._run_async(now=datetime(2026, 12, 18, 9, 30))
+        await alerts_mod.flush_current()
+    assert len(sent) == 1
+    assert "任务异常汇总（2 条）" in sent[0]
+    assert "【9:15 委托未进柜台】" in sent[0]
+    assert "【早盘买单补发未完成】" in sent[0]
+
+
+@pytest.mark.parametrize("now,expected_batch,on_prices_called", [
+    (datetime(2026, 12, 18, 9, 24, 59), None, False),
+    (datetime(2026, 12, 18, 9, 29, 59), "9:25 首批预埋", False),
+    (datetime(2026, 12, 18, 9, 30, 0), "9:30 第二批", True),
+])
+@pytest.mark.asyncio
+async def test_tick_second_level_time_boundaries(monkeypatch, now, expected_batch, on_prices_called):
+    """竞价窗口/浮盈保护用秒级 time，补发窗口用分钟精度，两种口径不能混。"""
+    from web.backend.job_scripts.intraday_book import IntradayBook
+
+    intraday, _ex, _ctx = _tick_stub(monkeypatch)
+    calls: list = []
+    monkeypatch.setattr(IntradayBook, "on_prices",
+                        lambda self, n, p: calls.append(n) or [])
+    r = await intraday._run_async(now=now)
+    assert r.get("morning_deferred_batch") == expected_batch
+    assert bool(calls) == on_prices_called
+
+
+@pytest.mark.parametrize("now,expected", [
+    (datetime(2026, 12, 18, 9, 25), "9:25 首批预埋"),
+    (datetime(2026, 12, 18, 9, 30), "9:30 第二批"),
+    (datetime(2026, 12, 18, 9, 31), "9:30 批次续补"),
+])
+@pytest.mark.asyncio
+async def test_tick_batch_label_matrix(monkeypatch, now, expected):
+    intraday, _ex, _ctx = _tick_stub(monkeypatch)
+    r = await intraday._run_async(now=now)
+    assert r["morning_deferred_batch"] == expected
+
+
+@pytest.mark.asyncio
+async def test_tick_input_codes_normalized_deduped_and_cost_fallback(monkeypatch):
+    """codes = 持仓代码 + 目标代码，归一化后去重排序；成本缺时用现价兜底。"""
+    from web.backend.job_scripts.intraday_book import IntradayBook
+
+    ex = FakeExecutor(
+        positions=[
+            {"code": "600000.SH", "volume": 100, "can_use_volume": 100},
+            {"code": "000001", "volume": 50, "can_use_volume": 50, "cost_price": 9.0},
+        ],
+        prices={"600000": 12.0, "000001": 9.5, "511090": 100.0},
+    )
+    intraday, ex, _ctx = _tick_stub(
+        monkeypatch, ex=ex,
+        shadow={"trade_date": "2026-12-18",
+                "holdings": [{"code": "600000"}, {"code": "511090"}]},
+    )
+    synced: list = []
+    monkeypatch.setattr(
+        IntradayBook, "sync",
+        lambda self, code, volume, can_use, cost: synced.append((code, volume, can_use, cost)),
+    )
+    opened: list = []
+    monkeypatch.setattr(IntradayBook, "on_open",
+                        lambda self, prices, day: opened.append(day))
+    codes_seen: list = []
+    orig_get_price_map = ex.get_price_map
+
+    def _price_map(codes):
+        codes_seen.append(list(codes))
+        return orig_get_price_map(codes)
+
+    monkeypatch.setattr(ex, "get_price_map", _price_map)
+    await intraday._run_async(now=datetime(2026, 12, 18, 9, 20))
+    assert codes_seen[0] == sorted(set(codes_seen[0]))
+    assert set(codes_seen[0]) == {"000001", "511090", "600000"}
+    assert ("600000", 100, 100, 12.0) in synced  # 无 cost_price，用 prices 兜底
+    assert ("000001", 50, 50, 9.0) in synced
+    assert opened == ["2026-12-18"]
+
+
+@pytest.mark.asyncio
+async def test_tick_guards_reset_on_new_trade_day(monkeypatch):
+    """按日守卫按 day 字符串判定：同日不重置，跨日全部重置并重建账本。"""
+    intraday, _ex, ctx = _tick_stub(monkeypatch)
+    await intraday._run_async(now=datetime(2026, 12, 18, 9, 15))
+    assert intraday._morning_auction_day == "2026-12-18"
+    first_book = intraday._intraday_book
+    await intraday._run_async(now=datetime(2026, 12, 21, 9, 15))
+    assert intraday._morning_auction_day == "2026-12-21"
+    assert intraday._intraday_book is not first_book
+    assert intraday._intraday_book_day == "2026-12-21"
+    assert len(ctx.auctions) == 2
+
+
+@pytest.mark.asyncio
+async def test_tick_result_contract_on_shadow_missing(monkeypatch):
+    """影子账缺失提前 return：12 个固定键齐全、子结果为 None、仍落报告。"""
+    intraday, _ex, ctx = _tick_stub(monkeypatch)
+    monkeypatch.setattr(
+        intraday, "load_shadow_for_calendar_day",
+        lambda day, **kw: ({}, f"缺少当天（{day}）的影子账快照"),
+    )
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
+    assert r["status"] == "error" and "缺少当天" in r["error"]
+    for key in ("morning_auction", "morning_broker_check",
+                "morning_deferred_buys", "noon_resubmit", "tail_hedge"):
+        assert r[key] is None
+    for key in ("task", "trade_date", "sells", "orders_submitted",
+                "actions", "orders", "error"):
+        assert key in r
+    assert "morning_deferred_batch" not in r
+    assert len(ctx.reports) == 1 and "执行状态：error" in ctx.reports[0][2]

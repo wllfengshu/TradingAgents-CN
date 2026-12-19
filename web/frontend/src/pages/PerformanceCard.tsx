@@ -1,0 +1,344 @@
+import { useEffect, useMemo, useState } from 'react'
+import { Alert, Button, Card, Col, Empty, Row, Segmented, Space, Statistic, Tooltip, Typography } from 'antd'
+import { QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons'
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Line,
+  LineChart,
+  ReferenceArea,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip as ChartTooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
+import { api, type PerformanceChartPoint, type PerformanceResult } from '../api'
+
+const { Text } = Typography
+
+// 涨红跌绿（A 股习惯）：收益为正用红，回撤/亏损用绿；实盘对照点用橙色区分。
+const UP = '#dc2626'
+const DOWN = '#16a34a'
+const ACTUAL = '#f59e0b'
+
+const RANGES = [
+  { label: '近1月', value: '1m' },
+  { label: '近3月', value: '3m' },
+  { label: '近6月', value: '6m' },
+  { label: '近1年', value: '1y' },
+  { label: '全部', value: 'all' },
+]
+
+function pctText(value: unknown, digits = 2): string {
+  const n = Number(value)
+  if (value == null || value === '' || !Number.isFinite(n)) return '—'
+  return `${n > 0 ? '+' : ''}${n.toFixed(digits)}%`
+}
+
+function fmtMoney(value: unknown): string {
+  const n = Number(value)
+  if (value == null || !Number.isFinite(n)) return '—'
+  return `¥${n.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+}
+
+const TOOLTIP_STYLE = {
+  background: '#fff',
+  border: '1px solid #e2e8f0',
+  borderRadius: 12,
+  boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
+  fontSize: 12,
+}
+
+/** 收益曲线：影子账累计收益率 + 实盘资产对照点（归一到首个 18:00 记录点）。 */
+export default function PerformanceCard() {
+  const [range, setRange] = useState('3m')
+  const [doc, setDoc] = useState<PerformanceResult | null>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [tick, setTick] = useState(0)
+
+  useEffect(() => {
+    let alive = true
+    const load = async () => {
+      setLoading(true)
+      try {
+        const d = await api.getPerformance(range)
+        if (!alive) return
+        setDoc(d)
+        setError('')
+      } catch (e) {
+        if (!alive) return
+        setError(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (alive) setLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      alive = false
+    }
+  }, [range, tick])
+
+  const m = doc?.metrics || {}
+  const series = useMemo(() => {
+    const rows: PerformanceChartPoint[] = doc?.chart_series ?? doc?.series ?? []
+    return rows.map((p) => ({
+      ...p,
+      // 旧后端无 chart_series 时全是交易日，不画休市带
+      is_trading: p.is_trading ?? true,
+      // 橙点以 chart_series 为准：休市日补点也有 actual_nav，指标计数与图上橙点严格一致
+      actual_return_pct: p.actual_nav == null ? null : (p.actual_nav - 1) * 100,
+    }))
+  }, [doc])
+  // 休市日（周末/节假日）连续段：灰色背景带标出来，X 轴因此是连续自然日轴
+  const offBands = useMemo(() => {
+    const bands: { from: string; to: string }[] = []
+    let cur: { from: string; to: string } | null = null
+    for (const p of series) {
+      if (p.is_trading === false) {
+        if (cur) cur.to = p.date
+        else cur = { from: p.date, to: p.date }
+      } else if (cur) {
+        bands.push(cur)
+        cur = null
+      }
+    }
+    if (cur) bands.push(cur)
+    return bands
+  }, [series])
+  const offDaySet = useMemo(
+    () => new Set(series.filter((p) => p.is_trading === false).map((p) => p.date)),
+    [series],
+  )
+  const holidayLabel = (v: unknown) => `${String(v)}${offDaySet.has(String(v)) ? '（休市）' : ''}`
+  const totalColor = Number(m.total_return_pct ?? 0) >= 0 ? UP : DOWN
+  const hasActual = (doc?.actual_points || []).length > 0
+
+  return (
+    <Card
+      className="panel-card"
+      loading={loading && !doc}
+      title={
+        <Space size={8} wrap>
+          <span>收益率曲线 / 最大回撤</span>
+          <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+            影子账目标组合
+          </Text>
+        </Space>
+      }
+      extra={
+        <Space size={8} wrap>
+          <Segmented value={range} onChange={(v) => setRange(String(v))} options={RANGES} />
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {loading ? '加载中…' : `生效区间 ${m.start || '—'} ~ ${m.end || '—'}`}
+          </Text>
+          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => setTick((n) => n + 1)}>
+            刷新
+          </Button>
+        </Space>
+      }
+    >
+      {error && <Alert type="error" showIcon title={`收益曲线加载失败：${error}`} style={{ marginBottom: 12 }} />}
+      {doc && !doc.available && !error && (
+        <Alert type="info" showIcon title={doc.error || '暂无曲线数据'} style={{ marginBottom: 12 }} />
+      )}
+      {doc?.range_clipped && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          title={`所选区间被影子账快照起点截断：目前只有 ${doc.shadow_start} 起的 ${m.trading_days ?? 0} 个交易日数据`}
+          description="切换更长的快捷区间会返回同一段曲线；随每日快照与 18:00 对账积累，各区间会自然区分开。"
+        />
+      )}
+
+      <Row gutter={[12, 12]} style={{ marginBottom: 12 }}>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card" size="small">
+            <Statistic
+              title="累计收益率"
+              value={pctText(m.total_return_pct)}
+              valueStyle={{ color: totalColor, fontSize: 20 }}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card" size="small">
+            <Statistic
+              title={
+                <Tooltip title={m.max_drawdown_date ? `最低点 ${m.max_drawdown_date} · 连续 ${m.max_drawdown_duration ?? 0} 个交易日水下` : '区间内净值从历史高点的最大跌幅'}>
+                  最大回撤
+                </Tooltip>
+              }
+              value={pctText(m.max_drawdown_pct)}
+              valueStyle={{ color: DOWN, fontSize: 20 }}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card" size="small">
+            <Statistic
+              title={<Tooltip title="交易日不足 20 天不显示年化，避免短样本被 252/天数 放大失真">年化收益</Tooltip>}
+              value={pctText(m.annualized_return_pct)}
+              valueStyle={{ fontSize: 20 }}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card" size="small">
+            <Statistic title="交易日数" value={m.trading_days ?? 0} suffix="天" valueStyle={{ fontSize: 20 }} />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card" size="small">
+            <Statistic
+              title="实盘总资产"
+              value={fmtMoney(m.actual_latest_value)}
+              valueStyle={{ fontSize: 18 }}
+            />
+          </Card>
+        </Col>
+        <Col xs={12} md={8} lg={4}>
+          <Card className="stat-card" size="small">
+            <Statistic
+              title={
+                <Space size={4}>
+                  实盘对照点
+                  <Tooltip title="18:00 盘后复盘把实盘账户总资产（QMT get_account_info().total_value）记进 daily_reconciliation，一天一条。这里统计所选区间内的记录条数，与图上橙色点一一对应（休市日记录也照样成点）；归一化到区间首个点，未扣除出入金，不是策略收益率。">
+                    <QuestionCircleOutlined style={{ color: '#94a3b8', fontSize: 12 }} />
+                  </Tooltip>
+                </Space>
+              }
+              value={(m.actual_points ?? 0) as number}
+              suffix="个"
+              valueStyle={{ fontSize: 20 }}
+            />
+          </Card>
+        </Col>
+      </Row>
+
+      {!series.length ? (
+        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="所选区间暂无净值数据" />
+      ) : (
+        <Row gutter={[12, 12]}>
+          <Col xs={24} lg={12}>
+            <Text strong>累计收益率曲线</Text>
+            <div className="chart-wrap" style={{ height: 280 }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={series} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid stroke="#e2e8f0" strokeDasharray="3 3" vertical={false} />
+                  {offBands.map((b) => (
+                    <ReferenceArea key={b.from} x1={b.from} x2={b.to} fill="#f1f5f9" fillOpacity={0.7} strokeOpacity={0} />
+                  ))}
+                  <XAxis
+                    dataKey="date"
+                    tickFormatter={(v) => String(v).slice(5)}
+                    tick={{ fill: '#64748b', fontSize: 11 }}
+                    minTickGap={28}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tickFormatter={(v) => `${Number(v).toFixed(1)}%`}
+                    tick={{ fill: '#64748b', fontSize: 11 }}
+                    width={52}
+                    domain={['auto', 'auto']}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <ChartTooltip
+                    contentStyle={TOOLTIP_STYLE}
+                    labelFormatter={holidayLabel}
+                    formatter={(value, name) => [
+                      pctText(value),
+                      name === 'return_pct' ? '影子账累计收益率' : '实盘资产（归一化）',
+                    ]}
+                  />
+                  <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="3 3" />
+                  <Line
+                    type="monotone"
+                    dataKey="return_pct"
+                    name="影子账累计收益率"
+                    stroke={UP}
+                    strokeWidth={2.25}
+                    dot={false}
+                    activeDot={{ r: 4 }}
+                  />
+                  {hasActual && (
+                    <Line
+                      type="linear"
+                      dataKey="actual_return_pct"
+                      name="实盘资产（归一化）"
+                      stroke={ACTUAL}
+                      strokeWidth={1.5}
+                      connectNulls={false}
+                      dot={{ r: 4, fill: ACTUAL, strokeWidth: 0 }}
+                      activeDot={{ r: 5 }}
+                    />
+                  )}
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </Col>
+          <Col xs={24} lg={12}>
+            <Text strong>回撤曲线</Text>
+            <div className="chart-wrap" style={{ height: 280 }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={series} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid stroke="#e2e8f0" strokeDasharray="3 3" vertical={false} />
+                  {offBands.map((b) => (
+                    <ReferenceArea key={b.from} x1={b.from} x2={b.to} fill="#f1f5f9" fillOpacity={0.7} strokeOpacity={0} />
+                  ))}
+                  <XAxis
+                    dataKey="date"
+                    tickFormatter={(v) => String(v).slice(5)}
+                    tick={{ fill: '#64748b', fontSize: 11 }}
+                    minTickGap={28}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tickFormatter={(v) => `${Number(v).toFixed(1)}%`}
+                    tick={{ fill: '#64748b', fontSize: 11 }}
+                    width={52}
+                    domain={['auto', 0]}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <ChartTooltip
+                    contentStyle={TOOLTIP_STYLE}
+                    labelFormatter={holidayLabel}
+                    formatter={(value) => [pctText(value), '回撤']}
+                  />
+                  <ReferenceLine y={0} stroke="#94a3b8" />
+                  <Area
+                    type="monotone"
+                    dataKey="drawdown"
+                    name="回撤"
+                    stroke={DOWN}
+                    fill={DOWN}
+                    fillOpacity={0.18}
+                    strokeWidth={1.75}
+                    dot={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </Col>
+        </Row>
+      )}
+
+      <div style={{ marginTop: 12 }}>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          {doc?.source || '影子账目标组合：每日生效持仓权重 × 日线涨跌幅合成净值'}
+          ；生效区间 {m.start || '—'} ~ {m.end || '—'}，快照 {doc?.snapshot_count ?? 0} 份。
+          {doc?.actual_note ? ` ${doc.actual_note}。` : ''}
+          {' '}X 轴按自然日连续展开，灰色带为休市日，净值在该日沿用前一交易日（水平段）；实盘对照点与图上橙色点一一对应。
+          {m.actual_points ? ` 实盘区间变动 ${pctText(m.actual_total_return_pct)}。` : ' 实盘资产点由 18:00 盘后对账逐日积累。'}
+        </Text>
+      </div>
+    </Card>
+  )
+}

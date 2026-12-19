@@ -72,6 +72,7 @@ class TurnoverController:
         stamp_tax: float = 0.0005,
         fee_free_codes: Optional[Iterable[str]] = None,
         etf_fee_rate: Optional[float] = None,
+        slippage_bps_per_side: float = 0.0,
     ):
         self.buffer_threshold = buffer_threshold
         self.fee_rate = fee_rate  # 股票单边佣金（不含印花税）
@@ -81,6 +82,8 @@ class TurnoverController:
         # 时落回 fee_rate，保持老调用方（没升级传参的脚本/单测）行为不变。
         self.etf_fee_rate = float(etf_fee_rate) if etf_fee_rate is not None else float(fee_rate)
         self.stamp_tax = float(stamp_tax)  # A 股卖出印花税（只加在卖出腿）
+        self.slippage_bps_per_side = float(slippage_bps_per_side)
+        self.slippage_rate = self.slippage_bps_per_side / 10000.0
         self.min_hold_days = int(min_hold_days)
         self.fill_open_slots = bool(fill_open_slots)
         self.trading_calendar: Optional[Set[str]] = (
@@ -93,6 +96,7 @@ class TurnoverController:
         logger.info(
             f"✅ TurnoverController 初始化完成: buffer={buffer_threshold} "
             f"fee={fee_rate} etf_fee={self.etf_fee_rate} stamp={self.stamp_tax} "
+            f"slippage_bps={self.slippage_bps_per_side} "
             f"min_hold={self.min_hold_days} fill_open_slots={self.fill_open_slots} "
             f"fee_free={len(self.fee_free_codes)}"
         )
@@ -331,6 +335,8 @@ class TurnoverController:
         ETF（is_equity_etf）= 买入权重 * etf_fee_rate + 卖出权重 * etf_fee_rate
         （ETF 不收印花税，且 2026-12-12 起用独立于股票的 etf_fee_rate，不再
         共用同一个费率）。
+        滑点：每条有成交的腿（买或卖）额外 + |Δw| * slippage_rate，全资产统一
+        （含 fee_free 债/金），与佣金独立叠加；slippage_rate = slippage_bps_per_side/10000。
 
         2026-12-12 新增 `sleeve_breakdown`：同一笔 merged 遍历里，按
         `sleeve_combine.sleeve_of` 把 turnover/cost_pct 再分到
@@ -383,16 +389,24 @@ class TurnoverController:
             is_etf = is_equity_etf(code)
             buy_rate = self.etf_fee_rate if is_etf else self.fee_rate
             sell_rate = self.etf_fee_rate if is_etf else self.fee_rate + self.stamp_tax
+            slip = 0.0
             if change > 0:
                 charged_buy += change
                 c = change * buy_rate
                 cost_pct += c
                 sleeve["cost_pct"] += c
+                if self.slippage_rate > 0:
+                    slip = change * self.slippage_rate
             elif change < 0:
                 charged_sell += -change
                 c = (-change) * sell_rate
                 cost_pct += c
                 sleeve["cost_pct"] += c
+                if self.slippage_rate > 0:
+                    slip = (-change) * self.slippage_rate
+            if slip > 0:
+                cost_pct += slip
+                sleeve["cost_pct"] += slip
         return {
             'turnover': turnover,
             'cost_pct': cost_pct,
@@ -400,6 +414,7 @@ class TurnoverController:
             'fee_rate': self.fee_rate,
             'etf_fee_rate': self.etf_fee_rate,
             'stamp_tax': self.stamp_tax,
+            'slippage_bps_per_side': self.slippage_bps_per_side,
             'buy_weight': buy_w,
             'sell_weight': sell_w,
             'charged_buy_weight': charged_buy,

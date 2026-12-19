@@ -1,0 +1,17 @@
+{
+  "trade_date": "2026-12-21",
+  "signal_trade_date": "2026-12-18",
+  "market_grade": "red",
+  "book_state": "defense",
+  "regime": "neutral",
+  "holdings": [
+    {
+      "code": "511090",
+      "weight": 0.5
+    },
+    {
+      "code": "511260",
+      "weight": 0.5
+    }
+  ]
+}

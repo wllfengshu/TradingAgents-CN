@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import json
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from zstock.common.utils.common_utils import normalize_code
+from zstock.common.utils.common_utils import normalize_code, to_shanghai_iso
 
 from web.backend.deps import get_db
 from web.backend.job_store import Job, job_store
+from web.backend.routers.shadow import SHADOW_DIR
 from web.backend.stock_names import resolve_stock_names
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -18,6 +21,12 @@ router = APIRouter(prefix="/api/orders", tags=["orders"])
 logger = logging.getLogger(__name__)
 
 COL_ORDERS = "zstock_orders"
+
+# 早盘调仓单的 order_id 形如 YYYYMMDD-<code>-<B|S>（TWAP 子单再加 _B<n>）。
+_OID_DATE_RE = re.compile(r"^(\d{8})-")
+
+# 影子账按交易日缓存权重；key 是 (交易日, 文件 mtime_ns)，夜跑重写同日文件后自动失效。
+_SHADOW_CACHE: Dict[str, Any] = {}
 
 
 def _order_stock_code(doc: Dict[str, Any]) -> str:
@@ -38,31 +47,217 @@ def _order_stock_code(doc: Dict[str, Any]) -> str:
     return c
 
 
+def _shadow_weights(trade_date: str) -> Dict[str, float]:
+    """读 shadow/<交易日>.json 的 holdings 权重，供订单与影子账对照。"""
+    text = (trade_date or "").strip()[:10]
+    if not text or not SHADOW_DIR.is_dir():
+        return {}
+    path = SHADOW_DIR / f"{text}.json"
+    if not path.is_file():
+        return {}
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return {}
+    cached = _SHADOW_CACHE.get(text)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        weights = {
+            str(h.get("code") or "").split(".")[0].zfill(6): float(h.get("weight") or 0.0)
+            for h in (payload.get("holdings") or [])
+            if h.get("code")
+        }
+    except Exception as e:
+        logger.warning("读取影子账 %s 失败：%s", path.name, e)
+        return {}
+    _SHADOW_CACHE[text] = (mtime, weights)
+    return weights
+
+
+def _origin_order_id(doc: Dict[str, Any]) -> Optional[str]:
+    """任务单指向的调仓父单（best-effort，仅用于展示）。"""
+    oid = str(doc.get("order_id") or "")
+    if "_B" in oid:
+        return oid.split("_B")[0]
+    return None
+
+
+def _shadow_ref(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """订单 → 影子账记录的显式关联（1:1）。
+
+    - matched：影子账当天有这个 code，带回权重，可直接和影子账页对照
+    - absent：影子账当天**没有**这个 code（卖出清仓单），也是一条 1:1 关系，
+      不能留空，否则对账时会误判为孤儿单
+    - none：NOON-/INTRADAY-/TAIL-/TWAP 子单等非影子账驱动的任务单
+    """
+    oid = str(doc.get("order_id") or "")
+    m = _OID_DATE_RE.match(oid)
+    trade_date = str(doc.get("trade_date") or "")
+    if m:
+        compact = m.group(1)
+        trade_date = f"{compact[:4]}-{compact[4:6]}-{compact[6:8]}"
+    code = _order_stock_code(doc)
+    origin = _origin_order_id(doc)
+    ref: Dict[str, Any] = {
+        "trade_date": trade_date,
+        "code": code,
+        "weight": None,
+        "match": "none",
+        "snapshot_file": None,
+        "origin_order_id": origin,
+    }
+    if not m or not trade_date:
+        return ref
+    ref["snapshot_file"] = f"shadow/{trade_date}.json"
+    # TWAP 子单是父订单拆出来的委托批次，不直接对应影子账行；
+    # 通过 origin_order_id 指回父单，对照关系由父单承担。
+    if origin:
+        return ref
+    weights = _shadow_weights(trade_date)
+    if not weights:
+        return ref
+    if code in weights:
+        ref["weight"] = weights[code]
+        ref["match"] = "matched"
+    else:
+        ref["match"] = "absent"
+    return ref
+
+
+def _fill_details(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """顶层 fills 为主；改造前/异常路径只有 commission 内 fills 时合并去重。"""
+    fills = [dict(f) for f in (doc.get("fills") or [])]
+    if fills:
+        return fills
+    seen = set()
+    for comm in doc.get("commissions") or []:
+        for f in comm.get("fills") or []:
+            key = str(f.get("broker_trade_id") or "")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            fills.append({**f, "commission_id": comm.get("commission_id")})
+    return fills
+
+
+def order_group_key(doc: Dict[str, Any], ref: Optional[Dict[str, Any]] = None) -> str:
+    """订单组键：把「同一条影子账记录」当天产生的全部订单归到一组。
+
+    订单与影子账记录是 1:1，但一条影子账记录在一天里会派生出多个订单
+    （父单、TWAP 子单、补发批次、NOON/INTRADAY/TAIL 风控与撤挂单），所以从
+    影子账行看订单是 1:N。订单页的「查看全部」按这个键在列表内做内存分组，
+    不需要额外集合或外键。
+
+    优先用 (影子账交易日, 代码)；非影子账驱动的任务单从 created_at 的上海
+    自然日补日期；都没有时退化为父单链 / 自身 order_id，保证每行都有组。
+    """
+    ref = ref if ref is not None else _shadow_ref(doc)
+    day = str(ref.get("trade_date") or doc.get("trade_date") or "")
+    if not day:
+        created = to_shanghai_iso(doc.get("created_at"))
+        if created:
+            day = created[:10]
+    code = str(ref.get("code") or "")
+    if day and code:
+        return f"{day}|{code}"
+    origin = ref.get("origin_order_id") or _origin_order_id(doc)
+    if origin:
+        return f"origin|{origin}"
+    return f"order|{doc.get('order_id') or ''}"
+
+
+def aggregate_order(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """把扁平订单文档展开成订单页需要的聚合视图（不落库、不改原文档）。
+
+    六个新字段：created_at / submitted_at / filled_volume / avg_fill_price /
+    filled_amount / first_fill_at+last_fill_at；外加委托、成交的 1:N 明细与
+    shadow_ref。时间统一为上海 ISO。
+    """
+    fills = _fill_details(doc)
+    vol_sum = 0
+    amount = 0.0
+    times: List[str] = []
+    for f in fills:
+        try:
+            vol = int(f.get("filled_volume") or 0)
+            px = float(f.get("filled_price") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if vol <= 0:
+            continue
+        vol_sum += vol
+        try:
+            amount += float(f.get("filled_amount") or px * vol)
+        except (TypeError, ValueError):
+            amount += px * vol
+        t = f.get("trade_time")
+        if t:
+            times.append(to_shanghai_iso(t))
+    try:
+        filled_volume = max(int(doc.get("filled_volume") or 0), vol_sum)
+    except (TypeError, ValueError):
+        filled_volume = vol_sum
+
+    commissions = [dict(c) for c in (doc.get("commissions") or [])]
+    submitted_at = doc.get("submitted_at")
+    stamps = [c.get("submitted_at") for c in commissions if c.get("submitted_at")]
+    if stamps:
+        submitted_at = max(stamps)  # 最近一笔委托，配 commission_count 角标
+    times.sort()
+    out = dict(doc)
+    shadow_ref = _shadow_ref(doc)
+    out.update({
+        "created_at": to_shanghai_iso(doc.get("created_at")),
+        "submitted_at": to_shanghai_iso(submitted_at),
+        "filled_volume": filled_volume,
+        "avg_fill_price": (amount / vol_sum) if vol_sum else None,
+        "filled_amount": amount,
+        "first_fill_at": times[0] if times else None,
+        "last_fill_at": times[-1] if times else None,
+        "commission_count": len(commissions),
+        "fill_count": len(fills),
+        "commissions": commissions,
+        "fills": fills,
+        "shadow_ref": shadow_ref,
+        "origin_order_id": _origin_order_id(doc),
+        "order_group_key": order_group_key(doc, shadow_ref),
+    })
+    return out
+
+
 def order_date_clause(day: str) -> Dict[str, Any]:
-    """按本地自然日筛订单。
+    """按上海自然日筛订单。
 
     文档里日期不统一：有的是 trade_date，有的只写在 order_id 前缀，
-    created_at 则是 UTC。三种都对上这一天。
+    created_at 现在是上海 ISO(+08:00)，[:10] 即上海自然日。改造前落库的
+    created_at 是 UTC ISO(+00:00)，保留一路 UTC 范围兼容历史数据。
     """
     text = (day or "").strip()[:10]
     try:
         start = datetime.strptime(text, "%Y-%m-%d")
     except ValueError as e:
         raise HTTPException(400, "日期需要 YYYY-MM-DD") from e
-    tz = datetime.now().astimezone().tzinfo or timezone.utc
-    start = start.replace(tzinfo=tz)
     end = start + timedelta(days=1)
     compact = text.replace("-", "")
+    try:
+        from zoneinfo import ZoneInfo
+
+        cn_tz = ZoneInfo("Asia/Shanghai")
+    except Exception:
+        cn_tz = timezone(timedelta(hours=8))
+    start_utc = start.replace(tzinfo=cn_tz).astimezone(timezone.utc)
+    end_utc = end.replace(tzinfo=cn_tz).astimezone(timezone.utc)
     return {
         "$or": [
             {"trade_date": text},
             {"order_id": {"$regex": f"^{compact}"}},
-            {
-                "created_at": {
-                    "$gte": start.astimezone(timezone.utc).isoformat(),
-                    "$lt": end.astimezone(timezone.utc).isoformat(),
-                }
-            },
+            # 新口径：上海 ISO 的日期前缀范围（字符串同格式可字典序比较）
+            {"created_at": {"$gte": text, "$lt": end.strftime("%Y-%m-%d")}},
+            # 旧口径：历史 UTC ISO 文档
+            {"created_at": {"$gte": start_utc.isoformat(), "$lt": end_utc.isoformat()}},
         ]
     }
 
@@ -79,6 +274,7 @@ async def list_orders(
     status: Optional[str] = Query(None),
     env: Optional[str] = Query(None, description="模拟/实盘等环境字段"),
     trade_date: Optional[str] = Query(None, description="交易日 YYYY-MM-DD"),
+    view: str = Query("aggregate", description="aggregate=订单页聚合视图 / raw=原始文档"),
     limit: int = Query(100, ge=1, le=500),
     db=Depends(get_db),
 ):
@@ -108,13 +304,23 @@ async def list_orders(
     items: List[Dict[str, Any]] = []
     async for doc in cursor:
         doc["id"] = str(doc.pop("_id"))
-        items.append(doc)
+        items.append(aggregate_order(doc) if view == "aggregate" else doc)
     name_map = await resolve_stock_names(db, [_order_stock_code(d) for d in items])
     for doc in items:
         key = _order_stock_code(doc)
         if key:
             doc["stock_name"] = name_map.get(key, key)
     return {"items": items, "count": len(items)}
+
+
+@router.get("/{order_id}/detail")
+async def order_detail(order_id: str, db=Depends(get_db)):
+    """订单的委托 / 成交 1:N 明细（展开行懒加载用；列表聚合视图已内嵌）。"""
+    doc = await db[COL_ORDERS].find_one({"order_id": order_id})
+    if not doc:
+        raise HTTPException(404, "订单不存在")
+    doc["id"] = str(doc.pop("_id", ""))
+    return aggregate_order(doc)
 
 
 class ExecuteOrdersRequest(BaseModel):

@@ -91,6 +91,10 @@ function kindLabel(kind: string) {
     'scheduler:premarket': '8:00盘前体检',
     'scheduler:trading/intraday': '盘中任务（含9:15早盘报单/午盘撤挂/盘尾避险）',
     'scheduler:trading/postmarket': '18:00盘后复盘',
+    'data:task_premarket': '8:00盘前体检（结束日）',
+    'data:task_intraday': '9:15~14:55盘中（结束日）',
+    'data:task_postmarket': '18:00盘后复盘（结束日）',
+    'data:task_nightly': '20:00夜间计算（结束日）',
     backtest: '策略回测',
   }
   return map[kind] || kind
@@ -183,6 +187,10 @@ type TriggerKind =
   | 'overnight_backtest'
   | 'style_detector'
   | 'light_detector'
+  | 'task_premarket'
+  | 'task_intraday'
+  | 'task_postmarket'
+  | 'task_nightly'
 
 const TRIGGER_META: Record<
   TriggerKind,
@@ -198,6 +206,11 @@ const TRIGGER_META: Record<
     // 区间"的情况，confirmTrigger 据此多弹一条 Alert 提前说明，不让用户
     // 凭直觉以为选了几天就只算几天。
     ignoresRangeStart?: boolean
+    // 「（结束时间）」4 个按钮：只把上方「结束」日期当作任务执行日，
+    // 开始日期不参与（确认弹窗、提交参数与成功提示都按这个口径走）。
+    endDateOnly?: boolean
+    // 真实下单/写库链路，确认弹窗里要额外警示，避免当成模拟回放。
+    realRunWarning?: string
   }
 > = {
   ohlcv: { title: '同步日线', blurb: '从 stockdb 拉取日线 OHLCV 写入 Mongo。' },
@@ -242,6 +255,36 @@ const TRIGGER_META: Record<
     title: '灯颜色检测',
     blurb:
       '逐日重放红/黄/绿灯状态机（和生产 sentiment.py 同一套沪深300收盘相对120日均线+连续确认天数的逻辑），可出图。',
+  },
+  // 「以结束日期为准」的 4 个定时任务：和定时调度器同一套执行体，但不改调度器状态。
+  task_premarket: {
+    title: '8:00盘前体检任务（结束时间）',
+    blurb:
+      '把「结束」日期当作执行日，按 8:00 定点跑一次盘前体检：读该日影子账快照与前一日夜跑日志，走规则引擎 + AI 判定，报告按该日落盘。',
+    endDateOnly: true,
+    realRunWarning: '会按所选日期真实调用 AI 与企微推送（达到风险阈值才推），不是模拟。',
+  },
+  task_intraday: {
+    title: '9:15到14:55盘中任务（结束时间）',
+    blurb:
+      '把「结束」日期当作执行日，按 9:15 首拍跑一次盘中任务：读该日影子账、同步持仓、轮询券商回报，并走集合竞价报单/补发链路。',
+    endDateOnly: true,
+    realRunWarning:
+      '这是真实交易链路：QMT 桥可用时会按所选日期的影子账快照真实报单，不是模拟回放。切勿对历史日期随意重复点。',
+  },
+  task_postmarket: {
+    title: '18:00盘后复盘任务（结束时间）',
+    blurb:
+      '把「结束」日期当作执行日，按 18:00 定点跑一次盘后复盘：该日委托、影子账、任务状态与新闻 → AI 判定 → 报告/日结摘要/订单回写/日结对账都按该日落库。',
+    endDateOnly: true,
+    realRunWarning: '会按所选日期写日结摘要、回写订单对账状态并 upsert 当天的日结对账文档；影子账缺失时记为失败且不落对账数据。',
+  },
+  task_nightly: {
+    title: '20:00夜间计算任务（结束时间）',
+    blurb:
+      '把「结束」日期当作流水线的结束日，按 20:00 定点跑一次六步夜跑流水线（数据同步 → 因子预计算 → 影子账等）；起始日按默认回看天数从结束日回推。',
+    endDateOnly: true,
+    realRunWarning: '会真实跑数据同步与影子账写入（pipeline.lock 互斥）；与「按区间跑夜跑流水线」的区别是这里只认结束日。',
   },
 }
 
@@ -395,6 +438,8 @@ export default function JobsPage() {
       start: rangeStart,
       end: rangeEnd,
     }
+    // 「（结束时间）」只传结束日：后端把 end 当任务执行日，start 完全不参与。
+    if (TRIGGER_META[kind].endDateOnly) return { end: rangeEnd }
     if (kind === 'factor_eval') {
       base.universe_mode = universeMode
     }
@@ -415,7 +460,12 @@ export default function JobsPage() {
     // 提交瞬间快照，避免 Modal.onOk 晚触发时读到后来被改掉的 start/end
     const rangeStart = start.trim()
     const rangeEnd = end.trim()
-    const rangeErr = validateRange(rangeStart, rangeEnd)
+    // 「（结束时间）」只认结束日，不受区间跨度和开始日期影响；其余按钮照旧校验区间。
+    const rangeErr = meta.endDateOnly
+      ? (/^\d{4}-\d{2}-\d{2}$/.test(rangeEnd) && Number.isFinite(Date.parse(rangeEnd))
+          ? ''
+          : '请指定有效的结束日期')
+      : validateRange(rangeStart, rangeEnd)
     if (rangeErr) {
       setError(rangeErr)
       return
@@ -434,7 +484,9 @@ export default function JobsPage() {
         <Space orientation="vertical" size={8} style={{ width: '100%', marginTop: 8 }}>
           <Text type="secondary">{meta.blurb}</Text>
           <div className="kv-row">
-            <Text type="secondary">{meta.ignoresRangeStart ? '你选的区间（不会被实际使用）' : '区间'}</Text>
+            <Text type="secondary">
+              {meta.endDateOnly ? '你选的区间（只有结束日生效）' : meta.ignoresRangeStart ? '你选的区间（不会被实际使用）' : '区间'}
+            </Text>
             <Text>
               <Text code>
                 {rangeStart} ~ {rangeEnd}
@@ -444,6 +496,24 @@ export default function JobsPage() {
               </Text>
             </Text>
           </div>
+          {meta.endDateOnly && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ margin: '4px 0' }}
+              title="以「结束」日期为准"
+              description={`把 ${rangeEnd} 当作该任务的执行日（时刻取任务自身的定点时间）；影子账、委托、报告、日结摘要与对账落库都按这一天取数。上面的「开始」日期与天数不参与。`}
+            />
+          )}
+          {meta.realRunWarning && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ margin: '4px 0' }}
+              title="真实执行链路"
+              description={meta.realRunWarning}
+            />
+          )}
           {meta.ignoresRangeStart && (
             <Alert
               type="warning"
@@ -482,7 +552,9 @@ export default function JobsPage() {
         try {
           const res = await api.triggerData(kind, buildExtra(kind, rangeStart, rangeEnd))
           message.success(
-            `已提交 ${meta.title} · ${rangeStart}~${rangeEnd}（${daySpan} 日）· job ${res.job_id}`,
+            meta.endDateOnly
+              ? `已提交 ${meta.title} · 结束日 ${rangeEnd} · job ${res.job_id}`
+              : `已提交 ${meta.title} · ${rangeStart}~${rangeEnd}（${daySpan} 日）· job ${res.job_id}`,
           )
           setResultTab('jobs')
           await refresh()
@@ -1349,7 +1421,7 @@ export default function JobsPage() {
           showIcon
           style={{ marginBottom: 12 }}
           title="先选区间，再点按钮；每次提交前会弹出确认。"
-          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日。定时调度的「立即跑」不受此项影响。重任务（同步/夜跑/测评等）最多 2 个同时执行：超过的会显示 queued 排队，拿到并发名额后才变 running。"
+          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日；下方 4 个「（结束时间）」按钮只使用「结束」日期。定时调度的「立即跑」不受此项影响。重任务（同步/夜跑/测评等）最多 2 个同时执行：超过的会显示 queued 排队，拿到并发名额后才变 running。"
         />
         <Space wrap align="end" style={{ marginBottom: 16 }}>
           <Form.Item label="开始" style={{ marginBottom: 0 }}>
@@ -1451,9 +1523,6 @@ export default function JobsPage() {
             <Card size="small" type="inner" title="因子 / 流水线（手动）" styles={{ body: { paddingTop: 12 } }}>
               <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
                 和上面定时器跑的是<strong>同一套流水线</strong>，区别只是：这里按你选的区间立刻提交异步任务；
-                上面是闹钟到点（或「立即跑」）用默认回看天数。
-                <br />
-                <Text strong>预计算因子</Text>：只跑第三步。
               </Paragraph>
               <Space orientation="vertical" style={{ width: '100%' }}>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('precompute')}>
@@ -1466,6 +1535,19 @@ export default function JobsPage() {
                   onClick={() => confirmTrigger('nightly')}
                 >
                   按区间跑夜跑流水线
+                </Button>
+
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('task_premarket')}>
+                  8:00盘前体检任务（结束时间）
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('task_intraday')}>
+                  9:15到14:55盘中任务（结束时间）
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('task_postmarket')}>
+                  18:00盘后复盘任务（结束时间）
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('task_nightly')}>
+                  20:00夜间计算任务（结束时间）
                 </Button>
               </Space>
             </Card>

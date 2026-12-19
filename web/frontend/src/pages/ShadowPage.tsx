@@ -13,10 +13,12 @@ import {
   Statistic,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd'
-import { ReloadOutlined } from '@ant-design/icons'
+import { QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
+import { useSearchParams } from 'react-router-dom'
 import { api, type RebalanceStatus, type ShadowHolding, type ShadowSnapshot, type ShadowSnapshotResult } from '../api'
 
 const { Title, Paragraph, Text } = Typography
@@ -27,6 +29,31 @@ function gradeColor(grade: string | null): string {
   if (grade === 'green') return 'success'
   return 'default'
 }
+
+function regimeColor(regime: string | null): string {
+  if (regime === 'trend' || regime === 'momentum') return 'success'
+  if (regime === 'reversal') return 'warning'
+  if (regime === 'shock') return 'error'
+  if (regime === 'sideway' || regime === 'neutral') return 'default'
+  return 'default'
+}
+
+/** 卡片标题 + 右上角字段说明（hover 问号显示）。 */
+function FieldTitle({ title, hint }: { title: string; hint: string }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <Text type="secondary">{title}</Text>
+      <Tooltip title={hint}>
+        <QuestionCircleOutlined style={{ color: '#94a3b8', cursor: 'help' }} />
+      </Tooltip>
+    </div>
+  )
+}
+
+const GRADE_HINT =
+  '由沪深300收盘价相对 120 日均线的偏离度判定：红灯=防守、黄灯=中性、绿灯=进攻。偏离越过阈值后需连续 5 个交易日确认才切换，避免频繁抖动。'
+const REGIME_HINT =
+  '由成交额放缩与近 20 日涨跌判定：动量/反转/中性。信号出现后需连续 5 个交易日确认才切换，故标签变化通常滞后于行情转向。'
 
 const REBALANCE_BADGE: Record<RebalanceStatus, { color: string; text: string }> = {
   submitted: { color: 'success', text: '已完成调仓' },
@@ -41,10 +68,14 @@ function rebalanceTag(status: RebalanceStatus) {
 }
 
 export default function ShadowPage() {
+  const [params] = useSearchParams()
+  // 订单页「影子账对照」跳过来时带上 trade_date / code，直接选中当天快照并标出来源行。
+  const urlDate = params.get('trade_date')
+  const urlCode = params.get('code')
   const [data, setData] = useState<ShadowSnapshotResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [selectedDate, setSelectedDate] = useState<string | null>(null)
+  const [selectedDate, setSelectedDate] = useState<string | null>(urlDate)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -53,14 +84,18 @@ export default function ShadowPage() {
       const res = await api.shadowSnapshots()
       setData(res)
       setSelectedDate((prev) =>
-        prev && res.history.some((s) => s.trade_date === prev) ? prev : (res.latest?.trade_date ?? null),
+        prev && res.history.some((s) => s.trade_date === prev)
+          ? prev
+          : (urlDate && res.history.some((s) => s.trade_date === urlDate)
+              ? urlDate
+              : (res.latest?.trade_date ?? null)),
       )
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [urlDate])
 
   useEffect(() => {
     void load()
@@ -77,8 +112,13 @@ export default function ShadowPage() {
       title: '代码',
       dataIndex: 'code',
       key: 'code',
-      width: 120,
-      render: (v: string) => <Text code>{v}</Text>,
+      width: 140,
+      render: (v: string) => (
+        <Space size={4}>
+          <Text code strong={v === urlCode}>{v}</Text>
+          {v === urlCode && <Tag color="blue">订单来源</Tag>}
+        </Space>
+      ),
     },
     { title: '名称', dataIndex: 'name', key: 'name' },
     {
@@ -112,7 +152,7 @@ export default function ShadowPage() {
   return (
     <div>
       <div className="page-title">
-        <Title level={3}>影子账户持仓</Title>
+        <Title level={3}>影子账</Title>
         <Paragraph type="secondary">
           每个交易日 20:00 夜跑：流水线日志记在 logs/nightly_pipeline/执行当晚日期.log；影子账 JSON 的
           trade_date / 文件名为下一工作日（跨周末会跳日）。当天盘前与 9:15 早盘读取「今天」标签的影子账；此处按 trade_date 展示（只读，非券商持仓）。
@@ -162,7 +202,7 @@ export default function ShadowPage() {
             </Col>
             <Col xs={24} sm={8}>
               <Card className="stat-card">
-                <Text type="secondary">市场灯色</Text>
+                <FieldTitle title="市场灯色" hint={GRADE_HINT} />
                 <div style={{ marginTop: 6 }}>
                   <Tag color={gradeColor(selected.market_grade)} style={{ fontSize: 14, padding: '3px 10px' }}>
                     {selected.market_grade_label}
@@ -172,9 +212,11 @@ export default function ShadowPage() {
             </Col>
             <Col xs={24} sm={8}>
               <Card className="stat-card">
-                <Text type="secondary">市场风格</Text>
+                <FieldTitle title="市场风格" hint={REGIME_HINT} />
                 <div style={{ marginTop: 6 }}>
-                  <Tag style={{ fontSize: 14, padding: '3px 10px' }}>{selected.regime_label}</Tag>
+                  <Tag color={regimeColor(selected.regime)} style={{ fontSize: 14, padding: '3px 10px' }}>
+                    {selected.regime_label}
+                  </Tag>
                 </div>
               </Card>
             </Col>

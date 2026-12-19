@@ -1,0 +1,200 @@
+"""订单页聚合视图：6 个新增列字段 + 影子账 1:1 关联 + 委托/成交 1:N 明细。
+
+2026-12-18 起订单时间统一上海时间、委托台账内嵌 commissions[]。
+"""
+from __future__ import annotations
+
+import pytest
+
+from web.backend.routers import orders as order_router
+
+
+def _fill(trade_id, price, volume, trade_time, commission_id="20261218-511090-B#01"):
+    return {
+        "broker_trade_id": trade_id,
+        "filled_price": price,
+        "filled_volume": volume,
+        "filled_amount": price * volume,
+        "trade_time": trade_time,
+        "commission_id": commission_id,
+        "xt_order_id": 10001,
+    }
+
+
+def _base_doc(**overrides):
+    doc = {
+        "order_id": "20261218-511090-B",
+        "stock_code": "511090",
+        "direction": "buy",
+        "volume": 1000,
+        "price": 100.0,
+        "status": "partial_filled",
+        "filled_volume": 300,
+        "created_at": "2026-12-18T09:15:00+08:00",
+        "submitted_at": "2026-12-18T09:16:00+08:00",
+        "commissions": [
+            {"commission_id": "20261218-511090-B#01", "xt_order_id": 10001,
+             "submitted_at": "2026-12-18T09:16:00+08:00", "price": 100.0,
+             "volume": 600, "status": "filled", "batch": "9:15 集合竞价", "fills": []},
+            {"commission_id": "20261218-511090-B#02", "xt_order_id": 10002,
+             "submitted_at": "2026-12-18T09:31:00+08:00", "price": 100.5,
+             "volume": 400, "status": "pending", "batch": "9:30 批次续补", "fills": []},
+        ],
+        "fills": [],
+    }
+    doc.update(overrides)
+    return doc
+
+
+def test_aggregate_six_new_columns_and_weighted_average():
+    doc = _base_doc(fills=[
+        _fill("T1", 100.0, 200, "2026-12-18T09:25:01+08:00"),
+        _fill("T2", 101.0, 100, "2026-12-18T09:31:02+08:00",
+              commission_id="20261218-511090-B#02"),
+    ])
+    out = order_router.aggregate_order(doc)
+
+    assert out["created_at"].endswith("+08:00")
+    # 委托提交时间取最近一笔委托，配 commission_count 角标
+    assert out["submitted_at"] == "2026-12-18T09:31:00+08:00"
+    assert out["commission_count"] == 2
+    assert out["fill_count"] == 2
+    # 成交数量取顶层与逐笔汇总的较大值；均价是加权均价而非最后一笔价
+    assert out["filled_volume"] == 300
+    assert out["avg_fill_price"] == pytest.approx(30100.0 / 300)
+    assert out["filled_amount"] == pytest.approx(30100.0)
+    assert out["first_fill_at"] == "2026-12-18T09:25:01+08:00"
+    assert out["last_fill_at"] == "2026-12-18T09:31:02+08:00"
+    # 原文档字段完整保留，聚合只是叠加视图
+    assert out["order_id"] == "20261218-511090-B"
+    assert out["status"] == "partial_filled"
+    assert len(out["commissions"]) == 2
+    assert len(out["fills"]) == 2
+
+
+def test_aggregate_no_fills_returns_empty_metrics():
+    out = order_router.aggregate_order(_base_doc(fills=[], filled_volume=0))
+    assert out["avg_fill_price"] is None
+    assert out["filled_amount"] == 0
+    assert out["first_fill_at"] is None
+    assert out["last_fill_at"] is None
+    assert out["filled_volume"] == 0
+    assert out["fill_count"] == 0
+
+
+def test_aggregate_legacy_utc_time_converted_to_shanghai():
+    out = order_router.aggregate_order(_base_doc(
+        created_at="2026-12-18T01:15:00+00:00",
+        submitted_at="2026-12-18T01:16:00+00:00",
+        commissions=[],
+    ))
+    assert out["created_at"].startswith("2026-12-18T09:15:00+08:00")
+    assert out["submitted_at"].startswith("2026-12-18T09:16:00+08:00")
+
+
+def test_fill_details_merges_commission_only_fills():
+    doc = _base_doc(fills=[])
+    doc["commissions"] = [
+        {"commission_id": "C1", "fills": [_fill("A", 10.0, 100, "2026-12-18T09:25:00+08:00", "C1")]},
+        {"commission_id": "C2", "fills": [_fill("B", 11.0, 200, "2026-12-18T09:31:00+08:00", "C2")]},
+    ]
+    fills = order_router._fill_details(doc)
+    assert [f["broker_trade_id"] for f in fills] == ["A", "B"]
+    assert fills[0]["commission_id"] == "C1"
+    out = order_router.aggregate_order(doc)
+    assert out["fill_count"] == 2
+    assert out["filled_amount"] == pytest.approx(10.0 * 100 + 11.0 * 200)
+
+
+def test_shadow_ref_matched_absent_none():
+    # 真实影子账 2026-12-18.json：511090 / 511260 各 0.5
+    matched = order_router._shadow_ref(_base_doc())
+    assert matched["match"] == "matched"
+    assert matched["weight"] == 0.5
+    assert matched["trade_date"] == "2026-12-18"
+    assert matched["snapshot_file"] == "shadow/2026-12-18.json"
+
+    # 卖出清仓单：影子账当天没有该 code，也是一条 1:1 关系
+    absent = order_router._shadow_ref(_base_doc(
+        order_id="20261218-600000-S", stock_code="600000", direction="sell",
+    ))
+    assert absent["match"] == "absent"
+    assert absent["weight"] is None
+
+    # 日内任务单：非影子账驱动
+    none = order_router._shadow_ref(_base_doc(
+        order_id="NOON-2026-12-18-0001-600000", stock_code="600000",
+    ))
+    assert none["match"] == "none"
+
+    # TWAP 子单：给出父订单号
+    twap = order_router._shadow_ref(_base_doc(
+        order_id="20261218-511090-B_B0", stock_code="511090",
+    ))
+    assert twap["origin_order_id"] == "20261218-511090-B"
+
+
+def test_shadow_ref_missing_snapshot_file_is_none():
+    ref = order_router._shadow_ref(_base_doc(order_id="20260101-511090-B"))
+    assert ref["match"] == "none"
+    assert ref["trade_date"] == "2026-01-01"
+
+
+def test_shadow_weights_cache_invalidates_on_mtime(tmp_path, monkeypatch):
+    import json
+
+    fake_dir = tmp_path / "shadow"
+    fake_dir.mkdir()
+    path = fake_dir / "2026-12-18.json"
+    path.write_text(json.dumps({"holdings": [{"code": "511090", "weight": 0.4}]}), encoding="utf-8")
+    monkeypatch.setattr(order_router, "SHADOW_DIR", fake_dir)
+    monkeypatch.setattr(order_router, "_SHADOW_CACHE", {})
+    assert order_router._shadow_weights("2026-12-18") == {"511090": 0.4}
+    assert order_router._shadow_weights("2026-12-18") == {"511090": 0.4}  # 命中缓存
+    path.write_text(json.dumps({"holdings": [{"code": "511090", "weight": 0.9}]}), encoding="utf-8")
+    # mtime_ns 粒度下重写同日文件必须失效
+    import os
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert order_router._shadow_weights("2026-12-18") == {"511090": 0.9}
+
+
+def test_aggregate_order_returns_shadow_ref_and_origin():
+    out = order_router.aggregate_order(_base_doc(order_id="20261218-511090-B_B0"))
+    assert out["shadow_ref"]["match"] == "none"
+    assert out["origin_order_id"] == "20261218-511090-B"
+
+
+# ---- 订单 1:N：同一条影子账记录当天派生多个订单，按 order_group_key 归并 ----
+def test_order_group_key_is_shadow_row_date_plus_code():
+    out = order_router.aggregate_order(_base_doc())
+    assert out["order_group_key"] == "2026-12-18|511090"
+    # TWAP 子单与父单同属一条影子账行
+    child = order_router.aggregate_order(_base_doc(order_id="20261218-511090-B_B0"))
+    assert child["order_group_key"] == out["order_group_key"]
+
+
+def test_order_group_key_merges_intraday_task_orders_by_shanghai_created_at():
+    """NOON/INTRADAY/TAIL 任务单没有 YYYYMMDD 前缀，用 created_at 的上海自然日补日期。"""
+    out = order_router.aggregate_order(_base_doc(
+        order_id="NOON-2026-12-18-0001-511090",
+        created_at="2026-12-18T14:00:00+08:00",
+    ))
+    assert out["shadow_ref"]["match"] == "none"
+    assert out["order_group_key"] == "2026-12-18|511090"
+
+
+def test_order_group_key_separates_day_and_code():
+    other_day = order_router.aggregate_order(_base_doc(order_id="20261219-511090-B"))
+    other_code = order_router.aggregate_order(_base_doc(order_id="20261218-511260-B", stock_code="511260"))
+    assert other_day["order_group_key"] == "2026-12-19|511090"
+    assert other_code["order_group_key"] == "2026-12-18|511260"
+    assert len({other_day["order_group_key"], other_code["order_group_key"], "2026-12-18|511090"}) == 3
+
+
+def test_order_group_key_falls_back_to_origin_then_order_id():
+    # 无代码、无日期时退化为父单链，再退化为自身 order_id，保证每行都有组
+    doc = {"order_id": "MISC-1", "created_at": None}
+    assert order_router.order_group_key(doc) == "order|MISC-1"
+    orphan = _base_doc(order_id="20261218-511090-B_B1", stock_code="")
+    assert order_router.order_group_key(orphan) == "origin|20261218-511090-B"

@@ -11,7 +11,11 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
 from zstock.common.entity.order_entity import Order
-from zstock.common.utils.common_utils import normalize_code
+from zstock.common.utils.common_utils import (
+    normalize_code,
+    shanghai_now_iso,
+    to_shanghai_iso,
+)
 from zstock.common.utils.qmt_util import to_qmt_code
 from zstock.data_management.query_service import get_data_query_service
 
@@ -48,6 +52,79 @@ def _first(row: Dict[str, Any], *keys: str, default: Any = None) -> Any:
         if k in row and row[k] is not None:
             return row[k]
     return default
+
+
+def infer_batch(order_id: str, now_iso: str = "") -> str:
+    """按 order_id 前缀 + 上海时间推断委托批次标签（订单页展开子表用）。
+
+    调用方（早盘/补发/撤挂/风控/避险）目前不传来源，靠业务单号规则识别，
+    避免为展示字段去改所有下单入口。
+    """
+    oid = str(order_id or "")
+    if "_B" in oid:
+        return "TWAP 子单"
+    if oid.startswith("NOON-"):
+        return "午盘撤挂重挂"
+    if oid.startswith("INTRADAY-"):
+        return "盘中风控卖出"
+    if oid.startswith("TAIL-"):
+        return "盘尾避险"
+    if re.match(r"^\d{8}-", oid):
+        try:
+            hh, mm = str(now_iso)[11:16].split(":")
+            minutes = int(hh) * 60 + int(mm)
+        except (ValueError, TypeError):
+            return "早盘调仓"
+        if minutes < 9 * 60 + 25:
+            return "9:15 集合竞价"
+        if minutes < 9 * 60 + 30:
+            return "9:25 首批预埋"
+        return "9:30 批次续补"
+    return "其它"
+
+
+def _commission_index(doc: Dict[str, Any], xt_order_id: Any):
+    """按 xt_order_id 在 commissions 台账里定位委托，返回 (index, commission)。"""
+    if xt_order_id in (None, "", 0):
+        return None, None
+    for i, comm in enumerate(doc.get("commissions") or []):
+        try:
+            if int(comm.get("xt_order_id")) == int(xt_order_id):
+                return i, comm
+        except (TypeError, ValueError):
+            continue
+    return None, None
+
+
+def _all_trade_ids(doc: Dict[str, Any]) -> set:
+    """顶层 fills 与各委托内 fills 的全部成交 id，用于跨委托幂等去重。"""
+    ids: set = set()
+    for f in doc.get("fills") or []:
+        if f.get("broker_trade_id"):
+            ids.add(str(f.get("broker_trade_id")))
+    for comm in doc.get("commissions") or []:
+        for f in comm.get("fills") or []:
+            if f.get("broker_trade_id"):
+                ids.add(str(f.get("broker_trade_id")))
+    return ids
+
+
+def _all_fills(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """顶层 fills 为主；历史文档没有顶层 fills 时从各委托合并并去重。"""
+    fills = [dict(f) for f in (doc.get("fills") or [])]
+    if fills:
+        return fills
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for comm in doc.get("commissions") or []:
+        for f in comm.get("fills") or []:
+            key = str(f.get("broker_trade_id") or "")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            out.append({**f, "commission_id": comm.get("commission_id")})
+    return out
 
 
 # xtquant 标准订单状态码（xtquant.xtconstant）。2026-12-09 直接读过真实桥脚本
@@ -343,7 +420,7 @@ class XtQuantExecutor:
         finally 里会把状态释放回 created，否则这个 order_id 会卡在 submitting
         永远无法重试。
         """
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = shanghai_now_iso()
         # 每次调用都重设：同一协程内连续提交不会继承上一次的"复用"标记。
         _submit_reused.set(False)
         claim_filter = {
@@ -460,7 +537,30 @@ class XtQuantExecutor:
                 # 1) generator 侧可能已经把该 order_id 写为 status="created"，
                 #    再 insert_one 会 DuplicateKey；
                 # 2) 抢占步骤已经把这条记录建好/占住了，这里只是把它推进到 pending。
-                submit_iso = datetime.now(timezone.utc).isoformat()
+                submit_iso = shanghai_now_iso()
+                # 方案 B：每笔委托追加到父订单的 commissions 台账（1:N），不再
+                # 只留一个会被覆盖的 xt_order_id 单值。顶层字段仍指向最近一笔
+                # （活跃）委托，撤单/补发/按日守卫等既有链路语义不变。
+                prev = await self._db().query_one(
+                    _ORDERS_COLLECTION, {"order_id": order.order_id}
+                ) or {}
+                commissions = [dict(c) for c in (prev.get("commissions") or [])]
+                _, dup = _commission_index(prev, xt_order_id)
+                if dup is None:
+                    commissions.append({
+                        "commission_id": f"{order.order_id}#{len(commissions) + 1:02d}",
+                        "xt_order_id": xt_order_id,
+                        "broker_code": broker_code,
+                        "direction": order.direction,
+                        "volume": order.volume,
+                        "price": order.price,
+                        "price_type": getattr(order, "price_type", "limit"),
+                        "status": "pending",
+                        "submitted_at": submit_iso,
+                        "batch": infer_batch(order.order_id, submit_iso),
+                        "source": getattr(order, "source", "") or "",
+                        "fills": [],
+                    })
                 await self._db().update_one(
                     _ORDERS_COLLECTION,
                     {"order_id": order.order_id},
@@ -475,9 +575,19 @@ class XtQuantExecutor:
                             "status": "pending",
                             "submitted_at": submit_iso,
                             "updated_at": submit_iso,
+                            "commissions": commissions,
+                            # 抢占步骤 upsert 出来的文档没有订单实体字段；
+                            # 这里补齐（不覆盖已有值），否则订单列表拿不到
+                            # 订单生成时间 / 成交数量 / 成交明细。
+                            "created_at": prev.get("created_at") or submit_iso,
+                            "filled_volume": prev.get("filled_volume") or 0,
                         },
                         "$setOnInsert": {
                             "order_id": order.order_id,
+                            "created_at": submit_iso,
+                            # 成交台账只在新建时初始化，绝不能用 $set 覆盖：
+                            # 补发重提与回报轮询可能交错，覆盖会丢真实成交。
+                            "fills": [],
                         },
                     },
                     upsert=True,
@@ -503,7 +613,7 @@ class XtQuantExecutor:
                             "$set": {
                                 "xt_order_id": succeeded_xt_id,
                                 "status": "pending",
-                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                                "updated_at": shanghai_now_iso(),
                             }
                         },
                     )
@@ -520,7 +630,7 @@ class XtQuantExecutor:
                     await self._db().update_one(
                         _ORDERS_COLLECTION,
                         {"order_id": order.order_id, "status": "submitting"},
-                        {"$set": {"status": "created", "updated_at": datetime.now(timezone.utc).isoformat()}},
+                        {"$set": {"status": "created", "updated_at": shanghai_now_iso()}},
                     )
                 except Exception:
                     logger.exception("释放订单 %s 的 submitting 占位失败", order.order_id)
@@ -614,12 +724,20 @@ class XtQuantExecutor:
                 cancel_ok = False
 
         # 只标 pending_cancel，等 on_order_status 回调把状态推到 cancelled/filled/partial
+        # 同时把撤单在途状态落到"被撤的那笔委托"台账上，而不是只改顶层。
+        commissions = [dict(c) for c in (doc.get("commissions") or [])]
+        idx, _ = _commission_index(doc, xt_order_id)
+        if idx is not None:
+            commissions[idx]["status"] = "pending_cancel" if cancel_ok else "cancel_failed"
         await self._db().update_one(
             _ORDERS_COLLECTION,
             {"order_id": order_id},
             {
-                "status": "pending_cancel" if cancel_ok else "cancel_failed",
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "$set": {
+                    "status": "pending_cancel" if cancel_ok else "cancel_failed",
+                    "updated_at": shanghai_now_iso(),
+                    "commissions": commissions,
+                },
             },
         )
         logger.info(
@@ -635,6 +753,33 @@ class XtQuantExecutor:
     # 定期调 query_orders/query_trades，翻译后调这两个方法推进状态机。调用方
     # 是 order_management/pipeline.py 的 run_session（每个 intraday tick 前轮询
     # 一次），不是这两个方法自己的职责。
+
+    async def _find_doc_by_xt(self, xt_order_id: int):
+        """按 xt_order_id 找父订单：先查 commissions 台账（含历史委托），
+        再退回顶层 xt_order_id（兼容改造前的旧文档）。"""
+        try:
+            doc = await self._db().query_one(
+                _ORDERS_COLLECTION, {"commissions.xt_order_id": xt_order_id}
+            )
+        except Exception:
+            doc = None
+        if doc:
+            return doc
+        return await self._db().query_one(
+            _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
+        )
+
+    @staticmethod
+    def _is_active_commission(doc: Dict[str, Any], xt_order_id: int) -> bool:
+        """回报是否对应"当前活跃委托"（顶层 xt_order_id 指向的那笔）。
+
+        只有活跃委托的回报才推进顶层状态/成交量，历史委托的回报只记台账，
+        否则旧委托的一条迟到的 accepted 会把补发重提后的状态打回去。
+        """
+        try:
+            return int(doc.get("xt_order_id") or 0) == int(xt_order_id)
+        except (TypeError, ValueError):
+            return False
 
     async def on_order_status(
         self,
@@ -668,13 +813,45 @@ class XtQuantExecutor:
             logger.warning("未识别的 broker_status: %s (xt=%s)", broker_status, xt_order_id)
             return False
 
-        doc = await self._db().query_one(
-            _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
-        )
+        doc = await self._find_doc_by_xt(xt_order_id)
         if not doc:
             logger.error("on_order_status: 未找到 xt_order_id=%s 对应订单", xt_order_id)
             return False
-        # 已终态不允许被回退（例如 filled 之后再来一条 accepted）
+
+        # 1) 委托台账：不论是不是活跃委托，都推进这笔委托自己的状态。
+        #    部分成交/撤单在途的保护同样作用在这一层，避免旧委托状态回退。
+        commissions = [dict(c) for c in (doc.get("commissions") or [])]
+        idx, comm = _commission_index(doc, xt_order_id)
+        if idx is not None and comm is not None:
+            cstatus = comm.get("status")
+            if cstatus not in self._TERMINAL_STATUSES:
+                cnew = new_status
+                if cstatus == "partial_filled" and cnew == "pending":
+                    cnew = "partial_filled"
+                if cstatus == "pending_cancel" and cnew in ("pending", "partial_filled"):
+                    cnew = "pending_cancel"
+                commissions[idx]["status"] = cnew
+                if filled_volume:
+                    commissions[idx]["filled_volume"] = max(
+                        int(comm.get("filled_volume") or 0), int(filled_volume)
+                    )
+                if rejection_reason:
+                    commissions[idx]["rejection_reason"] = rejection_reason
+
+        # 2) 顶层状态机：只由活跃委托驱动，语义与改造前完全一致。
+        active = self._is_active_commission(doc, xt_order_id)
+        if not active:
+            if idx is not None:
+                await self._db().update_one(
+                    _ORDERS_COLLECTION,
+                    {"order_id": doc.get("order_id")},
+                    {"$set": {"commissions": commissions}},
+                )
+            logger.debug(
+                "订单 %s 的历史委托 xt=%s 状态回报只记台账，不动顶层状态",
+                doc.get("order_id"), xt_order_id,
+            )
+            return True
         if doc.get("status") in self._TERMINAL_STATUSES:
             logger.debug(
                 "订单 %s 已在终态 %s，忽略状态更新 %s",
@@ -685,27 +862,27 @@ class XtQuantExecutor:
         if doc.get("status") == "partial_filled" and new_status == "pending":
             new_status = "partial_filled"
         # 撤单已经发出去了（pending_cancel），桥报的"已报待撤/部成待撤"这类
-        # 中间状态会被映射成 accepted/partial（见 _map_order_status），不能让
-        # 这类中间态把本地状态拉回 pending/partial_filled——真正的终态结果
-        # （cancelled 或撤单前已全部成交的 filled）来了再推进。poll_broker_reports
-        # 轮询式接入后，这个中间状态会反复被上报，没有这条保护会在每次轮询时
-        # 把 pending_cancel 打回去，状态在 pending_cancel ⇄ pending 之间来回跳。
+        # 中间状态会被映射成 accepted/partial，不能把本地状态拉回 pending/
+        # partial_filled；轮询式接入会反复上报，没有这条保护会来回跳。
         if doc.get("status") == "pending_cancel" and new_status in ("pending", "partial_filled"):
             new_status = "pending_cancel"
 
         update: Dict = {
-            "status": new_status,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "$set": {
+                "status": new_status,
+                "updated_at": shanghai_now_iso(),
+                "commissions": commissions,
+            }
         }
         if filled_volume:
             prev_filled = int(doc.get("filled_volume") or 0)
             # 状态回报里的数量是累计成交，不能覆盖成更小的数
-            update["filled_volume"] = max(prev_filled, int(filled_volume))
+            update["$set"]["filled_volume"] = max(prev_filled, int(filled_volume))
         if rejection_reason:
-            update["rejection_reason"] = rejection_reason
+            update["$set"]["rejection_reason"] = rejection_reason
         await self._db().update_one(
             _ORDERS_COLLECTION,
-            {"xt_order_id": xt_order_id},
+            {"order_id": doc.get("order_id")},
             update,
         )
         return True
@@ -724,9 +901,7 @@ class XtQuantExecutor:
         必须传入以支持幂等——QMT 在断线重连/轮询模式下会对同一成交回调多次，
         本地账本必须去重，否则 current_positions 会重复累加。
         """
-        doc = await self._db().query_one(
-            _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
-        )
+        doc = await self._find_doc_by_xt(xt_order_id)
         if not doc:
             logger.error("on_trade: 未找到 xt_order_id=%s 对应订单", xt_order_id)
             return False
@@ -734,44 +909,65 @@ class XtQuantExecutor:
         if not broker_trade_id:
             logger.error("on_trade 缺少 broker_trade_id，拒绝入账以免同一笔成交被加两次")
             return False
-        # 幂等：同一 broker_trade_id 只记一次
-        existing_fills = doc.get("fills") or []
-        if any(f.get("broker_trade_id") == broker_trade_id for f in existing_fills):
+        # 幂等：跨所有委托统一去重（顶层 fills ∪ 各 commission.fills）
+        if str(broker_trade_id) in _all_trade_ids(doc):
             logger.debug(
                 "on_trade: 重复回调忽略 (order=%s trade=%s)",
                 doc.get("order_id"), broker_trade_id,
             )
             return False
 
+        idx, comm = _commission_index(doc, xt_order_id)
         fill = {
             "broker_trade_id": broker_trade_id,
             "filled_price": float(filled_price),
             "filled_volume": int(filled_volume),
-            "trade_time": trade_time or datetime.now(timezone.utc).isoformat(),
+            "filled_amount": float(filled_price) * int(filled_volume),
+            "trade_time": to_shanghai_iso(trade_time, fallback_original=False),
+            "commission_id": comm.get("commission_id") if comm else None,
+            "xt_order_id": xt_order_id,
         }
-        fills_sum = sum(int(f.get("filled_volume") or 0) for f in existing_fills) + int(filled_volume)
+        # 成交既进父订单的全量台账（1:N 成交，供列表聚合），也归到具体委托。
+        existing_fills = doc.get("fills") or []
+        top_fills = [dict(f) for f in existing_fills] + [fill]
+        commissions = [dict(c) for c in (doc.get("commissions") or [])]
+        if idx is not None:
+            c_fills = [dict(f) for f in (commissions[idx].get("fills") or [])] + [fill]
+            commissions[idx]["fills"] = c_fills
+            commissions[idx]["filled_volume"] = max(
+                int(commissions[idx].get("filled_volume") or 0),
+                sum(int(f.get("filled_volume") or 0) for f in c_fills),
+            )
+
+        # 顶层状态机只由活跃委托推进；历史委托的迟到成交只记台账。
+        active = self._is_active_commission(doc, xt_order_id)
         watermark = int(doc.get("filled_volume") or 0)
-        # 状态回报已经记过的累计成交不要再被同一笔 trade 加一遍
-        total_filled = max(watermark, fills_sum)
         target_volume = int(doc.get("volume") or 0)
-        # 已终态订单不推进 status，但仍记录 fill 供审计
-        if doc.get("status") in self._TERMINAL_STATUSES:
+        if not active:
             new_status = doc.get("status")
-        elif target_volume > 0 and total_filled >= target_volume:
-            new_status = "filled"
+            total_filled = watermark
         else:
-            new_status = "partial_filled"
+            fills_sum = sum(int(f.get("filled_volume") or 0) for f in existing_fills) + int(filled_volume)
+            # 状态回报已经记过的累计成交不要再被同一笔 trade 加一遍
+            total_filled = max(watermark, fills_sum)
+            if doc.get("status") in self._TERMINAL_STATUSES:
+                new_status = doc.get("status")
+            elif target_volume > 0 and total_filled >= target_volume:
+                new_status = "filled"
+            else:
+                new_status = "partial_filled"
 
         await self._db().update_one(
             _ORDERS_COLLECTION,
-            {"xt_order_id": xt_order_id},
+            {"order_id": doc.get("order_id")},
             {
                 "$set": {
                     "status": new_status,
                     "filled_volume": total_filled,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "updated_at": shanghai_now_iso(),
+                    "fills": top_fills,
+                    "commissions": commissions,
                 },
-                "$push": {"fills": fill},
             },
         )
         return True
@@ -795,17 +991,45 @@ class XtQuantExecutor:
         if not doc:
             return reported_xt_id
         stored_xt_id = doc.get("xt_order_id")
-        if stored_xt_id == reported_xt_id:
+        commissions = [dict(c) for c in (doc.get("commissions") or [])]
+        try:
+            known_ids = {
+                int(c.get("xt_order_id")) for c in commissions
+                if c.get("xt_order_id") not in (None, "", 0)
+            }
+        except (TypeError, ValueError):
+            known_ids = set()
+        # remark 只带业务 order_id，不带委托序号：同一父订单重提委托后，
+        # 旧委托的回报无法靠 remark 区分。若 reported 已经是台账里某笔
+        # 委托的号，说明是历史委托自己的回报，直接放行（由 commissions
+        # 定位，不改活跃委托）；否则按"队列号→柜台号"换号纠正。
+        # 残留歧义：旧委托恰好也换号时无法区分，靠 commissions 台账+告警核对。
+        if reported_xt_id in known_ids:
+            return reported_xt_id
+        # 台账里那笔委托的桥序号也要一起纠正，否则下次轮询按 commissions
+        # 定位历史委托时仍会用旧的队列号。
+        idx, comm = _commission_index(doc, stored_xt_id)
+        corrected = False
+        if idx is not None and comm is not None and comm.get("xt_order_id") != reported_xt_id:
+            commissions[idx]["xt_order_id"] = reported_xt_id
+            corrected = True
+        if stored_xt_id == reported_xt_id and not corrected:
             return reported_xt_id
         logger.info(
             "订单 %s 的 xt_order_id 从 %s 纠正为桥最新报告的 %s",
             order_ref, stored_xt_id, reported_xt_id,
         )
+        patch: Dict[str, Any] = {
+            "commissions": commissions,
+            "updated_at": shanghai_now_iso(),
+        }
+        if stored_xt_id != reported_xt_id:
+            patch["xt_order_id"] = reported_xt_id
         try:
             await self._db().update_one(
                 _ORDERS_COLLECTION,
                 {"order_id": order_ref},
-                {"$set": {"xt_order_id": reported_xt_id, "updated_at": datetime.now(timezone.utc).isoformat()}},
+                {"$set": patch},
             )
         except Exception:
             logger.exception("纠正 xt_order_id 失败: order_id=%s", order_ref)
@@ -824,8 +1048,12 @@ class XtQuantExecutor:
             return True
         try:
             doc = await self._db().query_one(
-                _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
+                _ORDERS_COLLECTION, {"commissions.xt_order_id": xt_order_id}
             )
+            if not doc:
+                doc = await self._db().query_one(
+                    _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
+                )
         except Exception:
             return False
         return bool(doc)
@@ -844,19 +1072,26 @@ class XtQuantExecutor:
         unique_ids = list(dict.fromkeys(need_db))
         try:
             docs = await self._db().query(
-                _ORDERS_COLLECTION, {"xt_order_id": {"$in": unique_ids}}
+                _ORDERS_COLLECTION,
+                {"$or": [
+                    {"xt_order_id": {"$in": unique_ids}},
+                    {"commissions.xt_order_id": {"$in": unique_ids}},
+                ]},
             )
         except Exception:
             logger.debug("批量查询 xt_order_id 失败", exc_info=True)
             return managed
         for doc in docs or []:
-            raw = doc.get("xt_order_id")
-            if raw is None:
-                continue
-            try:
-                managed.add(int(raw))
-            except (TypeError, ValueError):
-                continue
+            for raw in [doc.get("xt_order_id")] + [
+                c.get("xt_order_id") for c in (doc.get("commissions") or [])
+            ]:
+                if raw in (None, "", 0):
+                    continue
+                try:
+                    if int(raw) in unique_ids:
+                        managed.add(int(raw))
+                except (TypeError, ValueError):
+                    continue
         return managed
 
     async def poll_broker_reports(self) -> Dict[str, int]:

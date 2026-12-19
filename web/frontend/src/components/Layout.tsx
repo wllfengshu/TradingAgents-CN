@@ -35,7 +35,7 @@ function crumbItems(path: string) {
   if (path.startsWith('/ops/jobs'))
     return [{ title: <Link to="/ops/jobs">运维</Link> }, { title: '任务与夜跑' }]
   if (path.startsWith('/trade/shadow'))
-    return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '影子账户持仓' }]
+    return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '影子账' }]
   if (path.startsWith('/trade'))
     return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '订单' }]
   if (path.startsWith('/monitor')) return [{ title: '监控' }, { title: '监控与告警' }]
@@ -123,14 +123,14 @@ export default function Layout() {
         label: '交易',
         children: [
           {
+            key: '/trade/shadow',
+            icon: <PieChartOutlined />,
+            label: '影子账',
+          },
+          {
             key: '/trade/orders',
             icon: <ShoppingCartOutlined />,
             label: '订单',
-          },
-          {
-            key: '/trade/shadow',
-            icon: <PieChartOutlined />,
-            label: '影子账户持仓',
           },
         ],
       },

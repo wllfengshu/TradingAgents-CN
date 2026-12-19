@@ -63,16 +63,42 @@ def real_price_map(jan_signals, ohlcv_by_code) -> Dict[str, float]:
     return out
 
 
+def _path_values(doc: Dict[str, Any], key: str) -> list:
+    """取字段值列表；支持 "commissions.xt_order_id" 这类数组内字段路径。"""
+    cur: Any = doc
+    for part in key.split("."):
+        if isinstance(cur, list):
+            cur = [x.get(part) for x in cur if isinstance(x, dict)]
+        elif isinstance(cur, dict):
+            cur = cur.get(part)
+        else:
+            return []
+        if cur is None:
+            return []
+    return cur if isinstance(cur, list) else [cur]
+
+
 def _matches(doc: Dict[str, Any], query: Optional[Dict[str, Any]]) -> bool:
-    """最小 Mongo 查询语义模拟：等值 + $in/$nin，够这套测试用的操作符用就行。"""
+    """最小 Mongo 查询语义模拟：等值 + $in/$nin + $or/$and + 数组内字段路径。"""
     for k, v in (query or {}).items():
-        actual = doc.get(k)
+        if k == "$or":
+            if not any(_matches(doc, sub) for sub in (v or [])):
+                return False
+            continue
+        if k == "$and":
+            if not all(_matches(doc, sub) for sub in (v or [])):
+                return False
+            continue
+        values = _path_values(doc, k)
         if isinstance(v, dict):
-            if "$in" in v and actual not in v["$in"]:
+            if "$in" in v and not any(x in v["$in"] for x in values):
                 return False
-            if "$nin" in v and actual in v["$nin"]:
+            if "$nin" in v and any(x in v["$nin"] for x in values):
                 return False
-        elif actual != v:
+        elif len(values) > 1:
+            if v not in values:
+                return False
+        elif not values or values[0] != v:
             return False
     return True
 

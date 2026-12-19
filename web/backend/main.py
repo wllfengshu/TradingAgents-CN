@@ -39,6 +39,8 @@ from web.backend.routers import (
     monitor,
     mongo_browser,
     orders,
+    performance,
+    reconciliation,
     shadow,
     sources,
     strategies,
@@ -110,6 +112,8 @@ app.include_router(factors.router)
 app.include_router(strategies.router)
 app.include_router(backtests.router)
 app.include_router(orders.router)
+app.include_router(performance.router)
+app.include_router(reconciliation.router)
 app.include_router(shadow.router)
 app.include_router(workbench.router)
 app.include_router(sources.router)

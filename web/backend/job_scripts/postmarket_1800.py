@@ -63,9 +63,12 @@ def _load_config() -> Dict[str, Any]:
     return cfg
 
 
-def collect_task_states() -> Dict[str, Any]:
-    """读各定时任务最近一次运行状态，按今天/非今天标注新鲜度。"""
-    today = _now().strftime("%Y-%m-%d")
+def collect_task_states(day: Optional[str] = None) -> Dict[str, Any]:
+    """读各定时任务最近一次运行状态，按目标日/非目标日标注新鲜度。
+
+    day 为「按结束日期手动执行」传入的交易日；不传仍按今天（定时/立即跑路径）。
+    """
+    today = day or _now().strftime("%Y-%m-%d")
     states: Dict[str, Any] = {}
     for label, rel in _SCHEDULER_STATES.items():
         path = PROJECT_ROOT / rel
@@ -93,9 +96,10 @@ def collect_task_states() -> Dict[str, Any]:
     return states
 
 
-def collect_today_orders() -> Dict[str, Any]:
-    """从 Mongo 拉今天的委托，按状态、方向、代码汇总。
+def collect_today_orders(day: Optional[str] = None) -> Dict[str, Any]:
+    """从 Mongo 拉目标交易日的委托，按状态、方向、代码汇总。
 
+    day 为「按结束日期手动执行」传入的交易日；不传仍按今天（定时/立即跑路径）。
     Web 进程内由「立即跑」触发时，job_store 已在主循环开了 Motor client；
     直接复用 db_manager.mongo_db 会报 "attached to a different loop"。
     和其它交易任务一样走隔离会话：在独立事件循环里开临时连接，
@@ -103,18 +107,18 @@ def collect_today_orders() -> Dict[str, Any]:
     """
     from zstock.order_management.orders import ORDER_COLLECTION_NAME
 
+    target_day = day or _now().strftime("%Y-%m-%d")
     out: Dict[str, Any] = {"available": False, "total": 0, "by_status": {},
                            "by_direction": {}, "bond_bought": 0, "items": [], "error": None}
     try:
         async def _query():
             from zstock.common.utils.db_utils import get_database
 
-            today = _now().strftime("%Y-%m-%d")
             docs = await get_database()[ORDER_COLLECTION_NAME].find(
                 {"$or": [
-                    {"submitted_at": {"$regex": f"^{today}"}},
-                    {"created_at": {"$regex": f"^{today}"}},
-                    {"trade_date": today},
+                    {"submitted_at": {"$regex": f"^{target_day}"}},
+                    {"created_at": {"$regex": f"^{target_day}"}},
+                    {"trade_date": target_day},
                 ]}
             ).to_list(length=None)
             return docs or []
@@ -165,11 +169,14 @@ def collect_today_orders() -> Dict[str, Any]:
     return out
 
 
-def collect_shadow_snapshot() -> Dict[str, Any]:
-    """读本交易日影子账快照（与 09:15 早盘同一文件），供 AI 对照今日委托。"""
+def collect_shadow_snapshot(day: Optional[str] = None) -> Dict[str, Any]:
+    """读目标交易日影子账快照（与 09:15 早盘同一文件），供 AI 对照当日委托。
+
+    day 为「按结束日期手动执行」传入的交易日；不传仍按今天（定时/立即跑路径）。
+    """
     from zstock.monitor_management.collectors import calendar_today, collect_target_positions
 
-    shadow_day = calendar_today()
+    shadow_day = day or calendar_today()
     raw = collect_target_positions(required_trade_date=shadow_day)
     holdings = raw.get("holdings") or []
     out = {
@@ -185,9 +192,12 @@ def collect_shadow_snapshot() -> Dict[str, Any]:
         ],
         "error": raw.get("error"),
     }
-    # 与早盘/盘中相同：读 shadow/{今天}.json；拿不到时告警。
+    # 与早盘/盘中相同：读 shadow/{今天}.json；拿不到是硬错误——上游 20:00
+    # 夜跑没产出当天快照，早盘/盘中任务都因此停摆，复盘必须把它记成 error，
+    # 不能只留一条 WARNING 却让任务状态仍显示 ok。报告/告警照常产出，
+    # 因为「暴露这个问题」正是复盘的价值，不在采集阶段直接抛异常停摆。
     if not out["available"]:
-        logger.warning("盘后复盘影子账不可用: %s", out["error"])
+        logger.error("盘后复盘影子账不可用: %s", out["error"])
     return out
 
 
@@ -327,17 +337,23 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
         return _run_collected(now, use_llm=use_llm, push=push)
 
 
-def _run_collected(now: datetime, *, use_llm: bool, push: bool) -> Dict[str, Any]:
+def _run_collected(now: datetime, *, use_llm: bool, push: bool,
+                   day: Optional[str] = None) -> Dict[str, Any]:
+    """day 为「按结束日期手动执行」的目标交易日；不传则全部按 now 的日期。
+
+    定时/立即跑路径行为完全不变（day=None，各采集函数自己取今天）。
+    """
     from zstock.monitor_management import collectors
     from zstock.monitor_management.event_log import record_event
     from zstock.monitor_management.llm_client import LLMUnavailable, analyze
     from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
 
+    day = day or now.strftime("%Y-%m-%d")
     cfg = _load_config()
-    logger.info("盘后复盘开始收集数据")
-    tasks = collect_task_states()
-    orders = collect_today_orders()
-    shadow = collect_shadow_snapshot()
+    logger.info("盘后复盘开始收集数据（目标交易日 %s）", day)
+    tasks = collect_task_states(day)
+    orders = collect_today_orders(day)
+    shadow = collect_shadow_snapshot(day)
     health = collectors.collect_system_health(lookback_hours=int(cfg["log_lookback_hours"]))
     news = collectors.collect_news(limit=int(cfg["news_limit"]))
     # 与盘前体检同一套留痕：采集 → 给 AI → AI 返回 → 给企微，四步完整数据
@@ -411,20 +427,12 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool) -> Dict[str, Any
                 result["push_skip_reason"] = str(e)
                 logger.warning("盘后复盘降级告警推送跳过: %s", e)
 
-    try:
-        from web.backend.daily_trading_summary import build_daily_summary, write_daily_summary_file
-
-        day = now.strftime("%Y-%m-%d")
-        summary = build_daily_summary(day, tasks=tasks, orders=orders, shadow=shadow)
-        summary_path = write_daily_summary_file(day, summary)
-        result["daily_summary_path"] = str(summary_path)
-        log_payload("日结摘要 daily_summary", summary)
-    except Exception as e:
-        logger.warning("日结摘要写入失败: %s", e)
-
-    _write_report(now, prompt, result)
     # 状态栏要能看出复盘结论与降级情况，不要只剩「完成 status=ok」。
     # AI 不可用、企微未达阈值、今日委托读取失败都是降级，不冒充任务失败。
+    # 但影子账缺失是硬错误：早盘/盘中任务都依赖当天 shadow 快照，缺它意味着
+    # 上游 20:00 夜跑没跑成功，整条交易链已经断在这里。复盘照常产出报告/告警，
+    # 但任务状态必须记 error，与盘前体检、盘中任务保持一致，不能显示 ok。
+    # 先组装 message，再落库，保证库里的对账文档与状态栏、报告三处一致。
     level = (analysis or {}).get("risk_level")
     bits = [
         f"报告已生成，AI结论={level or '跳过'}",
@@ -435,7 +443,72 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool) -> Dict[str, Any
         bits.append(f"今日委托读取失败: {str(orders.get('error'))[:80]}")
     if result.get("llm_skipped"):
         bits.append(f"AI跳过原因: {str(result.get('llm_skip_reason'))[:80]}")
+    shadow_missing = not shadow.get("available")
+    if shadow_missing:
+        result["status"] = "error"
+        result["error"] = str(shadow.get("error") or "影子账快照不可用")[:240]
+        # 基类 _summarize 会把 error 拼成 "error=..." 前缀，这里只加定性标签，
+        # 不再复述完整原因，避免状态栏同一句话出现两遍。
+        bits.insert(0, "影子账缺失")
     result["message"] = "，".join(bits)
+
+    summary: Dict[str, Any] = {}
+    order_recon: Dict[str, Any] = {}
+    try:
+        from web.backend.daily_trading_summary import build_daily_summary, write_daily_summary_file
+
+        summary = build_daily_summary(day, tasks=tasks, orders=orders, shadow=shadow)
+        summary_path = write_daily_summary_file(day, summary)
+        result["daily_summary_path"] = str(summary_path)
+        log_payload("日结摘要 daily_summary", summary)
+    except Exception as e:
+        logger.warning("日结摘要写入失败: %s", e)
+
+    # 复盘失败（如影子账缺失）时**不生成对账数据**：影子侧为空，L1 跟踪误差、
+    # 权重偏离都是伪值，写进 daily_reconciliation 只会污染权威源、让页面出现
+    # 「非交易日/失败当天」的假对账记录。报告、四步日志、企微告警照常保留，
+    # 暴露问题仍然是复盘的价值，只是不再伪装成有效对账结论。
+    if result.get("status") == "error":
+        reason = (
+            f"复盘失败（{str(result.get('error') or '未知原因')[:120]}），"
+            "跳过订单级回写与日结对账落库"
+        )
+        result["reconciliation_skipped"] = reason
+        logger.warning("%s", reason)
+        log_payload("日结对账落库 reconciliation", {"available": False, "skipped": reason})
+    else:
+        # 订单级结论回写 zstock_orders：reconcile_status / limit_block_reason。
+        # 这一步让 18:00 从「只读复盘」变成「盘后写订单表」，失败只告警不打断。
+        try:
+            from web.backend.order_reconciliation import reconcile_today_orders
+
+            order_recon = reconcile_today_orders(day)
+            result["order_reconciliation"] = order_recon
+            log_payload("订单级对账回写", order_recon)
+        except Exception as e:
+            logger.warning("订单级对账回写失败: %s", e)
+
+        # 组合级结论按 trade_date upsert 进 daily_reconciliation，历史可查、不再只靠
+        # 会被同日覆盖的 logs/daily_summary/<day>.json。
+        try:
+            from web.backend.daily_reconciliation import (
+                build_reconciliation_doc,
+                save_daily_reconciliation,
+            )
+
+            recon_doc = build_reconciliation_doc(
+                day,
+                summary=summary,
+                analysis=analysis,
+                result=result,
+                order_reconciliation=order_recon,
+            )
+            result["reconciliation"] = save_daily_reconciliation(recon_doc)
+            log_payload("日结对账落库 reconciliation", recon_doc)
+        except Exception as e:
+            logger.warning("日结对账落库失败: %s", e)
+
+    _write_report(now, prompt, result)
     return result
 
 

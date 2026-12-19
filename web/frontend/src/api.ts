@@ -104,12 +104,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, ...(time ? { time } : {}) }),
     }),
-  listOrders: (q?: { code?: string; status?: string; env?: string; trade_date?: string }) => {
+  listOrders: (q?: { code?: string; status?: string; env?: string; trade_date?: string; limit?: number }) => {
     const params = new URLSearchParams()
     if (q?.code) params.set('code', q.code)
     if (q?.status) params.set('status', q.status)
     if (q?.env) params.set('env', q.env)
     if (q?.trade_date) params.set('trade_date', q.trade_date)
+    // 订单页按「影子账记录」在内存里归并同组订单，需要把当天订单尽量一次取全；
+    // 后端上限 500。
+    if (q?.limit) params.set('limit', String(q.limit))
     const qs = params.toString()
     return request<{ items: OrderRow[]; count: number }>(`/api/orders${qs ? `?${qs}` : ''}`)
   },
@@ -158,6 +161,98 @@ export const api = {
     return request<MongoQueryResult>(`/api/mongo/query?${params.toString()}`)
   },
   shadowSnapshots: () => request<ShadowSnapshotResult>('/api/trade/shadow'),
+  // 18:00 盘后复盘落库的组合级对账结论：按交易日历史可查。
+  listReconciliations: (limit = 30) =>
+    request<{ items: ReconciliationDoc[]; count: number }>(`/api/reconciliation?limit=${limit}`),
+  getReconciliation: (tradeDate: string) =>
+    request<ReconciliationDoc>(`/api/reconciliation/${encodeURIComponent(tradeDate)}`),
+  // 影子账目标组合净值 / 回撤 / 实盘资产对照，range: 1m | 3m | 6m | 1y | all。
+  getPerformance: (range: string) =>
+    request<PerformanceResult>(`/api/performance?range=${encodeURIComponent(range)}`),
+}
+
+export type ReconciliationAnalysis = {
+  risk_level?: string | null
+  summary?: string | null
+  issues?: string[]
+  recommendation?: string | null
+}
+
+/** daily_reconciliation 集合一天一条；订单级结论在 zstock_orders.reconcile_status。 */
+export type ReconciliationDoc = {
+  id?: string
+  trade_date: string
+  generated_at?: string | null
+  status?: string | null
+  message?: string | null
+  pushed?: boolean
+  push_skip_reason?: string | null
+  analysis?: ReconciliationAnalysis
+  tasks?: Record<string, unknown>
+  orders?: Record<string, unknown>
+  shadow?: Record<string, unknown>
+  shadow_tracking?: Record<string, unknown>
+  limit_blocks?: { count?: number; by_reason?: Record<string, number> }
+  orders_unfilled_or_failed?: Record<string, unknown>[]
+  order_reconciliation?: Record<string, unknown>
+  daily_summary_path?: string | null
+  intraday_profit_note?: string | null
+}
+
+/** 影子账净值曲线的一个交易日点；所有 *_pct 字段单位都是百分数（0.92 = 0.92%）。 */
+export type PerformancePoint = {
+  date: string
+  nav: number
+  daily_return?: number
+  return_pct: number
+  drawdown: number
+  actual_nav?: number
+}
+
+/** 图表行：自然日连续轴；休市日净值沿用前一交易日，is_trading=false。 */
+export type PerformanceChartPoint = {
+  date: string
+  nav?: number | null
+  daily_return?: number | null
+  return_pct?: number | null
+  drawdown?: number | null
+  actual_nav?: number | null
+  is_trading?: boolean
+}
+
+export type PerformanceMetrics = {
+  start?: string
+  end?: string
+  trading_days?: number
+  total_return_pct?: number | null
+  annualized_return_pct?: number | null
+  best_day_pct?: number | null
+  worst_day_pct?: number | null
+  max_drawdown_pct?: number | null
+  max_drawdown_date?: string
+  max_drawdown_duration?: number
+  actual_points?: number
+  actual_total_return_pct?: number | null
+  actual_latest_value?: number | null
+}
+
+export type PerformanceResult = {
+  available: boolean
+  range: string
+  start?: string | null
+  end?: string | null
+  shadow_start?: string
+  /** 快捷区间的回溯起点早于最早影子账快照日，被截断到快照起点。 */
+  range_clipped?: boolean
+  snapshot_count?: number
+  source?: string
+  actual_note?: string
+  series: PerformancePoint[]
+  /** 与 series 同日期轴，但补上了非交易日实盘点；图上橙点以它为准。 */
+  chart_series?: PerformanceChartPoint[]
+  actual_points: { date: string; total_value: number; nav: number; generated_at?: string | null }[]
+  metrics: PerformanceMetrics
+  error?: string | null
 }
 
 export type QuoteItem = {

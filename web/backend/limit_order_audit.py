@@ -23,8 +23,13 @@ def record_limit_block(
     reason: str,
     trade_date: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
+    order_id: Optional[str] = None,
 ) -> None:
-    """追加一条拦截记录（JSONL，按自然日分文件）。"""
+    """追加一条拦截记录（JSONL，按自然日分文件）。
+
+    order_id 提升到顶层，供 18:00 盘后对账精确回写到 zstock_orders；
+    兼容调用方放在 extra["order_id"] 的老写法（broker.py 三处即如此）。
+    """
     day = (trade_date or datetime.now().strftime("%Y-%m-%d"))[:10]
     row = {
         "at": datetime.now().isoformat(sep=" ", timespec="seconds"),
@@ -33,6 +38,9 @@ def record_limit_block(
         "side": str(side or "").lower(),
         "reason": str(reason or "").strip(),
     }
+    oid = str(order_id or (extra or {}).get("order_id") or "").strip()
+    if oid:
+        row["order_id"] = oid
     if extra:
         row["extra"] = extra
     _LIMIT_LOG_DIR.mkdir(parents=True, exist_ok=True)

@@ -13,7 +13,8 @@
   债基/黄金等 fee_free_codes 买卖成本为 0；
 - 硬止损按当日 low 触发，成交价取 open（跳空）或止损价；收盘封跌停或停牌卖不出；
 - 开盘封涨停买不进。当日买入的份额当天不能卖。加仓只吃开盘到收盘，不吃隔夜缺口；
-- 仍未建模：整手、冲击成本。
+- 滑点：backtest.slippage_bps_per_side（单边 bps），与佣金/印花税叠加；
+  未设则为 0。仍未建模：整手、冲击成本（超出固定 bps 部分）。
 
 入口：
 - Backtester.run() — 注入 ohlcv_provider / signal_provider 的编程接口
@@ -116,6 +117,7 @@ class BacktestResult:
             f"  再平衡频率      : 每 {cfg.get('rebalance_freq', 1)} 个交易日",
             f"  股票单边佣金    : {cfg.get('fee_rate', 0.0):.4%}",
             f"  ETF单边佣金     : {cfg.get('etf_fee_rate', cfg.get('fee_rate', 0.0)):.4%}",
+            f"  单边滑点        : {cfg.get('slippage_bps_per_side', 0.0):.1f} bp",
             # 2026-12-12 删除：原来这里还展示 min_holdings/max_holdings/
             # weighting——核实过这三个值从未真正驱动过持仓数量或权重分配
             # 方式（真正决定买几只的是 final_score.top_k，权重分配永远是
@@ -343,13 +345,18 @@ class Backtester:
         self.fee_rate = fee_rate
         self.etf_fee_rate = etf_fee_rate
         self.stamp_tax = float(bt_cfg.get("stamp_tax", 0.0005))
+        self.slippage_bps_per_side = float(bt_cfg.get("slippage_bps_per_side", 0.0))
         self.initial_capital = initial_capital
-        self.strategy._turnover_controller.fee_rate = fee_rate
-        self.strategy._turnover_controller.etf_fee_rate = etf_fee_rate
-        self.strategy._turnover_controller.stamp_tax = self.stamp_tax
+        tc0 = self.strategy._turnover_controller
+        tc0.fee_rate = fee_rate
+        tc0.etf_fee_rate = etf_fee_rate
+        tc0.stamp_tax = self.stamp_tax
+        tc0.slippage_bps_per_side = self.slippage_bps_per_side
+        tc0.slippage_rate = self.slippage_bps_per_side / 10000.0
         logger.info(
             f"✅ Backtester 初始化完成: fee={fee_rate} etf_fee={etf_fee_rate} "
-            f"stamp={self.stamp_tax} init_capital={initial_capital}"
+            f"stamp={self.stamp_tax} slippage_bps={self.slippage_bps_per_side} "
+            f"init_capital={initial_capital}"
         )
 
     # ============================== 真实数据 / CLI ==============================
@@ -723,6 +730,9 @@ class Backtester:
             tc.fee_rate = self.fee_rate
             tc.etf_fee_rate = float(getattr(self, "etf_fee_rate", self.fee_rate))
             tc.stamp_tax = float(getattr(self, "stamp_tax", getattr(tc, "stamp_tax", 0.0005)))
+            slip_bps = float(getattr(self, "slippage_bps_per_side", getattr(tc, "slippage_bps_per_side", 0.0)))
+            tc.slippage_bps_per_side = slip_bps
+            tc.slippage_rate = slip_bps / 10000.0
 
         # 显式 strategy_config 时同步进 pipeline，避免信号读 A、执行读 B
         if strategy_config:
@@ -754,6 +764,7 @@ class Backtester:
                         + (" (自适应)" if _adaptive_banner else ""))
             logger.info(f"  股票单边佣金: {self.fee_rate:.4%}")
             logger.info(f"  ETF单边佣金 : {self.etf_fee_rate:.4%}")
+            logger.info(f"  单边滑点    : {self.slippage_bps_per_side:.1f} bp")
             logger.info(f"  单股权重上限: {portfolio_cfg.get('max_weight_per_stock', '?')}")
             logger.info(f"  Buffer 阈值 : {tov_cfg.get('buffer_threshold', 0.15)}")
             logger.info(f"  板块限定    : {sectors or '全市场'}")
@@ -1271,6 +1282,7 @@ class Backtester:
             'adaptive_rebalance': use_adaptive,
             'max_weight_per_stock': portfolio_cfg.get('max_weight_per_stock'),
             'buffer_threshold': tov_cfg.get('buffer_threshold', 0.15),
+            'slippage_bps_per_side': self.slippage_bps_per_side,
             'sectors': sectors,
             'max_stocks': max_stocks,
             'start_date': start_date,
@@ -1840,7 +1852,12 @@ class Backtester:
                 sl = sleeve_of(code)
                 sleeve_returns[sl] += weight * stop_ret
                 prices.pop(code, None)
-                code_stop_cost = weight * sell_rate
+                slip_rate = float(
+                    getattr(tc, "slippage_rate", 0.0)
+                    if tc is not None
+                    else getattr(self, "slippage_bps_per_side", 0.0) / 10000.0
+                )
+                code_stop_cost = weight * sell_rate + weight * slip_rate
                 stop_cost += code_stop_cost
                 # 止损卖出是单边（只卖不买），换手口径（0.5*Σ|Δw|）里这一笔只
                 # 贡献卖出腿，和 estimate_trading_costs 的 0.5 系数保持一致。

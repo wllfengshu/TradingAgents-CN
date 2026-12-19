@@ -368,6 +368,12 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "stamp_tax": float(
                 tov.get("stamp_tax", backtest.get("stamp_tax", 0.0005))
             ),
+            "slippage_bps_per_side": float(
+                tov.get(
+                    "slippage_bps_per_side",
+                    backtest.get("slippage_bps_per_side", 0.0),
+                )
+            ),
             "fill_open_slots": bool(tov.get("fill_open_slots", False)),
             "fee_free_codes": tuple(
                 str(c)

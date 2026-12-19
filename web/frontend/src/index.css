@@ -706,6 +706,64 @@ button.btn-ghost {
   color: #059669;
 }
 
+/* ── 订单列表：同一模块的字段共用一个主题色 + 大边框 ──
+   订单=蓝 / 委托=橙 / 成交=紫；组表头是整条彩色横带，左右各 3px 粗边框，
+   组内单元格用同色浅底，最后一行补 3px 底边，视觉上整组被一个框圈起来。 */
+.orders-group-table .og-order {
+  --og-color: #3b82f6;
+  --og-tint: #eff6ff;
+}
+.orders-group-table .og-commission {
+  --og-color: #f59e0b;
+  --og-tint: #fffbeb;
+}
+.orders-group-table .og-fill {
+  --og-color: #8b5cf6;
+  --og-tint: #f5f3ff;
+}
+.orders-group-table td.og-cell {
+  background: var(--og-tint) !important;
+}
+.orders-group-table th.og-head-cell {
+  background: var(--og-color) !important;
+  border-top: 3px solid var(--og-color) !important;
+  color: #fff !important;
+}
+.orders-group-table th.og-head-cell .og-group-title {
+  color: #fff;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.orders-group-table th.og-head-cell .og-group-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.22);
+  font-size: 11px;
+  font-weight: 500;
+}
+.orders-group-table th.og-cell,
+.orders-group-table td.og-cell {
+  border-top-color: var(--og-color);
+}
+.orders-group-table th.og-cell.og-first,
+.orders-group-table td.og-cell.og-first {
+  border-left: 3px solid var(--og-color) !important;
+}
+.orders-group-table th.og-cell.og-last,
+.orders-group-table td.og-cell.og-last {
+  border-right: 3px solid var(--og-color) !important;
+}
+.orders-group-table .ant-table-tbody > tr:last-child > td.og-cell {
+  border-bottom: 3px solid var(--og-color) !important;
+}
+.orders-group-table th.og-head-cell.og-first {
+  border-left: 3px solid var(--og-color) !important;
+}
+.orders-group-table th.og-head-cell.og-last {
+  border-right: 3px solid var(--og-color) !important;
+}
+
 @media (max-width: 900px) {
   .page-hero {
     flex-direction: column;
