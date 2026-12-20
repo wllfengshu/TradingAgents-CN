@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { Button, Checkbox, Empty, InputNumber, Select, Space, Tabs, Typography } from 'antd'
-import type { ActiveFactors, FactorEntry, FactorMeta } from '../api'
+import type { ActiveFactors, FactorEntry, FactorMeta, OperatorFactorEntry } from '../api'
 
 /** 策略打分层（不含 market 时序状态） */
 export const LAYERS = ['sector', 'dragon', 'force'] as const
@@ -10,6 +10,46 @@ export const LAYER_LABEL: Record<ScoringLayer, string> = {
   sector: '板块',
   dragon: '龙头',
   force: '合力',
+}
+
+/** 序列算子层：ETF 轮动 / 低波策略。策略页只读展示，不参与截面打分与勾选 */
+export const OPERATOR_LAYERS = ['etf', 'low'] as const
+export type OperatorLayer = (typeof OPERATOR_LAYERS)[number]
+
+export const OPERATOR_LAYER_LABEL: Record<OperatorLayer, string> = {
+  etf: 'ETF 轮动',
+  low: '低波策略',
+}
+
+export const OPERATOR_LAYER_HINT: Record<OperatorLayer, string> = {
+  etf: '行业 ETF 轮动的动量、相对强度、波动、均线等原始值与门槛（factor_management.factors_etf）',
+  low: '低波防御 sleeve 黄金机动档的趋势 / 价格确认（factor_management.factors_low）',
+}
+
+/** 扁平算子层：按 field 去重，兼容可选的嵌套 dict 形（防御旧数据） */
+export function flattenOperatorEntries(
+  src: ActiveFactors | undefined,
+  layer: OperatorLayer,
+): OperatorFactorEntry[] {
+  const block = src?.[layer]
+  let raw: OperatorFactorEntry[] = []
+  if (Array.isArray(block)) raw = block
+  else if (block && typeof block === 'object') {
+    for (const v of Object.values(block)) {
+      if (Array.isArray(v)) {
+        raw = v
+        break
+      }
+    }
+  }
+  const seen = new Set<string>()
+  const out: OperatorFactorEntry[] = []
+  for (const e of raw) {
+    if (!e?.field || seen.has(e.field)) continue
+    seen.add(e.field)
+    out.push(e)
+  }
+  return out
 }
 
 export const LIBRARY_LAYERS = ['sector', 'dragon', 'force', 'market', 'etf', 'low'] as const
@@ -29,16 +69,20 @@ export function canCrossSectionEval(meta: { layer: string; eval?: boolean }) {
   return meta.eval !== false && meta.layer !== 'market' && meta.layer !== 'etf' && meta.layer !== 'low'
 }
 
-/** 展平：同层取 momentum（缺则 reversal），按 field 去重 */
+/** 展平：同层取 momentum（缺则 reversal），按 field 去重；兼容扁平 list 模板 */
 export function flattenLayerEntries(
   src: ActiveFactors | undefined,
   layer: ScoringLayer,
 ): FactorEntry[] {
   const layerCfg = src?.[layer]
-  if (!layerCfg || typeof layerCfg !== 'object') return []
-  const preferred = Array.isArray(layerCfg.momentum) ? layerCfg.momentum : []
-  const fallback = Array.isArray(layerCfg.reversal) ? layerCfg.reversal : []
-  const raw = preferred.length ? preferred : fallback
+  let raw: FactorEntry[] = []
+  if (Array.isArray(layerCfg)) {
+    raw = layerCfg as FactorEntry[]
+  } else if (layerCfg && typeof layerCfg === 'object') {
+    const preferred = Array.isArray(layerCfg.momentum) ? layerCfg.momentum : []
+    const fallback = Array.isArray(layerCfg.reversal) ? layerCfg.reversal : []
+    raw = preferred.length ? preferred : fallback
+  }
   const seen = new Set<string>()
   const out: FactorEntry[] = []
   for (const e of raw) {
@@ -57,6 +101,7 @@ export function flattenLayerEntries(
 export function toZstockActiveFactors(
   flat: Record<ScoringLayer, FactorEntry[]>,
   profiles?: unknown,
+  operators?: Pick<ActiveFactors, 'etf' | 'low'>,
 ): ActiveFactors {
   const out: ActiveFactors = {}
   for (const layer of LAYERS) {
@@ -70,6 +115,9 @@ export function toZstockActiveFactors(
       reversal: entries.map((e) => ({ ...e })),
     }
   }
+  // 编辑截面层时原样带上 etf/low，避免保存策略时把序列算子层丢掉
+  if (operators?.etf) out.etf = operators.etf
+  if (operators?.low) out.low = operators.low
   if (profiles !== undefined) out.profiles = profiles
   return out
 }
@@ -84,7 +132,7 @@ export function cloneActive(src: ActiveFactors): ActiveFactors {
     dragon: flattenLayerEntries(src, 'dragon'),
     force: flattenLayerEntries(src, 'force'),
   }
-  return toZstockActiveFactors(flat, src.profiles)
+  return toZstockActiveFactors(flat, src.profiles, src)
 }
 
 export function countFactors(active: ActiveFactors): number {
@@ -139,7 +187,7 @@ export default function FactorPicker({
       force: flattenLayerEntries(active, 'force'),
     }
     flat[layer] = entries
-    onChange(toZstockActiveFactors(flat, active.profiles))
+    onChange(toZstockActiveFactors(flat, active.profiles, active))
   }
 
   function toggle(meta: FactorMeta, on: boolean) {

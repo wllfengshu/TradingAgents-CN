@@ -778,53 +778,6 @@ async def test_grid_search_run_one_and_grid(tmp_path, overnight_dir, monkeypatch
     opt._log_row(rows[0])
 
 
-@pytest.mark.asyncio
-async def test_style_compare_and_report(hs300_ohlcv, factor_eval_2024_csv, tmp_path, monkeypatch):
-    from zstock.strategy_management.script.run_style_detector import (
-        _plot_results,
-        _run_detection,
-        main as style_main,
-    )
-    from zstock.factor_management.script.factor_evaluation import FactorEvaluation
-
-    class QS:
-        async def get_ohlcv(self, code, start, end, period="daily"):
-            return hs300_ohlcv, "fixture"
-
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.get_data_query_service", lambda: QS()
-    )
-    df, results = await _run_detection("2024-01-02", "2024-01-10")
-    assert results
-    _plot_results(results[:5], tmp_path)
-    assert list(tmp_path.glob("*.png")) or True
-
-    class Mgr:
-        async def init_mongodb(self):
-            return None
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", Mgr())
-    monkeypatch.setattr(
-        "sys.argv",
-        ["run_style_detector.py", "--start", "2024-01-02", "--end", "2024-01-08", "--plot"],
-    )
-    await style_main()
-
-    async def stub_run(self):
-        out = Path(self.output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        pd.read_csv(factor_eval_2024_csv).to_csv(out / "summary.csv", index=False)
-        return []
-
-    monkeypatch.setattr(FactorEvaluation, "run", stub_run)
-    report = await FactorEvaluation.run_compare(
-        modes=[("full_p5", 5)],
-        years=[2024],
-        workers=1,
-        job_parallel=1,
-        output_root=tmp_path / "compare",
-    )
-    assert report.is_file()
 
     monkeypatch.setattr(
         FactorEvaluation,

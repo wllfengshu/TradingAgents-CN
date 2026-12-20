@@ -22,6 +22,15 @@ _active_log_script: ContextVar[Optional[str]] = ContextVar(
     "active_log_script", default=None
 )
 
+# 按结束日补跑历史任务时，日志文件也要落在「交易日」那天的文件里，而不是
+# 运行当天：default_log_path 默认用 datetime.now()，补跑 12-18 会在 12-19
+# 点按钮时生成 2026-12-19.log。这个 ContextVar 由 routers/data.py 的手动
+# 任务包装器设置，随 asyncio.to_thread / 隔离线程传播到执行体内部所有
+# default_log_path 调用（夜跑流水线自己的 _setup_logging 也在其中）。
+_active_log_day: ContextVar[Optional[str]] = ContextVar(
+    "active_log_day", default=None
+)
+
 
 def set_active_log_script(name: Optional[str]):
     """返回 token，调用方负责 reset（ContextVar 语义）。"""
@@ -30,6 +39,15 @@ def set_active_log_script(name: Optional[str]):
 
 def reset_active_log_script(token) -> None:
     _active_log_script.reset(token)
+
+
+def set_active_log_day(day: Optional[str]):
+    """覆盖按天日志文件的日期标签（YYYY-MM-DD）；返回 token，调用方负责 reset。"""
+    return _active_log_day.set(day)
+
+
+def reset_active_log_day(token) -> None:
+    _active_log_day.reset(token)
 
 
 class _ScriptLogFilter(logging.Filter):
@@ -72,7 +90,10 @@ def default_log_path(script_name: str, *, stamped: bool = True) -> Path:
     if stamped:
         d = logs_dir() / safe
         d.mkdir(parents=True, exist_ok=True)
-        return d / f"{datetime.now().strftime('%Y-%m-%d')}.log"
+        # 补跑历史交易日时按 set_active_log_day 指定的日期命名；未设置时
+        # 仍是运行当天，实时/CLI/其它 action 的行为完全不变。
+        day = _active_log_day.get() or datetime.now().strftime("%Y-%m-%d")
+        return d / f"{day}.log"
     return logs_dir() / f"{safe}.log"
 
 

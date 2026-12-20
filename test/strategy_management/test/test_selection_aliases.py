@@ -28,7 +28,6 @@ def test_sector_alias_and_empty_gates():
     assert (
         score_sectors_from_raw(
             raw,
-            regime="momentum",
             active_factors={
                 "sector": {
                     "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
@@ -47,7 +46,6 @@ def test_sector_alias_and_empty_gates():
     }
     scores = score_sectors_from_raw(
         raw2,
-        regime="momentum",
         active_factors={
             "sector": {
                 "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
@@ -72,7 +70,7 @@ def test_dragon_alias_and_compose_missing_map():
             ]
         }
     }
-    scores = score_dragons_from_raw(raw, regime="momentum", active_factors=cfg, gates=[])
+    scores = score_dragons_from_raw(raw, active_factors=cfg, gates=[])
     assert "A" in scores
 
     ranked = score_and_compose_final(
@@ -89,7 +87,6 @@ def test_dragon_alias_and_compose_missing_map():
                 ]
             }
         },
-        style_info={"regime": "momentum"},
     )
     assert ranked and ranked[0]["code"] == "A"
 

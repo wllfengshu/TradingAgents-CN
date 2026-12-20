@@ -33,7 +33,6 @@ def test_scores_from_raw_gates_and_top_n(strategy_params):
     }
     gated = score_sectors_from_raw(
         raw,
-        regime="momentum",
         active_factors={
             "sector": {
                 "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
@@ -47,7 +46,6 @@ def test_scores_from_raw_gates_and_top_n(strategy_params):
 
     both = score_sectors_from_raw(
         raw,
-        regime="momentum",
         active_factors={
             "sector": {
                 "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
@@ -57,7 +55,7 @@ def test_scores_from_raw_gates_and_top_n(strategy_params):
         gates=[],
     )
     assert set(both) == {HOT}
-    assert score_sectors_from_raw({}, regime="momentum", active_factors=strategy_params["active_factors"]) == {}
+    assert score_sectors_from_raw({}, active_factors=strategy_params["active_factors"]) == {}
 
 
 def test_sector_scores_from_dumped_raw(factor_raw, strategy_params):
@@ -67,7 +65,6 @@ def test_sector_scores_from_dumped_raw(factor_raw, strategy_params):
     raw = docs_to_field_map(docs, "sector_code")
     scores = score_sectors_from_raw(
         raw,
-        regime="momentum",
         active_factors=strategy_params["active_factors"],
         top_n=int(strategy_params["sector_layer"]["top_sectors"]),
     )
@@ -89,21 +86,20 @@ def test_scores_from_raw_gates_and_minmax():
             ]
         }
     }
-    gated = score_dragons_from_raw(raw, regime="momentum", active_factors=cfg, gates=None)
+    gated = score_dragons_from_raw(raw, active_factors=cfg, gates=None)
     assert set(gated) == {A, C}
     assert gated[A] == pytest.approx(100.0)
     assert gated[C] == pytest.approx(0.0)
-    all_codes = score_dragons_from_raw(raw, regime="momentum", active_factors=cfg, gates=[])
+    all_codes = score_dragons_from_raw(raw, active_factors=cfg, gates=[])
     assert B in all_codes
-    assert score_dragons_from_raw({}, regime="momentum", active_factors=cfg) == {}
-    assert score_dragons_from_raw(raw, regime="momentum", active_factors=None) == {}
+    assert score_dragons_from_raw({}, active_factors=cfg) == {}
+    assert score_dragons_from_raw(raw, active_factors=None) == {}
 
 
 def test_dragon_scores_from_signal_names(signal_names_raw, strategy_params):
     raw = {d["code"]: d for d in signal_names_raw["dragons"]}
     scores = score_dragons_from_raw(
         raw,
-        regime="momentum",
         active_factors=strategy_params["active_factors"],
     )
     assert set(scores) <= set(raw)
@@ -155,7 +151,6 @@ def test_score_and_compose_final_inflow_gate_and_ranking(strategy_params):
         cands,
         top_sectors=[(SEC, 80.0)],
         m5_weights={"sector": 0.4, "dragon": 0.35, "cooperative": 0.25},
-        style_info={"regime": "momentum"},
         active_factors=strategy_params["active_factors"],
         force_raw=force_raw,
         m4_threshold=0.03,
@@ -168,7 +163,6 @@ def test_score_and_compose_final_inflow_gate_and_ranking(strategy_params):
         cands,
         top_sectors=[(SEC, 80.0)],
         m5_weights={"sector": 0.4, "dragon": 0.35, "cooperative": 0.25},
-        style_info={"regime": "momentum"},
         active_factors=strategy_params["active_factors"],
         force_raw=force_raw,
         m4_threshold=0.03,
@@ -201,49 +195,32 @@ def test_m5_weighted_blend_with_known_scores():
     assert ranked[0]["force_composite_score"] == pytest.approx(50.0)
 
 
-def test_resolve_gate_settings_regime_and_skip():
+def test_resolve_gate_settings_global_and_skip():
     thr, mode, sus = resolve_force_gate_settings(
-        {"threshold_pct": 0.03, "gate_mode": "inflow"},
-        "momentum",
+        {"threshold_pct": 0.03, "gate_mode": "inflow", "min_sustained_days": 2},
     )
     assert thr == pytest.approx(0.03)
     assert mode == "inflow"
-    assert sus == 1
+    assert sus == 2
     thr2, mode2, sus2 = resolve_force_gate_settings(
         {
-            "threshold_pct": 0.03,
-            "gate_mode": "inflow",
-            "min_sustained_days": 2,
-            "by_regime": {
-                "reversal": {
-                    "threshold_pct": 0.01,
-                    "gate_mode": "outflow",
-                    "min_sustained_days": 3,
-                }
-            },
+            "threshold_pct": 0.01,
+            "gate_mode": "outflow",
+            "min_sustained_days": 3,
         },
-        "reversal",
     )
     assert thr2 == pytest.approx(0.01)
     assert mode2 == "outflow"
     assert sus2 == 3
     _, mode3, _ = resolve_force_gate_settings(
         {"threshold_pct": 0.03, "skip_filter": True},
-        "momentum",
     )
     assert mode3 == "off"
-    # 2026-12-13 删除：gate_mode_by_grade / gate_mode_by_context——让 M4
-    # 资金流门禁模式被灯色/风格_灯色组合直接切换，绕开 equity_budget 这个
-    # 唯一的外层→内层通道。resolve_force_gate_settings 不再接受 grade 参数，
-    # 这两个键现在即使出现在配置里也完全不被读取，门禁模式只看 gate_mode/
-    # by_regime/skip_filter 三者。
     _, mode4, _ = resolve_force_gate_settings(
         {
             "threshold_pct": 0.03,
             "gate_mode": "inflow",
             "gate_mode_by_grade": {"red": "off"},
-            "gate_mode_by_context": {"reversal_yellow": "outflow"},
         },
-        "reversal",
     )
     assert mode4 == "inflow"

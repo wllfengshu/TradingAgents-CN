@@ -18,7 +18,7 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
     pipe.config = {
         "sector_layer": {"top_sectors": 3},
         "dragon_layer": {"top_per_sector": 1},
-        "final_score": {"top_k": 7, "by_regime": {"reversal": {"top_k": 2}}, "weights": {"sector": 0.5}},
+        "final_score": {"top_k": 7, "candidate_n": 10, "weights": {"sector": 0.5}},
         "universe_mode": "bogus",
         "dragon_layer": {"top_per_sector": 1, "gates": [{"name": "x"}]},
     }
@@ -27,9 +27,8 @@ def test_cfg_helpers_and_universe_mode_fallback(strategy_params):
     assert pipe._universe_mode() == "full"
     assert pipe._cfg_top_sectors() == 3
     assert pipe._cfg_top_per_sector() == 1
-    assert pipe._cfg_top_k("reversal") == 2
-    assert pipe._cfg_top_k("momentum") == 7
-    assert pipe._exit_universe_n("reversal") == 10
+    assert pipe._cfg_top_k() == 7
+    assert pipe._exit_universe_n() == 10
     w = pipe._cfg_final_weights()
     assert w["sector"] == 0.5
     assert "dragon" in w
@@ -129,26 +128,6 @@ async def test_compute_signals_prefer_precomputed_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_detect_style_cache_and_disabled(monkeypatch):
-    pipe = make_offline_pipeline()
-    pipe.config = {"style_switching": False}
-    out = await pipe._detect_style("2024-01-02")
-    assert out.get("regime") == "neutral" or "regime" in out or out
-
-    pipe.config = {"style_switching": True}
-    pipe._style_cache["2024-01-02"] = {"regime": "momentum", "cached": True}
-    assert (await pipe._detect_style("2024-01-02"))["cached"] is True
-
-    pipe._style_cache.clear()
-    pipe._query_service = SimpleNamespace(
-        get_ohlcv=AsyncMock(side_effect=RuntimeError("net"))
-    )
-    # offline pipe may have query_service None — set it
-    out2 = await pipe._detect_style("2024-01-03")
-    assert "regime" in out2
-
-
-@pytest.mark.asyncio
 async def test_execute_full_pipeline_no_signals_and_generate(monkeypatch):
     pipe = make_offline_pipeline()
     empty = signal_schema.empty_signals_df("2024-01-02", "yellow", 0.5)
@@ -172,23 +151,24 @@ async def test_execute_full_pipeline_no_signals_and_generate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_result_to_signals_and_resolve_m4():
+    from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
+
     pipe = make_offline_pipeline()
     pipe.config = {
         "final_score": {"top_k": 5},
     }
     result = {
-        "regime": "neutral",
         "market_risk_level": "green",
-        "ranked": [],
+        "ranked_all": [],
         "funnel": {},
     }
     df = pipe._result_to_signals_df(result)
     assert isinstance(df, pd.DataFrame)
-    thr, mode, n = pipe._resolve_m4_gate_settings(
-        {"threshold_pct": 0.02, "mode": "inflow", "min_count": 1},
-        "neutral",
+    thr, mode, n = resolve_force_gate_settings(
+        {"threshold_pct": 0.02, "gate_mode": "inflow", "min_sustained_days": 1},
     )
-    assert isinstance(thr, float)
+    assert thr == pytest.approx(0.02)
+    assert mode == "inflow"
 
 
 @pytest.mark.asyncio

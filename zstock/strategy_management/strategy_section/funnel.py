@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from zstock.common.config.strategy_config import factor_regime_for_grade
 from zstock.common.utils.common_utils import select_top_k
 from zstock.factor_management.factors_dragon import DragonFactors
 from zstock.factor_management.factors_force import ForceFactors
@@ -15,6 +14,7 @@ from zstock.factor_management.factors_sector import SectorFactors
 from zstock.strategy_management.strategy_section import schema as signal_schema
 from zstock.strategy_management.strategy_section.selection import (
     pick_one_force_per_sector,
+    resolve_force_gate_settings,
     score_and_compose_final,
     score_dragons_from_raw,
     score_sectors_from_raw,
@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 class SignalFunnelMixin:
     """截面打分。
 
-    市场红灯则停止。否则确定风格，过滤股票池，再依次做板块、龙头、合力门禁和最终排序。
+    过滤股票池后依次做板块、龙头、合力门禁和最终排序；宏观仓位只由灯与波动率控制。
     现场用行情现算，预计算读已落库的因子，两条路径的打分规则相同。
     """
 
@@ -34,11 +34,11 @@ class SignalFunnelMixin:
     # _cfg_sector_polarity/_cfg_sector_polarity_by_index 两个数据源）。灯色
     # 或沪深300指数自身20日动量曾经可以直接反转 M2 板块因子的打分方向，
     # 这比缩放预算更深——改的是内层算法的方向，不是外层给内层多少钱，和
-    # 用户"外层只通过灯×风格控制预算、内层各自独立打分"的要求冲突。当前
+    # 用户"外层仅灯+波动率控制预算、内层各自独立打分"的要求冲突。当前
     # sector_layer 没有配置任何相关键，是关闭状态的死代码，整段删除。
 
     # ===================== 主流程（现场 / 预计算共用）=====================
-    # 唯一编排：M1 红灯 → 风格 → 宇宙过滤 → M2 → M3 → M4/M5。
+    # 唯一编排：M1 灯色（组合层用）→ 宇宙过滤 → M2 → M3 → M4/M5。
     # source 只决定 raw 从哪来（OHLCV 现场算 vs Mongo 预计算文档），打分/门禁/TopK 同一套。
 
     async def _run_funnel(
@@ -68,23 +68,8 @@ class SignalFunnelMixin:
         # stops_on_red=False，这里删除的是一个从未真正触发过的早退路径，
         # 不改变任何实际产出。
 
-        style_info = await self._detect_style(td, index_df)
-        regime = str(style_info.get("regime") or "neutral")
-        # 见上面红灯分支的同一条注释：_output_position_scale 已删除，固定 1.0。
         scale = 1.0
-        # 2026-12-13 删除：yellow_same_rank——黄灯时让 M2-M5 的因子选择口径
-        # 冒充绿灯（rank_grade = "green"），绕开灯色的官方语义（黄=中性），
-        # 直接用灯色改写内层打分口径。当前 book_regime 没有配置这个键，是
-        # 关闭状态的死代码，按用户要求整段删除。
-        factor_regime = factor_regime_for_grade(regime)
-        active = self._get_active_factors(factor_regime)
-        logger.info(
-            f"🎨 {td} 市场风格: {regime} | "
-            f"volume_gap={style_info.get('volume_gap', 0):.3f} "
-            f"price_20d={style_info.get('price_return', float('nan'))} "
-            f"momentum_w={style_info.get('momentum_weight', 0.5):.2f} "
-            f"reversal_w={style_info.get('reversal_weight', 0.5):.2f}"
-        )
+        active = self._get_active_factors()
 
         umode = self._universe_mode()
         if umode == "full":
@@ -141,7 +126,6 @@ class SignalFunnelMixin:
         )
         m2_scores = score_sectors_from_raw(
             sector_raw,
-            regime=factor_regime,
             active_factors=active,
             top_n=sector_top_n,
             gates=self._cfg_layer_gates("sector_layer"),
@@ -179,7 +163,6 @@ class SignalFunnelMixin:
                 continue
             m3_scores = score_dragons_from_raw(
                 dragon_raw,
-                regime=factor_regime,
                 active_factors=active,
                 gates=self._cfg_layer_gates("dragon_layer"),
             )
@@ -231,12 +214,11 @@ class SignalFunnelMixin:
                 "trade_date": td,
                 "market_risk_level": grade,
                 "position_scale_factor": scale,
-                "regime": regime,
                 "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
                 "ranked_all": [],
                 "m3_codes": set(),
                 "mainline_sectors": [code for code, _ in top_sectors],
-                "funnel": {"n_m3": 0, "n_m4": 0, "n_buy": 0, "stop": "no_m3", "regime": regime},
+                "funnel": {"n_m3": 0, "n_m4": 0, "n_buy": 0, "stop": "no_m3"},
             }
 
         # ----- M4 + M5 -----
@@ -248,14 +230,11 @@ class SignalFunnelMixin:
             stock_ohlcv=stock_ohlcv,
         )
         coop_cfg = self.config.get("cooperative_force") or {}
-        m4_threshold, gate_mode, min_sustained = self._resolve_m4_gate_settings(
-            coop_cfg, regime
-        )
+        m4_threshold, gate_mode, min_sustained = resolve_force_gate_settings(coop_cfg)
         ranked = score_and_compose_final(
             candidates=all_candidates,
             top_sectors=top_sectors,
             m5_weights=self._cfg_final_weights(),
-            style_info={**style_info, "regime": factor_regime},
             active_factors=active,
             force_docs_map=force_map,
             m4_threshold=m4_threshold,
@@ -277,7 +256,6 @@ class SignalFunnelMixin:
                 "trade_date": td,
                 "market_risk_level": grade,
                 "position_scale_factor": scale,
-                "regime": regime,
                 "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
                 "ranked_all": [],
                 "m3_codes": m3_codes,
@@ -287,17 +265,15 @@ class SignalFunnelMixin:
                     "n_m4": 0,
                     "n_buy": 0,
                     "stop": "m4_empty",
-                    "regime": regime,
                 },
             }
 
-        top_k = int(self._cfg_top_k(regime)) if hasattr(self, "_cfg_top_k") else len(ranked)
+        top_k = int(self._cfg_top_k()) if hasattr(self, "_cfg_top_k") else len(ranked)
         return {
             "early_exit": False,
             "trade_date": td,
             "market_risk_level": grade,
             "position_scale_factor": scale,
-            "regime": regime,
             "market_composite_score": float(sentiment.get("market_composite_score", 0.0)),
             "ranked_all": ranked,
             "m3_codes": m3_codes,
@@ -305,10 +281,8 @@ class SignalFunnelMixin:
             "funnel": {
                 "n_m3": len(all_candidates),
                 "n_m4": len(ranked),
-                # 估算买入名额；result_to_signals_df 会按 allow_new_open 写准确 attrs
                 "n_buy": min(len(ranked), max(0, top_k)),
                 "stop": "ok",
-                "regime": regime,
             },
         }
 

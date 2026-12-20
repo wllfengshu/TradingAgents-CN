@@ -98,6 +98,54 @@ async def test_strategy_crud_lifecycle(db):
 
 
 @pytest.mark.asyncio
+async def test_operator_layers_are_preserved(db):
+    """ETF 轮动 / 低波策略因子是扁平序列算子层，保存截面因子时不能被丢掉。
+
+    2026-12-20：策略详情页要展示 etf/low 两层；前端编辑器只动截面三层，
+    create/update 的合并与列表摘要都必须兼容这两层的扁平 list 形。
+    """
+    etf = [{"field": "etf_mom", "polarity": "positive", "role": "动量门槛"}]
+    low = [
+        {"field": "low_dual_ma_trend", "polarity": "positive", "role": "双均线"},
+        {"field": "low_gold_sleeve_ok", "polarity": "positive", "role": "黄金档"},
+    ]
+    created = await ss.create_strategy(
+        db,
+        name="ut-operator-layers",
+        active_factors={
+            "sector": {"momentum": [{"field": "f_x", "weight": 1.0}]},
+            "etf": etf,
+            "low": low,
+        },
+    )
+    af = created["params"]["active_factors"]
+    assert af["etf"] == etf
+    assert af["low"] == low
+
+    listed = await ss.list_strategies(db)
+    assert listed[0]["factor_summary"]["etf"] == {"default": 1}
+    assert listed[0]["factor_summary"]["low"] == {"default": 2}
+
+    # 只改截面层，序列算子层应原样保留
+    updated = await ss.update_strategy(
+        db,
+        created["id"],
+        active_factors={"dragon": {"momentum": [{"field": "f_y", "weight": 1.0}]}},
+    )
+    assert updated["params"]["active_factors"]["etf"] == etf
+    assert updated["params"]["active_factors"]["low"] == low
+
+    # 显式写回算子层也要生效
+    new_low = [{"field": "low_gold_sleeve_ok", "polarity": "positive", "role": "新"}]
+    updated2 = await ss.update_strategy(
+        db, created["id"], active_factors={"low": new_low}
+    )
+    assert updated2["params"]["active_factors"]["low"] == new_low
+    # 只有算子层时不能通过"至少选一个打分因子"的校验
+    assert ss.count_active_factors({"etf": etf, "low": low}) == 0
+
+
+@pytest.mark.asyncio
 async def test_backtest_records(db):
     strat = await ss.create_strategy(db, name="bt-host")
     rec = await ss.create_backtest_record(

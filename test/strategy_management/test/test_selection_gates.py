@@ -68,7 +68,6 @@ def test_compose_final_force_raw_and_missing_active():
         candidates=cands,
         top_sectors=[("S1", 1.0)],
         m5_weights={"sector": 0.4, "dragon": 0.35, "cooperative": 0.25},
-        style_info={"regime": "momentum"},
         active_factors=None,  # 合力分退化 50
         force_raw=force_raw,
         m4_threshold=0.0,

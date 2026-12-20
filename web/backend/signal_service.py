@@ -220,8 +220,6 @@ class StrategySignalService:
             targets = summary.get("results", {}).get("final_holdings", pd.DataFrame())
             payload["pipeline_summary"] = {
                 "status": summary.get("status"),
-                "style_regime": summary.get("style_regime"),
-                "regime": summary.get("regime"),
                 "book_state": summary.get("book_state"),
                 "book_regime": summary.get("book_regime"),
                 "book_detail": summary.get("book_detail"),
@@ -229,6 +227,7 @@ class StrategySignalService:
                 "effective_top_k": summary.get("effective_top_k"),
                 "reduce_only": summary.get("reduce_only"),
                 "position_scale": summary.get("position_scale"),
+                "volatility_regime": summary.get("volatility_regime"),
                 "attack_idle": summary.get("attack_idle"),
                 "book_rebalance_skipped": summary.get("book_rebalance_skipped"),
                 "statistics": summary.get("statistics"),
@@ -248,7 +247,7 @@ class StrategySignalService:
     async def _targets_from_shadow_snapshot(
         self, trade_date: str
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-        """与 09:15 早盘一致：读 shadow/{trade_date}.json，拒绝缺档/空目标/旧 signal。"""
+        """与 09:15 早盘一致：从 MongoDB 读影子账快照，拒绝缺档/空目标/旧 signal。"""
         from web.backend.job_scripts._base import load_shadow_for_calendar_day
 
         day = str(trade_date or "").strip()[:10]
@@ -277,8 +276,8 @@ class StrategySignalService:
                 "trade_date": day,
                 "source": "shadow",
                 "market_grade": snapshot.get("market_grade"),
-                "regime": snapshot.get("regime"),
                 "book_state": snapshot.get("book_state"),
+                "volatility_regime": snapshot.get("volatility_regime"),
                 "signal_trade_date": signal_day or None,
             },
             "shadow_snapshot": snapshot,
@@ -433,7 +432,6 @@ class StrategySignalService:
         return {
             "trade_date": trade_date,
             "source": source,
-            "regime": str(attrs.get("regime", "neutral")),
             "market_grade": grade,
             "position_scale": float(scale if scale is not None else 1.0),
             "top_k": int(attrs.get("top_k", buy_count)),
@@ -492,7 +490,7 @@ class StrategySignalService:
         def _add(field: str, bv: Any, av: Any) -> None:
             diffs.append({"field": field, "backtest_value": bv, "api_value": av})
 
-        for key in ("regime", "market_grade", "top_k"):
+        for key in ("market_grade", "top_k"):
             bv = backtest_df.attrs.get(key) if hasattr(backtest_df, "attrs") else None
             av = api_df.attrs.get(key) if hasattr(api_df, "attrs") else None
             if bv is None and not backtest_df.empty and key in backtest_df.columns:
@@ -553,8 +551,6 @@ class StrategySignalService:
 
         for key in (
             "status",
-            "style_regime",
-            "regime",
             "book_state",
             "market_grade",
             "effective_top_k",

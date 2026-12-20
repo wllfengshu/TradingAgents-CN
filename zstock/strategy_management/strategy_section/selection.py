@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
+from zstock.common.config.strategy_config import layer_factor_list
 from zstock.common.utils.common_utils import to_float_or_none
 from zstock.common.utils.factor_scoring import (
     filter_by_gates_columnar,
@@ -55,7 +56,6 @@ def select_top_sectors(
 
 def score_sectors_from_raw(
     raw: Dict[str, Dict],
-    regime: str = "neutral",
     active_factors: dict = None,
     top_n: int = 3,
     gates: Optional[list] = None,
@@ -106,8 +106,7 @@ def score_sectors_from_raw(
     if not active_factors:
         logger.warning("板块打分未收到 active_factors 配置，返回空")
         return {}
-    sector_cfg = active_factors.get("sector", {})
-    factor_configs = sector_cfg.get(regime, sector_cfg.get("momentum", []))
+    factor_configs = layer_factor_list(active_factors, "sector")
     if not factor_configs:
         return {}
     if polarity_override is not None:
@@ -167,7 +166,6 @@ def score_sectors_from_raw(
 
 def score_dragons_from_raw(
     raw: Dict[str, Dict[str, Any]],
-    regime: str = "neutral",
     active_factors: dict = None,
     gates: Optional[list] = None,
 ) -> Dict[str, float]:
@@ -179,8 +177,7 @@ def score_dragons_from_raw(
         logger.warning("龙头打分未收到 active_factors 配置，返回空")
         return {}
 
-    dragon_cfg = active_factors.get("dragon", {})
-    factor_configs = dragon_cfg.get(regime, dragon_cfg.get("momentum", []))
+    factor_configs = layer_factor_list(active_factors, "dragon")
     if not factor_configs:
         return {}
 
@@ -225,34 +222,12 @@ def score_dragons_from_raw(
 # ----- 合力门禁 + 最终合成 -----
 
 
-def resolve_force_gate_settings(
-    coop_cfg: Dict[str, Any],
-    regime: str,
-) -> Tuple[float, str, int]:
-    """cooperative_force 全局 + by_regime。
-
-    2026-12-13 删除：gate_mode_by_grade / gate_mode_by_context——让 M4
-    资金流门禁的模式（inflow/outflow/off）被灯色或"风格_灯色"组合直接切换，
-    绕开 equity_budget 这个唯一的外层→内层通道。当前 cooperative_force 没有
-    配置这两个键，是关闭状态的死代码，按用户要求整段删除，门禁模式现在只
-    看全局配置和风格（regime）两个维度。
-
-    Returns:
-        (threshold_pct, gate_mode, min_sustained_days)
-    """
+def resolve_force_gate_settings(coop_cfg: Dict[str, Any]) -> Tuple[float, str, int]:
+    """cooperative_force 全局参数 → (threshold_pct, gate_mode, min_sustained_days)。"""
     cfg = coop_cfg or {}
     threshold = float(cfg.get("threshold_pct", 0.01))
     gate_mode = str(cfg.get("gate_mode") or "inflow").strip().lower()
     min_sustained = int(cfg.get("min_sustained_days", 1) or 0)
-    by_regime = cfg.get("by_regime") or {}
-    sub = by_regime.get(regime) or by_regime.get(str(regime))
-    if isinstance(sub, dict):
-        if sub.get("threshold_pct") is not None:
-            threshold = float(sub["threshold_pct"])
-        if sub.get("gate_mode"):
-            gate_mode = str(sub["gate_mode"]).strip().lower()
-        if sub.get("min_sustained_days") is not None:
-            min_sustained = int(sub["min_sustained_days"])
     if bool(cfg.get("skip_filter", False)):
         gate_mode = "off"
     return threshold, gate_mode, max(0, min_sustained)
@@ -315,14 +290,9 @@ def _passes_m4_gate(
     )
 
 
-def _force_factor_entries(
-    style_info: Optional[Dict[str, object]] = None,
-    active_factors: dict = None,
-) -> List[Dict]:
-    if active_factors and "force" in active_factors:
-        force_cfg = active_factors["force"]
-        regime = (style_info or {}).get("regime", "neutral")
-        config_list = force_cfg.get(regime) or force_cfg.get("momentum", [])
+def _force_factor_entries(active_factors: dict = None) -> List[Dict]:
+    if active_factors:
+        config_list = layer_factor_list(active_factors, "force")
         return [
             {
                 "field": fc["field"],
@@ -408,7 +378,6 @@ def score_and_compose_final(
     candidates: List[Dict],
     top_sectors: List[Tuple[str, float]],
     m5_weights: Optional[Dict[str, float]] = None,
-    style_info: Optional[Dict[str, object]] = None,
     active_factors: Optional[Dict] = None,
     force_docs_map: Optional[Dict[str, Dict]] = None,
     force_raw: Optional[List[Dict]] = None,
@@ -480,7 +449,7 @@ def score_and_compose_final(
                 new_failed.append(row)
         passed, failed = new_passed, new_failed
 
-    factor_entries = _force_factor_entries(style_info, active_factors=active_factors)
+    factor_entries = _force_factor_entries(active_factors=active_factors)
     values_by_field: Dict[str, Dict[str, float]] = {}
     for fc in factor_entries:
         field = fc["field"]

@@ -39,11 +39,15 @@ async def run_morning_auction_async(
     *,
     executor: Any,
     now: Optional[datetime] = None,
+    submit_to_broker: bool = True,
 ) -> Dict[str, Any]:
     """执行早盘集合竞价报单；任何异常收敛为 result，不向外抛。
 
     executor 由盘中任务注入（已 poll 过回报），这里 poll_reports=False 不再重复轮询。
+    submit_to_broker=False 是补跑专用：照常生成订单并落库 created，但不向 QMT 报单。
     """
     from .morning_0927 import _run_async
 
-    return await _run_async(day, executor=executor, poll_reports=False)
+    return await _run_async(
+        day, executor=executor, poll_reports=False, submit_to_broker=submit_to_broker
+    )

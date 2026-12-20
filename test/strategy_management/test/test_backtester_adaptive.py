@@ -25,21 +25,15 @@ def test_resolve_rebalance_freq_branches():
     cfg = {
         "enabled": True,
         "default_freq": 5,
-        "by_regime": {"momentum": 3, "reversal": 8, "neutral": 5},
         "by_market_grade": {"green": 3, "yellow": 5, "red": 8},
         "use_min_freq": True,
         "min_freq": 3,
         "max_freq": 8,
     }
     assert Backtester._resolve_rebalance_freq(
-        cfg, regime="momentum", market_grade="yellow", default_freq=5
-    ) == 3
+        cfg, market_grade="yellow", default_freq=5
+    ) == 5
     cfg2 = dict(cfg, use_min_freq=False)
     assert Backtester._resolve_rebalance_freq(
-        cfg2, regime="momentum", market_grade="yellow", default_freq=5
+        cfg2, market_grade="yellow", default_freq=5
     ) == 5
-
-
-# 2026-12-12 删除：test_compute_drawdown_scale_branches 测的
-# Backtester._compute_drawdown_scale 已经删除——核实过从未被回测主循环
-# 调用，是孤立的遗留脚手架，随 weak_regime_protection 配置一起清理。

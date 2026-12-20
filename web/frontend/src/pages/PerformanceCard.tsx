@@ -51,7 +51,7 @@ const TOOLTIP_STYLE = {
   fontSize: 12,
 }
 
-/** 收益曲线：影子账累计收益率 + 实盘资产对照点（归一到首个 18:00 记录点）。 */
+/** 收益曲线：实际成交账户累计收益率 + 实盘资产对照点（归一到首个 18:00 记录点）。 */
 export default function PerformanceCard() {
   const [range, setRange] = useState('3m')
   const [doc, setDoc] = useState<PerformanceResult | null>(null)
@@ -124,7 +124,7 @@ export default function PerformanceCard() {
         <Space size={8} wrap>
           <span>收益率曲线 / 最大回撤</span>
           <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
-            影子账目标组合
+            实际成交账户
           </Text>
         </Space>
       }
@@ -149,8 +149,8 @@ export default function PerformanceCard() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          title={`所选区间被影子账快照起点截断：目前只有 ${doc.shadow_start} 起的 ${m.trading_days ?? 0} 个交易日数据`}
-          description="切换更长的快捷区间会返回同一段曲线；随每日快照与 18:00 对账积累，各区间会自然区分开。"
+          title={`所选区间被首笔成交日截断：目前只有 ${doc.shadow_start} 起的 ${m.trading_days ?? 0} 个交易日数据`}
+          description="切换更长的快捷区间会返回同一段曲线；随实际成交订单与 18:00 对账积累，各区间会自然区分开。"
         />
       )}
 
@@ -253,14 +253,14 @@ export default function PerformanceCard() {
                     labelFormatter={holidayLabel}
                     formatter={(value, name) => [
                       pctText(value),
-                      name === 'return_pct' ? '影子账累计收益率' : '实盘资产（归一化）',
+                      name === 'return_pct' ? '成交账户累计收益率' : '实盘资产（归一化）',
                     ]}
                   />
                   <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="3 3" />
                   <Line
                     type="monotone"
                     dataKey="return_pct"
-                    name="影子账累计收益率"
+                    name="成交账户累计收益率"
                     stroke={UP}
                     strokeWidth={2.25}
                     dot={false}
@@ -332,8 +332,8 @@ export default function PerformanceCard() {
 
       <div style={{ marginTop: 12 }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          {doc?.source || '影子账目标组合：每日生效持仓权重 × 日线涨跌幅合成净值'}
-          ；生效区间 {m.start || '—'} ~ {m.end || '—'}，快照 {doc?.snapshot_count ?? 0} 份。
+          {doc?.source || '实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）'}
+          ；生效区间 {m.start || '—'} ~ {m.end || '—'}，成交 {doc?.snapshot_count ?? 0} 笔。
           {doc?.actual_note ? ` ${doc.actual_note}。` : ''}
           {' '}X 轴按自然日连续展开，灰色带为休市日，净值在该日沿用前一交易日（水平段）；实盘对照点与图上橙色点一一对应。
           {m.actual_points ? ` 实盘区间变动 ${pctText(m.actual_total_return_pct)}。` : ' 实盘资产点由 18:00 盘后对账逐日积累。'}

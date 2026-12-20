@@ -21,7 +21,7 @@ def test_snapshot_restore_and_date_rollback():
 
 def test_green_is_attack_the_same_day():
     book = MarketBook()
-    decision = book.step("2024-01-02", "green", style_regime="reversal")
+    decision = book.step("2024-01-02", "green")
     assert decision.state == "attack"
     assert decision.grade == "green"
     assert decision.weights is None

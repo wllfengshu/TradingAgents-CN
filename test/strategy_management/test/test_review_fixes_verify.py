@@ -121,7 +121,8 @@ def test_entry_price_fill_open_and_hard_stop_on_low():
     )
     assert out.empty
     assert day_ret == pytest.approx(0.5 * (9.2 / 10.0 - 1.0))
-    assert cost == pytest.approx(0.5 * (0.0015 + bt.stamp_tax))
+    slip = float(getattr(bt, "slippage_bps_per_side", 0.0) or 0.0) / 10000.0
+    assert cost == pytest.approx(0.5 * (bt.fee_rate + bt.stamp_tax) + 0.5 * slip)
 
 
 def test_trade_calendar_from_ohlcv_not_weekdays():
@@ -172,9 +173,9 @@ def test_book_result_costs_and_deep_merge_and_init_override():
 
     # config_override 在 __init__ 早期调用不得炸（早于 turnover_controller 创建）
     pipe2 = StrategyPipeline(
-        signals=_Duck(), config_override={"style_switching": False}
+        signals=_Duck(), config_override={"final_score": {"top_k": 9}}
     )
-    assert pipe2.config.get("style_switching") is False
+    assert pipe2.config.get("final_score", {}).get("top_k") == 9
 
     pipe = make_offline_pipeline()
     pipe.config = {

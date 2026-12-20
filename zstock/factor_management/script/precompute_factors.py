@@ -174,14 +174,92 @@ def _init_worker_preload(preload: Dict[str, Any], lookback_days: int) -> None:
     _WORKER_LOOKBACK_DAYS = lookback_days
 
 
+def _fund_provider_for_trade_date(
+    preload: Dict[str, Any], trade_date: str
+) -> Optional[Dict[str, Any]]:
+    """区间预计算：从预载 fundamental_cache 取当日；与逐日 get_fundamental_asof 等价。"""
+    from zstock.common.utils.common_utils import normalize_date
+
+    cache = preload.get("fundamental_cache")
+    if isinstance(cache, dict) and cache:
+        return cache.get(normalize_date(trade_date))
+    fp = preload.get("fund_provider")
+    return fp if isinstance(fp, dict) else None
+
+
+_SLICE_OHLCV_PARALLEL_MIN = 400
+_SLICE_OHLCV_CHUNK = 256
+
+
+def _slice_ohlcv_one(
+    code: str,
+    df: pd.DataFrame,
+    dates: List[str],
+    start: str,
+    td: str,
+) -> Tuple[str, Optional[pd.DataFrame]]:
+    if df is None or df.empty or not dates:
+        return code, None
+    left = bisect_left(dates, start)
+    right = bisect_right(dates, td)
+    if right <= left:
+        return code, None
+    return code, df.iloc[left:right]
+
+
+def _slice_ohlcv_dict(
+    stock_ohlcv_full: Dict[str, pd.DataFrame],
+    ohlcv_dates_index: Dict[str, List[str]],
+    codes: List[str],
+    start: str,
+    td: str,
+    *,
+    parallel: bool = False,
+    max_workers: int = 4,
+) -> Dict[str, pd.DataFrame]:
+    stock_ohlcv: Dict[str, pd.DataFrame] = {}
+    if not codes:
+        return stock_ohlcv
+    use_parallel = parallel and len(codes) >= _SLICE_OHLCV_PARALLEL_MIN
+    if not use_parallel:
+        for code in codes:
+            df = stock_ohlcv_full.get(code)
+            dates = ohlcv_dates_index.get(code, [])
+            _, part = _slice_ohlcv_one(code, df, dates, start, td)
+            if part is not None:
+                stock_ohlcv[code] = part
+        return stock_ohlcv
+    chunks = [
+        codes[i : i + _SLICE_OHLCV_CHUNK]
+        for i in range(0, len(codes), _SLICE_OHLCV_CHUNK)
+    ]
+    workers = max(1, min(max_workers, len(chunks)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="zstock_slice") as pool:
+        for chunk in chunks:
+            for code, part in pool.map(
+                lambda c: _slice_ohlcv_one(
+                    c,
+                    stock_ohlcv_full.get(c),
+                    ohlcv_dates_index.get(c, []),
+                    start,
+                    td,
+                ),
+                chunk,
+            ):
+                if part is not None:
+                    stock_ohlcv[code] = part
+    return stock_ohlcv
+
+
 def _compute_day_from_shared_preload(
-    trade_date: str, fund_provider: Optional[Dict[str, Any]]
+    trade_date: str,
+    fund_provider: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """进程池 worker：用常驻的 _WORKER_PRELOAD 现场切片，只有 trade_date/fund_provider
-    这两个很小的参数需要跨进程传输，避免每天重复 pickle 一份完整历史窗口切片。
-    """
+    """进程池 worker：用常驻的 _WORKER_PRELOAD 现场切片。"""
     if _WORKER_PRELOAD is None:
         raise RuntimeError("worker 未初始化 preload，_init_worker_preload 未被调用")
+    if fund_provider is None:
+        fund_provider = _fund_provider_for_trade_date(_WORKER_PRELOAD, trade_date)
     data = FactorPrecomputeService.slice_preloaded_data(
         _WORKER_PRELOAD, trade_date, _WORKER_LOOKBACK_DAYS
     )
@@ -482,6 +560,64 @@ class FactorPrecomputeService:
             logger.warning("基本面查询失败，f39/f40 将为空: %s", e)
             return None
 
+    async def _build_fundamental_cache(
+        self, trade_dates: List[str]
+    ) -> Dict[str, Dict[str, Dict[str, float]]]:
+        """区间一次拉基本面，按交易日增量切片，结果与逐日 get_fundamental_asof 一致。"""
+        from zstock.common.utils.common_utils import normalize_date
+        from zstock.data_management.query_service import (
+            COL_FUNDAMENTAL_HOLDER,
+            COL_FUNDAMENTAL_PERSHARE,
+            DataQueryService,
+        )
+
+        if not self._load_fundamentals or not trade_dates:
+            return {}
+        asof = normalize_date(max(trade_dates))
+        try:
+            pershare, holder = await asyncio.gather(
+                self.query_service.query(
+                    COL_FUNDAMENTAL_PERSHARE,
+                    {"ann_date": {"$lte": asof}, "bps": {"$ne": None}},
+                    projection={"_id": 0, "code": 1, "ann_date": 1, "bps": 1},
+                    sort=[("ann_date", 1)],
+                ),
+                self.query_service.query(
+                    COL_FUNDAMENTAL_HOLDER,
+                    {"ann_date": {"$lte": asof}},
+                    projection={
+                        "_id": 0,
+                        "code": 1,
+                        "ann_date": 1,
+                        "end_date": 1,
+                        "shareholder": 1,
+                    },
+                    sort=[("end_date", 1)],
+                ),
+            )
+        except Exception as e:
+            logger.warning("基本面区间预载失败，回退逐日查询: %s", e)
+            return {}
+        pershare = pershare or []
+        holder = holder or []
+        ps_ann = [normalize_date(str(d.get("ann_date", ""))) for d in pershare]
+        hd_ann = [normalize_date(str(d.get("ann_date", ""))) for d in holder]
+        cache: Dict[str, Dict[str, Dict[str, float]]] = {}
+        for td in trade_dates:
+            tdn = normalize_date(td)
+            cut_ps = bisect_right(ps_ann, tdn)
+            cut_hd = bisect_right(hd_ann, tdn)
+            cache[tdn] = DataQueryService._fundamental_asof_map(
+                pershare[:cut_ps], holder[:cut_hd]
+            )
+        logger.info(
+            "基本面区间缓存: %d 个交易日, pershare=%d holder=%d",
+            len(cache),
+            len(pershare),
+            len(holder),
+        )
+        return cache
+
     async def precompute_single_date(
         self,
         trade_date: str,
@@ -520,6 +656,11 @@ class FactorPrecomputeService:
             raise ValueError(f"{start_date} ~ {end_date} 无可用交易日")
 
         preload = await self._preload_range_data(start_date, end_date, lookback_days)
+        t_fund = perf_counter()
+        fund_cache = await self._build_fundamental_cache(trade_dates)
+        if fund_cache:
+            preload["fundamental_cache"] = fund_cache
+        logger.info("基本面缓存: %.2fs", perf_counter() - t_fund)
 
         total = {"market": 0, "sector": 0, "dragon": 0, "force": 0}
         success = 0
@@ -566,8 +707,12 @@ class FactorPrecomputeService:
                 initargs=(preload, lookback_days),
             )
 
-        async def _run_compute(trade_date: str, fund_provider: Optional[Dict]) -> Dict[str, Any]:
+        async def _run_compute(
+            trade_date: str, fund_provider: Optional[Dict[str, Any]] = None
+        ) -> Dict[str, Any]:
             nonlocal executor, mode, pool_workers, broken_count, sem
+            if fund_provider is None:
+                fund_provider = _fund_provider_for_trade_date(preload, trade_date)
             last_err: Optional[BaseException] = None
             for attempt in range(4):
                 try:
@@ -622,8 +767,10 @@ class FactorPrecomputeService:
             async with sem:
                 try:
                     t0 = perf_counter()
-                    fund_provider = await self._fundamental_for_date(td)
-                    raw_result = await _run_compute(td, fund_provider)
+                    fund_daily: Optional[Dict[str, Any]] = None
+                    if not preload.get("fundamental_cache"):
+                        fund_daily = await self._fundamental_for_date(td)
+                    raw_result = await _run_compute(td, fund_daily)
                     t1 = perf_counter()
                     counts = await self._store_all(
                         td,
@@ -699,7 +846,9 @@ class FactorPrecomputeService:
                     _abort_checkpoint()
                     try:
                         t0 = perf_counter()
-                        fund_provider = await self._fundamental_for_date(td)
+                        fund_provider = _fund_provider_for_trade_date(preload, td)
+                        if fund_provider is None and not preload.get("fundamental_cache"):
+                            fund_provider = await self._fundamental_for_date(td)
                         raw_result = await loop.run_in_executor(
                             retry_pool,
                             _compute_day_sync_for_thread,
@@ -952,14 +1101,21 @@ class FactorPrecomputeService:
 
         stock_lhb_full: Dict[str, List[Dict]] = defaultdict(list)
         try:
-            lhb_docs = await self.query_service.query(
-                COL_LHB,
-                {
-                    "code": {"$in": list(compute_universe)},
-                    "trade_date": {"$gte": window_start, "$lte": end},
-                },
-                projection={"_id": 0},
-            )
+            lhb_codes = sorted(compute_universe)
+            lhb_docs: List[Dict] = []
+            lhb_batch = 400
+            for i in range(0, len(lhb_codes), lhb_batch):
+                batch = lhb_codes[i : i + lhb_batch]
+                part = await self.query_service.query(
+                    COL_LHB,
+                    {
+                        "code": {"$in": batch},
+                        "trade_date": {"$gte": window_start, "$lte": end},
+                    },
+                    projection={"_id": 0},
+                )
+                if part:
+                    lhb_docs.extend(part)
             for doc in lhb_docs or []:
                 code = doc.get("code")
                 if code:
@@ -1029,14 +1185,18 @@ class FactorPrecomputeService:
             f"{perf_counter() - t_sec:.2f}s"
         )
 
+        slice_stock_codes = sorted(
+            c for c in compute_universe if c in stock_ohlcv_full
+        )
         logger.info(
             f"区间预加载完成: stocks={len(all_stocks)} ohlcv={len(stock_ohlcv_full)} "
             f"sectors={len(compute_sectors)} flow={len(stock_flow_full)} "
-            f"universe={len(compute_universe)} "
+            f"universe={len(compute_universe)} slice_codes={len(slice_stock_codes)} "
             f"window={window_start}~{end} cost={perf_counter() - t0:.2f}s"
         )
         return {
             "all_stocks": all_stocks,
+            "slice_stock_codes": slice_stock_codes,
             "stock_infos": stock_infos,
             "sectors": sector_list,
             "compute_sectors": compute_sectors,
@@ -1068,16 +1228,18 @@ class FactorPrecomputeService:
             datetime.strptime(td, "%Y-%m-%d") - timedelta(days=lookback_days)
         ).strftime("%Y-%m-%d")
         flow_days = int(preload["flow_days"])
-
-        stock_ohlcv: Dict[str, Any] = {}
-        for code, df in preload["stock_ohlcv_full"].items():
-            dates = preload["ohlcv_dates_index"].get(code, [])
-            if df is None or df.empty or not dates:
-                continue
-            left = bisect_left(dates, start)
-            right = bisect_right(dates, td)
-            if right > left:
-                stock_ohlcv[code] = df.iloc[left:right]
+        slice_codes = preload.get("slice_stock_codes")
+        if not slice_codes:
+            slice_codes = sorted(preload["stock_ohlcv_full"].keys())
+        stock_ohlcv = _slice_ohlcv_dict(
+            preload["stock_ohlcv_full"],
+            preload["ohlcv_dates_index"],
+            list(slice_codes),
+            start,
+            td,
+            parallel=True,
+            max_workers=4,
+        )
 
         index_ohlcv: Dict[str, Any] = {}
         index_start = (

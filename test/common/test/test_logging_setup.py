@@ -18,7 +18,9 @@ import pytest
 from zstock.common.logging_setup import (
     attach_file_log,
     default_log_path,
+    reset_active_log_day,
     reset_active_log_script,
+    set_active_log_day,
     set_active_log_script,
     setup_logging,
 )
@@ -139,3 +141,32 @@ def test_logs_flow_to_all_when_no_active_script(_isolate_logs_dir):
     logging.getLogger().info("SHARED_LINE")
     assert "SHARED_LINE" in a.read_text(encoding="utf-8")
     assert "SHARED_LINE" in b.read_text(encoding="utf-8")
+
+
+def test_active_log_day_names_file_by_trade_date(_isolate_logs_dir):
+    """补跑历史交易日时，日志文件名按交易日而非运行当天，且 reset 后恢复。"""
+    today_path = default_log_path("trading_intraday")
+    token = set_active_log_day("2026-12-18")
+    try:
+        historical = default_log_path("trading_intraday")
+        attached = attach_file_log("trading_intraday")
+        assert historical.parent.name == "trading_intraday"
+        assert historical.name == "2026-12-18.log"
+        assert str(attached) == str(historical)
+        # 内层 CLI 自己再调 setup_logging 时也算到同一天、去重命中同一个 handler。
+        # 必须在 job 上下文里，否则 setup_logging 会拆掉 root 上已有 handler。
+        from zstock.common import job_context
+
+        jt = job_context.set_current_job_id("fake-job-id")
+        try:
+            n1 = sum(1 for h in logging.getLogger().handlers
+                     if isinstance(h, logging.FileHandler))
+            setup_logging("trading_intraday", stamped=True)
+            n2 = sum(1 for h in logging.getLogger().handlers
+                     if isinstance(h, logging.FileHandler))
+            assert n1 == n2
+        finally:
+            job_context.reset_current_job_id(jt)
+    finally:
+        reset_active_log_day(token)
+    assert default_log_path("trading_intraday") == today_path

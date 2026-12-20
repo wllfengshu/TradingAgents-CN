@@ -272,30 +272,6 @@ async def test_run_backtest_current_failure_is_recorded(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_consistency_run_checks_skip_missing_precompute(monkeypatch):
-    from web.backend.scripts import signal_consistency_check as scc
-
-    class _Svc:
-        async def validate_consistency(self, td, **kwargs):
-            raise ValueError(f"无预计算 M1 数据: {td}")
-
-    async def _init():
-        return None
-
-    async def _close():
-        return None
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.init_zstock_database", _init)
-    monkeypatch.setattr("zstock.common.utils.db_utils.close_zstock_database", _close)
-    monkeypatch.setattr(
-        "web.backend.signal_service.StrategySignalService.instance",
-        lambda: _Svc(),
-    )
-    rc = await scc._run_checks(["2024-06-03"], include_pipeline=False, tolerance=1e-6)
-    assert rc == 1
-
-
-@pytest.mark.asyncio
 async def test_compute_benchmark_hs300_jan(monkeypatch):
     import json
     from pathlib import Path

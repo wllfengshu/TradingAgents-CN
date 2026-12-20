@@ -6,10 +6,8 @@
 对外提供：
 - load_strategy_params()         读并缓存原始配置 JSON；可传入备用文件路径
 - get_market_factors_config()    派生 M1 均线窗口、带宽与仓位缩放
-- get_style_detector_config()    派生 M1 风格检测阈值
-- get_neutral_style()            中性风格（动量/反转对半，定义而非交易参数）
-- resolve_active_factors()       当日因子画像（factor_decay；2026-12-13 起不再支持
-                                   按灯色覆盖的 profiles，见该函数文档）
+- layer_factor_list()            从 active_factors 取单层因子列表（兼容旧嵌套 dict）
+- resolve_active_factors()       当日因子画像（可选 factor_decay）
 - build_runtime_config()         派生各阶段运行态配置（含自适应/仓位 overlay）
 - resolve_runtime_config()       统一解析：完整 JSON 派生 / 深合并覆盖 / 默认 SSOT
 - get_book_regime_config()       派生账户层（红黄绿）阈值与标的
@@ -28,15 +26,13 @@ logger = logging.getLogger(__name__)
 _STRATEGY_PARAMS_PATH = Path(__file__).resolve().parent / "strategy_params.json"
 _params_cache: Optional[Dict[str, Any]] = None
 _market_factors_cfg_cache: Optional[Dict[str, Any]] = None
-_style_detector_cfg_cache: Optional[Dict[str, Any]] = None
 
 
 def _clear_cache() -> None:
     """测试夹具用：清空缓存，强制下次重新读盘。"""
-    global _params_cache, _market_factors_cfg_cache, _style_detector_cfg_cache
+    global _params_cache, _market_factors_cfg_cache
     _params_cache = None
     _market_factors_cfg_cache = None
-    _style_detector_cfg_cache = None
 
 
 def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
@@ -87,44 +83,20 @@ def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
     return out
 
 
-def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """派生 M1 风格检测阈值（进程内缓存）。"""
-    global _style_detector_cfg_cache
-    if params is None and _style_detector_cfg_cache is not None:
-        return _style_detector_cfg_cache
-
-    src = params if params is not None else load_strategy_params()
-    cfg = (src or {}).get("style_detector") or {}
-    out = {
-        "momentum_threshold": float(cfg.get("momentum_threshold", 0.10)),
-        "release": float(cfg.get("release", 0.0)),
-        "min_observations": int(cfg.get("min_observations", 15)),
-        "short_window": int(cfg.get("short_window", 20)),
-        "base_window": int(cfg.get("base_window", 120)),
-        "price_window": int(cfg.get("price_window", 20)),
-        "price_band": float(cfg.get("price_band", 0.02)),
-        "confirm_days": int(cfg.get("confirm_days", 5)),
-    }
-    if params is None:
-        _style_detector_cfg_cache = out
-    return out
-
-
-def get_neutral_style(
-    *,
-    volume_gap: float = float("nan"),
-    strength: float = 0.0,
-    price_return: float = float("nan"),
-) -> Dict[str, object]:
-    """中性风格：动量/反转权重对半。"""
-    return {
-        "regime": "neutral",
-        "volume_gap": volume_gap,
-        "strength": strength,
-        "price_return": price_return,
-        "momentum_weight": 0.5,
-        "reversal_weight": 0.5,
-    }
+def layer_factor_list(active_factors: Optional[Dict[str, Any]], layer: str) -> list:
+    """sector/dragon/force 因子列表；支持扁平 list 或遗留的 momentum/reversal dict。"""
+    block = (active_factors or {}).get(layer)
+    if isinstance(block, list):
+        return list(block)
+    if isinstance(block, dict):
+        for key in ("default", "momentum", "neutral", "reversal"):
+            val = block.get(key)
+            if isinstance(val, list) and val:
+                return list(val)
+        for val in block.values():
+            if isinstance(val, list) and val:
+                return list(val)
+    return []
 
 
 def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -219,66 +191,41 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
     }
 
 
-def factor_regime_for_grade(regime: str, grade: Optional[str] = None) -> str:
-    """打分用当天测出的风格。绿灯不另换成动量因子。"""
-    return str(regime or "neutral")
-
-
 def resolve_active_factors(
     params: Optional[Dict[str, Any]] = None,
-    regime: str = "neutral",
+    regime: str | None = None,
     grade: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """当日 active_factors：按 factor_decay 缩放权重。
-
-    2026-12-13 删除：profiles（按 "{regime}_{grade}" 查表直接改写 M2/M3/M4
-    因子权重/极性）这条分支——让灯色绕开 equity_budget，直接改写内层因子
-    画像，和"外层只通过灯×风格控制预算"的架构冲突。当前 active_factors
-    没有配置 profiles 这个键，是关闭状态的死代码，整段删除。`grade` 参数
-    保留只是为了不强行改动所有调用方的签名，函数内部已经不再读它。
-    """
+    """当日 active_factors；可选 factor_decay.field_overrides 全局缩放各层权重。"""
+    _ = regime, grade
     src = params if params is not None else load_strategy_params()
-    resolved = src.get("active_factors") or {}
+    resolved = copy.deepcopy(src.get("active_factors") or {})
 
     decay_cfg = src.get("factor_decay") or {}
     if not decay_cfg.get("enabled"):
         return resolved
-    by_regime = decay_cfg.get("by_regime") or {}
-    if by_regime:
-        regime_cfg = by_regime.get(regime or "")
-        if not regime_cfg:
-            return resolved
-        field_mult = dict(regime_cfg.get("field_overrides") or {})
-        target_regime = regime
-    else:
-        field_mult = dict(decay_cfg.get("field_overrides") or {})
-        target_regime = None
+    field_mult = dict(decay_cfg.get("field_overrides") or {})
     if not field_mult:
         return resolved
 
     out = copy.deepcopy(resolved)
     for layer in ("sector", "dragon", "force"):
-        layer_cfg = out.get(layer)
-        if not isinstance(layer_cfg, dict):
+        factors = layer_factor_list(out, layer)
+        if not factors:
             continue
-        regimes = [target_regime] if target_regime else list(layer_cfg.keys())
-        for reg in regimes:
-            factors = layer_cfg.get(reg)
-            if not isinstance(factors, list):
-                continue
-            scaled: list = []
-            for fc in factors:
-                fc = dict(fc)
-                field = fc.get("field", "")
-                mult = float(field_mult.get(field, 1.0))
-                fc["weight"] = float(fc.get("weight", 0)) * mult
-                fc["_decay_mult"] = mult
-                scaled.append(fc)
-            total = sum(float(x.get("weight", 0)) for x in scaled)
-            if total > 0:
-                for fc in scaled:
-                    fc["weight"] = float(fc["weight"]) / total
-            layer_cfg[reg] = scaled
+        scaled: list = []
+        for fc in factors:
+            fc = dict(fc)
+            field = fc.get("field", "")
+            mult = float(field_mult.get(field, 1.0))
+            fc["weight"] = float(fc.get("weight", 0)) * mult
+            fc["_decay_mult"] = mult
+            scaled.append(fc)
+        total = sum(float(x.get("weight", 0)) for x in scaled)
+        if total > 0:
+            for fc in scaled:
+                fc["weight"] = float(fc["weight"]) / total
+        out[layer] = scaled
     return out
 
 
@@ -388,6 +335,12 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "hard_stop_enabled": bool(exit_rules.get("hard_stop_enabled", True)),
             "min_stock_price": float(exit_rules.get("min_stock_price", 5)),
             "trend_trail_pct": float(exit_rules.get("trend_trail_pct", -0.05)),
+            "trend_trail_requires_profit": bool(
+                exit_rules.get("trend_trail_requires_profit", True)
+            ),
+            "trend_trail_arm_min_profit_pct": float(
+                exit_rules.get("trend_trail_arm_min_profit_pct", 0.05)
+            ),
         },
         "final_score": _copy_section(params, "final_score"),
         "portfolio": _copy_section(params, "portfolio"),

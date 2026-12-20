@@ -179,6 +179,63 @@ async def test_persist_orders(target_holdings, real_price_map, initial_capital, 
     assert await OrderGenerator.persist_orders([], fake_db)
 
 
+@pytest.mark.asyncio
+async def test_persist_orders_extra_fields_only_on_insert(
+    target_holdings, real_price_map, initial_capital, fake_db
+):
+    """补跑标记（qmt_submitted=False/source=backfill/trade_date）走 $setOnInsert：
+    只在首次落库写入，绝不覆盖已被真实提交改写过的委托文档（pending + xt_order_id）。
+    定时/立即跑不传 extra_fields，文档字段与改动前完全一致。
+    """
+    gen = OrderGenerator()
+    orders = gen.generate_orders(
+        target_holdings, trade_date="2024-01-02",
+        price_map=real_price_map, total_capital=initial_capital,
+    )
+    # 先按真实链路落库并模拟已被 QMT 提交改写
+    assert await OrderGenerator.persist_orders(orders, fake_db)
+    for o in orders:
+        fake_db.store[o.order_id]["status"] = "pending"
+        fake_db.store[o.order_id]["xt_order_id"] = "xt-123"
+
+    extra = {"qmt_submitted": False, "source": "backfill", "trade_date": "2024-01-02"}
+    assert await OrderGenerator.persist_orders(orders, fake_db, extra_fields=extra)
+    for o in orders:
+        doc = fake_db.store[o.order_id]
+        assert doc["status"] == "pending", "补跑标记不得把已提交委托改回 created"
+        assert doc["xt_order_id"] == "xt-123"
+        # $setOnInsert 不覆盖已有文档：source 保持原值，未写入补跑标记
+        assert doc.get("source") != "backfill"
+        assert "qmt_submitted" not in doc
+
+    # 全新订单带 extra_fields 落库时，标记要写进去
+    another = gen.generate_orders(
+        target_holdings, trade_date="2024-01-03",
+        price_map=real_price_map, total_capital=initial_capital,
+    )
+    assert await OrderGenerator.persist_orders(another, fake_db, extra_fields=extra)
+    for o in another:
+        doc = fake_db.store[o.order_id]
+        assert doc["status"] == "created"
+        assert doc["source"] == "backfill" and doc["qmt_submitted"] is False
+
+
+@pytest.mark.asyncio
+async def test_persist_orders_returns_false_on_db_error(
+    target_holdings, real_price_map, initial_capital
+):
+    """落库异常必须返回 False，由 pipeline 收口拒绝提交，避免未记账的委托。"""
+    class BoomDB:
+        async def update_one(self, *a, **k):
+            raise RuntimeError("mongo down")
+
+    orders = OrderGenerator().generate_orders(
+        target_holdings, trade_date="2024-01-02",
+        price_map=real_price_map, total_capital=initial_capital,
+    )
+    assert await OrderGenerator.persist_orders(orders, BoomDB()) is False
+
+
 def test_normalize_requires_code_column():
     with pytest.raises(KeyError):
         OrderGenerator._normalize_positions_df(pd.DataFrame([{"volume": 100}]))

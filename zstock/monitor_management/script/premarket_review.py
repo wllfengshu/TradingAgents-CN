@@ -33,7 +33,7 @@ _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 _RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
 
 PREMARKET_SYSTEM_PROMPT = """你是量化交易系统「智股 ZStock」的盘前风控官。用户消息里包含：
-① 策略核心规则（红黄绿灯、影子账字段含义）；② 今日影子账目标（灯色、风格、持仓）；
+① 策略核心规则（红黄绿灯、影子账字段含义）；② 今日影子账目标（灯色、持仓）；
 ③ **§0.5 规则引擎硬结论**（优先）；④ 昨晚夜跑与 Web/QMT 日志摘要；⑤ 财经快讯（仅供参考，勿用盘中快讯时间判断数据是否新鲜）。
 
 你必须**先按策略规则解读影子仓**（例如红灯 defense 应对齐低波债基/黄金，不应重仓个股），再判断系统是否允许 09:25 安全下单。
@@ -112,7 +112,11 @@ def build_prompt(
     news: Dict[str, Any],
     *,
     rules: Optional[Dict[str, Any]] = None,
+    as_of: Optional[datetime] = None,
+    backfill: bool = False,
 ) -> str:
+    """as_of 为「按结束日期补跑」传入的目标时刻；不传仍是运行时刻。"""
+    from zstock.monitor_management.collectors import BACKFILL_STATE_NOTE
     from zstock.monitor_management.premarket_strategy_brief import (
         build_strategy_brief,
         describe_holdings_for_ai,
@@ -120,7 +124,7 @@ def build_prompt(
     )
     from zstock.monitor_management.premarket_rules import format_rules_for_prompt
 
-    lines = [f"# 盘前体检 {datetime.now().strftime('%Y-%m-%d %H:%M')}", ""]
+    lines = [f"# 盘前体检 {(as_of or datetime.now()).strftime('%Y-%m-%d %H:%M')}", ""]
     lines.append(build_strategy_brief())
     lines.append("")
     if rules:
@@ -155,6 +159,8 @@ def build_prompt(
         lines.append(f"（系统日志仅统计自然日 {log_day}）")
     lines.append("")
     lines.append("## 2. 系统运行状况")
+    if backfill:
+        lines.append(BACKFILL_STATE_NOTE)
     sched = health.get("nightly_scheduler") or {}
     if not sched.get("available"):
         lines.append(f"- ⚠️ 拿不到夜跑调度状态: {sched.get('error')}")
@@ -228,7 +234,10 @@ def build_prompt(
     lines.append("")
 
     lines.append("## 3. 国内外财经快讯（背景，勿替代系统/影子账事实）")
-    if not news.get("available"):
+    if news.get("skipped"):
+        # 补跑历史日主动跳过实时快讯：是口径声明，不要写成「拿不到新闻」故障。
+        lines.append(f"- 财经快讯：{news.get('error')}")
+    elif not news.get("available"):
         lines.append(f"- ⚠️ 拿不到新闻: {news.get('error')}")
     elif not news.get("items"):
         lines.append("- 没有抓到新闻")
@@ -352,7 +361,11 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
         return _run_collected(cfg, now, use_llm=use_llm, push=push)
 
 
-def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: bool) -> Dict[str, Any]:
+def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
+                   push: bool, backfill: bool = False) -> Dict[str, Any]:
+    """backfill=True 为「按结束日期补跑历史交易日」：跳过实时快讯与 QMT
+    实时 ping，并在 prompt 里声明调度状态的快照口径。实时体检不传，行为不变。
+    """
     from zstock.monitor_management import collectors
     from zstock.monitor_management.event_log import record_event
     from zstock.monitor_management.llm_client import LLMUnavailable, analyze
@@ -361,9 +374,8 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
     shadow_day = collectors.calendar_today(now)
     log_day = collectors.calendar_yesterday(now)
     logger.info(
-        "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s）",
-        shadow_day,
-        log_day,
+        "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s；补跑=%s）",
+        shadow_day, log_day, backfill,
     )
     targets = collectors.collect_target_positions(required_trade_date=shadow_day)
     if not targets.get("available"):
@@ -371,7 +383,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
         logger.error("盘前体检终止: %s", err)
         raise RuntimeError(err)
     health = collectors.collect_system_health(log_date=log_day)
-    news = collectors.collect_news(limit=int(cfg["news_limit"]))
+    news = collectors.collect_news(limit=int(cfg["news_limit"]), backfill=backfill)
     # 每一步的原始数据全部落日志：调仓目标、系统状况、财经快讯。
     _log_payload("步骤1 收集数据·调仓目标 targets", targets)
     _log_payload("步骤1 收集数据·系统状况 health", health)
@@ -388,12 +400,20 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool, push: b
     )
 
     rules = asyncio.run(
-        evaluate_premarket_rules(targets, health, calendar_shadow_day=shadow_day)
+        evaluate_premarket_rules(
+            targets, health,
+            calendar_shadow_day=shadow_day,
+            # 补跑历史日时把「全市场最新行情日」截断到执行日之前，与 09:25
+            # 早盘报单的新鲜度校验同口径，否则 signal 必然被误判为过旧；
+            # 实时体检不传上界、也不跳过实时 ping，口径完全不变。
+            market_day_before=shadow_day if backfill else None,
+            backfill=backfill,
+        )
     )
     rules["nightly_log_filter"] = health.get("nightly_log_errors") or {}
     _log_payload("步骤1.5 规则引擎 rules", rules)
 
-    prompt = build_prompt(targets, health, news, rules=rules)
+    prompt = build_prompt(targets, health, news, rules=rules, as_of=now, backfill=backfill)
     # 交给 AI 的完整内容（prompt 就是 AI 看到的全部输入）。
     _log_payload("步骤2 给AI的数据 prompt", prompt)
 

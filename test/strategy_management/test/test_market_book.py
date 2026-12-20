@@ -35,7 +35,7 @@ def _growth(n: int, rate: float, price: float = 100.0) -> list[float]:
 
 def test_light_maps_straight_to_state():
     book = MarketBook()
-    attack = book.step("d1", "green", style_regime="reversal")
+    attack = book.step("d1", "green")
     assert attack.state == "attack"
     assert attack.weights is None
     neutral = book.step("d2", "yellow")

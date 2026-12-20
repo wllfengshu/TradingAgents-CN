@@ -3,8 +3,8 @@
   "task_name": "ZStockNightlyPipeline",
   "hour": 20,
   "minute": 0,
-  "last_run": "2026-12-18 20:00:02",
-  "last_status": "ok",
-  "last_message": "完成",
+  "last_run": "2026-12-19 18:08:13",
+  "last_status": "error",
+  "last_message": "data_update: 数据更新.exe 退出码 1: ",
   "next_run": "2026-12-21 20:00:00"
 }

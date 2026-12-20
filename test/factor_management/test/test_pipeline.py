@@ -16,35 +16,6 @@ def test_unknown_export_raises():
         getattr(fm, "FactorCalculator")
 
 
-@pytest.mark.asyncio
-async def test_detect_style_disabled_is_neutral(strategy_params):
-    cfg = dict(strategy_params)
-    cfg["style_switching"] = False
-    pipe = make_offline_pipeline(cfg)
-    out = await pipe._detect_style("2024-01-02")
-    assert out["regime"] == "neutral"
-
-
-@pytest.mark.asyncio
-async def test_detect_style_uses_injected_index(strategy_params, hs300_ohlcv):
-    pipe = make_offline_pipeline(strategy_params)
-    out = await pipe._detect_style("2024-01-02", index_ohlcv=hs300_ohlcv)
-    assert out["regime"] in {"momentum", "reversal", "neutral"}
-
-
-@pytest.mark.asyncio
-async def test_detect_style_query_failure_is_neutral(strategy_params):
-    pipe = make_offline_pipeline(strategy_params)
-
-    class QS:
-        async def get_ohlcv(self, *args, **kwargs):
-            raise RuntimeError("down")
-
-    pipe._query_service = QS()
-    out = await pipe._detect_style("2024-01-02")
-    assert out["regime"] == "neutral"
-
-
 def test_position_scale_overlay(strategy_params):
     # 2026-12-12：_output_position_scale/_resolve_position_scale/
     # market_overlay 都已删除（生产 position_scale_applied_in 一直是
@@ -57,8 +28,7 @@ def test_position_scale_overlay(strategy_params):
     # regime 分过 3/5 两档，后来简化掉了）——"reversal" 没有专属覆盖时应该
     # 和 "momentum" 一样落回同一个扁平 top_k，不该假设一个已经不存在的
     # 分档值 3。
-    assert pipe._cfg_top_k("reversal") == int(strategy_params["final_score"]["top_k"])
-    assert pipe._cfg_top_k("momentum") == int(strategy_params["final_score"]["top_k"])
+    assert pipe._cfg_top_k() == int(strategy_params["final_score"]["top_k"])
     assert pipe._cfg_top_sectors() == int(strategy_params["sector_layer"]["top_sectors"])
     assert pipe._cfg_top_per_sector() == int(strategy_params["dragon_layer"]["top_per_sector"])
     w = pipe._cfg_final_weights()
@@ -100,14 +70,10 @@ def test_empty_and_ranked_signals_schema(strategy_params):
             "force_composite_score": 50.0,
         },
     ]
-    df = signal_schema.ranked_to_signals_df(ranked, "2024-01-02", "yellow", 0.4, top_k=pipe._cfg_top_k("momentum"), regime="momentum")
+    df = signal_schema.ranked_to_signals_df(ranked, "2024-01-02", "yellow", 0.4, top_k=pipe._cfg_top_k())
     assert list(df["code"]) == ["603201", "000060"]
     assert df.iloc[0]["signal_type"] == "buy"
-    assert df.attrs["regime"] == "momentum"
-    # 2026-12-11 修复：硬编码的旧值 5 对应的是已经不存在的 by_regime 分档
-    # 配置；这里传进去的 top_k 本来就是 pipe._cfg_top_k("momentum")（上面
-    # 第 99 行），断言要跟同一个来源对比，不是另编一个固定数字。
-    assert df.attrs["top_k"] == pipe._cfg_top_k("momentum")
+    assert df.attrs["top_k"] == pipe._cfg_top_k()
 
 
 class _FakeQS:
@@ -185,15 +151,6 @@ async def test_score_signals_from_dumped_raw(strategy_params, factor_raw, signal
     pipe._all_stocks_cache = (await qs.get_all_stocks())[0]
     pipe._sectors_cache = (await qs.get_sector_list())[0]
 
-    async def _style(_td, _index_df=None):
-        return {
-            "regime": "momentum",
-            "momentum_weight": 0.7,
-            "reversal_weight": 0.3,
-            "autocorr": 0.1,
-        }
-
-    pipe._detect_style = _style  # type: ignore[method-assign]
     df = await pipe.score_signals("2024-01-02")
     assert df.attrs["market_grade"] in {"yellow", "green", "red"}
     if df.empty:
@@ -226,7 +183,7 @@ def test_pipeline_constructs_from_ssot(monkeypatch, strategy_params):
     pipe = StrategyPipeline()
     assert pipe.config["version"] == strategy_params["version"]
     pipe._apply_config_override({"final_score": {"top_k": 7}})
-    assert pipe._cfg_top_k("momentum") == 7
+    assert pipe._cfg_top_k() == 7
 
 
 @pytest.mark.asyncio

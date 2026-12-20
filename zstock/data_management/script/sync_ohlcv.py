@@ -459,7 +459,7 @@ async def main(argv: List[str] | None = None):
     from zstock.common.logging_setup import setup_logging
 
     # 2026-12-11 去掉 stamped=False：之前这里和其它脚本（precompute_factors/
-    # factor_evaluation/run_style_detector 等）不一致，是唯一几个还在用
+    # factor_evaluation 等）不一致，是唯一几个还在用
     # "整个脚本一份连续日志，不分天"的旧约定，和 web 端点"立即下单"类按钮
     # "所有任务日志都应该每天一个文件"的要求不符。另外这个脚本是 Web 路径
     # 唯一一个直接把 CLI 的 main() 整体喂给 job_store（见

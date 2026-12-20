@@ -40,7 +40,7 @@ def test_load_missing_file_raises(tmp_path, monkeypatch):
         sc.load_strategy_params()
 
 
-def test_market_and_style_configs(strategy_params):
+def test_market_factors_config(strategy_params):
     mf = sc.get_market_factors_config()
     assert mf["ma_window"] == int(strategy_params["market_factors"]["ma_window"])
     assert mf["trend_band"] == pytest.approx(
@@ -52,23 +52,12 @@ def test_market_and_style_configs(strategy_params):
     cached = sc.get_market_factors_config()
     assert cached is mf
 
-    style = sc.get_style_detector_config()
-    # 2026-12-11 修复：真实 strategy_params.json 的 style_detector 段从来
-    # 没有过 "lookback" 这个字段（get_style_detector_config 实际派生的是
-    # short_window/base_window 这两个窗口参数），这条断言测的是一个不存在
-    # 的字段，连 strategy_params["style_detector"]["lookback"] 本身都会
-    # KeyError——改成校验真实存在、SSOT 真正会用到的两个窗口字段。
-    assert style["short_window"] == int(strategy_params["style_detector"]["short_window"])
-    assert style["base_window"] == int(strategy_params["style_detector"]["base_window"])
-    assert style["momentum_threshold"] == pytest.approx(
-        float(strategy_params["style_detector"]["momentum_threshold"])
-    )
-    assert sc.get_style_detector_config() is style
 
-    neutral = sc.get_neutral_style(volume_gap=0.1, strength=0.2)
-    assert neutral["regime"] == "neutral"
-    assert neutral["momentum_weight"] == 0.5
-    assert neutral["reversal_weight"] == 0.5
+
+def test_layer_factor_list_flat(strategy_params):
+    af = strategy_params["active_factors"]
+    lst = sc.layer_factor_list(af, "sector")
+    assert isinstance(lst, list) and lst and "field" in lst[0]
 
 
 def test_build_runtime_config(strategy_params):
@@ -90,32 +79,22 @@ def test_build_runtime_config(strategy_params):
     )
 
 
-def test_resolve_active_factors_profile_and_decay(strategy_params):
-    base = sc.resolve_active_factors(strategy_params, regime="momentum", grade=None)
+def test_resolve_active_factors_and_decay(strategy_params):
+    base = sc.resolve_active_factors(strategy_params)
     assert "sector" in base
-    assert isinstance(base["sector"].get("momentum"), list)
-
-    with_grade = sc.resolve_active_factors(strategy_params, regime="momentum", grade="green")
-    assert "profiles" not in with_grade or with_grade.get("profiles") is None or True
+    assert isinstance(base["sector"], list)
 
     decay_on = json.loads(json.dumps(strategy_params))
+    field = decay_on["active_factors"]["sector"][0]["field"]
     decay_on["factor_decay"] = {
         "enabled": True,
-        "by_regime": {
-            "momentum": {
-                "field_overrides": {
-                    (decay_on["active_factors"]["sector"]["momentum"][0]["field"]): 0.5
-                }
-            }
-        },
+        "field_overrides": {field: 0.5},
     }
-    field = decay_on["active_factors"]["sector"]["momentum"][0]["field"]
-    raw_w = float(decay_on["active_factors"]["sector"]["momentum"][0]["weight"])
-    resolved = sc.resolve_active_factors(decay_on, regime="momentum")
-    scaled = next(x for x in resolved["sector"]["momentum"] if x["field"] == field)
+    raw_w = float(decay_on["active_factors"]["sector"][0]["weight"])
+    resolved = sc.resolve_active_factors(decay_on)
+    scaled = next(x for x in resolved["sector"] if x["field"] == field)
     assert scaled["_decay_mult"] == pytest.approx(0.5)
-    # 再归一化后权重总和仍为 1
-    total = sum(float(x["weight"]) for x in resolved["sector"]["momentum"])
+    total = sum(float(x["weight"]) for x in resolved["sector"])
     assert total == pytest.approx(1.0)
     assert scaled["weight"] != pytest.approx(raw_w) or raw_w == 0
 
@@ -177,23 +156,15 @@ def test_package_exports():
     assert common.PreFilters is not None
 
 
-def test_resolve_decay_without_by_regime(strategy_params):
+def test_resolve_decay_field_overrides(strategy_params):
     payload = json.loads(json.dumps(strategy_params))
-    field = payload["active_factors"]["sector"]["momentum"][0]["field"]
+    field = payload["active_factors"]["sector"][0]["field"]
     payload["factor_decay"] = {
         "enabled": True,
         "field_overrides": {field: 0.2},
     }
-    resolved = sc.resolve_active_factors(payload, regime="momentum")
-    assert any(x.get("_decay_mult") == 0.2 for x in resolved["sector"]["momentum"])
-    # 无 overrides 时原样返回
+    resolved = sc.resolve_active_factors(payload)
+    assert any(x.get("_decay_mult") == 0.2 for x in resolved["sector"])
     payload["factor_decay"] = {"enabled": True, "field_overrides": {}}
-    same = sc.resolve_active_factors(payload, regime="momentum")
+    same = sc.resolve_active_factors(payload)
     assert "sector" in same
-    # 指定 regime 但 by_regime 无该项
-    payload["factor_decay"] = {
-        "enabled": True,
-        "by_regime": {"reversal": {"field_overrides": {field: 0.1}}},
-    }
-    skipped = sc.resolve_active_factors(payload, regime="momentum")
-    assert skipped["sector"]["momentum"]

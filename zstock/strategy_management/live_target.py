@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -20,7 +19,6 @@ logger = logging.getLogger(__name__)
 STATE_PATH = (
     Path(__file__).resolve().parent / "script" / "output" / "runtime_state.json"
 )
-SHADOW_DIR = Path(__file__).resolve().parent / "script" / "output" / "shadow"
 
 # 影子账不接真实券商，没有真实资金/净值可查，用固定参考资金做权重→股数
 # 换算和换手成本估算——这是纯信号层的 sim，不涉及真实下单，不需要跟踪真实
@@ -49,15 +47,13 @@ def _load_previous_shadow_positions(day: str) -> Optional[pd.DataFrame]:
     turnover_controller 等），不传就永远不会触发。之前这里每天都不传，等于
     影子账天天从零算一遍，这些风控规则从没在影子账里被真正跑过，这份影子账
     也就没法用来观察"按这套风控跑会是什么样"。
+
+    2026-12-19 起快照存 MongoDB，严格取 trade_date < day 的最近一份。
     """
-    if not SHADOW_DIR.is_dir():
-        return None
-    files = sorted(p for p in SHADOW_DIR.glob("*.json") if p.stem < day)
-    if not files:
-        return None
-    try:
-        payload = json.loads(files[-1].read_text(encoding="utf-8"))
-    except Exception:
+    from zstock.data_management import shadow_store
+
+    payload = shadow_store.previous_snapshot(day)
+    if not payload:
         return None
     holdings = payload.get("holdings") or []
     rows = [
@@ -75,19 +71,19 @@ async def write_shadow_snapshot(
     *,
     snapshot_trade_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """按行情截止日 signal 日算目标仓，落盘文件名/trade_date 用 snapshot_trade_date。
+    """按行情截止日 signal 日算目标仓，写库 trade_date 用 snapshot_trade_date。
 
     夜跑在 T 日收盘后运行：signal=T 日行情，snapshot=T 的下一工作日，供次日盘前读。
     """
     from zstock.common.utils.common_utils import normalize_code, normalize_date
     from zstock.strategy_management.market_book import load_book_market_inputs
 
+    from zstock.data_management import shadow_store
+
     signal_day = normalize_date(trade_date)
     label_day = normalize_date(snapshot_trade_date or trade_date)
-    SHADOW_DIR.mkdir(parents=True, exist_ok=True)
-    path = SHADOW_DIR / f"{label_day}.json"
-    if path.is_file():
-        logger.info("影子账快照已存在，本次强制重算并覆盖: %s", path)
+    if shadow_store.load_snapshot(label_day):
+        logger.info("影子账快照 %s 已存在，本次强制重算并覆盖", label_day)
 
     current_positions = _load_previous_shadow_positions(label_day)
     book = await load_book_market_inputs(signal_day)
@@ -109,16 +105,17 @@ async def write_shadow_snapshot(
             holdings.append(
                 {"code": normalize_code(str(row.get("code"))), "weight": round(weight, 6)}
             )
+    from zstock.strategy_management.market_book import VOL_REGIME_NORMAL
+
     payload = {
         "trade_date": label_day,
         "signal_trade_date": signal_day,
         "market_grade": summary.get("market_grade"),
         "book_state": summary.get("book_state"),
-        "regime": summary.get("regime"),
+        "volatility_regime": str(summary.get("volatility_regime") or VOL_REGIME_NORMAL),
         "holdings": holdings,
     }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
-    logger.info("影子账快照已覆盖写入: %s", path)
+    if not shadow_store.save_snapshot(payload):
+        raise RuntimeError(f"影子账快照 {label_day} 写库失败")
+    logger.info("影子账快照已覆盖写入 MongoDB: trade_date=%s", label_day)
     return payload

@@ -269,7 +269,7 @@ export default function FactorsPage() {
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0, maxWidth: 560 }}>
             {composeMode
-              ? '按层挑选因子并保存为策略。风格由市场状态驱动，不再区分动量/反转。'
+              ? '按层挑选因子并保存为策略；宏观仓位仅由市场灯色与波动率控制。'
               : '浏览全部登记因子，查看定义，可发起单因子测评。'}
           </Paragraph>
         </div>
@@ -427,7 +427,7 @@ export default function FactorsPage() {
           <Card
             className="panel-card"
             title="选股因子"
-            extra={<Text type="secondary">风格切换由市场状态驱动</Text>}
+            extra={<Text type="secondary">截面因子为扁平配置（strategy_params.active_factors）</Text>}
           >
             <FactorPicker
               catalog={catalog}

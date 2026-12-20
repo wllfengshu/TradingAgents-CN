@@ -69,16 +69,13 @@ class _Host(SignalFunnelMixin):
     def _cfg_layer_gates(self, layer: str):
         return []
 
-    def _get_active_factors(self, regime):
+    def _get_active_factors(self):
         return self.config["active_factors"]
 
-    def _resolve_m4_gate_settings(self, coop_cfg, regime):
+    def _resolve_m4_gate_settings(self, coop_cfg):
         from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
 
-        return resolve_force_gate_settings(coop_cfg, regime)
-
-    async def _detect_style(self, td, index_df=None):
-        return {"regime": "momentum", "autocorr": 0.2, "momentum_weight": 0.7, "reversal_weight": 0.3}
+        return resolve_force_gate_settings(coop_cfg)
 
     async def _load_factor_docs(self, method, trade_date, **kwargs):
         return self._factor_docs.get(method, [])

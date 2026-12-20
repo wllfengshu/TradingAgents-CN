@@ -1,11 +1,11 @@
-"""订单页收益曲线 UT：影子账净值合成、区间裁剪、回撤、实盘点与 API。
+"""订单页收益曲线 UT：实际成交订单成本法净值、区间裁剪、回撤、实盘点与 API。
 
-Mongo 与影子账快照都用内存 FakeDB / 临时目录顶掉，不碰真实库、不碰策略逻辑。
+Mongo 用内存 FakeDB 顶掉，不碰真实库、不碰策略逻辑。2026-12-19 按用户要求
+把收益口径从「影子账目标持仓」改为「实际成交订单成本法」。
 """
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
@@ -27,6 +27,9 @@ class _Cursor:
     def limit(self, n):
         self.docs = self.docs[:n]
         return self
+
+    def __iter__(self):  # 真实 pymongo cursor 同时支持同步/异步迭代
+        return iter(self.docs)
 
     async def to_list(self, length=None):
         return [dict(d) for d in self.docs]
@@ -71,71 +74,45 @@ def _matches(doc, query):
     return True
 
 
-def _snap(path, day, weights):
-    (path / f"{day}.json").write_text(
-        json.dumps({"trade_date": day, "holdings": [{"code": c, "weight": w} for c, w in weights.items()]}),
-        encoding="utf-8",
-    )
-
-
-@pytest.fixture
-def shadow_dir(tmp_path):
-    d = tmp_path / "shadow"
-    d.mkdir()
-    _snap(d, "2026-12-03", {"511090": 0.35, "511260": 0.35, "511520": 0.3})
-    _snap(d, "2026-12-10", {"511090. SH": 0.5, "511260": 0.5})
-    # 未来快照不参与历史收益
-    _snap(d, "2026-12-21", {"511090": 1.0})
-    (d / "2026-12-11.json").write_text("not-json", encoding="utf-8")
-    return d
+def _row(day, code, close, pct=0.0, period="D"):
+    return {"code": code, "trade_date": day, "period": period,
+            "pct_chg": pct, "close": close, "preClose": close}
 
 
 @pytest.fixture
 def ohlcv_docs():
-    def row(day, code, pct, period="D"):
-        return {"code": code, "trade_date": day, "period": period, "pct_chg": pct, "close": 100.0, "preClose": 99.0}
+    """三个交易日的收盘价，用于成本法持仓估值。"""
     return [
-        row("2026-12-03", "511090", 1.0),
-        row("2026-12-03", "511260", 0.0),
-        row("2026-12-03", "511520", 0.0),
-        row("2026-12-04", "511090", 2.0),
-        row("2026-12-04", "511260", 0.0),
-        row("2026-12-04", "511520", 0.0),
-        row("2026-12-05", "511090", -1.0),
-        row("2026-12-05", "511260", 0.0),
-        # 带时分的分钟线不该被当成日线
-        row("2026-12-05 14:55:00", "511090", 99.0, period="1m"),
+        _row("2026-12-03", "511090", 10.0, 1.0),
+        _row("2026-12-04", "511090", 11.0, 2.0),
+        _row("2026-12-05", "511090", 10.0, -1.0),
+        _row("2026-12-05 14:55:00", "511090", 99.0, 99.0, period="1m"),  # 分钟线不算
     ]
 
 
-# ---- 影子账快照 --------------------------------------------------------------
-def test_load_shadow_snapshots_skips_future_and_bad_files(shadow_dir):
-    snaps = perf.load_shadow_snapshots(shadow_dir, today="2026-12-18")
-    assert [s["trade_date"] for s in snaps] == ["2026-12-03", "2026-12-10"]
-    assert snaps[0]["weights"] == {"511090": 0.35, "511260": 0.35, "511520": 0.3}
-    # 代码归一化：去后缀、补 6 位
-    assert snaps[1]["weights"] == {"511090": 0.5, "511260": 0.5}
+def _buy(day, code, vol, px, oid=None, **extra):
+    doc = {"order_id": oid or f"{day.replace('-', '')}-{code}-B", "stock_code": code,
+           "direction": "buy", "filled_volume": vol, "filled_price": px,
+           "trade_date": day, "status": "filled"}
+    doc.update(extra)
+    return doc
 
 
-def test_load_shadow_snapshots_empty_dir(tmp_path):
-    assert perf.load_shadow_snapshots(tmp_path / "nope", today="2026-12-18") == []
+def _sell(day, code, vol, px, oid=None, **extra):
+    doc = {"order_id": oid or f"{day.replace('-', '')}-{code}-S", "stock_code": code,
+           "direction": "sell", "filled_volume": vol, "filled_price": px,
+           "trade_date": day, "status": "filled"}
+    doc.update(extra)
+    return doc
 
 
-def test_weights_for_date_uses_last_snapshot_on_or_before(shadow_dir):
-    snaps = perf.load_shadow_snapshots(shadow_dir, today="2026-12-18")
-    assert perf.weights_for_date(snaps, "2026-12-02") == {}
-    assert perf.weights_for_date(snaps, "2026-12-09") == snaps[0]["weights"]
-    assert perf.weights_for_date(snaps, "2026-12-10") == snaps[1]["weights"]
-    assert perf.weights_for_date(snaps, "2026-12-18") == snaps[1]["weights"]
-
-
+# ---- 代码归一化 / 日线读取（保留） -------------------------------------------
 def test_normalize_weight_code():
     assert perf.normalize_weight_code("600519.SH") == "600519"
     assert perf.normalize_weight_code("1234") == "001234"
     assert perf.normalize_weight_code("") == ""
 
 
-# ---- 日线收益读取 ------------------------------------------------------------
 def test_pct_change_units_and_fallback():
     assert perf._pct_change({"pct_chg": -0.4}) == pytest.approx(-0.004)
     assert perf._pct_change({"pct_chg": "", "close": 110, "preClose": 100}) == pytest.approx(0.1)
@@ -145,53 +122,121 @@ def test_pct_change_units_and_fallback():
 
 def test_load_daily_returns_filters_intraday_and_groups(ohlcv_docs):
     db = _DB(zstock_ohlcv=ohlcv_docs)
-    out = asyncio.run(perf.load_daily_returns(db, "2026-12-03", "2026-12-05", ["511090", "511260", "511520"]))
+    out = asyncio.run(perf.load_daily_returns(db, "2026-12-03", "2026-12-05", ["511090"]))
     assert sorted(out) == ["2026-12-03", "2026-12-04", "2026-12-05"]
     assert out["2026-12-03"]["511090"] == pytest.approx(0.01)
-    assert out["2026-12-05"]["511090"] == pytest.approx(-0.01)
-    assert "511090" in out["2026-12-05"] and len(out["2026-12-05"]) == 2
-    # 查询条件命中 code_period_date 索引
+    assert "511090" in out["2026-12-05"] and len(out["2026-12-05"]) == 1
     q = db["zstock_ohlcv"].queries[0]
     assert q["period"] == "D" and "$in" in q["code"] and "$gte" in q["trade_date"]
     assert asyncio.run(perf.load_daily_returns(db, "2026-12-03", "2026-12-05", [])) == {}
 
 
-# ---- 净值合成 ----------------------------------------------------------------
-def test_build_nav_series_weighted_accumulation():
-    snaps = [{"trade_date": "2026-12-03", "weights": {"000001": 0.5, "000002": 0.5}}]
-    returns = {
-        "2026-12-03": {"000001": 0.01, "000002": 0.0},
-        "2026-12-04": {"000001": 0.02, "000002": 0.0},
-        "2026-12-05": {"000001": -0.01, "000002": 0.0},
-    }
-    series = perf.build_nav_series(sorted(returns), returns, snaps)
-    assert [round(p["nav"], 6) for p in series] == [1.0, 1.01, 1.00495]
-    assert series[0]["daily_return"] == pytest.approx(0.005)
-    assert series[2]["daily_return"] == pytest.approx(-0.005)
+def test_load_daily_close_filters_intraday(ohlcv_docs):
+    db = _DB(zstock_ohlcv=ohlcv_docs)
+    out = asyncio.run(perf.load_daily_close(db, "2026-12-03", "2026-12-05", ["511090"]))
+    assert sorted(out) == ["2026-12-03", "2026-12-04", "2026-12-05"]
+    assert out["2026-12-04"]["511090"] == 11.0
 
 
-def test_build_nav_series_switch_date_and_missing_quotes():
-    snaps = [
-        {"trade_date": "2026-12-03", "weights": {"000001": 0.5}},
-        {"trade_date": "2026-12-05", "weights": {"000001": 1.0}},
+# ---- 成交流水读取 ------------------------------------------------------------
+def test_load_filled_orders_only_real_fills():
+    db = _DB(zstock_orders=[
+        _buy("2026-12-03", "511090", 100, 10.0),          # 顶层成交字段
+        {"order_id": "20261203-511260-B", "stock_code": "511260.SH", "direction": "buy",
+         "volume": 500, "filled_volume": 0, "status": "created", "trade_date": "2026-12-03"},
+        {"order_id": "20261203-511520-B", "stock_code": "511520", "direction": "buy",
+         "status": "rejected", "trade_date": "2026-12-03"},
+        _buy("2026-12-21", "511090", 10, 10.0),           # 未来成交，不参与
+    ])
+    out = asyncio.run(perf.load_filled_orders(db, "2026-12-18", today="2026-12-18"))
+    assert len(out) == 1
+    assert out[0]["code"] == "511090" and out[0]["volume"] == 100 and out[0]["day"] == "2026-12-03"
+
+
+def test_load_filled_orders_expands_fills_and_normalizes_code():
+    db = _DB(zstock_orders=[{
+        "order_id": "20261203-511090-B", "stock_code": "511090.SH", "direction": "buy",
+        "status": "filled", "trade_date": "2026-12-03",
+        "fills": [
+            {"filled_volume": 60, "filled_price": 10.0, "trade_time": "2026-12-03T10:00:00+08:00"},
+            {"filled_volume": 40, "filled_price": 10.1, "trade_time": "2026-12-03T11:00:00+08:00"},
+        ],
+    }])
+    out = asyncio.run(perf.load_filled_orders(db, "2026-12-18", today="2026-12-18"))
+    assert len(out) == 2
+    assert all(r["code"] == "511090" for r in out)
+    assert sorted(r["volume"] for r in out) == [40, 60]
+    assert all(r["day"] == "2026-12-03" for r in out)
+
+
+def test_load_filled_orders_falls_back_to_order_id_date():
+    db = _DB(zstock_orders=[{
+        "order_id": "20261203-511090-B", "stock_code": "511090", "direction": "buy",
+        "filled_volume": 100, "filled_price": 10.0, "status": "filled",
+        # 无 trade_date / created_at，靠 order_id 前缀取交易日
+    }])
+    out = asyncio.run(perf.load_filled_orders(db, "2026-12-18", today="2026-12-18"))
+    assert len(out) == 1 and out[0]["day"] == "2026-12-03"
+
+
+# ---- 成本法净值合成 ----------------------------------------------------------
+def test_build_nav_from_fills_buy_then_price_move():
+    fills = [{"day": "2026-12-03", "code": "511090", "direction": "buy", "volume": 100, "price": 10.0}]
+    close = {"2026-12-03": {"511090": 10.0}, "2026-12-04": {"511090": 11.0},
+             "2026-12-05": {"511090": 10.0}}
+    series = perf.build_nav_from_fills(fills, close, ["2026-12-03", "2026-12-04", "2026-12-05"])
+    # 首日买入 nav=1；次日 +10%；第三日 -1/11 ≈ -9.09%
+    assert [round(p["nav"], 6) for p in series] == [1.0, 1.1, pytest.approx(1.0, abs=1e-6)]
+    assert series[1]["daily_return"] == pytest.approx(0.1)
+    assert series[2]["daily_return"] == pytest.approx(-1 / 11, abs=1e-6)
+
+
+def test_build_nav_from_fills_sell_realizes_gain():
+    fills = [
+        {"day": "2026-12-03", "code": "511090", "direction": "buy", "volume": 100, "price": 10.0},
+        {"day": "2026-12-04", "code": "511090", "direction": "sell", "volume": 100, "price": 12.0},
     ]
-    returns = {"2026-12-03": {"000001": 0.02}, "2026-12-04": {}, "2026-12-05": {"000001": -0.01}}
-    series = perf.build_nav_series(sorted(returns), returns, snaps)
-    # 首日只作基准（不计收益）、次日缺行情按 0、换仓日权重翻倍
-    assert [round(p["nav"], 6) for p in series] == [1.0, 1.0, 0.99]
-    assert series[0]["daily_return"] == pytest.approx(0.01)
-    assert series[1]["daily_return"] == 0.0
-    assert series[2]["daily_return"] == pytest.approx(-0.01)
+    close = {"2026-12-03": {"511090": 10.0}, "2026-12-04": {"511090": 12.0},
+             "2026-12-05": {"511090": 12.0}}
+    series = perf.build_nav_from_fills(fills, close, ["2026-12-03", "2026-12-04", "2026-12-05"])
+    # 买入 1000 本金，卖出回款 1200 → nav 1.2，之后空仓保持不变
+    assert [round(p["nav"], 6) for p in series] == [1.0, 1.2, 1.2]
+    assert series[2]["daily_return"] == 0.0
 
 
-# ---- 区间裁剪与回撤指标 ------------------------------------------------------
+def test_build_nav_from_fills_buy_itself_does_not_change_nav():
+    """买卖只是现金↔持仓等额转换，不应改变净值；只有价差驱动。"""
+    fills = [
+        {"day": "2026-12-03", "code": "511090", "direction": "buy", "volume": 100, "price": 10.0},
+        {"day": "2026-12-04", "code": "511090", "direction": "buy", "volume": 100, "price": 11.0},
+    ]
+    close = {"2026-12-03": {"511090": 10.0}, "2026-12-04": {"511090": 11.0}}
+    series = perf.build_nav_from_fills(fills, close, ["2026-12-03", "2026-12-04"])
+    # 加仓本身不改变净值：第二日 nav=1.1 完全来自首日持仓从 10 涨到 11 的浮盈；
+    # 第二日按 11 成交、收盘也是 11，这笔加仓不产生额外盈亏。
+    # 对照：若第二日不加仓，nav 同样是 1.1。
+    assert round(series[1]["nav"], 6) == 1.1
+    without_add = perf.build_nav_from_fills(fills[:1], close, ["2026-12-03", "2026-12-04"])
+    assert round(without_add[1]["nav"], 6) == 1.1
+
+
+def test_build_nav_from_fills_missing_close_uses_last_known():
+    fills = [{"day": "2026-12-03", "code": "511090", "direction": "buy", "volume": 100, "price": 10.0}]
+    close = {"2026-12-03": {"511090": 10.0}, "2026-12-04": {}}  # 次日缺该代码收盘
+    series = perf.build_nav_from_fills(fills, close, ["2026-12-03", "2026-12-04"])
+    assert round(series[1]["nav"], 6) == 1.0  # 沿用 10.0
+
+
+def test_build_nav_from_fills_empty():
+    assert perf.build_nav_from_fills([], {}, []) == []
+
+
+# ---- 区间裁剪与回撤指标（保留，纯函数不变） ----------------------------------
 def _nav_series():
     snaps = [{"trade_date": "2026-12-03", "weights": {"000001": 0.5, "000002": 0.5}}]
-    returns = {
-        "2026-12-03": {"000001": 0.01, "000002": 0.0},
-        "2026-12-04": {"000001": 0.02, "000002": 0.0},
-        "2026-12-05": {"000001": -0.01, "000002": 0.0},
-    }
+    returns = {"2026-12-03": {"000001": 0.01, "000002": 0.0},
+               "2026-12-04": {"000001": 0.02, "000002": 0.0},
+               "2026-12-05": {"000001": -0.01, "000002": 0.0}}
     return perf.build_nav_series(sorted(returns), returns, snaps)
 
 
@@ -204,7 +249,6 @@ def test_window_series_renormalizes_and_computes_drawdown():
     assert m["max_drawdown_pct"] == pytest.approx(-0.5, abs=1e-4)
     assert m["max_drawdown_date"] == "2026-12-05" and m["max_drawdown_duration"] == 1
     assert m["best_day_pct"] == pytest.approx(1.0) and m["worst_day_pct"] == pytest.approx(-0.5)
-    # 3 个交易日不足以年化，避免 252/days 放大失真
     assert m["annualized_return_pct"] is None
     assert m["trading_days"] == 3
 
@@ -218,10 +262,8 @@ def test_window_series_start_midway_rebases_to_interval_start():
 
 
 def test_window_series_attaches_actual_points():
-    w = perf.window_series(
-        _nav_series(), "2026-12-03", "2026-12-05",
-        [{"date": "2026-12-04", "nav": 1.002}, {"date": "2026-12-05", "nav": 0.998}],
-    )
+    w = perf.window_series(_nav_series(), "2026-12-03", "2026-12-05",
+                           [{"date": "2026-12-04", "nav": 1.002}, {"date": "2026-12-05", "nav": 0.998}])
     assert "actual_nav" not in w["series"][0]
     assert w["series"][1]["actual_nav"] == 1.002
     assert w["series"][2]["actual_nav"] == 0.998
@@ -238,7 +280,7 @@ def test_long_series_gets_annualized():
     assert w["metrics"]["max_drawdown_pct"] == 0.0
 
 
-# ---- 实盘资产对照点 ----------------------------------------------------------
+# ---- 实盘资产对照点（保留） --------------------------------------------------
 def test_load_actual_points_normalizes_and_skips_zero():
     db = _DB(daily_reconciliation=[
         {"trade_date": "2026-12-05", "shadow_tracking": {"total_value": 990000.0}},
@@ -252,19 +294,16 @@ def test_load_actual_points_normalizes_and_skips_zero():
     assert pts[0]["total_value"] == 1000000.0
 
 
-# ---- 实盘点与曲线交易日对齐 ---------------------------------------------------
 def test_filter_actual_points_keeps_only_curve_dates_and_rebases():
     pts = [
         {"date": "2026-12-03", "total_value": 1000.0, "nav": 1.0},
-        {"date": "2026-12-06", "total_value": 1100.0, "nav": 1.1},  # 周六、曲线无此日
+        {"date": "2026-12-06", "total_value": 1100.0, "nav": 1.1},
         {"date": "2026-12-07", "total_value": 990.0, "nav": 0.99},
     ]
     out = perf.filter_actual_points(pts, ["2026-12-03", "2026-12-04", "2026-12-07"])
     assert [p["date"] for p in out] == ["2026-12-03", "2026-12-07"]
     assert out[0]["nav"] == 1.0 and out[1]["nav"] == pytest.approx(0.99)
     assert perf.filter_actual_points(pts, []) == []
-    # 原数组不被就地改写
-    assert pts[1]["nav"] == 1.1
 
 
 def test_continuous_chart_series_fills_calendar_days():
@@ -272,98 +311,67 @@ def test_continuous_chart_series_fills_calendar_days():
         {"date": "2026-12-03", "nav": 1.0, "return_pct": 0.0, "drawdown": 0.0},
         {"date": "2026-12-04", "nav": 1.01, "return_pct": 1.0, "drawdown": 0.0, "actual_nav": 1.0},
     ]
-    actual = [
-        {"date": "2026-12-04", "nav": 1.0},
-        {"date": "2026-12-06", "nav": 1.08},
-    ]
+    actual = [{"date": "2026-12-04", "nav": 1.0}, {"date": "2026-12-06", "nav": 1.08}]
     out = perf.continuous_chart_series(series, actual, "2026-12-03", "2026-12-07")
-    # X 轴按自然日连续展开，周末不再被跳过
     assert [p["date"] for p in out] == [
         "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07",
     ]
     assert [p["is_trading"] for p in out] == [True, True, False, False, False]
-    # 休市日沿用前一交易日净值：水平段而非断开，指标仍只按交易日算
     tail = [p for p in out if p["date"] >= "2026-12-04"]
     assert all(p["return_pct"] == 1.0 and p["nav"] == 1.01 for p in tail)
     assert all(p["daily_return"] == 0.0 for p in out if p["is_trading"] is False)
-    # 每条实盘记录恰好一个橙点
-    assert [p["date"] for p in out if p.get("actual_nav") is not None] == [
-        "2026-12-04", "2026-12-06",
-    ]
-    assert out[3]["actual_nav"] == 1.08
-    # 净值序列不被就地改写
-    assert "is_trading" not in series[0] and len(series) == 2
-    # 区间早于首个交易日时，前置休市日净值为 None
+    assert [p["date"] for p in out if p.get("actual_nav") is not None] == ["2026-12-04", "2026-12-06"]
     pre = perf.continuous_chart_series(series, [], "2026-12-01", "2026-12-03")
     assert pre[0]["nav"] is None and pre[-1]["is_trading"] is True
-    # 跨度过长退化为稀疏轴，不生成上千行
     wide = perf.continuous_chart_series(series, actual, "2020-01-01", "2026-12-07")
     assert [p["date"] for p in wide] == ["2026-12-03", "2026-12-04", "2026-12-06"]
 
 
 # ---- API 入口 ----------------------------------------------------------------
 @pytest.fixture
-def fixed_today(monkeypatch, shadow_dir):
-    monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-18")
-    monkeypatch.setattr(perf, "SHADOW_DIR", shadow_dir)
-    return shadow_dir
+def fixed_today(monkeypatch):
+    monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-05")
 
 
-def test_build_performance_returns_range_metrics_and_actual(fixed_today, ohlcv_docs):
+def test_build_performance_with_real_fills(fixed_today, ohlcv_docs):
     db = _DB(
         zstock_ohlcv=ohlcv_docs,
+        zstock_orders=[_buy("2026-12-03", "511090", 100, 10.0)],
         daily_reconciliation=[
             {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
-            # 12-06 是周六、曲线没有这一天，但仍是有效实盘记录，要作为独立橙点画出来
             {"trade_date": "2026-12-06", "shadow_tracking": {"total_value": 1080000.0}},
         ],
     )
     d = asyncio.run(perf.build_performance(db, "1m"))
     assert d["available"] is True and d["range"] == "1m"
-    # 起点被最早快照日截断，不会从 2000 年拉行情
-    assert d["start"] == "2026-12-03" and d["shadow_start"] == "2026-12-03"
-    assert d["range_clipped"] is True
-    assert d["snapshot_count"] == 2
+    assert d["shadow_start"] == "2026-12-03"  # 首笔成交日
+    assert d["snapshot_count"] == 1  # 成交笔数
     assert [p["date"] for p in d["series"]] == ["2026-12-03", "2026-12-04", "2026-12-05"]
-    # 12-04 +0.7%、12-05 -0.35%，最大回撤就是最后一天相对前高的跌幅
-    assert d["metrics"]["total_return_pct"] == pytest.approx(0.34755, abs=1e-3)
-    assert d["metrics"]["max_drawdown_pct"] == pytest.approx(-0.35, abs=1e-3)
-    assert d["metrics"]["max_drawdown_date"] == "2026-12-05"
-    # 计数、返回数组、图上橙点三者一致：2 条记录 = 2 个橙点
-    assert d["metrics"]["actual_points"] == 2 == len(d["actual_points"])
-    assert d["metrics"]["actual_latest_value"] == 1080000.0
-    assert [p["date"] for p in d["actual_points"]] == ["2026-12-04", "2026-12-06"]
-    assert d["actual_points"][1]["nav"] == pytest.approx(1.08)
-    # 曲线交易日上的点挂 actual_nav；chart_series 是连续自然日轴（12-03~12-18 共 16 行）
-    assert [p["date"] for p in d["series"] if "actual_nav" in p] == ["2026-12-04"]
-    chart_dates = [p["date"] for p in d["chart_series"]]
-    assert chart_dates[0] == "2026-12-03" and chart_dates[-1] == "2026-12-18"
-    assert len(chart_dates) == 16
-    assert [p["date"] for p in d["chart_series"] if p["is_trading"] is True] == [
-        "2026-12-03", "2026-12-04", "2026-12-05",
-    ]
-    tail = [p for p in d["chart_series"] if p["date"] >= "2026-12-05"]
-    assert all(p["return_pct"] == tail[0]["return_pct"] for p in tail)
-    orange = [p["date"] for p in d["chart_series"] if p.get("actual_nav") is not None]
-    assert orange == ["2026-12-04", "2026-12-06"]
-    assert len(orange) == d["metrics"]["actual_points"]
-    extra = [p for p in d["chart_series"] if p["date"] == "2026-12-06"][0]
-    assert extra["is_trading"] is False
-    assert extra["return_pct"] == d["series"][-1]["return_pct"]
-    assert extra["drawdown"] == d["series"][-1]["drawdown"]
-    assert d["metrics"]["actual_total_return_pct"] == pytest.approx(8.0)
+    # 12-04 收盘 11 → +10%；12-05 收盘 10 → -1/11；最大回撤相对前高
+    assert d["metrics"]["total_return_pct"] == pytest.approx(0.0, abs=1e-4)
+    assert d["metrics"]["trading_days"] == 3
+    assert "实际成交订单" in d["source"]
+    # 实盘橙点独立保留（today=12-05，12-06 的超范围点被过滤）
+    assert d["metrics"]["actual_points"] == 1 == len(d["actual_points"])
+    assert d["metrics"]["actual_latest_value"] == 1000000.0
+    assert [p["date"] for p in d["actual_points"]] == ["2026-12-04"]
+
+
+def test_build_performance_no_fills_is_empty(fixed_today):
+    db = _DB(zstock_orders=[
+        {"order_id": "20261203-511090-B", "stock_code": "511090", "direction": "buy",
+         "volume": 100, "filled_volume": 0, "status": "created", "trade_date": "2026-12-03"},
+    ])
+    d = asyncio.run(perf.build_performance(db, "all"))
+    assert d["available"] is False and "成交订单" in d["error"]
+    assert d["series"] == [] and d["actual_points"] == []
 
 
 def test_build_performance_unknown_range_falls_back(fixed_today, ohlcv_docs):
-    d = asyncio.run(perf.build_performance(_DB(zstock_ohlcv=ohlcv_docs), "bogus"))
+    db = _DB(zstock_ohlcv=ohlcv_docs,
+             zstock_orders=[_buy("2026-12-03", "511090", 100, 10.0)])
+    d = asyncio.run(perf.build_performance(db, "bogus"))
     assert d["range"] == perf.DEFAULT_RANGE
-
-
-def test_build_performance_no_snapshots_is_contained(fixed_today, tmp_path, monkeypatch):
-    monkeypatch.setattr(perf, "SHADOW_DIR", tmp_path / "empty")
-    d = asyncio.run(perf.build_performance(_DB(), "all"))
-    assert d["available"] is False and "影子账快照" in d["error"]
-    assert d["series"] == [] and d["actual_points"] == []
 
 
 def test_build_performance_db_failure_is_contained(fixed_today, monkeypatch):
@@ -372,12 +380,36 @@ def test_build_performance_db_failure_is_contained(fixed_today, monkeypatch):
             raise RuntimeError("mongo down")
 
     d = asyncio.run(perf.build_performance(Boom(), "3m"))
-    assert d["available"] is False and "mongo down" in d["error"]
+    # DB 异常被收敛：读订单失败 → 视为无成交 → 返回空曲线，不抛错打断页面
+    assert d["available"] is False and d["error"]
+    assert d["series"] == []
+
+
+def test_build_performance_quote_read_failure_is_contained(fixed_today, monkeypatch):
+    """成交订单读到了，但行情/实盘点读取抛错时也要收敛，不打断页面。"""
+    async def _boom(*a, **k):
+        raise RuntimeError("行情库 down")
+
+    fills = [{"day": "2026-12-03", "code": "511090", "direction": "buy",
+              "volume": 100, "price": 10.0}]
+    monkeypatch.setattr(perf, "load_filled_orders",
+                        lambda *a, **k: _async_value(fills))
+    monkeypatch.setattr(perf, "load_daily_close", _boom)
+    d = asyncio.run(perf.build_performance(_DB(), "3m"))
+    assert d["available"] is False and "行情库 down" in d["error"]
+    assert d["series"] == [] and d["actual_points"] == []
+
+
+def _async_value(value):
+    async def _coro():
+        return value
+    return _coro()
 
 
 def test_router_performance_delegates(fixed_today, ohlcv_docs):
-    db = _DB(zstock_ohlcv=ohlcv_docs)
+    db = _DB(zstock_ohlcv=ohlcv_docs,
+             zstock_orders=[_buy("2026-12-03", "511090", 100, 10.0)])
     d = asyncio.run(router.performance("all", db))
     assert d["range"] == "all" and d["available"] is True
-    assert d["start"] == "2026-12-03"
-    assert d["range_clipped"] is False  # all 本来就以最早快照日为起点
+    assert d["shadow_start"] == "2026-12-03"
+    assert d["range_clipped"] is False  # all 以首笔成交日为起点

@@ -21,29 +21,25 @@ def test_backtester_scale_helpers_and_stops():
             {
                 "enabled": True,
                 "default_freq": 5,
-                "by_regime": {"momentum": 3},
                 "by_market_grade": {"yellow": 8},
                 "use_min_freq": True,
                 "min_freq": 3,
                 "max_freq": 8,
             },
-            regime="momentum",
             market_grade="yellow",
         )
-        == 3
+        == 8
     )
     assert (
         Backtester._resolve_rebalance_freq(
             {
                 "enabled": True,
                 "default_freq": 5,
-                "by_regime": {"neutral": 4},
                 "by_market_grade": {"green": 6},
                 "use_min_freq": False,
                 "min_freq": 3,
                 "max_freq": 8,
             },
-            regime="neutral",
             market_grade="green",
         )
         == 6

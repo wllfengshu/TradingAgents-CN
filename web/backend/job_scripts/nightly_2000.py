@@ -1,6 +1,6 @@
 """20:00 夜间计算任务：每天定点跑全市场同步 / 因子预计算 / 影子账等六步流水线。
 
-日志：logs/nightly_pipeline/<执行当晚日期>.log。影子账：shadow/<下一工作日>.json
+日志：logs/nightly_pipeline/<执行当晚日期>.log。影子账：MongoDB zstock_shadow_snapshots（trade_date 为下一工作日）
 （按最新行情日算策略，见 nightly_pipeline._run_shadow）。
 
 执行体调用 nightly_pipeline.run_nightly；调度器行为与旧 nightly_scheduler.py

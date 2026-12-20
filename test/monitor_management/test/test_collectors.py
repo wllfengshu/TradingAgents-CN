@@ -51,19 +51,25 @@ def test_grep_error_lines_respects_min_time_str(tmp_path):
 
 # ---------------------------------------------------------------- targets ----
 
-def test_collect_target_positions_missing_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(collectors, "SHADOW_DIR", tmp_path / "does_not_exist")
+def test_collect_target_positions_no_snapshots(monkeypatch):
+    """MongoDB 无快照：available=False，error 说明缺数据。"""
+    from test.shadow_store_fake import FakeShadowDB
+    from zstock.data_management import shadow_store
+
+    monkeypatch.setattr(shadow_store, "_db_override", FakeShadowDB())
     out = collectors.collect_target_positions()
     assert out["available"] is False
-    assert "不存在" in out["error"]
+    assert "没有任何快照" in out["error"]
 
 
-def test_collect_target_positions_latest_and_fresh(tmp_path, monkeypatch):
-    shadow_dir = tmp_path / "shadow"
-    monkeypatch.setattr(collectors, "SHADOW_DIR", shadow_dir)
+def test_collect_target_positions_latest_and_fresh(monkeypatch):
+    from test.shadow_store_fake import FakeShadowDB
+    from zstock.data_management import shadow_store
+
+    db = FakeShadowDB()
+    monkeypatch.setattr(shadow_store, "_db_override", db)
     today = datetime.now().strftime("%Y-%m-%d")
-    _write_json(
-        shadow_dir / f"{today}.json",
+    shadow_store.save_snapshot(
         {
             "trade_date": today,
             "market_grade": "green",
@@ -71,6 +77,7 @@ def test_collect_target_positions_latest_and_fresh(tmp_path, monkeypatch):
             "regime": "momentum",
             "holdings": [{"code": "600000", "weight": 0.5}],
         },
+        db=db,
     )
     out = collectors.collect_target_positions()
     assert out["available"] is True
@@ -79,26 +86,29 @@ def test_collect_target_positions_latest_and_fresh(tmp_path, monkeypatch):
     assert out["holdings"] == [{"code": "600000", "weight": 0.5}]
 
 
-def test_collect_target_positions_picks_latest_by_name_and_flags_stale(tmp_path, monkeypatch):
-    shadow_dir = tmp_path / "shadow"
-    monkeypatch.setattr(collectors, "SHADOW_DIR", shadow_dir)
+def test_collect_target_positions_picks_latest_by_date_and_flags_stale(monkeypatch):
+    from test.shadow_store_fake import FakeShadowDB
+    from zstock.data_management import shadow_store
+
+    db = FakeShadowDB()
+    monkeypatch.setattr(shadow_store, "_db_override", db)
     old_day = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
     older_day = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
-    _write_json(shadow_dir / f"{older_day}.json", {"trade_date": older_day, "holdings": []})
-    _write_json(shadow_dir / f"{old_day}.json", {"trade_date": old_day, "holdings": []})
+    shadow_store.save_snapshot({"trade_date": older_day, "holdings": []}, db=db)
+    shadow_store.save_snapshot({"trade_date": old_day, "holdings": []}, db=db)
     out = collectors.collect_target_positions()
-    assert out["trade_date"] == old_day  # 文件名排序取最新，不是取最旧
+    assert out["trade_date"] == old_day  # 按 trade_date 排序取最新
     assert out["stale_days"] == 5
 
 
-def test_collect_target_positions_corrupt_file(tmp_path, monkeypatch):
-    shadow_dir = tmp_path / "shadow"
-    monkeypatch.setattr(collectors, "SHADOW_DIR", shadow_dir)
-    shadow_dir.mkdir(parents=True)
-    (shadow_dir / "2026-01-01.json").write_text("not json", encoding="utf-8")
+def test_collect_target_positions_store_error_is_contained(monkeypatch):
+    """存储层读失败（返回空）时不外抛，收敛为 error 字段。"""
+    from zstock.data_management import shadow_store
+
+    monkeypatch.setattr(shadow_store, "latest_snapshot", lambda: {})
     out = collectors.collect_target_positions()
     assert out["available"] is False
-    assert "失败" in out["error"]
+    assert "没有任何快照" in out["error"]
 
 
 # ------------------------------------------------------------ system health --
@@ -248,3 +258,23 @@ def test_collect_news_fetch_error(monkeypatch):
     out = collectors.collect_news()
     assert out["available"] is False
     assert "抓取失败" in out["error"]
+
+
+def test_collect_news_backfill_skips_realtime_source(monkeypatch):
+    """补跑历史交易日不抓实时快讯：akshare 只有最新快讯，塞进历史日
+    复盘是前视偏差。返回体要带 skipped 让 prompt 如实说明，而不是写成故障。
+    """
+    real_import = __import__
+
+    def _should_not_import(name, *args, **kwargs):
+        if name == "akshare":
+            raise AssertionError("补跑时不该触碰实时快讯源")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _should_not_import)
+    out = collectors.collect_news(limit=20, backfill=True)
+    assert out["available"] is False
+    assert out["skipped"] is True
+    assert out["items"] == []
+    assert "补跑历史日不采集实时快讯" in out["error"]
+    assert "前视偏差" in out["error"]

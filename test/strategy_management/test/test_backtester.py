@@ -191,9 +191,8 @@ def test_hard_stop_breakdown_splits_by_sleeve(ohlcv_by_code):
     assert stopbd["turnover"]["low_vol_or_bond_or_gold"] > 0.0
     assert stopbd["turnover"]["industry_etf"] == 0.0
     assert stopbd["cost"]["stock"] > 0.0
-    # 黄金止损换手真实发生了（上面已经断言 turnover > 0），但黄金在
-    # FEE_FREE_CODES 里，这档成本恒为 0——不是 bug，见本函数文档。
-    assert stopbd["cost"]["low_vol_or_bond_or_gold"] == 0.0
+    # 黄金 ETF 按 etf_fee + 滑点计卖侧成本（不再走 FEE_FREE）。
+    assert stopbd["cost"]["low_vol_or_bond_or_gold"] > 0.0
 
 
 # 2026-12-12 删除：test_handle_no_signal_hold_is_production 测的是

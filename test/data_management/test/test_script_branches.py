@@ -380,6 +380,72 @@ async def test_nightly_shadow_fails_when_index_lags_stock_day(monkeypatch, caplo
 
 
 @pytest.mark.asyncio
+async def test_nightly_shadow_backfill_uses_end_to_cap_index_day(monkeypatch):
+    """补跑历史结束日：沪深300行情日必须按 end 截断，不能取库里最新。
+
+    2026-12-19 事故：结束日 12-11，但沪深300查询没加 $lte，取到库里最新
+    12-18，影子账标签日被推成 12-21，与结束日完全脱节。
+    """
+    from zstock.data_management.script import nightly_pipeline as np
+
+    seen_queries = []
+
+    class _FakeCollection:
+        async def find_one(self, query, *args, **kwargs):
+            seen_queries.append(query)
+            if query.get("code") == "399300":
+                # 模拟库里已有到 12-18 的行情；按 end 截断应取到 12-11。
+                cap = (query.get("trade_date") or {}).get("$lte")
+                return {"trade_date": cap or "2026-12-18", "source": None}
+            # 全市场最新交易日查询
+            cap = (query.get("trade_date") or {}).get("$lte")
+            return {"trade_date": cap or "2026-12-18"}
+
+    class _FakeDB(dict):
+        def __init__(self):
+            super().__init__()
+            self.collections = {}
+
+        def __getitem__(self, key):
+            if key not in self.collections:
+                self.collections[key] = _FakeCollection()
+            return self.collections[key]
+
+    class _FakeQueryService:
+        db = _FakeDB()
+
+    captured = {}
+
+    async def _fake_write(day, snapshot_trade_date=None):
+        captured["day"] = day
+        captured["label"] = snapshot_trade_date
+        return {"trade_date": snapshot_trade_date or day, "holdings": []}
+
+    monkeypatch.setattr(
+        "zstock.common.utils.db_utils.init_zstock_database", lambda: _async_none()
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.query_service.get_data_query_service",
+        lambda: _FakeQueryService(),
+    )
+    monkeypatch.setattr(
+        "zstock.strategy_management.live_target.write_shadow_snapshot", _fake_write
+    )
+
+    await np._run_shadow("2026-12-11")
+
+    # 第一个查询（沪深300）必须带 $lte=结束日
+    assert seen_queries[0]["trade_date"] == {"$lte": "2026-12-11"}
+    # 行情日取结束日 12-11，不是库里最新的 12-18
+    assert captured["day"] == "2026-12-11"
+    # 标签日 = 12-11 的下一工作日（12-11 是周五 → 12-14 周一）
+    assert captured["label"] == "2026-12-14"
+
+
+async def _async_none():
+    return None
+
+@pytest.mark.asyncio
 async def test_nightly_overall_fails_when_shadow_is_stale(monkeypatch, tmp_path):
     """影子账落后必须让 run_nightly 返回 1，不能再给页面/调度器报 ok。"""
     from zstock.data_management.script import nightly_pipeline as np
@@ -420,11 +486,42 @@ async def test_run_stockdb_update_idle_close_nonzero_code_ok(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_stockdb_update_real_failure_exit_code(monkeypatch):
+    """退出码非0 + 非 idle 结束 + manifest 未更新 = 真失败，仍阻断影子账。"""
     from zstock.data_management.script import nightly_pipeline as np
 
     monkeypatch.setattr(
         "zstock.common.utils.stockdb_utils.update_data",
-        lambda **k: {"running": False, "returncode": 1, "closed_after_idle": False},
+        lambda **k: {
+            "running": False,
+            "returncode": 1,
+            "closed_after_idle": False,
+            "manifest_updated": False,
+        },
     )
     with pytest.raises(RuntimeError, match="退出码 1"):
         await np._run_stockdb_update()
+
+
+@pytest.mark.asyncio
+async def test_run_stockdb_update_manifest_updated_nonzero_code_ok(monkeypatch):
+    """2026-12-19 误报回归：GUI 自行退出返回 1，但 manifest 已更新 = 同步成功。
+
+    周末/库已最新时 数据更新.exe 正常跑完就退出，退出码常为 1；只要本次运行
+    确实更新了 manifest（写本地库的证据），就不应判失败、不应跳过影子账。
+    """
+    from zstock.data_management.script import nightly_pipeline as np
+
+    monkeypatch.setattr(
+        "zstock.common.utils.stockdb_utils.update_data",
+        lambda **k: {
+            "running": False,
+            "returncode": 1,
+            "closed_after_idle": False,
+            "manifest_updated": True,
+        },
+    )
+    out = await np._run_stockdb_update()
+    assert out["ok"] is True
+    assert out["returncode"] == 1
+    assert out["closed_after_idle"] is False
+    assert out["manifest_updated"] is True

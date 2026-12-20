@@ -2,7 +2,7 @@
 市场因子模块（M1）
 
 职责：基于指数收盘计算趋势缺口 raw（本模块不查库、不打灯）。
-红黄绿见 strategy_management.sentiment。风格自相关仍在本模块。
+红黄绿见 strategy_management.sentiment。rank_autocorr 仅作市场层 raw 特征。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 # 灯用的均线长度。情绪层的带宽在 strategy_params.market_factors。
 _TREND_MA = 120
 
-# 风格特征：收益率排名自相关窗口（分类阈值在 strategy 层）
+# rank_autocorr 窗口（策略层不再据此切换 regime）
 _STYLE_LOOKBACK = 20
 _STYLE_MIN_OBS = 15
 

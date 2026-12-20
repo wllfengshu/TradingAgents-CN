@@ -374,26 +374,17 @@ class Backtester:
     def _resolve_rebalance_freq(
         cfg: Optional[Dict[str, Any]],
         *,
-        regime: str = "neutral",
         market_grade: str = "green",
         default_freq: int = 5,
     ) -> int:
-        """根据 regime 与灯号决定下一次再平衡间隔（交易日）。"""
+        """根据灯号决定下一次再平衡间隔（交易日）。"""
         if not cfg or not cfg.get("enabled"):
             return max(1, int(default_freq))
 
         base = int(cfg.get("default_freq", default_freq))
-        by_regime = cfg.get("by_regime") or {}
         by_grade = cfg.get("by_market_grade") or {}
-
-        r_freq = int(by_regime.get(regime, by_regime.get("neutral", base)))
         g_freq = int(by_grade.get(market_grade, by_grade.get("green", base)))
-
-        if cfg.get("use_min_freq", True):
-            freq = min(r_freq, g_freq)
-        else:
-            freq = max(r_freq, g_freq)
-
+        freq = g_freq
         lo = int(cfg.get("min_freq", 3))
         hi = int(cfg.get("max_freq", 8))
         return max(lo, min(hi, freq))
@@ -796,7 +787,6 @@ class Backtester:
         refresh_satellites = True
         last_industry: Optional[Dict[str, float]] = None
         last_low_vol: Optional[Dict[str, float]] = None
-        last_regime = "neutral"
         last_market_grade = "green"
         book_cfg = cfg_runtime.get("book_regime") or {}
         book_on = bool(book_cfg.get("enabled", False))
@@ -1073,15 +1063,10 @@ class Backtester:
                     if precomputed_signals is not None
                     else "unknown"
                 )
-                if precomputed_signals is not None and hasattr(precomputed_signals, "attrs"):
-                    last_regime = str(precomputed_signals.attrs.get("regime", last_regime))
-                elif summary.get("regime"):
-                    last_regime = str(summary.get("regime"))
                 last_market_grade = market_grade if market_grade != "unknown" else last_market_grade
                 if use_adaptive:
                     target_freq = self._resolve_rebalance_freq(
                         adaptive_cfg,
-                        regime=last_regime,
                         market_grade=last_market_grade,
                         default_freq=rebalance_freq,
                     )
@@ -1148,7 +1133,6 @@ class Backtester:
                         'position_scale': summary.get('statistics', {}).get('position_scale', 1.0),
                         'book_state': summary.get('book_state') or (decision.state if decision is not None else ''),
                         'market_grade': summary.get('market_grade') or '',
-                        'regime': summary.get('regime') or last_regime,
                         'stock_day_ret': day_sleeve_returns["stock"],
                         'etf_day_ret': day_sleeve_returns["industry_etf"],
                         'lowvol_day_ret': day_sleeve_returns["low_vol_or_bond_or_gold"],
@@ -1205,7 +1189,6 @@ class Backtester:
                         "position_scale": 1.0,
                         "book_state": decision.state if decision is not None else "",
                         "market_grade": grade_txt,
-                        "regime": last_regime,
                         "stock_day_ret": day_sleeve_returns["stock"],
                         "etf_day_ret": day_sleeve_returns["industry_etf"],
                         "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],

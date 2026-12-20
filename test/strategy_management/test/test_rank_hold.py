@@ -68,6 +68,35 @@ def test_trail_sells_a_winner_on_the_pullback_and_ignores_a_single_close():
     assert trail_from_high_broken([10.0, 9.2], -0.08) is True
 
 
+def test_trail_requires_profit_before_arming():
+    entry = 10.0
+    trail = -0.05
+    # 从未浮盈：不因从开盘价回撤而卖
+    assert (
+        trail_from_high_broken(
+            [10.0, 9.5, 9.0], trail, entry_price=entry
+        )
+        is False
+    )
+    # 曾浮盈、回撤触发
+    assert (
+        trail_from_high_broken(
+            [10.0, 11.0, 10.3], trail, entry_price=entry
+        )
+        is True
+    )
+    # 要求至少 5% 浮盈才武装：涨到 4% 不卖
+    assert (
+        trail_from_high_broken(
+            [10.0, 10.4, 9.7],
+            trail,
+            entry_price=entry,
+            arm_min_profit_pct=0.05,
+        )
+        is False
+    )
+
+
 def test_closes_asof_uses_the_latest_date_when_rows_are_unsorted():
     frame = pd.DataFrame(
         {

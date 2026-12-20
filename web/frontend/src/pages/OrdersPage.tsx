@@ -411,8 +411,8 @@ export default function OrdersPage() {
   const navigate = useNavigate()
   const [items, setItems] = useState<OrderRow[]>([])
   const [code, setCode] = useState('')
-  const [tradeDate, setTradeDate] = useState('')
-  const [quick, setQuick] = useState<'all' | 'today'>('all')
+  const [tradeDate, setTradeDate] = useState(shanghaiToday())
+  const [quick, setQuick] = useState<'all' | 'today'>('today')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [detailView, setDetailView] = useState<DetailView>(null)
@@ -879,7 +879,6 @@ export default function OrdersPage() {
               <Collapse
                 size="small"
                 style={{ marginTop: 8 }}
-                defaultActiveKey={execJob.status === 'error' ? ['logs'] : undefined}
                 items={[
                   {
                     key: 'logs',

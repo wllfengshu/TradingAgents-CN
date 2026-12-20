@@ -27,7 +27,6 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
             "final_score": {
                 "top_k": 5,
                 "weights": {"sector": 0.5},
-                "by_regime": {"reversal": {"top_k": 2}},
                 # 2026-12-11 修复：_apply_config_override 是和真实
                 # strategy_params.json 深合并，不是整段替换——这里不显式给
                 # candidate_n 的话，会悄悄继承真实配置当前的 candidate_n=4
@@ -41,16 +40,13 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
             },
             "sector_layer": {"top_sectors": 6, "gates": []},
             "dragon_layer": {"top_per_sector": 4},
-            "style_switching": False,
         }
     )
     assert pipe._universe_mode() == "funnel"
     assert pipe._cfg_top_sectors() == 6
     assert pipe._cfg_top_per_sector() == 4
-    assert pipe._cfg_top_k("reversal") == 2
-    assert pipe._cfg_top_k("momentum") == 5
-    # candidate_n=30 > top_k("reversal")=2，_exit_universe_n 应该取较大值。
-    assert pipe._exit_universe_n("reversal") == 30
+    assert pipe._cfg_top_k() == 5
+    assert pipe._exit_universe_n() == 30
     assert pipe._cfg_final_weights()["sector"] == 0.5
     assert pipe._cfg_layer_gates("sector_layer") == []
     assert pipe._cfg_layer_gates("missing_layer") is None
@@ -62,34 +58,6 @@ def test_cfg_helpers_and_universe_fallback(monkeypatch):
     # _output_position_scale/_resolve_position_scale 方法都已删除（生产一直
     # 是 "strategy"，那条分支从未真正生效过）。funnel.py 现在直接写死
     # `scale = 1.0`，没有方法可测，这条断言随之删除。
-
-
-@pytest.mark.asyncio
-async def test_detect_style_cache_and_neutral(monkeypatch):
-    monkeypatch.setattr(
-        "zstock.strategy_management.pipeline.get_data_query_service",
-        lambda: object(),
-    )
-    monkeypatch.setattr(
-        "zstock.strategy_management.pipeline.PreFilters",
-        lambda: object(),
-    )
-    pipe = StrategyPipeline(config_override={"style_switching": False})
-    s1 = await pipe._detect_style("2024-01-02")
-    assert s1["regime"] == "neutral"
-
-    pipe2 = StrategyPipeline(config_override={"style_switching": True})
-
-    class QS:
-        async def get_ohlcv(self, *a, **k):
-            raise RuntimeError("no idx")
-
-    pipe2._query_service = QS()
-    s2 = await pipe2._detect_style("2024-01-02")
-    assert s2["regime"] == "neutral"
-    # cache hit
-    s3 = await pipe2._detect_style("2024-01-02")
-    assert s3 is s2
 
 
 @pytest.mark.asyncio

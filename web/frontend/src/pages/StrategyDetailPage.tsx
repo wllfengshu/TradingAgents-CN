@@ -14,7 +14,15 @@ import { EditOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { api, type BacktestSummary, type FactorMeta, type StrategyDetail } from '../api'
 import { formatDateTime } from '../datetime'
-import { LAYERS, LAYER_LABEL, flattenLayerEntries } from '../components/FactorPicker'
+import {
+  LAYERS,
+  LAYER_LABEL,
+  OPERATOR_LAYERS,
+  OPERATOR_LAYER_LABEL,
+  OPERATOR_LAYER_HINT,
+  flattenLayerEntries,
+  flattenOperatorEntries,
+} from '../components/FactorPicker'
 import RangeUniverseControls, {
   type UniverseMode,
   UNIVERSE_OPTIONS,
@@ -204,6 +212,37 @@ export default function StrategyDetailPage() {
                     {nameByField.get(e.field) || e.field} · w={e.weight} ·{' '}
                     {e.polarity === 'negative' ? '反向' : '正向'}
                   </Tag>
+                ))}
+              </Space>
+            </div>
+          )
+        })}
+        {OPERATOR_LAYERS.map((layer) => {
+          const list = flattenOperatorEntries(af, layer)
+          if (!list.length) return null
+          return (
+            <div key={layer} style={{ marginBottom: 16 }}>
+              <Text strong style={{ display: 'block', marginBottom: 4 }}>
+                {OPERATOR_LAYER_LABEL[layer]}
+              </Text>
+              <Paragraph type="secondary" style={{ margin: '0 0 8px', fontSize: 12 }}>
+                {OPERATOR_LAYER_HINT[layer]} · 序列算子 / 门槛，无截面打分权重
+              </Paragraph>
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                {list.map((e) => (
+                  <div key={e.field}>
+                    <Space size={8} wrap>
+                      <Tag color={layer === 'etf' ? 'blue' : 'cyan'}>
+                        {nameByField.get(e.field) || e.field}
+                      </Tag>
+                      <Text code style={{ fontSize: 12 }}>
+                        {e.field}
+                      </Text>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {e.polarity === 'negative' ? '反向' : '正向'} · {e.role}
+                      </Text>
+                    </Space>
+                  </div>
                 ))}
               </Space>
             </div>

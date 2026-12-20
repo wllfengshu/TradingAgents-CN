@@ -81,11 +81,20 @@ def rank_stock_weights(
     return {code: weight for code in kept}
 
 
-def trail_from_high_broken(closes: Sequence[float], trail: float = -0.08) -> bool:
+def trail_from_high_broken(
+    closes: Sequence[float],
+    trail: float = -0.08,
+    *,
+    entry_price: Optional[float] = None,
+    arm_min_profit_pct: float = 0.05,
+) -> bool:
     """收盘离买入以来最高收盘达到 trail（负数）就卖。
 
     只有一根收盘时，最高点就是它自己，不卖。
     涨过之后，卖出价跟着最高收盘上移，可以在仍有盈利时卖出。
+
+    entry_price 给定时：持有期最高收盘须达到「买入价×(1+arm_min_profit_pct)」
+    才启用移动止盈（无浮盈不因回撤触发卖出，仍可由硬止损/红灯处理）。
     """
     if trail >= 0:
         return False
@@ -93,6 +102,16 @@ def trail_from_high_broken(closes: Sequence[float], trail: float = -0.08) -> boo
     if len(bars) < 2:
         return False
     peak = max(bars)
+    if entry_price is not None:
+        try:
+            entry = float(entry_price)
+        except (TypeError, ValueError):
+            entry = 0.0
+        if entry <= 0:
+            return False
+        arm = entry * (1.0 + float(arm_min_profit_pct))
+        if peak <= arm + 1e-12:
+            return False
     return bars[-1] <= peak * (1.0 + float(trail)) + 1e-12
 
 

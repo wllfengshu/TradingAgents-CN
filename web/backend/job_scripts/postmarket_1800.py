@@ -185,14 +185,14 @@ def collect_shadow_snapshot(day: Optional[str] = None) -> Dict[str, Any]:
         "trade_date": raw.get("trade_date"),
         "market_grade": raw.get("market_grade"),
         "book_state": raw.get("book_state"),
-        "regime": raw.get("regime"),
+        "volatility_regime": raw.get("volatility_regime"),
         "holdings": [
             {"code": str(h.get("code") or ""), "weight": float(h.get("weight") or 0.0)}
             for h in holdings if str(h.get("code") or "").strip()
         ],
         "error": raw.get("error"),
     }
-    # 与早盘/盘中相同：读 shadow/{今天}.json；拿不到是硬错误——上游 20:00
+    # 与早盘/盘中相同：从 MongoDB 读当天影子账快照；拿不到是硬错误——上游 20:00
     # 夜跑没产出当天快照，早盘/盘中任务都因此停摆，复盘必须把它记成 error，
     # 不能只留一条 WARNING 却让任务状态仍显示 ok。报告/告警照常产出，
     # 因为「暴露这个问题」正是复盘的价值，不在采集阶段直接抛异常停摆。
@@ -203,8 +203,13 @@ def collect_shadow_snapshot(day: Optional[str] = None) -> Dict[str, Any]:
 
 def build_prompt(tasks: Dict[str, Any], orders: Dict[str, Any],
                  health: Dict[str, Any], news: Dict[str, Any],
-                 shadow: Optional[Dict[str, Any]] = None) -> str:
-    lines = [f"# 盘后复盘 {_now().strftime('%Y-%m-%d %H:%M')}", ""]
+                 shadow: Optional[Dict[str, Any]] = None,
+                 *, as_of: Optional[datetime] = None,
+                 backfill: bool = False) -> str:
+    """as_of 为「按结束日期补跑」传入的目标时刻；不传仍是运行时刻。"""
+    from zstock.monitor_management.collectors import BACKFILL_STATE_NOTE
+
+    lines = [f"# 盘后复盘 {(as_of or _now()).strftime('%Y-%m-%d %H:%M')}", ""]
 
     lines.append("## 1. 今天各定时任务执行情况")
     for label, st in tasks.items():
@@ -248,8 +253,19 @@ def build_prompt(tasks: Dict[str, Any], orders: Dict[str, Any],
     else:
         lines.append(f"- 快照交易日: {shadow.get('trade_date')}")
         lines.append(
-            f"- 市场灯色/状态/风格: {shadow.get('market_grade')} / "
-            f"{shadow.get('book_state')} / {shadow.get('regime')}"
+            f"- 市场灯色/状态: {shadow.get('market_grade')} / "
+            f"{shadow.get('book_state')}"
+        )
+        from zstock.common.config.strategy_config import load_strategy_params
+        from zstock.strategy_management.market_book import (
+            VOLATILITY_REGIME_LABELS,
+            normalize_volatility_regime,
+        )
+
+        brake = (load_strategy_params().get("book_regime") or {}).get("volatility_brake") or {}
+        vol_regime = normalize_volatility_regime(dict(shadow), brake)
+        lines.append(
+            f"- 市场波动: {VOLATILITY_REGIME_LABELS.get(vol_regime, vol_regime)}"
         )
         holdings = shadow.get("holdings") or []
         lines.append(f"- 目标持仓 {len(holdings)} 只:")
@@ -258,6 +274,8 @@ def build_prompt(tasks: Dict[str, Any], orders: Dict[str, Any],
     lines.append("")
 
     lines.append("## 4. 系统运行状况（今日日志错误/警告）")
+    if backfill:
+        lines.append(BACKFILL_STATE_NOTE)
     backend = health.get("web_backend_errors") or {}
     if not backend.get("available"):
         lines.append(f"- ⚠️ 拿不到 Web 后端日志: {backend.get('error')}")
@@ -279,7 +297,9 @@ def build_prompt(tasks: Dict[str, Any], orders: Dict[str, Any],
     lines.append("")
 
     lines.append("## 5. 国内外财经快讯")
-    if not news.get("available"):
+    if news.get("skipped"):
+        lines.append(f"- 财经快讯：{news.get('error')}")
+    elif not news.get("available"):
         lines.append(f"- ⚠️ 拿不到新闻: {news.get('error')}")
     elif not news.get("items"):
         lines.append("- 没有抓到新闻")
@@ -348,14 +368,25 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
     from zstock.monitor_management.llm_client import LLMUnavailable, analyze
     from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
 
+    day_explicit = day is not None
+    backfill = day_explicit
     day = day or now.strftime("%Y-%m-%d")
     cfg = _load_config()
-    logger.info("盘后复盘开始收集数据（目标交易日 %s）", day)
+    logger.info("盘后复盘开始收集数据（目标交易日 %s，补跑=%s）", day, backfill)
     tasks = collect_task_states(day)
     orders = collect_today_orders(day)
     shadow = collect_shadow_snapshot(day)
-    health = collectors.collect_system_health(lookback_hours=int(cfg["log_lookback_hours"]))
-    news = collectors.collect_news(limit=int(cfg["news_limit"]))
+    # 补跑历史交易日时，lookback 窗口的起点是 datetime.now()-N 小时，会把
+    # 运行当天（而非目标日）的 ERROR/WARNING 混进复盘、并漏掉目标日全天日志。
+    # collect_system_health 的 log_date 按自然日过滤 web/桥日志、按
+    # nightly_pipeline/{log_date}.log 读夜跑日志，正好是补跑要的口径。
+    # 只有显式传 day 的补跑路径启用；定时/立即跑（day=None）仍用原 lookback
+    # 窗口，实时行为不变。
+    if day_explicit:
+        health = collectors.collect_system_health(log_date=day)
+    else:
+        health = collectors.collect_system_health(lookback_hours=int(cfg["log_lookback_hours"]))
+    news = collectors.collect_news(limit=int(cfg["news_limit"]), backfill=backfill)
     # 与盘前体检同一套留痕：采集 → 给 AI → AI 返回 → 给企微，四步完整数据
     # 都写进日志，否则只有"分析完成/已推送"概要，没法还原今天到底看了什么。
     log_payload("步骤1 收集数据·定时任务状态", tasks)
@@ -363,7 +394,8 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
     log_payload("步骤1 收集数据·影子账户", shadow)
     log_payload("步骤1 收集数据·系统运行状况", health)
     log_payload("步骤1 收集数据·财经快讯", news)
-    prompt = build_prompt(tasks, orders, health, news, shadow=shadow)
+    prompt = build_prompt(tasks, orders, health, news, shadow=shadow,
+                          as_of=now, backfill=backfill)
     log_payload("步骤2 给AI的数据 prompt", prompt)
 
     result: Dict[str, Any] = {

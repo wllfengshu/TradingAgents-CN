@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SUMMARY_DIR = _PROJECT_ROOT / "logs" / "daily_summary"
 
+# 逐笔委托明细进日结摘要/对账文档的上限：够页面一屏核对，又不把一天一条的
+# Mongo 文档撑大。完整的逐笔明细仍在 logs/postmarket_review/<day>.log 与报告 json。
+MAX_ORDER_ITEM_DETAILS = 50
+
 
 def compute_weight_diff(
     shadow_weights: Dict[str, float],
@@ -156,6 +160,9 @@ def build_daily_summary(
             "by_direction": orders.get("by_direction"),
             "bond_bought": orders.get("bond_bought"),
             "error": orders.get("error"),
+            # 逐笔委托明细：与影子账逐代码偏离对称，供日结对账页核对。
+            # 采集端 collect_today_orders 已带 items，这里透传并限量，不再丢弃。
+            "items": list(orders.get("items") or [])[:MAX_ORDER_ITEM_DETAILS],
         },
         "shadow": {
             "available": shadow.get("available"),

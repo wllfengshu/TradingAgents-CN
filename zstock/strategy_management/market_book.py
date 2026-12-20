@@ -9,13 +9,8 @@
                      看银行，都不达标平分给两只国债（见
                      strategy_low/allocation.py，不是这里曾写的"政金债40%+
                      银行/黄金各30%"——那三个键已经核实过零代码读取并删除）。
-  yellow → neutral  股票不清零，按黄灯×风格的仓位上限进场（比绿灯更保守，
-                     不是"不开新仓"）；行业 ETF 按同一套灯×风格比例独立算
-                     预算；低波填满剩余。
-  green  → attack   股票按灯×风格算出的预算进场——动量风格预算最大，中性/
-                     反转风格预算更小但仍非零（不是"中性或反转就全停在
-                     行业ETF，股票仓是0"）；行业 ETF 独立算预算；低波填满
-                     剩余。
+  yellow → neutral  禁止股票新开仓；已持仓可维护；行业 ETF / 低波按灯规则填充。
+  green  → attack   股票与行业 ETF 在风险硬顶内可新开；低波填满剩余。
 
 判定用截至上一交易日的收盘。目标权重加总为 1；行业仓波动超标或没有行业可买时，余量给低波。
 """
@@ -26,7 +21,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
@@ -160,6 +155,152 @@ def vol_percentile(
     latest = vols[-1]
     rank = sum(1 for v in vols if v <= latest)
     return rank / float(len(vols))
+
+
+# 市场波动三档（本质读数）：由波动率在自身历史中的分位映射，与仓位缩放在配置里分开。
+VOL_REGIME_LOW = "low"
+VOL_REGIME_NORMAL = "normal"
+VOL_REGIME_HIGH = "high"
+
+VOLATILITY_REGIME_LABELS: Dict[str, str] = {
+    VOL_REGIME_LOW: "低波",
+    VOL_REGIME_NORMAL: "常态",
+    VOL_REGIME_HIGH: "高波",
+}
+
+
+def volatility_regime_thresholds(brake: Dict[str, Any]) -> Tuple[float, float]:
+    """三档切点：p < low_max → 低波；low_max ≤ p < high_min → 常态；p ≥ high_min → 高波。"""
+    low_max = float(brake.get("regime_low_max", 0.5))
+    high_raw = brake.get("regime_high_min", brake.get("start_percentile", 0.7))
+    high_min = float(high_raw if high_raw is not None else 0.7)
+    low_max = max(0.0, min(1.0, low_max))
+    high_min = max(0.0, min(1.0, high_min))
+    if low_max >= high_min:
+        low_max = max(0.0, high_min - 0.01)
+    return low_max, high_min
+
+
+def classify_volatility_regime(
+    percentile: float,
+    *,
+    low_max: float,
+    high_min: float,
+) -> str:
+    p = float(percentile)
+    if p < low_max:
+        return VOL_REGIME_LOW
+    if p < high_min:
+        return VOL_REGIME_NORMAL
+    return VOL_REGIME_HIGH
+
+
+def risk_scale_for_volatility_regime(
+    regime: str, brake: Optional[Dict[str, Any]] = None
+) -> float:
+    """三档风险仓系数：仅高波档缩仓，系数取自 high_regime_scale（默认 0.5）。"""
+    brake = brake or {}
+    if str(regime or "").lower() == VOL_REGIME_HIGH:
+        try:
+            return max(0.0, min(1.0, float(brake.get("high_regime_scale", 0.5))))
+        except (TypeError, ValueError):
+            return 0.5
+    return 1.0
+
+
+
+@dataclass(frozen=True)
+class VolatilityDaySnapshot:
+    """单日波动重放结果（按收盘索引对齐 closes）."""
+
+    percentile: float
+    raw_regime: str
+    confirmed_regime: str
+    scale: float
+
+
+def replay_volatility_brake(
+    closes: Optional[Sequence[float]],
+    brake: Dict[str, Any],
+) -> List[Optional[VolatilityDaySnapshot]]:
+    """一次 O(n) 重放：每个可算分位的交易日得到确认后档位（检测脚本用，避免按日重复重放）。"""
+    from zstock.strategy_management.sentiment import apply_confirm_days
+
+    series = list(closes or [])
+    n = len(series)
+    out: List[Optional[VolatilityDaySnapshot]] = [None] * n
+    if not brake or not brake.get("enabled", False) or n < 2:
+        return out
+    vol_window = int(brake.get("vol_window", 20) or 20)
+    lookback = int(brake.get("lookback_days", 252) or 252)
+    confirm = max(1, int(brake.get("confirm_days", 5) or 5))
+    low_max, high_min = volatility_regime_thresholds(brake)
+    state = VOL_REGIME_NORMAL
+    count = 0
+    min_end = max(vol_window + 1, 2)
+    for end in range(min_end, n):
+        percentile = vol_percentile(series[: end + 1], vol_window=vol_window, lookback=lookback)
+        if percentile is None:
+            continue
+        raw = classify_volatility_regime(percentile, low_max=low_max, high_min=high_min)
+        if confirm <= 1:
+            state, count = raw, 0
+        else:
+            state, count = apply_confirm_days(state, raw, count, confirm)
+        out[end] = VolatilityDaySnapshot(
+            percentile=float(percentile),
+            raw_regime=raw,
+            confirmed_regime=state,
+            scale=float(risk_scale_for_volatility_regime(state, brake)),
+        )
+    return out
+
+
+def resolve_volatility_brake(
+    closes: Optional[Sequence[float]],
+    brake: Dict[str, Any],
+) -> Tuple[float, str]:
+    """波动刹车：返回 (风险仓缩放系数, 经确认期后的 volatility_regime)。
+
+    当日分位映射为瞬时档位后，按 brake.confirm_days（默认 5，与 market_factors 一致）
+    重放整条收盘序列；连续 N 个交易日指向新档位才真正切换（同灯色 apply_confirm_days）。
+    """
+    if not brake or not brake.get("enabled", False):
+        return 1.0, VOL_REGIME_NORMAL
+    if not closes or len(closes) < 2:
+        return 1.0, VOL_REGIME_NORMAL
+    path = replay_volatility_brake(closes, brake)
+    for end in range(len(path) - 1, -1, -1):
+        snap = path[end]
+        if snap is not None:
+            return snap.scale, snap.confirmed_regime
+    return 1.0, VOL_REGIME_NORMAL
+
+
+
+def normalize_volatility_regime(
+    payload: Dict[str, Any], brake: Optional[Dict[str, Any]] = None
+) -> str:
+    """快照/API：优先读 volatility_regime；兼容旧字段分位或缩仓系数推断。"""
+    raw = str(payload.get("volatility_regime") or "").strip().lower()
+    if raw in VOLATILITY_REGIME_LABELS:
+        return raw
+    brake = brake if brake is not None else {}
+    pct = payload.get("volatility_percentile")
+    if pct is not None:
+        try:
+            low_max, high_min = volatility_regime_thresholds(brake)
+            return classify_volatility_regime(float(pct), low_max=low_max, high_min=high_min)
+        except (TypeError, ValueError):
+            pass
+    for key in ("volatility_scale", "position_scale"):
+        try:
+            s = float(payload.get(key))
+            if s < 1.0 - 1e-6:
+                return VOL_REGIME_HIGH
+        except (TypeError, ValueError):
+            continue
+    return VOL_REGIME_NORMAL
 
 
 def portfolio_vol(series: Sequence[Sequence[float]], weights: Sequence[float]) -> float:
@@ -411,7 +552,6 @@ class MarketBook:
         closes: Optional[Dict[str, Sequence[float]]] = None,
         held: Optional[Iterable[str]] = None,
         params: Optional[dict] = None,
-        style_regime: Optional[str] = None,
     ) -> BookDecision:
         """灯直接对应账户状态。这里不再另算均线锁、回撤锁或一份权重。
 
@@ -426,20 +566,18 @@ class MarketBook:
         grade = str(grade or "yellow").lower()
         if grade not in ("green", "yellow", "red"):
             grade = "yellow"
-        regime = str(style_regime or "neutral").lower()
         state = {"green": "attack", "yellow": "neutral", "red": "defense"}[grade]
         if (
             trade_date == self._last_date
             and self._last is not None
             and grade == self._last.grade
-            and regime == str((self._last.detail or {}).get("style_regime") or "")
         ):
             return self._last
         decision = BookDecision(
             state=state,
             weights=None,
             grade=grade,
-            detail={"style_regime": regime},
+            detail={},
         )
         self._last_date = trade_date
         self._last = decision
@@ -665,14 +803,11 @@ def book_result(
     results["trading_costs"] = costs
     results["position_scale"] = float(results.get("position_scale", 1.0) or 1.0)
     results["force_exit_codes"] = []
-    style = str(results.get("style_regime") or "neutral")
     return {
         "status": "success",
         "trade_date": trade_date,
         "execution_time": datetime.now().astimezone().isoformat(),
         "market_grade": results.get("market_grade"),
-        "style_regime": style,
-        "regime": style,
         "book_state": state,
         "attack_idle": bool(results.get("attack_idle", False)),
         "book_rebalance_skipped": rebalance_skipped,
@@ -693,5 +828,6 @@ def book_result(
         },
         "results": results,
         "position_scale": float(results.get("position_scale", 1.0) or 1.0),
+        "volatility_regime": str(results.get("volatility_regime") or VOL_REGIME_NORMAL),
     }
 

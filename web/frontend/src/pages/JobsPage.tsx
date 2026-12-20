@@ -36,8 +36,8 @@ import {
   type FactorEvalSummary,
   type JobInfo,
   type LightRunResult,
+  type VolatilityRunResult,
   type NightlyStatus,
-  type StyleRunResult,
   type TradingTaskKey,
 } from '../api'
 import {
@@ -81,13 +81,13 @@ function kindLabel(kind: string) {
     'data:ohlcv_index': '同步指数',
     'data:capital_flow': '同步资金流',
     'data:lhb': '同步龙虎榜',
-    'data:precompute': '预计算因子',
-    'data:nightly': '夜跑流水线',
+    'data:precompute': '区间预计算因子',
+    'data:nightly': '区间夜间计算任务（无预计算）',
     'scheduler:nightly': '20:00夜间计算',
     'data:factor_eval': '因子测评',
     'data:overnight_backtest': '隔夜回测',
-    'data:style_detector': '市场风格检测',
-    'data:light_detector': '灯色检测',
+    'data:light_detector': '市场灯色检测',
+    'data:volatility_detector': '市场波动检测',
     'scheduler:premarket': '8:00盘前体检',
     'scheduler:trading/intraday': '盘中任务（含9:15早盘报单/午盘撤挂/盘尾避险）',
     'scheduler:trading/postmarket': '18:00盘后复盘',
@@ -113,18 +113,18 @@ function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
 }
 
-function styleArtifactUrl(runId: string, filename: string) {
-  return `/api/data/style-runs/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`
-}
-
 function lightArtifactUrl(runId: string, filename: string) {
   return `/api/data/light-runs/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`
 }
 
-function regimeLabel(regime: string) {
-  if (regime === 'momentum') return '动量'
-  if (regime === 'reversal') return '反转'
-  if (regime === 'neutral') return '中性'
+function volatilityArtifactUrl(runId: string, filename: string) {
+  return `/api/data/volatility-runs/${encodeURIComponent(runId)}/${encodeURIComponent(filename)}`
+}
+
+function volatilityRegimeLabel(regime: string) {
+  if (regime === 'low') return '低波'
+  if (regime === 'high') return '高波'
+  if (regime === 'normal') return '常态'
   return regime
 }
 
@@ -185,8 +185,8 @@ type TriggerKind =
   | 'nightly'
   | 'factor_eval'
   | 'overnight_backtest'
-  | 'style_detector'
   | 'light_detector'
+  | 'volatility_detector'
   | 'task_premarket'
   | 'task_intraday'
   | 'task_postmarket'
@@ -227,13 +227,15 @@ const TRIGGER_META: Record<
       '从 stockdb 拉取区间内全市场上榜记录（按代码+日期合并买入/卖出/净额）写入 Mongo，供「龙虎榜加分」因子使用；不含机构/游资席位明细。',
   },
   precompute: {
-    title: '预计算因子',
+    title: '区间预计算因子',
     blurb: '按区间滚动计算板块/龙头/合力等因子并落库，供回测与选股直接读。',
   },
   nightly: {
-    title: '按区间跑夜跑流水线',
+    title: '区间夜间计算任务（无预计算）',
     blurb:
-      '与 20:00 夜间计算任务同一套步骤（stockdb 日线/资金流 → 因子预计算），作为异步任务提交，用你选的开始/结束日，结果在下方「异步任务」。',
+      '把所选区间拆成每个交易日，各跑一遍 20:00 夜间计算任务：数据同步、影子账、完整性抽查等全部照常，唯独跳过因子预计算（因子请用「区间预计算因子」单独跑）。作为异步任务提交，结果在下方「异步任务」。',
+    realRunWarning:
+      '会按区间内每个交易日真实跑数据同步与影子账写入（pipeline.lock 互斥），只跳过因子预计算这一步；耗时随交易日数量增长。',
   },
   factor_eval: {
     title: '因子测评',
@@ -247,14 +249,15 @@ const TRIGGER_META: Record<
     needsYearHint: true,
     ignoresRangeStart: true,
   },
-  style_detector: {
-    title: '市场风格检测',
-    blurb: '检测区间内市场风格（动量/反转/中性），可出图。',
-  },
   light_detector: {
-    title: '灯颜色检测',
+    title: '市场灯色检测',
     blurb:
       '逐日重放红/黄/绿灯状态机（和生产 sentiment.py 同一套沪深300收盘相对120日均线+连续确认天数的逻辑），可出图。',
+  },
+  volatility_detector: {
+    title: '市场波动检测',
+    blurb:
+      '逐日重放市场波动三档（低波/常态/高波），与生产 book_regime.volatility_brake 同一套逻辑（含 confirm_days 确认，默认与灯色同为 5 个交易日），可出图。',
   },
   // 「以结束日期为准」的 4 个定时任务：和定时调度器同一套执行体，但不改调度器状态。
   task_premarket: {
@@ -267,10 +270,10 @@ const TRIGGER_META: Record<
   task_intraday: {
     title: '9:15到14:55盘中任务（结束时间）',
     blurb:
-      '把「结束」日期当作执行日，按 9:15 首拍跑一次盘中任务：读该日影子账、同步持仓、轮询券商回报，并走集合竞价报单/补发链路。',
+      '把「结束」日期当作执行日，按 9:15 首拍跑一次盘中任务：读该日影子账、同步持仓、轮询券商回报并落盘中报告；集合竞价报单/补发/撤挂/避险等 QMT 报单步骤一律跳过。',
     endDateOnly: true,
     realRunWarning:
-      '这是真实交易链路：QMT 桥可用时会按所选日期的影子账快照真实报单，不是模拟回放。切勿对历史日期随意重复点。',
+      '补跑已跳过全部 QMT 报单/撤单步骤，不会真实下单；但仍会连桥读取持仓/行情、轮询券商回报，并覆盖所选日期的盘中报告。定时调度器与「立即跑」的下单链路不受影响。',
   },
   task_postmarket: {
     title: '18:00盘后复盘任务（结束时间）',
@@ -284,7 +287,7 @@ const TRIGGER_META: Record<
     blurb:
       '把「结束」日期当作流水线的结束日，按 20:00 定点跑一次六步夜跑流水线（数据同步 → 因子预计算 → 影子账等）；起始日按默认回看天数从结束日回推。',
     endDateOnly: true,
-    realRunWarning: '会真实跑数据同步与影子账写入（pipeline.lock 互斥）；与「按区间跑夜跑流水线」的区别是这里只认结束日。',
+    realRunWarning: '会真实跑数据同步与影子账写入（pipeline.lock 互斥）；与「区间夜间计算任务（无预计算）」的区别是这里只认结束日、且包含因子预计算。',
   },
 }
 
@@ -300,8 +303,8 @@ export default function JobsPage() {
   const [evals, setEvals] = useState<FactorEvalSummary[]>([])
   const [evalDetail, setEvalDetail] = useState<FactorEvalDoc | null>(null)
   const [jobDetail, setJobDetail] = useState<JobInfo | null>(null)
-  const [styleFallback, setStyleFallback] = useState<StyleRunResult | null>(null)
   const [lightFallback, setLightFallback] = useState<LightRunResult | null>(null)
+  const [volFallback, setVolFallback] = useState<VolatilityRunResult | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [start, setStart] = useState(init.start)
@@ -449,7 +452,7 @@ export default function JobsPage() {
       base.skip_eval = false
       base.eval_year = Number(rangeEnd.slice(0, 4)) || new Date().getFullYear()
     }
-    if (kind === 'style_detector' || kind === 'light_detector') {
+    if (kind === 'light_detector' || kind === 'volatility_detector') {
       base.plot = true
     }
     return base
@@ -607,7 +610,7 @@ export default function JobsPage() {
   // 7 个定时任务同一做法：任务收口写 output/<key>/<交易日>.md，状态接口
   // 统一返回 latest_report，卡片统一折叠展示（盘前/夜跑卡片见下方各自 Collapse）。
   const reportLabels: Partial<Record<TradingTaskKey, string>> = {
-    intraday: '最近一份盘中报告（含 9:15 集合竞价报单概要；集合竞价明细见 output/morning/、午盘撤挂见 output/noon/）',
+    intraday: '最近一份盘中报告',
     postmarket: '最近一份复盘报告',
   }
 
@@ -695,10 +698,12 @@ export default function JobsPage() {
             typeof result.backtest_id === 'string' ? result.backtest_id : ''
           const runId = typeof result.run_id === 'string' ? result.run_id : ''
           const isLight = j.kind === 'data:light_detector'
-          const counts = asRecord(isLight ? result.grade_counts : result.regime_counts)
+          const isVol = j.kind === 'data:volatility_detector'
+          const counts = asRecord(result.grade_counts)
+          const regimeCounts = asRecord(result.regime_counts)
           const latest = asRecord(result.latest)
           const hasDetectorRunId =
-            j.kind === 'data:style_detector' || j.kind === 'data:light_detector'
+            j.kind === 'data:light_detector' || j.kind === 'data:volatility_detector'
           if (
             !evalId &&
             !backtestId &&
@@ -741,15 +746,16 @@ export default function JobsPage() {
                   </Button>
                 </>
               )}
-              {runId && !isLight && (
+              {runId && isVol && (
                 <>
                   <Text style={{ fontSize: 12 }}>
-                    动量 {Number(counts.momentum) || 0} · 反转 {Number(counts.reversal) || 0} · 中性{' '}
-                    {Number(counts.neutral) || 0}
+                    低波 {Number(regimeCounts.low) || 0} · 常态 {Number(regimeCounts.normal) || 0} · 高波{' '}
+                    {Number(regimeCounts.high) || 0}
                   </Text>
-                  {typeof latest.regime === 'string' && (
+                  {typeof latest.volatility_regime === 'string' && (
                     <Text type="secondary" style={{ fontSize: 12 }}>
-                      末日 {String(latest.trade_date || '')} · {regimeLabel(latest.regime)}
+                      末日 {String(latest.trade_date || '')} ·{' '}
+                      {volatilityRegimeLabel(String(latest.volatility_regime))}
                     </Text>
                   )}
                   <Button type="link" size="small" style={{ padding: 0 }} onClick={() => setJobDetail(j)}>
@@ -905,28 +911,8 @@ export default function JobsPage() {
   ]
 
   const jobResult = asRecord(jobDetail?.result)
-  const isStyleJob = jobDetail?.kind === 'data:style_detector'
   const isLightJob = jobDetail?.kind === 'data:light_detector'
-  // 2026-12-11 新增灯色检测后发现：styleRunId 之前只看 jobResult.run_id
-  // 存不存在，不管当前打开的是哪种任务——灯色检测的结果里也有 run_id，
-  // 打开一个灯色任务的详情会被这段误判成风格检测，拿 regime_counts（当然
-  // 取不到）去渲染，还会去请求根本不存在的 style_detection.csv/png（灯色
-  // 任务目录下只有 light_detection.csv/png）。这里按 jobDetail.kind 显式
-  // 分开两套，不再靠"有没有 run_id"这个两边都满足的弱信号区分。
-  const styleMerged = {
-    ...asRecord(styleFallback),
-    ...jobResult,
-  }
-  const styleRunId = isStyleJob
-    ? (typeof jobResult.run_id === 'string' && jobResult.run_id) ||
-      (typeof styleFallback?.run_id === 'string' ? styleFallback.run_id : '')
-    : ''
-  const styleCounts = asRecord(styleMerged.regime_counts)
-  const styleLatest = asRecord(styleMerged.latest)
-  const stylePreview = Array.isArray(styleMerged.preview)
-    ? (styleMerged.preview as Record<string, unknown>[])
-    : []
-
+  const isVolJob = jobDetail?.kind === 'data:volatility_detector'
   const lightMerged = {
     ...asRecord(lightFallback),
     ...jobResult,
@@ -940,30 +926,19 @@ export default function JobsPage() {
   const lightPreview = Array.isArray(lightMerged.preview)
     ? (lightMerged.preview as Record<string, unknown>[])
     : []
-
-  useEffect(() => {
-    if (!isStyleJob) {
-      setStyleFallback(null)
-      return
-    }
-    const result = asRecord(jobDetail?.result)
-    if (typeof result.run_id === 'string' && result.run_id) {
-      setStyleFallback(null)
-      return
-    }
-    let alive = true
-    void (async () => {
-      try {
-        const latest = await api.latestStyleRun()
-        if (alive) setStyleFallback(latest)
-      } catch {
-        if (alive) setStyleFallback(null)
-      }
-    })()
-    return () => {
-      alive = false
-    }
-  }, [jobDetail, isStyleJob])
+  const volMerged = {
+    ...asRecord(volFallback),
+    ...jobResult,
+  }
+  const volRunId = isVolJob
+    ? (typeof jobResult.run_id === 'string' && jobResult.run_id) ||
+      (typeof volFallback?.run_id === 'string' ? volFallback.run_id : '')
+    : ''
+  const volCounts = asRecord(volMerged.regime_counts)
+  const volLatest = asRecord(volMerged.latest)
+  const volPreview = Array.isArray(volMerged.preview)
+    ? (volMerged.preview as Record<string, unknown>[])
+    : []
 
   useEffect(() => {
     if (!isLightJob) {
@@ -988,6 +963,30 @@ export default function JobsPage() {
       alive = false
     }
   }, [jobDetail, isLightJob])
+
+  useEffect(() => {
+    if (!isVolJob) {
+      setVolFallback(null)
+      return
+    }
+    const result = asRecord(jobDetail?.result)
+    if (typeof result.run_id === 'string' && result.run_id) {
+      setVolFallback(null)
+      return
+    }
+    let alive = true
+    void (async () => {
+      try {
+        const latest = await api.latestVolatilityRun()
+        if (alive) setVolFallback(latest)
+      } catch {
+        if (alive) setVolFallback(null)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [jobDetail, isVolJob])
 
   return (
     <div className="page-stack">
@@ -1222,7 +1221,7 @@ export default function JobsPage() {
       {([
         {
           key: 'intraday' as const,
-          title: '9:15到14:55盘中任务（含早盘报单/盘尾避险）',
+          title: '9:15到14:55盘中任务',
           blurb:
             '09:15~14:55 每分钟一拍，原 9:15 早盘与 14:56 盘尾任务均已并入。9:15~9:25 首拍读影子账校验 signal，开盘集合竞价宽价报单（卖报跌停、买报涨停，按开盘价成交；现金不足的买单只落库 created）。9:25 首拍补发第一批（静默期预埋）、9:30 补第二批并核对进柜台，之后按权重补发至 11:30。9:30 起浮盈保护。14:00~14:55 首拍午盘撤挂（报告 output/noon/）；14:55 末拍盘尾避险（撤全部未成交单 + 全现金买 511090）。集合竞价明细见 output/morning/。',
         },
@@ -1421,7 +1420,7 @@ export default function JobsPage() {
           showIcon
           style={{ marginBottom: 12 }}
           title="先选区间，再点按钮；每次提交前会弹出确认。"
-          description="同步 / 预计算 / 流水线 / 测评 / 风格检测都会带上这里的开始与结束日；下方 4 个「（结束时间）」按钮只使用「结束」日期。定时调度的「立即跑」不受此项影响。重任务（同步/夜跑/测评等）最多 2 个同时执行：超过的会显示 queued 排队，拿到并发名额后才变 running。"
+          description="同步 / 预计算 / 流水线 / 测评 / 灯色检测都会带上这里的开始与结束日；下方 4 个「（结束时间）」按钮只使用「结束」日期。定时调度的「立即跑」不受此项影响。重任务（同步/夜跑/测评等）最多 2 个同时执行：超过的会显示 queued 排队，拿到并发名额后才变 running。"
         />
         <Space wrap align="end" style={{ marginBottom: 16 }}>
           <Form.Item label="开始" style={{ marginBottom: 0 }}>
@@ -1526,7 +1525,7 @@ export default function JobsPage() {
               </Paragraph>
               <Space orientation="vertical" style={{ width: '100%' }}>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('precompute')}>
-                  预计算因子
+                  区间预计算因子
                 </Button>
                 <Button
                   block
@@ -1534,7 +1533,7 @@ export default function JobsPage() {
                   disabled={!!busy}
                   onClick={() => confirmTrigger('nightly')}
                 >
-                  按区间跑夜跑流水线
+                  区间夜间计算任务（无预计算）
                 </Button>
 
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('task_premarket')}>
@@ -1569,11 +1568,11 @@ export default function JobsPage() {
                 >
                   隔夜回测（跳过网格）
                 </Button>
-                <Button block disabled={!!busy} onClick={() => confirmTrigger('style_detector')}>
-                  市场风格检测
-                </Button>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('light_detector')}>
-                  灯颜色检测
+                  市场灯色检测
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('volatility_detector')}>
+                  市场波动检测
                 </Button>
               </Space>
             </Card>
@@ -1800,100 +1799,10 @@ export default function JobsPage() {
               </div>
             )}
 
-            {styleRunId && (
-              <>
-                <Divider style={{ margin: '12px 0' }} />
-                <Text strong>风格检测结果</Text>
-                {!jobResult.run_id && styleFallback?.run_id && (
-                  <Alert
-                    type="info"
-                    showIcon
-                    style={{ margin: '8px 0' }}
-                    title="该任务未回传产物路径，已加载磁盘上最近一次风格检测结果。"
-                  />
-                )}
-                <div className="kv-row">
-                  <Text type="secondary">区间</Text>
-                  <Text code>
-                    {String(styleMerged.start || '—')} ~ {String(styleMerged.end || '—')}
-                  </Text>
-                </div>
-                <div className="kv-row">
-                  <Text type="secondary">统计</Text>
-                  <Text>
-                    动量 {Number(styleCounts.momentum) || 0} · 反转{' '}
-                    {Number(styleCounts.reversal) || 0} · 中性 {Number(styleCounts.neutral) || 0}（共{' '}
-                    {Number(styleMerged.total_days) || 0} 天）
-                  </Text>
-                </div>
-                {typeof styleLatest.regime === 'string' && (
-                  <div className="kv-row">
-                    <Text type="secondary">末日风格</Text>
-                    <Text>
-                      {String(styleLatest.trade_date || '')} · {regimeLabel(String(styleLatest.regime))}
-                    </Text>
-                  </div>
-                )}
-                <Space wrap style={{ margin: '8px 0 12px' }}>
-                  <Button href={styleArtifactUrl(styleRunId, 'style_detection.csv')} target="_blank">
-                    下载 CSV
-                  </Button>
-                  {Boolean(styleMerged.plot_name) && (
-                    <Button
-                      type="primary"
-                      href={styleArtifactUrl(styleRunId, 'style_detection.png')}
-                      target="_blank"
-                    >
-                      打开图表
-                    </Button>
-                  )}
-                </Space>
-                {Boolean(styleMerged.plot_name) && (
-                  <img
-                    src={styleArtifactUrl(styleRunId, 'style_detection.png')}
-                    alt="style detection"
-                    style={{
-                      width: '100%',
-                      borderRadius: 8,
-                      border: '1px solid #eef2f7',
-                      background: '#fff',
-                    }}
-                  />
-                )}
-                {stylePreview.length > 0 && (
-                  <Table
-                    size="small"
-                    style={{ marginTop: 12 }}
-                    rowKey={(row) => String(row.trade_date)}
-                    pagination={false}
-                    dataSource={stylePreview}
-                    columns={[
-                      { title: '日期', dataIndex: 'trade_date', width: 120 },
-                      {
-                        title: '风格',
-                        dataIndex: 'regime',
-                        render: (v: string) => regimeLabel(String(v || '')),
-                      },
-                      {
-                        title: 'volume_gap',
-                        dataIndex: 'volume_gap',
-                        render: (v) => <Text code>{fmtCell(v)}</Text>,
-                      },
-                      {
-                        title: 'strength',
-                        dataIndex: 'strength',
-                        render: (v) => <Text code>{fmtCell(v)}</Text>,
-                      },
-                    ]}
-                  />
-                )}
-              </>
-            )}
-
             {lightRunId && (
               <>
                 <Divider style={{ margin: '12px 0' }} />
-                <Text strong>灯色检测结果</Text>
+                <Text strong>市场灯色检测结果</Text>
                 {!jobResult.run_id && lightFallback?.run_id && (
                   <Alert
                     type="info"
@@ -1977,6 +1886,93 @@ export default function JobsPage() {
                       {
                         title: 'score',
                         dataIndex: 'score',
+                        render: (v) => <Text code>{fmtCell(v)}</Text>,
+                      },
+                    ]}
+                  />
+                )}
+              </>
+            )}
+
+            {volRunId && (
+              <>
+                <Divider style={{ margin: '12px 0' }} />
+                <Text strong>市场波动检测结果</Text>
+                {!jobResult.run_id && volFallback?.run_id && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ margin: '8px 0' }}
+                    title="该任务未回传产物路径，已加载磁盘上最近一次市场波动检测结果。"
+                  />
+                )}
+                <div className="kv-row">
+                  <Text type="secondary">区间</Text>
+                  <Text code>
+                    {String(volMerged.start || '—')} ~ {String(volMerged.end || '—')}
+                  </Text>
+                </div>
+                <div className="kv-row">
+                  <Text type="secondary">统计</Text>
+                  <Text>
+                    低波 {Number(volCounts.low) || 0} · 常态 {Number(volCounts.normal) || 0} · 高波{' '}
+                    {Number(volCounts.high) || 0}（共 {Number(volMerged.total_days) || 0} 天）
+                  </Text>
+                </div>
+                {typeof volLatest.volatility_regime === 'string' && (
+                  <div className="kv-row">
+                    <Text type="secondary">末日档位</Text>
+                    <Text>
+                      {String(volLatest.trade_date || '')} ·{' '}
+                      <Tag style={{ marginLeft: 4 }}>
+                        {volatilityRegimeLabel(String(volLatest.volatility_regime))}
+                      </Tag>
+                    </Text>
+                  </div>
+                )}
+                <Space wrap style={{ margin: '8px 0 12px' }}>
+                  <Button href={volatilityArtifactUrl(volRunId, 'volatility_detection.csv')} target="_blank">
+                    下载 CSV
+                  </Button>
+                  {Boolean(volMerged.plot_name) && (
+                    <Button
+                      type="primary"
+                      href={volatilityArtifactUrl(volRunId, 'volatility_detection.png')}
+                      target="_blank"
+                    >
+                      打开图表
+                    </Button>
+                  )}
+                </Space>
+                {Boolean(volMerged.plot_name) && (
+                  <img
+                    src={volatilityArtifactUrl(volRunId, 'volatility_detection.png')}
+                    alt="volatility detection"
+                    style={{
+                      width: '100%',
+                      borderRadius: 8,
+                      border: '1px solid #eef2f7',
+                      background: '#fff',
+                    }}
+                  />
+                )}
+                {volPreview.length > 0 && (
+                  <Table
+                    size="small"
+                    style={{ marginTop: 12 }}
+                    rowKey={(row) => String(row.trade_date)}
+                    pagination={false}
+                    dataSource={volPreview}
+                    columns={[
+                      { title: '日期', dataIndex: 'trade_date', width: 120 },
+                      {
+                        title: '档位',
+                        dataIndex: 'volatility_regime',
+                        render: (v: string) => <Tag>{volatilityRegimeLabel(String(v || ''))}</Tag>,
+                      },
+                      {
+                        title: 'risk_scale',
+                        dataIndex: 'risk_scale',
                         render: (v) => <Text code>{fmtCell(v)}</Text>,
                       },
                     ]}

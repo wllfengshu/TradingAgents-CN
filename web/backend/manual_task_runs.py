@@ -8,8 +8,8 @@ next_run / state 文件），只是把同一套执行体按指定交易日跑一
 自己的定点时间（8:00 盘前体检 / 9:15 盘中首拍 / 18:00 盘后复盘 / 20:00 夜跑），
 影子账、今日委托、报告、日结摘要与对账落库都按这一天取数。开始日期不参与。
 
-注意：盘中任务和夜跑流水线都是真实链路（QMT 桥可用时会真实下单/写影子账），
-不是模拟回放；确认弹窗里已明确提示。
+注意：除盘中补跑已跳过 QMT 报单外，其余仍是真实链路（盘后会写订单回写与
+日结对账、夜跑会写影子账、盘前会推企微），不是模拟回放；确认弹窗里已明确提示。
 """
 from __future__ import annotations
 
@@ -77,14 +77,23 @@ def _run_premarket(now: datetime) -> Dict[str, Any]:
     _load_project_env()
     cfg = premarket_review._load_config()
     with event_source("premarket_review"):
-        return premarket_review._run_collected(cfg, now, use_llm=True, push=True)
+        # backfill=True：跳过实时快讯/QMT ping，避免运行时刻的数据混进历史日结论。
+        return premarket_review._run_collected(
+            cfg, now, use_llm=True, push=True, backfill=True
+        )
 
 
 def _run_intraday(now: datetime) -> Dict[str, Any]:
-    """9:15~14:55 盘中任务：run(now=...) 本来就支持指定时刻，跑一拍（9:15 首拍）。"""
+    """9:15~14:55 盘中任务：run(now=...) 本来就支持指定时刻，跑一拍（9:15 首拍）。
+
+    补跑用 skip_qmt_orders=True 跳过全部报单/撤单步骤：9:15 集合竞价照常按目标日
+    影子账生成调仓订单并以 created 落库 MongoDB（qmt_submitted=false / source=backfill
+    标记供盘后对账识别），但绝不向 QMT 桥报单；风控卖出/补发/撤挂/盘尾避险整段跳过。
+    定时调度器与「立即跑」无参调用 intraday_0930.run()，默认不跳过，下单链路不受影响。
+    """
     from web.backend.job_scripts import intraday_0930
 
-    return intraday_0930.run(now=now)
+    return intraday_0930.run(now=now, skip_qmt_orders=True)
 
 
 def _run_postmarket(now: datetime) -> Dict[str, Any]:
@@ -152,4 +161,21 @@ async def run_manual_task(action: str, day: str) -> Dict[str, Any]:
     if action == "task_nightly":
         out["start"] = detail.get("start")
         out["end"] = detail.get("end")
+    if action == "task_intraday":
+        # 盘中 result 的 status=ok 只代表"这一拍走完"，9:15 集合竞价报单是
+        # 单独的子结果，失败时不会改外层 status。若只记 status/message（空），
+        # 页面会显示任务完成但当日没有订单，且完全没有线索。这里把关键收口
+        # 摘要进 job.result，失败时给出明确文案。
+        auction = detail.get("morning_auction") or {}
+        out["orders_submitted"] = int(detail.get("orders_submitted") or 0)
+        out["auction_status"] = auction.get("status")
+        # 补跑只落库不报单：把生成并落库的订单数带出来，避免页面看到 0 委托
+        # 就误以为「没跑出数据」。真实报单路径不产生这个字段。
+        generated = int(auction.get("orders_generated") or detail.get("orders_generated") or 0)
+        if generated:
+            out["orders_generated"] = generated
+        if auction.get("status") == "error" and not out["message"]:
+            out["message"] = (
+                f"9:15 集合竞价报单失败：{auction.get('error') or '未知原因'}"
+            )[:240]
     return out

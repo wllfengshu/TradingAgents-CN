@@ -261,9 +261,9 @@ async def test_get_active_factors_and_caches(monkeypatch):
     pipe.config = {"factors": {}, "final_score": {}}
     monkeypatch.setattr(
         "zstock.strategy_management.pipeline.resolve_active_factors",
-        lambda cfg, regime, grade=None: {"sector": ["a"]},
+        lambda cfg, regime=None, grade=None: {"sector": ["a"]},
     )
-    assert pipe._get_active_factors("neutral") == {"sector": ["a"]}
+    assert pipe._get_active_factors() == {"sector": ["a"]}
 
     pipe._query_service = SimpleNamespace(
         get_all_stocks=AsyncMock(return_value=([{"code": "1"}], None)),

@@ -16,7 +16,6 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SHADOW_DIR = PROJECT_ROOT / "zstock" / "strategy_management" / "script" / "output" / "shadow"
 NIGHTLY_STATE_PATH = (
     PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly" / "scheduler_state.json"
 )
@@ -76,28 +75,18 @@ def label_day_after_signal_day(signal_day: str) -> str:
 
 
 def load_shadow_payload_for_date(trade_date: str) -> Dict[str, Any]:
-    """按交易日读 shadow/{trade_date}.json；不存在或解析失败返回空 dict。"""
-    day = str(trade_date or "").strip()[:10]
-    if not day:
-        return {}
-    if not SHADOW_DIR.is_dir():
-        return {}
-    path = SHADOW_DIR / f"{day}.json"
-    if not path.is_file():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.warning("读取影子账 %s 失败: %s", path.name, e)
-        return {}
+    """按交易日从 MongoDB 读影子账快照；不存在或异常返回空 dict。"""
+    from zstock.data_management import shadow_store
+
+    return shadow_store.load_snapshot(trade_date)
 
 
 def collect_target_positions(
     *, required_trade_date: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """影子账快照。盘前/早盘传 required_trade_date=当天（与夜跑落盘标签一致），缺文件则失败。
+    """影子账快照。盘前/早盘传 required_trade_date=当天（与夜跑落库标签一致），缺快照则失败。
 
-    未指定 required 时仍读「最新」文件（兼容其它调用方），并给出 stale_days。
+    未指定 required 时仍读 MongoDB 里「最新」的一份（兼容其它调用方），并给出 stale_days。
     """
     out: Dict[str, Any] = {
         "available": False,
@@ -105,26 +94,24 @@ def collect_target_positions(
         "signal_trade_date": None,
         "market_grade": None,
         "book_state": None,
-        "regime": None,
+        "volatility_regime": None,
         "holdings": [],
         "stale_days": None,
         "error": None,
         "required_trade_date": required_trade_date,
     }
-    if not SHADOW_DIR.is_dir():
-        out["error"] = f"影子账目录不存在: {SHADOW_DIR}"
-        return out
+    from zstock.data_management import shadow_store
 
     if required_trade_date:
         day = str(required_trade_date).strip()[:10]
         payload = load_shadow_payload_for_date(day)
         if not payload:
-            out["error"] = f"缺少 {day} 的影子账快照 shadow/{day}.json（需先成功跑 20:00 夜跑）"
+            out["error"] = f"缺少 {day} 的影子账快照（MongoDB，需先成功跑 20:00 夜跑）"
             return out
         trade_date = str(payload.get("trade_date") or day)[:10]
         if trade_date != day:
             out["error"] = (
-                f"影子账文件 {day}.json 内 trade_date={trade_date}，与要求的 {day} 不一致"
+                f"影子账快照 {day} 内 trade_date={trade_date}，与要求的 {day} 不一致"
             )
             return out
         out.update(
@@ -134,25 +121,19 @@ def collect_target_positions(
                 "signal_trade_date": str(payload.get("signal_trade_date") or "")[:10] or None,
                 "market_grade": payload.get("market_grade"),
                 "book_state": payload.get("book_state"),
-                "regime": payload.get("regime"),
+                "volatility_regime": payload.get("volatility_regime"),
                 "holdings": payload.get("holdings") or [],
                 "stale_days": 1,
             }
         )
         return out
 
-    files = sorted(SHADOW_DIR.glob("*.json"), key=lambda p: p.name)
-    if not files:
-        out["error"] = "影子账目录里没有任何快照文件"
-        return out
-    latest = files[-1]
-    try:
-        payload = json.loads(latest.read_text(encoding="utf-8"))
-    except Exception as e:
-        out["error"] = f"读取 {latest.name} 失败: {e}"
+    payload = shadow_store.latest_snapshot()
+    if not payload:
+        out["error"] = "影子账（MongoDB）里没有任何快照"
         return out
 
-    trade_date = str(payload.get("trade_date") or latest.stem)
+    trade_date = str(payload.get("trade_date") or "")
     try:
         d = datetime.strptime(trade_date[:10], "%Y-%m-%d")
         stale_days = (datetime.now().date() - d.date()).days
@@ -166,7 +147,7 @@ def collect_target_positions(
             "signal_trade_date": str(payload.get("signal_trade_date") or "")[:10] or None,
             "market_grade": payload.get("market_grade"),
             "book_state": payload.get("book_state"),
-            "regime": payload.get("regime"),
+            "volatility_regime": payload.get("volatility_regime"),
             "holdings": payload.get("holdings") or [],
             "stale_days": stale_days,
         }
@@ -450,12 +431,30 @@ def _tail_bridge_errors(
     }
 
 
-def collect_news(limit: int = 20) -> Dict[str, Any]:
+# 按结束日期补跑历史交易日时，调度状态文件是「单份最新快照」，不能当成
+# 目标日的历史事实；盘前/盘后 prompt 都显式声明这一点，避免 AI 用它下结论。
+BACKFILL_STATE_NOTE = (
+    "- 注：调度状态文件为单份最新快照，last_run 可能晚于目标交易日，"
+    "仅作参考，不用于判断目标日是否执行。"
+)
+
+
+def collect_news(limit: int = 20, *, backfill: bool = False) -> Dict[str, Any]:
     """财经快讯：用 akshare 东方财富全球财经快讯（免费、不用 key，国内外都有）。
 
     这是国际国内新闻局势这块最省事的免费来源；以后要换更专业的新闻/搜索 API
     （比如 Tavily/博查），只用换这个函数的实现，调用方不用动。
+
+    backfill=True（补跑历史交易日）时直接跳过：该数据源只有「最新」快讯，
+    把运行当天的快讯塞进历史日复盘属于前视偏差，比缺这块数据更坏。
     """
+    if backfill:
+        return {
+            "available": False,
+            "skipped": True,
+            "error": "补跑历史日不采集实时快讯（akshare 仅提供最新快讯，避免前视偏差）",
+            "items": [],
+        }
     try:
         import akshare as ak
     except ImportError as e:

@@ -28,7 +28,7 @@ def _enrich_row(item: Dict[str, Any]) -> Dict[str, Any]:
         out.setdefault("definition", "")
         out.setdefault("inputs", [])
         out.setdefault("outputs", [])
-    # 因子库 UI 不再按动量/反转分栏；保留字段但前端忽略
+    # regimes 字段保留兼容旧元数据；UI 使用扁平 active_factors
     out.setdefault("regimes", [])
     return out
 

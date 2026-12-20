@@ -221,9 +221,7 @@ def _load_strategy_summary() -> List[str]:
         f"  coop: {cfg.get('cooperative_force', {}).get('threshold_pct', '?')}",
         # 2026-12-12：market_overlay 已删除（从未在生产里真正生效，见
         # strategy_params.json 里的 _comment_market_overlay_removed）；
-        # 改成打印真正生效的 book_regime.equity_scale.style 黄灯仓位系数。
-        f"  neutral_yellow_scale: {(cfg.get('book_regime', {}).get('equity_scale', {}).get('light') or {}).get('yellow', '?')}"
-        f"×{(cfg.get('book_regime', {}).get('equity_scale', {}).get('style') or {}).get('neutral', '?')}",
+        f"  risk_cap: {(cfg.get('book_regime', {}).get('equity_scale', {}) or {}).get('cap', '?')}",
     ]
 
 

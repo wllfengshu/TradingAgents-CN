@@ -15,7 +15,7 @@ import {
 } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { api, type ReconciliationDoc } from '../api'
+import { api, type ReconciliationDoc, type ReconciliationOrderItem } from '../api'
 import { formatDateTime } from '../datetime'
 
 const { Text, Paragraph } = Typography
@@ -30,6 +30,7 @@ type UnfilledRow = {
   price?: number
   reject_reason?: string
 }
+type OrderItemRow = ReconciliationOrderItem
 
 function rec(value: unknown): Dict {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Dict) : {}
@@ -112,6 +113,33 @@ const UNFILLED_COLUMNS: ColumnsType<UnfilledRow> = [
   { title: '拒单原因', dataIndex: 'reject_reason', key: 'reject_reason', ellipsis: true, render: (v) => str(v) },
 ]
 
+const ORDER_ITEM_COLUMNS: ColumnsType<OrderItemRow> = [
+  { title: 'order_id', dataIndex: 'order_id', key: 'order_id', width: 210, render: (v) => <Text code>{str(v)}</Text> },
+  { title: '代码', dataIndex: 'stock_code', key: 'stock_code', width: 110, render: (v) => <Text code>{str(v)}</Text> },
+  {
+    title: '方向', dataIndex: 'direction', key: 'direction', width: 84,
+    render: (v) => {
+      const d = str(v)
+      const color = d === 'buy' ? 'error' : d === 'sell' ? 'success' : 'default'
+      const label = d === 'buy' ? '买入' : d === 'sell' ? '卖出' : d
+      return <Tag color={color}>{label}</Tag>
+    },
+  },
+  { title: '委托量', dataIndex: 'volume', key: 'volume', width: 100, render: (v) => (num(v) === null ? '—' : String(v)) },
+  { title: '委托价', dataIndex: 'price', key: 'price', width: 100, render: (v) => (num(v) === null ? '—' : num(v)!.toFixed(3)) },
+  { title: '成交量', dataIndex: 'filled_volume', key: 'filled_volume', width: 100, render: (v) => (num(v) === null ? '—' : String(v)) },
+  { title: '成交价', dataIndex: 'filled_price', key: 'filled_price', width: 100, render: (v) => (num(v) === null ? '—' : num(v)!.toFixed(3)) },
+  {
+    title: '状态', dataIndex: 'status', key: 'status', width: 110,
+    render: (v) => {
+      const label = ORDER_STATUS_LABELS[str(v)]
+      return label ? <Tag color={label.color}>{label.text}</Tag> : <Tag>{str(v)}</Tag>
+    },
+  },
+  { title: '下单时间', dataIndex: 'created_at', key: 'created_at', width: 175, render: (v) => formatDateTime(v) || '—' },
+  { title: '拒单原因', dataIndex: 'reject_reason', key: 'reject_reason', ellipsis: true, render: (v) => str(v) },
+]
+
 function ReasonTags({ map, empty, labels, unit = '笔' }: {
   map: Record<string, unknown>
   empty: string
@@ -159,6 +187,7 @@ function Body({ doc }: { doc: ReconciliationDoc }) {
     : { color: 'default', text: 'AI 未分析' }
   const diffRows = arr<DiffRow>(tracking.rows)
   const unfilled = arr<UnfilledRow>(doc.orders_unfilled_or_failed)
+  const orderItems = arr<OrderItemRow>(orders.items)
   const issues = arr<string>(analysis.issues)
   const failed = String(doc.status || '').toLowerCase() === 'error'
   const degraded = failed ? null : degradedReason(doc)
@@ -228,6 +257,22 @@ function Body({ doc }: { doc: ReconciliationDoc }) {
             )}
           </Space>
         )}
+      </div>
+
+      <div>
+        <Space style={{ marginBottom: 8 }}>
+          <Text strong>当日委托明细</Text>
+          <Text type="secondary">{orderItems.length} 笔 · 与影子账目标对照</Text>
+        </Space>
+        <Table
+          rowKey={(r, i) => String(r.order_id ?? i)}
+          size="small"
+          pagination={false}
+          columns={ORDER_ITEM_COLUMNS}
+          dataSource={orderItems}
+          scroll={{ x: 'max-content' }}
+          locale={{ emptyText: '当日无逐笔委托明细（含补跑 created 单）' }}
+        />
       </div>
 
       <div>
@@ -331,7 +376,7 @@ export default function ReconciliationCard() {
   return (
     <Card
       className="panel-card"
-      title="日结对账（18:00 盘后复盘）"
+      title="日结对账"
       extra={
         <Space>
           <Select

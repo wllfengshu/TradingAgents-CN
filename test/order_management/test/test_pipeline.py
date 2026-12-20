@@ -156,6 +156,86 @@ async def test_broker_positions_none_stops(target_holdings, real_price_map, fake
     assert out["status"] == "failed"
 
 
+@pytest.mark.asyncio
+async def test_backfill_generates_orders_without_broker_submit(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """补跑 dry-run：订单照常生成并以 created 落库（带 qmt_submitted=False 标记），
+    但一步都不向 QMT 报单，也不做账户/持仓/对账。"""
+    gen = OrderGenerator()
+    exe = XtQuantExecutor(
+        qmt_util=FakeQMT(real_price_map, positions=[], capital=initial_capital),
+    )
+    exe._db_service = fake_db
+    pipe = OrderManagementPipeline(
+        order_generator=gen,
+        xtquant_executor=exe,
+        trade_settlement=TradeSettlement(),
+        execution_strategy=ExecutionStrategy(twap_interval_seconds=0, settle_poll_rounds=0),
+        database_service=fake_db,
+        submit_to_broker=False,
+    )
+    submitted = []
+    async def _no_submit(order):  # pragma: no cover - 真被调用说明 dry-run 失效
+        submitted.append(order)
+        return 1
+    exe.submit_order = _no_submit
+
+    out = await pipe.execute_full_pipeline(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "success"
+    assert out["submission_skipped"] is True
+    stats = out["statistics"]
+    assert stats["orders_generated"] >= 1
+    assert stats["orders_submitted"] == 0
+    assert stats["reconciliation_status"] == "skipped"
+    assert submitted == [], "补跑绝不调用 submit_order"
+    assert fake_db.store, "补跑必须把生成的订单落库"
+    for doc in fake_db.store.values():
+        assert doc["status"] == "created"
+        assert doc["qmt_submitted"] is False
+        assert doc["source"] == "backfill"
+        assert doc["trade_date"] == "2024-01-02"
+        assert doc["filled_volume"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pipeline_refuses_submit_when_persist_fails(
+    target_holdings, real_price_map, fake_db, initial_capital
+):
+    """落库失败时拒绝提交：绝不能出现"没有记账却已报单"的委托。"""
+    pipe = _pipe(real_price_map, fake_db, capital=initial_capital)
+    pipe._suppress_failure_alerts = True  # 失败是预期内的，不发企微告警
+    submitted = []
+    async def _no_submit(order):  # pragma: no cover - 真被调用说明防线失效
+        submitted.append(order)
+        return 1
+    pipe._xtquant_executor.submit_order = _no_submit
+
+    async def _failed_persist(orders, db, *, extra_fields=None):
+        return False
+    pipe._order_generator.persist_orders = _failed_persist
+
+    out = await pipe.execute_full_pipeline(
+        target_holdings,
+        current_positions=pd.DataFrame(),
+        trade_date="2024-01-02",
+        price_map=real_price_map,
+        total_capital=initial_capital,
+        strategy="twap_buy",
+    )
+    assert out["status"] == "failed"
+    assert "落库失败" in out["error"]
+    assert out["statistics"]["orders_submitted"] == 0
+    assert submitted == [], "落库失败时一步都不能向 QMT 报单"
+
+
 def test_default_ctor_uses_injected_deps(monkeypatch, real_price_map, fake_db):
     monkeypatch.setattr(
         "zstock.order_management.pipeline.OrderGenerator",

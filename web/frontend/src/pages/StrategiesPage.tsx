@@ -5,7 +5,7 @@ import { DeleteOutlined, PlusOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { api, type StrategySummary } from '../api'
 import { formatDateTime } from '../datetime'
-import { LAYER_LABEL } from '../components/FactorPicker'
+import { LIBRARY_LAYER_LABEL } from '../components/FactorPicker'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -25,7 +25,7 @@ function layerBrief(s: StrategySummary): string {
     .map(([layer, regimes]) => {
       const vals = Object.values(regimes).map((c) => Number(c) || 0)
       const n = vals.length ? Math.max(...vals) : 0
-      return `${LAYER_LABEL[layer as keyof typeof LAYER_LABEL] || layer} ${n}`
+      return `${LIBRARY_LAYER_LABEL[layer as keyof typeof LIBRARY_LAYER_LABEL] || layer} ${n}`
     })
     .join(' · ')
 }

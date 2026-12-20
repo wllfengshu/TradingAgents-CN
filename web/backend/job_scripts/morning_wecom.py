@@ -129,8 +129,19 @@ def format_morning_wecom_message(
     mg = (snapshot or {}).get("market_grade")
     if mg:
         lines.append(
-            f"- 影子灯色：`{mg}` / `{snapshot.get('book_state')}` / `{snapshot.get('regime')}`"
+            f"- 影子灯色：`{mg}` / `{snapshot.get('book_state')}`"
         )
+    from zstock.common.config.strategy_config import load_strategy_params
+    from zstock.strategy_management.market_book import (
+        VOLATILITY_REGIME_LABELS,
+        normalize_volatility_regime,
+    )
+
+    brake = (load_strategy_params().get("book_regime") or {}).get("volatility_brake") or {}
+    vol_regime = normalize_volatility_regime(dict(snapshot or {}), brake)
+    lines.append(
+        f"- 市场波动：{VOLATILITY_REGIME_LABELS.get(vol_regime, vol_regime)}"
+    )
     if result.get("rebalance_receipt"):
         lines.append(f"- 调仓回执：`{Path(str(result['rebalance_receipt'])).name}`")
     deferred_n = int(result.get("orders_deferred") or 0)

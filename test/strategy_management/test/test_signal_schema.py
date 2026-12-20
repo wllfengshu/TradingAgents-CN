@@ -23,14 +23,11 @@ def test_ranked_to_signals_df_buy_watch():
         {"code": f"c{i}", "sector_code": "S", "final_score": 100 - i, "dragon_score": 50}
         for i in range(1, 8)
     ]
-    df = ss.ranked_to_signals_df(
-        ranked, "2024-01-02", "yellow", 0.7, top_k=3, regime="momentum"
-    )
+    df = ss.ranked_to_signals_df(ranked, "2024-01-02", "yellow", 0.7, top_k=3)
     assert len(df) == 7
     assert (df["signal_type"] == "buy").sum() == 3
     assert (df["signal_type"] == "watch").sum() == 4
     assert df.attrs["market_grade"] == "yellow"
-    assert df.attrs["regime"] == "momentum"
     assert df.attrs["m1_allow_new_open"] is True
 
     blocked = ss.ranked_to_signals_df(
@@ -44,11 +41,10 @@ def test_empty_and_result_to_signals_df():
         "2024-01-02",
         "red",
         0.0,
-        funnel={"n_m3": 1, "n_m4": 0, "stop": "m4_empty", "regime": "reversal"},
+        funnel={"n_m3": 1, "n_m4": 0, "stop": "m4_empty"},
     )
     assert empty.empty
     assert empty.attrs["funnel_stop"] == "m4_empty"
-    assert empty.attrs["regime"] == "reversal"
 
     early = ss.result_to_signals_df(
         {
@@ -74,7 +70,6 @@ def test_empty_and_result_to_signals_df():
             "trade_date": "2024-01-02",
             "market_risk_level": "green",
             "position_scale_factor": 1.0,
-            "regime": "momentum",
             "ranked_all": ranked,
             "funnel": {"n_m3": 10, "n_m4": 2, "stop": "ok"},
         },

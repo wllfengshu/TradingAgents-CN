@@ -57,12 +57,12 @@ def test_red_drops_stocks_keeps_wanted_industry_and_buys_low_vol():
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
-def test_equity_budget_uses_light_and_style():
-    assert equity_budget("green", "momentum") == 1.0
-    assert abs(equity_budget("green", "neutral") - 0.7) < 1e-12
-    assert abs(equity_budget("green", "reversal") - 0.4) < 1e-12
-    assert abs(equity_budget("yellow", "momentum") - 0.5) < 1e-12
-    assert equity_budget("red", "momentum") == 0.0
+def test_equity_budget_is_gate_cap_only():
+    table = {"cap": 0.4}
+    assert abs(equity_budget("green", "momentum", table) - 0.4) < 1e-12
+    assert abs(equity_budget("green", "reversal", table) - 0.4) < 1e-12
+    assert abs(equity_budget("yellow", "momentum", table) - 0.4) < 1e-12
+    assert equity_budget("red", "momentum", table) == 0.0
 
 
 def test_stock_budget_scales_down_and_does_not_scale_up():

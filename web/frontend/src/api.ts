@@ -55,8 +55,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ action, ...(extra || {}) }),
     }),
-  latestStyleRun: () => request<StyleRunResult>('/api/data/style-runs/latest'),
   latestLightRun: () => request<LightRunResult>('/api/data/light-runs/latest'),
+  latestVolatilityRun: () => request<VolatilityRunResult>('/api/data/volatility-runs/latest'),
   getJob: (id: string) => request<JobInfo>(`/api/jobs/${id}`),
   abortJob: (id: string) =>
     request<JobInfo>(`/api/jobs/${encodeURIComponent(id)}/abort`, { method: 'POST' }),
@@ -179,6 +179,24 @@ export type ReconciliationAnalysis = {
 }
 
 /** daily_reconciliation 集合一天一条；订单级结论在 zstock_orders.reconcile_status。 */
+/** 日结对账里的逐笔委托明细（与影子账逐代码偏离对称，最多 50 笔）。 */
+export type ReconciliationOrderItem = {
+  order_id?: string
+  stock_code?: string
+  direction?: string
+  volume?: number
+  price_type?: string
+  price?: number | null
+  status?: string
+  filled_volume?: number
+  filled_price?: number | null
+  xt_order_id?: string | null
+  reject_reason?: string | null
+  submitted_at?: string | null
+  created_at?: string | null
+  trade_date?: string
+}
+
 export type ReconciliationDoc = {
   id?: string
   trade_date: string
@@ -189,7 +207,7 @@ export type ReconciliationDoc = {
   push_skip_reason?: string | null
   analysis?: ReconciliationAnalysis
   tasks?: Record<string, unknown>
-  orders?: Record<string, unknown>
+  orders?: { items?: ReconciliationOrderItem[]; [key: string]: unknown }
   shadow?: Record<string, unknown>
   shadow_tracking?: Record<string, unknown>
   limit_blocks?: { count?: number; by_reason?: Record<string, number> }
@@ -323,10 +341,15 @@ export type FactorMeta = {
 
 export type FactorEntry = { field: string; weight: number; polarity: string }
 
+/** ETF 轮动 / 低波策略的序列算子层条目：不是截面打分因子，没有 weight；role 说明实际用途 */
+export type OperatorFactorEntry = { field: string; polarity?: string; role: string }
+
 export type ActiveFactors = {
   sector?: Record<string, FactorEntry[]>
   dragon?: Record<string, FactorEntry[]>
   force?: Record<string, FactorEntry[]>
+  etf?: OperatorFactorEntry[]
+  low?: OperatorFactorEntry[]
   profiles?: unknown
 }
 
@@ -391,7 +414,7 @@ export type JobInfo = {
   abort_requested?: boolean
 }
 
-export type StyleRunResult = {
+export type VolatilityRunResult = {
   ok?: boolean
   kind?: string
   run_id: string
@@ -572,8 +595,8 @@ export type ShadowSnapshot = {
   market_grade_label: string
   book_state: string | null
   book_state_label: string
-  regime: string | null
-  regime_label: string
+  volatility_regime: 'low' | 'normal' | 'high'
+  volatility_regime_label: string
   rebalance: ShadowRebalance
   holdings: ShadowHolding[]
 }

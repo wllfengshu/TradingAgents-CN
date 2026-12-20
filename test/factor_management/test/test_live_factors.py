@@ -103,9 +103,7 @@ async def test_score_signals_live_with_prebuilt(live_bundle, hs300_ohlcv, strate
     from test.factor_management.test.conftest import make_offline_pipeline
 
     members, ohlcv, flow = live_bundle
-    cfg = dict(strategy_params)
-    cfg["style_switching"] = False
-    pipe = make_offline_pipeline(cfg)
+    pipe = make_offline_pipeline(strategy_params)
     infos = {c: {"code": c, "is_mainboard": True, "is_st": False, "name": c} for c in ohlcv}
     prebuilt = {
         "trade_date": "2024-01-02",

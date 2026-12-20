@@ -57,8 +57,8 @@ _ACTIONS = {
     "nightly",
     "factor_eval",
     "overnight_backtest",
-    "style_detector",
     "light_detector",
+    "volatility_detector",
     # 「因子 / 流水线（手动）」按结束日期跑 4 个定时任务（见 manual_task_runs.py）
     *TASK_ACTIONS,
 }
@@ -91,7 +91,7 @@ class TriggerBody(BaseModel):
 # 2026-12-11 新增：之前这些异步任务点"详情"只能看到 job.logs（受条数
 # 上限约束），完整记录只能靠人去猜日志文件在哪。这里给每个 action 一个
 # 固定的日志文件夹名——尽量和脚本自己的 CLI 用的名字一致（precompute_
-# factors/factor_evaluation/run_style_detector/run_light_detector 的 CLI
+# factors/factor_evaluation/run_light_detector 的 CLI
 # main() 本身也用这个名字 setup_logging，attach_file_log 的去重判断按
 # 完整路径匹配，同名同天会落到同一份文件，不会各写各的）；nightly 这里特意
 # 和 nightly_scheduler.py 用同一个 "nightly_pipeline"，两条触发路径（页面
@@ -108,8 +108,8 @@ _ACTION_LOG_NAME = {
     "nightly": "nightly_pipeline",
     "factor_eval": "factor_evaluation",
     "overnight_backtest": "overnight_backtest",
-    "style_detector": "run_style_detector",
     "light_detector": "run_light_detector",
+    "volatility_detector": "run_volatility_detector",
     # 手动按结束日跑的 4 个任务共用各自调度器的日志名，不另起文件夹。
     **TASK_LOG_NAME,
 }
@@ -121,22 +121,131 @@ def _default_range(days: int) -> tuple[str, str]:
     return start, end
 
 
-async def _attach_log_and_run(job: Job, action: str, dispatch) -> Any:
+async def _attach_log_and_run(
+    job: Job, action: str, dispatch, *, trade_date: Optional[str] = None
+) -> Any:
     """给一次 trigger_sync 任务挂上按天日志文件，再跑真正的 dispatch。
 
     抽成独立函数（不是内嵌在 trigger_sync 里的闭包）方便单测直接验证
     "log_file 会被塞进返回的 dict、且不覆盖 dispatch 自己已经设置的同名
     key"这条行为，不用把整个 trigger_sync 端点（连着 Mongo/各种 service）
     一起跑起来才能测到这一小段逻辑。
-    """
-    from zstock.common.logging_setup import attach_file_log
 
-    log_path = attach_file_log(_ACTION_LOG_NAME.get(action, f"data_{action}"))
-    job_store.log(job.id, f"日志文件: {log_path}")
-    result = await dispatch(job)
+    ``trade_date`` 只对 4 个「（结束时间）」手动任务生效：它们跑的是所选
+    交易日而非运行当天，日志要落进 logs/<log_name>/<trade_date>.log，且只
+    放行本任务的日志（并发的同步/夜跑任务不会串进这份文件）。
+    """
+    from zstock.common.logging_setup import (
+        attach_file_log,
+        reset_active_log_day,
+        reset_active_log_script,
+        set_active_log_day,
+        set_active_log_script,
+    )
+
+    name = _ACTION_LOG_NAME.get(action, f"data_{action}")
+    day_token = script_token = None
+    if trade_date and action in TASK_ACTIONS:
+        day_token = set_active_log_day(trade_date)
+        script_token = set_active_log_script(name)
+    try:
+        log_path = attach_file_log(name)
+        job_store.log(job.id, f"日志文件: {log_path}")
+        result = await dispatch(job)
+    finally:
+        if script_token is not None:
+            reset_active_log_script(script_token)
+        if day_token is not None:
+            reset_active_log_day(day_token)
     if isinstance(result, dict):
         result.setdefault("log_file", str(log_path))
     return result
+
+
+async def run_nightly_range_no_precompute(
+    start: str,
+    end: str,
+    *,
+    sync_days: int = 15,
+    factor_days: int = 5,
+    lookback: int = 120,
+    db: Any = None,
+    log=None,
+) -> Dict[str, Any]:
+    """区间内每个交易日各跑一遍 20:00 夜间计算任务，**跳过因子预计算**。
+
+    与「25:00 夜间计算任务（结束时间）」按钮、定时夜跑共用同一套
+    nightly_pipeline：数据更新、行情/资金流/龙虎榜同步、影子账、完整性抽查
+    全部照常，唯独第 4 步因子预计算用 ``--skip-factors`` 跳过（该开关跳过时
+    不计入 critical_errors，影子账等后续步骤不受影响）。区别只在调度方式：
+    这里是"逐个交易日各跑一遍"，每次 start=end=当日，让每遍夜跑只产出当日
+    的影子账，而不是把整个区间当作一遍夜跑的窗口。
+
+    交易日从行情库 distinct 得到（只跑有行情的交易日，周末/停牌日不空跑）。
+    某一天失败只记进 failed_days 并继续下一天，和夜跑本身的 fail-soft 一致；
+    全部成功才 ok=True，方便页面一眼看出哪几天需要补跑。
+    """
+    from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
+
+    def _log(line: str) -> None:
+        if log:
+            log(line)
+
+    # 交易日列表：优先用传入 db，否则用当前隔离会话注入的库。
+    if db is None:
+        from zstock.common.utils.db_utils import get_database
+
+        db = get_database()
+    days = await db[COL_OHLCV].distinct(
+        "trade_date", {"period": "D", "trade_date": {"$gte": start, "$lte": end}}
+    )
+    trade_days = sorted(str(d)[:10] for d in days if d)
+    if not trade_days:
+        raise RuntimeError(
+            f"区间 {start}~{end} 内没有交易日行情，无法逐日跑夜间计算任务"
+            "（请先同步该区间行情，或改用「区间预计算因子」）"
+        )
+
+    _log(
+        f"区间夜间计算任务（无预计算）：{len(trade_days)} 个交易日 "
+        f"{trade_days[0]}~{trade_days[-1]}，逐日跑夜跑并跳过因子预计算"
+    )
+    succeeded: List[str] = []
+    failed_days: List[Dict[str, Any]] = []
+    for day in trade_days:
+        argv = [
+            "--start",
+            day,
+            "--end",
+            day,
+            "--sync-days",
+            str(sync_days),
+            "--factor-days",
+            str(factor_days),
+            "--lookback",
+            str(lookback),
+            "--skip-factors",
+        ]
+        _log(f"[{day}] nightly_pipeline {' '.join(argv)}")
+        args = _parse_args(argv)
+        code = await run_nightly(args)
+        if code == 0:
+            succeeded.append(day)
+            _log(f"[{day}] 夜跑完成")
+        else:
+            detail = "；".join(getattr(args, "errors", None) or [])
+            failed_days.append({"trade_date": day, "errors": detail or f"退出码 {code}"})
+            _log(f"[{day}] 夜跑失败：{detail or f'退出码 {code}'}")
+
+    return {
+        "ok": not failed_days,
+        "start": start,
+        "end": end,
+        "trade_days": len(trade_days),
+        "succeeded": len(succeeded),
+        "failed_days": failed_days,
+        "skip_precompute": True,
+    }
 
 
 _STYLE_OUT = (
@@ -146,85 +255,8 @@ _STYLE_OUT = (
     / "script"
     / "output"
 )
-_STYLE_FILES = frozenset({"style_detection.csv", "style_detection.png"})
-# 灯色检测落盘在同一个 output/ 目录下（按 run_id=时间戳分子目录），和风格
-# 检测共用 _STYLE_OUT 这个根路径，只是产物文件名不同。
+_VOL_FILES = frozenset({"volatility_detection.csv", "volatility_detection.png"})
 _LIGHT_FILES = frozenset({"light_detection.csv", "light_detection.png"})
-
-
-@router.get("/style-runs/latest")
-async def latest_style_run():
-    """最近一次风格检测落盘目录摘要（兼容旧任务只返回 ok 的情况）。"""
-    if not _STYLE_OUT.is_dir():
-        raise HTTPException(404, "尚无风格检测产物")
-    dirs = sorted(
-        [p for p in _STYLE_OUT.iterdir() if p.is_dir() and re.fullmatch(r"\d{8}_\d{6}", p.name)],
-        key=lambda p: p.name,
-        reverse=True,
-    )
-    for d in dirs:
-        csv_path = d / "style_detection.csv"
-        if not csv_path.is_file():
-            continue
-        counts = {"momentum": 0, "reversal": 0, "neutral": 0}
-        preview: List[Dict[str, Any]] = []
-        latest: Dict[str, Any] = {}
-        try:
-            import csv
-
-            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-                rows = list(csv.DictReader(f))
-            for row in rows:
-                regime = str(row.get("regime") or "neutral")
-                counts[regime] = int(counts.get(regime, 0)) + 1
-            if rows:
-                latest = {
-                    "trade_date": rows[-1].get("trade_date"),
-                    "regime": rows[-1].get("regime"),
-                    "volume_gap": rows[-1].get("volume_gap"),
-                    "strength": rows[-1].get("strength"),
-                }
-                preview = [
-                    {
-                        "trade_date": r.get("trade_date"),
-                        "regime": r.get("regime"),
-                        "volume_gap": r.get("volume_gap"),
-                        "strength": r.get("strength"),
-                    }
-                    for r in rows[-15:]
-                ]
-        except Exception as e:
-            raise HTTPException(500, f"读取 CSV 失败: {e}") from e
-        plot_name = "style_detection.png" if (d / "style_detection.png").is_file() else None
-        return {
-            "ok": True,
-            "kind": "style_detector",
-            "run_id": d.name,
-            "csv_name": "style_detection.csv",
-            "plot_name": plot_name,
-            "total_days": sum(counts.values()),
-            "regime_counts": counts,
-            "latest": latest,
-            "preview": preview,
-        }
-    raise HTTPException(404, "尚无风格检测产物")
-
-
-@router.get("/style-runs/{run_id}/{filename}")
-async def style_run_artifact(run_id: str, filename: str):
-    """读取风格检测落盘产物（CSV / PNG）。"""
-    if not re.fullmatch(r"\d{8}_\d{6}", run_id):
-        raise HTTPException(400, "无效 run_id")
-    if filename not in _STYLE_FILES:
-        raise HTTPException(400, "不支持的文件")
-    base = _STYLE_OUT.resolve()
-    path = (base / run_id / filename).resolve()
-    if base not in path.parents:
-        raise HTTPException(400, "路径非法")
-    if not path.is_file():
-        raise HTTPException(404, "文件不存在")
-    media = "image/png" if filename.endswith(".png") else "text/csv; charset=utf-8"
-    return FileResponse(path, media_type=media, filename=filename)
 
 
 @router.get("/light-runs/latest")
@@ -303,6 +335,82 @@ async def light_run_artifact(run_id: str, filename: str):
     return FileResponse(path, media_type=media, filename=filename)
 
 
+
+@router.get("/volatility-runs/latest")
+async def latest_volatility_run():
+    """最近一次市场波动检测落盘目录摘要。"""
+    if not _STYLE_OUT.is_dir():
+        raise HTTPException(404, "尚无市场波动检测产物")
+    dirs = sorted(
+        [p for p in _STYLE_OUT.iterdir() if p.is_dir() and re.fullmatch(r"\d{8}_\d{6}", p.name)],
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for d in dirs:
+        csv_path = d / "volatility_detection.csv"
+        if not csv_path.is_file():
+            continue
+        counts = {"low": 0, "normal": 0, "high": 0}
+        preview: List[Dict[str, Any]] = []
+        latest: Dict[str, Any] = {}
+        try:
+            import csv
+
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            for row in rows:
+                regime = str(row.get("volatility_regime") or row.get("regime") or "normal")
+                counts[regime] = int(counts.get(regime, 0)) + 1
+            if rows:
+                last = rows[-1]
+                latest = {
+                    "trade_date": last.get("trade_date"),
+                    "volatility_regime": last.get("volatility_regime") or last.get("regime"),
+                    "regime_label": last.get("regime_label"),
+                    "risk_scale": last.get("risk_scale"),
+                }
+                preview = [
+                    {
+                        "trade_date": r.get("trade_date"),
+                        "volatility_regime": r.get("volatility_regime") or r.get("regime"),
+                        "regime_label": r.get("regime_label"),
+                        "risk_scale": r.get("risk_scale"),
+                    }
+                    for r in rows[-15:]
+                ]
+        except Exception as e:
+            raise HTTPException(500, f"读取 CSV 失败: {e}") from e
+        plot_name = "volatility_detection.png" if (d / "volatility_detection.png").is_file() else None
+        return {
+            "ok": True,
+            "kind": "volatility_detector",
+            "run_id": d.name,
+            "csv_name": "volatility_detection.csv",
+            "plot_name": plot_name,
+            "total_days": sum(counts.values()),
+            "regime_counts": counts,
+            "latest": latest,
+            "preview": preview,
+        }
+    raise HTTPException(404, "尚无市场波动检测产物")
+
+
+@router.get("/volatility-runs/{run_id}/{filename}")
+async def volatility_run_artifact(run_id: str, filename: str):
+    if not re.fullmatch(r"\d{8}_\d{6}", run_id):
+        raise HTTPException(400, "无效 run_id")
+    if filename not in _VOL_FILES:
+        raise HTTPException(400, "不支持的文件")
+    base = _STYLE_OUT.resolve()
+    path = (base / run_id / filename).resolve()
+    if base not in path.parents:
+        raise HTTPException(400, "路径非法")
+    if not path.is_file():
+        raise HTTPException(404, "文件不存在")
+    media = "image/png" if filename.endswith(".png") else "text/csv; charset=utf-8"
+    return FileResponse(path, media_type=media, filename=filename)
+
+
 @router.get("/stats")
 async def collection_stats(db=Depends(get_db)):
     items: List[Dict[str, Any]] = []
@@ -342,8 +450,8 @@ async def trigger_sync(body: TriggerBody):
     factor_start = start_raw or (
         datetime.now() - timedelta(days=body.factor_days)
     ).strftime("%Y-%m-%d")
-    # 风格检测至少回看 30 天；params 与真实执行用同一区间
-    style_start, style_end = (
+    # 灯色检测至少回看 30 天
+    light_start, light_end = (
         (start_raw, end) if start_raw else _default_range(max(int(body.sync_days), 30))
     )
 
@@ -415,31 +523,15 @@ async def trigger_sync(body: TriggerBody):
             )
 
         if action == "nightly":
-            from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
-
-            argv = [
-                "--sync-days",
-                str(body.sync_days),
-                "--factor-days",
-                str(body.factor_days),
-                "--lookback",
-                str(body.lookback),
-            ]
-            # 显式区间优先于 sync_days / factor_days（与上方 strip 后的 start_raw/end 对齐）
-            if start_raw:
-                argv.extend(["--start", start_raw])
-            if (body.end or "").strip():
-                argv.extend(["--end", end])
-            job_store.log(job.id, f"nightly_pipeline {' '.join(argv)}")
-            args = _parse_args(argv)
-            code = await run_nightly(args)
-            if code != 0:
-                # 2026-12-11 新增：之前这里永远是同一句"nightly_pipeline 失败"，
-                # 看不出六步里具体哪一步、为什么——和 nightly_scheduler.py 用
-                # 同一个 args.errors 兜底（见 nightly_pipeline.py::run_nightly）。
-                detail = "；".join(getattr(args, "errors", None) or [])
-                raise RuntimeError(detail or "nightly_pipeline 失败")
-            return {"ok": True, "start": start_raw or None, "end": end}
+            day_results = await run_nightly_range_no_precompute(
+                start_raw or sync_start,
+                end,
+                sync_days=body.sync_days,
+                factor_days=body.factor_days,
+                lookback=body.lookback,
+                log=lambda line: job_store.log(job.id, line),
+            )
+            return day_results
 
         if action == "factor_eval":
             from zstock.factor_management.script.factor_evaluation import FactorEvaluation
@@ -630,55 +722,63 @@ async def trigger_sync(body: TriggerBody):
                 raise RuntimeError("overnight_backtest 失败")
             return {"ok": True}
 
-        if action == "style_detector":
-            from zstock.strategy_management.script.run_style_detector import run_style_detection
+        if action == "light_detector":
+            from zstock.strategy_management.script.run_light_detector import run_light_detection
 
-            job_store.log(job.id, f"style_detector {style_start}~{style_end} plot={body.plot}")
-            # 隔离线程里已有 ContextVar Mongo；勿再 init 全局客户端
-            payload = await run_style_detection(
-                style_start,
-                style_end,
+            job_store.log(job.id, f"light_detector {light_start}~{light_end} plot={body.plot}")
+            payload = await run_light_detection(
+                light_start,
+                light_end,
+                plot=bool(body.plot),
+                init_db=False,
+            )
+            counts = payload.get("grade_counts") or {}
+            job_store.log(
+                job.id,
+                "灯色摘要 total={total} green={g} yellow={y} red={r} run_id={rid}".format(
+                    total=payload.get("total_days"),
+                    g=counts.get("green", 0),
+                    y=counts.get("yellow", 0),
+                    r=counts.get("red", 0),
+                    rid=payload.get("run_id"),
+                ),
+            )
+            return payload
+
+        if action == "volatility_detector":
+            from zstock.strategy_management.script.run_volatility_detector import (
+                run_volatility_detection,
+            )
+
+            job_store.log(
+                job.id,
+                f"volatility_detector {light_start}~{light_end} plot={body.plot}",
+            )
+            payload = await run_volatility_detection(
+                light_start,
+                light_end,
                 plot=bool(body.plot),
                 init_db=False,
             )
             counts = payload.get("regime_counts") or {}
             job_store.log(
                 job.id,
-                "风格摘要 total={total} momentum={m} reversal={r} neutral={n} run_id={rid}".format(
+                "波动摘要 total={total} low={l} normal={n} high={h} run_id={rid}".format(
                     total=payload.get("total_days"),
-                    m=counts.get("momentum", 0),
-                    r=counts.get("reversal", 0),
-                    n=counts.get("neutral", 0),
+                    l=counts.get("low", 0),
+                    n=counts.get("normal", 0),
+                    h=counts.get("high", 0),
                     rid=payload.get("run_id"),
                 ),
             )
             return payload
 
-        # light_detector（和 style_detector 同一套区间规则：至少回看 30 天）
-        from zstock.strategy_management.script.run_light_detector import run_light_detection
-
-        job_store.log(job.id, f"light_detector {style_start}~{style_end} plot={body.plot}")
-        payload = await run_light_detection(
-            style_start,
-            style_end,
-            plot=bool(body.plot),
-            init_db=False,
-        )
-        counts = payload.get("grade_counts") or {}
-        job_store.log(
-            job.id,
-            "灯色摘要 total={total} green={g} yellow={y} red={r} run_id={rid}".format(
-                total=payload.get("total_days"),
-                g=counts.get("green", 0),
-                y=counts.get("yellow", 0),
-                r=counts.get("red", 0),
-                rid=payload.get("run_id"),
-            ),
-        )
-        return payload
 
     async def _run(job: Job):
-        return await _attach_log_and_run(job, action, _dispatch)
+        return await _attach_log_and_run(
+            job, action, _dispatch,
+            trade_date=end if action in TASK_ACTIONS else None,
+        )
 
     # 回测级重任务：独立线程事件循环，避免卡死主 API
     heavy = {
@@ -686,8 +786,8 @@ async def trigger_sync(body: TriggerBody):
         "precompute",
         "nightly",
         "overnight_backtest",
-        "style_detector",
         "light_detector",
+        "volatility_detector",
         "ohlcv",
         "ohlcv_1d",
         "ohlcv_5m",
@@ -700,8 +800,8 @@ async def trigger_sync(body: TriggerBody):
     range_end = end
     if action in ("precompute", "factor_eval"):
         range_start = factor_start
-    elif action in ("style_detector", "light_detector"):
-        range_start, range_end = style_start, style_end
+    elif action in ("light_detector", "volatility_detector"):
+        range_start, range_end = light_start, light_end
     if action in TASK_ACTIONS:
         # 只用结束日，不写 start（写了会让人误以为区间生效）
         params = {

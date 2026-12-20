@@ -30,12 +30,10 @@ function gradeColor(grade: string | null): string {
   return 'default'
 }
 
-function regimeColor(regime: string | null): string {
-  if (regime === 'trend' || regime === 'momentum') return 'success'
-  if (regime === 'reversal') return 'warning'
-  if (regime === 'shock') return 'error'
-  if (regime === 'sideway' || regime === 'neutral') return 'default'
-  return 'default'
+function volatilityColor(regime: string): string {
+  if (regime === 'high') return 'warning'
+  if (regime === 'low') return 'processing'
+  return 'success'
 }
 
 /** 卡片标题 + 右上角字段说明（hover 问号显示）。 */
@@ -52,9 +50,8 @@ function FieldTitle({ title, hint }: { title: string; hint: string }) {
 
 const GRADE_HINT =
   '由沪深300收盘价相对 120 日均线的偏离度判定：红灯=防守、黄灯=中性、绿灯=进攻。偏离越过阈值后需连续 5 个交易日确认才切换，避免频繁抖动。'
-const REGIME_HINT =
-  '由成交额放缩与近 20 日涨跌判定：动量/反转/中性。信号出现后需连续 5 个交易日确认才切换，故标签变化通常滞后于行情转向。'
-
+const VOLATILITY_HINT =
+  '沪深300近 20 日年化波动率在 252 日历史中的分位：划分为低波、常态、高波三档；高波档缩减股票+行业 ETF 风险仓，差额转入低波防御；分位越高、风险仓系数越低。'
 const REBALANCE_BADGE: Record<RebalanceStatus, { color: string; text: string }> = {
   submitted: { color: 'success', text: '已完成调仓' },
   failed: { color: 'error', text: '调仓失败' },
@@ -212,10 +209,13 @@ export default function ShadowPage() {
             </Col>
             <Col xs={24} sm={8}>
               <Card className="stat-card">
-                <FieldTitle title="市场风格" hint={REGIME_HINT} />
+                <FieldTitle title="市场波动" hint={VOLATILITY_HINT} />
                 <div style={{ marginTop: 6 }}>
-                  <Tag color={regimeColor(selected.regime)} style={{ fontSize: 14, padding: '3px 10px' }}>
-                    {selected.regime_label}
+                  <Tag
+                    color={volatilityColor(selected.volatility_regime ?? 'normal')}
+                    style={{ fontSize: 14, padding: '3px 10px' }}
+                  >
+                    {selected.volatility_regime_label}
                   </Tag>
                 </div>
               </Card>

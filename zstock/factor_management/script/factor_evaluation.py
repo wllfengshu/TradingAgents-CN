@@ -1544,7 +1544,7 @@ class FactorEvaluation:
                     f"{cls.fmt_cell(r['2026_score'], r['2026_grade'])} |"
                 )
         lines.append("")
-        lines.append("## 2024 或 2025 为 B+ 但 2026 未达 B（风格切换）")
+        lines.append("## 2024 或 2025 为 B+ 但 2026 未达 B")
         lines.append("")
         dropped = []
         for _, r in merged.iterrows():

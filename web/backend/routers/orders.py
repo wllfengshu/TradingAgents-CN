@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -13,7 +12,6 @@ from zstock.common.utils.common_utils import normalize_code, to_shanghai_iso
 
 from web.backend.deps import get_db
 from web.backend.job_store import Job, job_store
-from web.backend.routers.shadow import SHADOW_DIR
 from web.backend.stock_names import resolve_stock_names
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -24,10 +22,6 @@ COL_ORDERS = "zstock_orders"
 
 # 早盘调仓单的 order_id 形如 YYYYMMDD-<code>-<B|S>（TWAP 子单再加 _B<n>）。
 _OID_DATE_RE = re.compile(r"^(\d{8})-")
-
-# 影子账按交易日缓存权重；key 是 (交易日, 文件 mtime_ns)，夜跑重写同日文件后自动失效。
-_SHADOW_CACHE: Dict[str, Any] = {}
-
 
 def _order_stock_code(doc: Dict[str, Any]) -> str:
     raw = (
@@ -48,32 +42,24 @@ def _order_stock_code(doc: Dict[str, Any]) -> str:
 
 
 def _shadow_weights(trade_date: str) -> Dict[str, float]:
-    """读 shadow/<交易日>.json 的 holdings 权重，供订单与影子账对照。"""
+    """从 MongoDB 读影子账快照的 holdings 权重，供订单与影子账对照。"""
+    from zstock.data_management import shadow_store
+
     text = (trade_date or "").strip()[:10]
-    if not text or not SHADOW_DIR.is_dir():
+    if not text:
         return {}
-    path = SHADOW_DIR / f"{text}.json"
-    if not path.is_file():
+    payload = shadow_store.load_snapshot(text)
+    if not payload:
         return {}
     try:
-        mtime = path.stat().st_mtime_ns
-    except OSError:
-        return {}
-    cached = _SHADOW_CACHE.get(text)
-    if cached and cached[0] == mtime:
-        return cached[1]
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        weights = {
+        return {
             str(h.get("code") or "").split(".")[0].zfill(6): float(h.get("weight") or 0.0)
             for h in (payload.get("holdings") or [])
             if h.get("code")
         }
     except Exception as e:
-        logger.warning("读取影子账 %s 失败：%s", path.name, e)
+        logger.warning("解析影子账 %s 失败：%s", text, e)
         return {}
-    _SHADOW_CACHE[text] = (mtime, weights)
-    return weights
 
 
 def _origin_order_id(doc: Dict[str, Any]) -> Optional[str]:
@@ -110,7 +96,7 @@ def _shadow_ref(doc: Dict[str, Any]) -> Dict[str, Any]:
     }
     if not m or not trade_date:
         return ref
-    ref["snapshot_file"] = f"shadow/{trade_date}.json"
+    ref["snapshot_file"] = f"zstock_shadow_snapshots/{trade_date}"
     # TWAP 子单是父订单拆出来的委托批次，不直接对应影子账行；
     # 通过 origin_order_id 指回父单，对照关系由父单承担。
     if origin:
@@ -330,7 +316,7 @@ class ExecuteOrdersRequest(BaseModel):
 
 @router.post("/execute")
 async def execute_orders(body: ExecuteOrdersRequest):
-    """读 shadow/{trade_date}.json 目标仓 → 真实下单（通过 QMT 桥，与 09:15 早盘一致）。
+    """从 MongoDB 读当天影子账目标仓 → 真实下单（通过 QMT 桥，与 09:15 早盘一致）。
     这里补上手动触发入口：异步起一个 job，调用方轮询 GET /api/jobs/{job_id} 看结果。
     """
     trade_date = body.trade_date or date.today().isoformat()

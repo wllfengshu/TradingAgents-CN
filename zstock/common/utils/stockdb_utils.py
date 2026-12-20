@@ -281,15 +281,33 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         pass
 
 
-def _manifest_path(stockdb_dir: str) -> str:
-    return os.path.join(stockdb_dir, _MANIFEST_NAME)
-
-
 def _manifest_mtime(path: str) -> Optional[float]:
     try:
         return os.path.getmtime(path)
     except OSError:
         return None
+
+
+def _manifest_path(stockdb_dir: str) -> str:
+    """返回数据更新.exe 真正写入的 manifest 路径。
+
+    官方客户端工作目录是 D:\\stockdb，但库文件/增量 manifest 实际落在
+    data/ 或 data1/ 子目录（取决于客户端版本，本机是 data1/）。旧代码只查
+    根目录，这跟本机布局不符——manifest 变化检测形同虚设：程序其实同步成功
+    并写了 data1/.sync_manifest.json，夜跑却因"看不到变化 + 退出码 1"误判失败、
+    连带跳过影子账。这里按候选顺序取 mtime 最新的存在文件；全都不存在时回退
+    到根目录路径（兼容旧布局与测试）。
+    """
+    candidates = [
+        os.path.join(stockdb_dir, _MANIFEST_NAME),
+        os.path.join(stockdb_dir, "data", _MANIFEST_NAME),
+        os.path.join(stockdb_dir, "data1", _MANIFEST_NAME),
+    ]
+    existing = [(p, _manifest_mtime(p)) for p in candidates]
+    existing = [(p, m) for p, m in existing if m is not None]
+    if not existing:
+        return candidates[0]
+    return max(existing, key=lambda pm: pm[1])[0]
 
 
 def _wait_updater_process(
@@ -314,7 +332,22 @@ def _wait_updater_process(
     while True:
         rc = proc.poll()
         if rc is not None:
-            return {"running": False, "returncode": rc, "closed_after_idle": False}
+            # 进程自行退出：记录本次运行期间 manifest 是否真的被更新过。
+            # 数据更新.exe 是 GUI，正常同步完自行退出时退出码常为 1（尤其库已
+            # 最新/周末无增量），退出码本身不可靠；manifest mtime 变化才是
+            # "确实拉到了数据并写了本地库"的可信证据，交给上层判定成败。
+            end_mtime = _manifest_mtime(manifest)
+            manifest_updated = (
+                end_mtime is not None
+                and start_mtime is not None
+                and end_mtime != start_mtime
+            ) or seen_change
+            return {
+                "running": False,
+                "returncode": rc,
+                "closed_after_idle": False,
+                "manifest_updated": bool(manifest_updated),
+            }
 
         now = time.time()
         if deadline is not None and now >= deadline:
@@ -442,10 +475,11 @@ def update_data(
         )
         result.update(waited)
         logger.info(
-            "数据更新结束 pid=%s code=%s idle_close=%s",
+            "数据更新结束 pid=%s code=%s idle_close=%s manifest_updated=%s",
             proc.pid,
             result.get("returncode"),
             result.get("closed_after_idle"),
+            result.get("manifest_updated"),
         )
         terminate_stockdb_updater_orphans(directory)
         return result

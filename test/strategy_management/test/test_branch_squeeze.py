@@ -28,20 +28,13 @@ def test_normalize_ranks():
     assert _normalize_sector_ranks([("S1", 1.0)]) == {"S1": 100.0}
 
 
-def test_resolve_gate_by_regime_partial_keys():
+def test_resolve_gate_outflow_mode():
     thr, mode, sus = resolve_force_gate_settings(
         {
             "threshold_pct": 0.02,
-            "gate_mode": "inflow",
+            "gate_mode": "outflow",
             "min_sustained_days": 1,
-            "by_regime": {
-                "momentum": {
-                    # 只改 mode，threshold/min_sustained 走全局（覆盖 209/211/213 跳过臂）
-                    "gate_mode": "outflow",
-                }
-            },
         },
-        "momentum",
     )
     assert thr == pytest.approx(0.02)
     assert mode == "outflow"

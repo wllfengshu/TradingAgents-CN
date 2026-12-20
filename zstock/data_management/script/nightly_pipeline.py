@@ -110,15 +110,21 @@ async def _run_stockdb_update() -> Dict[str, Any]:
     running = bool(result.get("running"))
     returncode = result.get("returncode")
     closed_after_idle = bool(result.get("closed_after_idle"))
+    manifest_updated = bool(result.get("manifest_updated"))
     if running:
         terminate_stockdb_updater_orphans()
         raise RuntimeError(
             f"stockdb 数据更新在 {DATA_UPDATE_TIMEOUT_SECONDS:.0f}s 内仍未结束，"
             "已尝试强制结束；请检查任务管理器是否还有 数据更新.exe / stockdb.exe"
         )
-    # Windows GUI 同步完常不关窗口；夜跑用 manifest 稳定/超时后 taskkill，退出码常为 1，
-    # 不代表同步失败——不能把这种情况当成 data_update 失败从而跳过影子账。
-    if returncode not in (0, None) and not closed_after_idle:
+    # 数据更新.exe 是 Windows GUI，退出码不能作为成败判据：
+    #   - 同步完常不关窗口，夜跑按 manifest 稳定/超时 taskkill，退出码常为 1；
+    #   - 库已最新/周末无增量时程序自行退出，退出码也常为 1。
+    # 这两种都不代表同步失败。真正可信的"确实写了本地库"信号是 manifest 在本次
+    # 运行期间被更新（manifest_updated）或 GUI 被 idle 规则结束（closed_after_idle）。
+    # 只有"退出码非0 + 非 idle 结束 + manifest 没更新"才算真失败（如 disk full /
+    # 连不上服务器），仍会阻断并跳过影子账，保留对真实故障的检测能力。
+    if returncode not in (0, None) and not closed_after_idle and not manifest_updated:
         raise RuntimeError(
             f"数据更新.exe 退出码 {returncode}: "
             f"{(result.get('stderr') or result.get('stdout') or '')[-500:]}"
@@ -128,9 +134,19 @@ async def _run_stockdb_update() -> Dict[str, Any]:
             "stockdb 数据更新完成（GUI 未自行退出，已按 manifest 空闲规则结束，code=%s）",
             returncode,
         )
+    elif manifest_updated:
+        logger.info(
+            "stockdb 数据更新完成（GUI 自行退出 code=%s，但 manifest 已更新=同步成功）",
+            returncode,
+        )
     else:
         logger.info("stockdb 数据更新完成")
-    return {"ok": True, "returncode": returncode, "closed_after_idle": closed_after_idle}
+    return {
+        "ok": True,
+        "returncode": returncode,
+        "closed_after_idle": closed_after_idle,
+        "manifest_updated": manifest_updated,
+    }
 
 
 async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
@@ -156,10 +172,38 @@ async def _run_lhb_sync(start: str, end: str) -> Dict[str, Any]:
     return await sync_lhb_range(start, end)
 
 
+def _nightly_precompute_service() -> "FactorPrecomputeService":
+    """夜跑预计算并发：默认略高于旧版 (1/2/2)，且可用 ZSTOCK_PRECOMPUTE_* 覆盖。
+
+    2026-12-19 日志：5 个交易日、5640 只股票、workers=1 时单日 compute≈65–90s，
+    5 日合计约 6 分钟纯计算；预加载 ~85s（其中板块 OHLCV 聚合 ~35s）。
+    """
+    from zstock.factor_management.script.precompute_factors import FactorPrecomputeService
+
+    cpu = os.cpu_count() or 8
+    env_compute = os.environ.get("ZSTOCK_PRECOMPUTE_WORKERS")
+    env_load = os.environ.get("ZSTOCK_PRECOMPUTE_LOAD_WORKERS")
+    env_query = os.environ.get("ZSTOCK_PRECOMPUTE_QUERY_WORKERS")
+    compute = int(env_compute) if env_compute else min(4, max(1, cpu // 4))
+    load = int(env_load) if env_load else min(6, max(2, cpu // 4))
+    query = int(env_query) if env_query else min(8, max(4, cpu // 2))
+    logger.info(
+        "因子预计算并发: compute=%d load=%d query=%d (CPU=%d，可用环境变量覆盖)",
+        compute,
+        load,
+        query,
+        cpu,
+    )
+    return FactorPrecomputeService(
+        compute_workers=compute,
+        load_workers=load,
+        query_workers=query,
+    )
+
+
 async def _run_precompute(start: str, end: str, lookback: int) -> Dict[str, Any]:
     from zstock.common.utils import db_utils as db_module
     from zstock.data_management.query_service import get_data_query_service
-    from zstock.factor_management.script.precompute_factors import FactorPrecomputeService
 
     await db_module.db_manager.init_mongodb()
     try:
@@ -167,12 +211,7 @@ async def _run_precompute(start: str, end: str, lookback: int) -> Dict[str, Any]
     except Exception as e:
         logger.warning("索引创建失败（非致命）: %s", e)
 
-    service = FactorPrecomputeService(
-        compute_workers=1,
-        load_workers=2,
-        query_workers=2,
-        resource_fraction=0.25,
-    )
+    service = _nightly_precompute_service()
     return await service.precompute_date_range(start, end, lookback_days=lookback)
 
 
@@ -209,14 +248,21 @@ async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
 
     await init_zstock_database()
     db = get_data_query_service().db
+    # 补跑历史结束日时必须用 end 截断行情日：库里的行情基础数据不在清库范围，
+    # 常常比指定结束日新（如结束日 12-11、库里已到 12-18）。若这里不按 end 取，
+    # 影子账会拿库里最新的行情算，生成与结束日完全脱节的标签日（12-11 → 12-21）。
+    # 实时定时任务 end=当天，库里最新也=当天，加不加 $lte 结果一致，不受影响。
+    index_query: Dict[str, Any] = {"code": "399300", "period": "D"}
+    if end:
+        index_query["trade_date"] = {"$lte": end}
     doc = await db["zstock_ohlcv"].find_one(
-        {"code": "399300", "period": "D"},
+        index_query,
         sort=[("trade_date", -1)],
     )
     if not doc or not doc.get("trade_date"):
         raise RuntimeError("没有沪深300日线，不能写影子账")
     day = str(doc["trade_date"])[:10]
-    logger.info("影子账交易日 %s source=%s", day, doc.get("source") or "行情")
+    logger.info("影子账交易日 %s source=%s end=%s", day, doc.get("source") or "行情", end or "无")
 
     # 2026-12-16 事故：股票日线已到 12-16，但 stock_sdk 缺 normalize_code，
     # 399300 走 akshare 降级时当天指数还没更新，影子账就退回 12-15。上层日志

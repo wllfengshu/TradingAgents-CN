@@ -99,8 +99,8 @@ def test_run_premarket_uses_explicit_now_and_event_source(monkeypatch):
 
     seen = {}
 
-    def _collected(cfg, now, *, use_llm, push):
-        seen.update(cfg=cfg, now=now, use_llm=use_llm, push=push)
+    def _collected(cfg, now, *, use_llm, push, backfill=False):
+        seen.update(cfg=cfg, now=now, use_llm=use_llm, push=push, backfill=backfill)
         return {"status": "ok"}
 
     monkeypatch.setattr(premarket_review, "_run_collected", _collected)
@@ -110,16 +110,24 @@ def test_run_premarket_uses_explicit_now_and_event_source(monkeypatch):
     assert seen["now"] == now
     assert seen["cfg"] == {"news_limit": 20}
     assert seen["use_llm"] is True and seen["push"] is True
+    assert seen["backfill"] is True
 
 
-def test_run_intraday_passes_now(monkeypatch):
+def test_run_intraday_passes_now_and_skips_qmt_orders(monkeypatch):
+    """补跑盘中必须带 skip_qmt_orders=True：只按结束日读数据，不向 QMT 报单。"""
     from web.backend.job_scripts import intraday_0930
 
     seen = {}
-    monkeypatch.setattr(intraday_0930, "run", lambda *, now=None: seen.setdefault("now", now) or {"status": "ok"})
+
+    def _run(*, now=None, skip_qmt_orders=False):
+        seen.update(now=now, skip_qmt_orders=skip_qmt_orders)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(intraday_0930, "run", _run)
     now = m.target_now("task_intraday", "2026-12-17")
     m._run_intraday(now)
     assert seen["now"] == now and seen["now"].strftime("%Y-%m-%d") == "2026-12-17"
+    assert seen["skip_qmt_orders"] is True
 
 
 def test_run_postmarket_threads_day_into_collectors(monkeypatch):
@@ -258,3 +266,88 @@ async def test_trigger_sync_rejects_unknown_action():
 
     with pytest.raises(HTTPException, match="不支持的 action"):
         await data_mod.trigger_sync(data_mod.TriggerBody(action="task_unknown", end="2026-12-18"))
+
+
+@pytest.mark.asyncio
+async def test_intraday_result_surfaces_auction_failure(monkeypatch):
+    """盘中一拍 status=ok 但 9:15 集合竞价报单失败时，job.result 必须带出
+    orders_submitted=0 与失败原因，不能只给一个空的 message。"""
+    monkeypatch.setattr(
+        m, "_run_intraday",
+        lambda now: {
+            "status": "ok",
+            "orders_submitted": 0,
+            "morning_auction": {
+                "status": "error",
+                "error": "影子账 signal_trade_date 落后，拒绝真实下单",
+            },
+        },
+    )
+    out = await m.run_manual_task("task_intraday", "2026-12-18")
+    assert out["status"] == "ok"
+    assert out["orders_submitted"] == 0
+    assert out["auction_status"] == "error"
+    assert "集合竞价报单失败" in out["message"]
+    assert "拒绝真实下单" in out["message"]
+
+
+@pytest.mark.asyncio
+async def test_intraday_result_keeps_summary_on_success(monkeypatch):
+    """成功时也不把执行体的大对象塞进 job.result，只多带两个摘要字段。"""
+    monkeypatch.setattr(
+        m, "_run_intraday",
+        lambda now: {
+            "status": "ok", "orders_submitted": 3,
+            "morning_auction": {"status": "ok"}, "orders": [{"order_id": "x"}] * 3,
+            "message": "盘尾避险完成",
+        },
+    )
+    out = await m.run_manual_task("task_intraday", "2026-12-18")
+    assert out["orders_submitted"] == 3
+    assert out["auction_status"] == "ok"
+    assert out["message"] == "盘尾避险完成"
+    assert "orders" not in out
+
+
+@pytest.mark.asyncio
+async def test_intraday_result_marks_skipped_auction(monkeypatch):
+    """补跑跳过报单时 morning_auction.status=skipped：不能被当成报单失败，
+    且 job.result 的 message 要说明已跳过 QMT 报单。"""
+    monkeypatch.setattr(
+        m, "_run_intraday",
+        lambda now: {
+            "status": "ok", "orders_submitted": 0, "qmt_orders_skipped": True,
+            "morning_auction": {"status": "skipped", "reason": "补跑模式跳过 QMT 报单"},
+            "message": "补跑模式：已跳过全部 QMT 报单/撤单步骤，不产生真实委托",
+        },
+    )
+    out = await m.run_manual_task("task_intraday", "2026-12-18")
+    assert out["status"] == "ok"
+    assert out["orders_submitted"] == 0
+    assert out["auction_status"] == "skipped"
+    assert "集合竞价报单失败" not in out["message"]
+    assert "跳过全部 QMT 报单" in out["message"]
+
+
+@pytest.mark.asyncio
+async def test_intraday_result_reports_backfill_generated_orders(monkeypatch):
+    """补跑只落库不报单：auction.status=ok 但 orders_generated>0、orders_submitted=0，
+    job.result 必须带出 orders_generated，页面才不会把「已落库 N 单」误显示成「0 单」。"""
+    monkeypatch.setattr(
+        m, "_run_intraday",
+        lambda now: {
+            "status": "ok", "orders_submitted": 0, "orders_generated": 2,
+            "qmt_orders_skipped": True,
+            "morning_auction": {
+                "status": "ok", "orders_generated": 2, "orders_submitted": 0,
+                "submission_skipped": True, "qmt_submitted": False,
+            },
+            "message": "补跑模式：9:15 集合竞价已生成并落库 2 笔订单（created，qmt_submitted=false）",
+        },
+    )
+    out = await m.run_manual_task("task_intraday", "2026-12-17")
+    assert out["status"] == "ok"
+    assert out["orders_submitted"] == 0
+    assert out["auction_status"] == "ok"
+    assert out["orders_generated"] == 2
+    assert "已生成并落库 2 笔订单" in out["message"]

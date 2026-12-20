@@ -1,6 +1,6 @@
 """08:00 盘前体检任务：每天定点跑市场体检，AI 判定风险后推企微。
 
-数据：当天 shadow/{今天}.json；系统日志读前一晚夜跑 logs/nightly_pipeline/{昨晚}.log
+数据：MongoDB 中当天影子账快照；系统日志读前一晚夜跑 logs/nightly_pipeline/{昨晚}.log
 （按执行日期命名）。见 collectors.collect_target_positions(calendar_today) 与
 collect_system_health(log_date=calendar_yesterday)。
 

@@ -25,7 +25,6 @@ from zstock.common.prefilters import PreFilters
 from zstock.common.config.strategy_config import (
     _deep_merge_dicts,
     build_runtime_config,
-    get_neutral_style,
     load_strategy_params,
     resolve_active_factors,
     resolve_runtime_config,
@@ -47,11 +46,9 @@ from zstock.strategy_management.market_book import (
     weight_map,
 )
 from zstock.strategy_management.strategy_section.funnel import SignalFunnelMixin
-from zstock.strategy_management.strategy_section.selection import resolve_force_gate_settings
 from zstock.strategy_management.strategy_section import schema as signal_schema
 from .strategy_section.turnover_controller import TurnoverController
 from zstock.strategy_management.sentiment import (
-    detect_style,
     score_market_from_doc,
     score_market_from_doc_series,
     score_market_sentiment,
@@ -219,7 +216,6 @@ class StrategyPipeline(SignalFunnelMixin):
         self._all_stocks_cache_asof: Optional[str] = None
         self._sectors_cache: Optional[List[Dict[str, Any]]] = None
         self._sectors_cache_asof: Optional[str] = None
-        self._style_cache: Dict[str, Dict[str, object]] = {}
         self._sentiment_cache: Dict[str, Dict[str, Any]] = {}
         if turnover_controller is None:
             tov = self.runtime.get("turnover_control", {})
@@ -305,7 +301,7 @@ class StrategyPipeline(SignalFunnelMixin):
     # 方向——这是比缩放预算更深的一种越权：改变的是内层算法的方向，不是
     # 外层给内层多少钱。当前 sector_layer 没有配置 green_polarity/
     # yellow_polarity/polarity_by_index_mom20 任何一个键，是关闭状态的死
-    # 代码路径。按用户要求（外层只通过灯×风格控制预算，内层各自独立打分，
+    # 代码路径。按用户要求（外层仅灯+波动率控制预算，内层各自独立打分，
     # 不接受外层直接改写内层打分方向）整段删除，不保留"关着的开关"。见
     # funnel.py::_sector_polarity_override（同一次改动一并删除）。
 
@@ -333,21 +329,17 @@ class StrategyPipeline(SignalFunnelMixin):
             return "funnel"
         return mode
 
-    def _cfg_top_k(self, regime: str = "neutral") -> int:
+    def _cfg_top_k(self) -> int:
         fs = self.config.get("final_score") or {}
-        by_regime = fs.get("by_regime") or {}
-        sub = by_regime.get(regime) or by_regime.get(str(regime))
-        if isinstance(sub, dict) and sub.get("top_k") is not None:
-            return int(sub["top_k"])
         return int(fs.get("top_k", 5))
 
-    def _exit_universe_n(self, regime: str = "neutral") -> int:
+    def _exit_universe_n(self) -> int:
         """每天的候选名单长度。买入仍是 top_k。"""
         fs = self.config.get("final_score") or {}
         raw = fs.get("candidate_n")
         if raw is None:
-            return max(self._cfg_top_k(regime) * 2, 10)
-        return max(int(raw), self._cfg_top_k(regime))
+            return max(self._cfg_top_k() * 2, 10)
+        return max(int(raw), self._cfg_top_k())
 
     def _cfg_final_weights(self) -> Dict[str, float]:
         default = {"sector": 0.4, "dragon": 0.35, "cooperative": 0.25}
@@ -390,15 +382,8 @@ class StrategyPipeline(SignalFunnelMixin):
     # 缩放交给组合层（book_regime.equity_scale，见
     # sleeve_combine.equity_budget）。
 
-    def _resolve_m4_gate_settings(
-        self,
-        coop_cfg: Dict[str, Any],
-        regime: str,
-    ) -> Tuple[float, str, int]:
-        return resolve_force_gate_settings(coop_cfg, regime)
-
-    def _get_active_factors(self, regime: str = "neutral") -> Dict[str, Any]:
-        return resolve_active_factors(self.config, regime)
+    def _get_active_factors(self) -> Dict[str, Any]:
+        return resolve_active_factors(self.config)
 
     async def _get_all_stocks_cached(
         self, as_of: Optional[str] = None
@@ -511,8 +496,6 @@ class StrategyPipeline(SignalFunnelMixin):
         if grade not in ("red", "yellow", "green"):
             grade = "yellow"
         self.book.prepare_for_date(td)
-        style = await self._detect_style(td, index_df)
-        regime = str(style.get("regime") or "neutral")
         return self.book.step(
             trade_date=td,
             grade=grade,
@@ -521,7 +504,6 @@ class StrategyPipeline(SignalFunnelMixin):
             closes=asset_closes,
             held=held,
             params=self.config,
-            style_regime=regime,
         )
 
     def export_runtime_state(self) -> Dict[str, Any]:
@@ -1045,14 +1027,31 @@ class StrategyPipeline(SignalFunnelMixin):
             trail = -0.05
         return trail if trail < 0 else -0.05
 
+    def _trail_requires_profit(self, cfg: Dict[str, Any]) -> bool:
+        rules = (cfg or {}).get("exit_rules") or {}
+        return bool(rules.get("trend_trail_requires_profit", True))
+
+    def _trail_arm_min_profit_pct(self, cfg: Dict[str, Any]) -> float:
+        rules = (cfg or {}).get("exit_rules") or {}
+        try:
+            return float(rules.get("trend_trail_arm_min_profit_pct", 0.05))
+        except (TypeError, ValueError):
+            return 0.05
+
     async def _trail_break_codes(
         self,
         positions: Optional[pd.DataFrame],
         ohlcv_by_code,
         trade_date: str,
         trail: float,
+        *,
+        requires_profit: bool = True,
+        arm_min_profit_pct: float = 0.05,
     ) -> Set[str]:
-        """收盘离买入以来最高收盘达到 trail 就卖。没有买入日的先留着。"""
+        """收盘离买入以来最高收盘达到 trail 就卖。没有买入日的先留着。
+
+        requires_profit 为真时须有浮盈（最高收盘高于买入价×(1+arm)）才启用移动止盈。
+        """
         from zstock.strategy_management.sleeve_combine import is_stock
         from zstock.strategy_management.strategy_section.rank_hold import (
             closes_asof,
@@ -1065,6 +1064,7 @@ class StrategyPipeline(SignalFunnelMixin):
         if "code" not in positions.columns:
             return set()
         entry_of: Dict[str, str] = {}
+        entry_px: Dict[str, float] = {}
         for _, row in positions.iterrows():
             code = normalize_code(str(row.get("code")))
             if not is_stock(code):
@@ -1076,6 +1076,13 @@ class StrategyPipeline(SignalFunnelMixin):
             if entry == trade_date[:10]:
                 continue
             entry_of[code] = entry
+            if requires_profit:
+                try:
+                    px = float(row.get("entry_price"))
+                except (TypeError, ValueError):
+                    px = 0.0
+                if px > 0:
+                    entry_px[code] = px
         if not entry_of:
             return set()
         frames: Dict[str, pd.DataFrame] = {}
@@ -1097,7 +1104,18 @@ class StrategyPipeline(SignalFunnelMixin):
                 frames[normalize_code(str(code))] = frame
         broken: Set[str] = set()
         for code, entry in entry_of.items():
-            if trail_from_high_broken(closes_asof(frames.get(code), trade_date, entry), trail):
+            kw: Dict[str, Any] = {}
+            if requires_profit:
+                px = entry_px.get(code)
+                if px is None or px <= 0:
+                    continue
+                kw["entry_price"] = px
+                kw["arm_min_profit_pct"] = arm_min_profit_pct
+            if trail_from_high_broken(
+                closes_asof(frames.get(code), trade_date, entry),
+                trail,
+                **kw,
+            ):
                 broken.add(code)
         return broken
 
@@ -1219,31 +1237,6 @@ class StrategyPipeline(SignalFunnelMixin):
     async def _load_factor_docs(self, method: str, trade_date: str, **kwargs):
         """按日从 query_service 读取已落库因子（生产在 factor_management 预计算脚本）。"""
         return await getattr(self._query_service, method)(trade_date, **kwargs)
-
-    async def _detect_style(
-        self,
-        trade_date: str,
-        index_ohlcv: Optional[pd.DataFrame] = None,
-    ) -> Dict[str, object]:
-        """编排：取指数行情 → sentiment.detect_style。"""
-        if not self.config.get("style_switching", True):
-            return get_neutral_style()
-        if trade_date in self._style_cache:
-            return self._style_cache[trade_date]
-        try:
-            df = index_ohlcv
-            if df is None:
-                end_dt = datetime.strptime(trade_date, "%Y-%m-%d")
-                start_date = (end_dt - timedelta(days=400)).strftime("%Y-%m-%d")
-                df, _ = await self._query_service.get_ohlcv(
-                    "399300", start_date, trade_date, period="daily"
-                )
-            result = detect_style(df, trade_date, params=self.config)
-        except Exception as e:
-            logger.warning(f"风格检测失败，使用中性默认: {e}")
-            result = get_neutral_style()
-        self._style_cache[trade_date] = result
-        return result
 
     def _remember_dragon_fields(
         self, trade_date: str, by_code: Dict[str, Dict[str, float]]
@@ -1395,15 +1388,10 @@ class StrategyPipeline(SignalFunnelMixin):
         }
 
     def _result_to_signals_df(self, result: Dict[str, Any]) -> pd.DataFrame:
-        regime = str(result.get("regime", "neutral"))
-        # 2026-12-13 删除：_allow_new_open_in_signals（按灯色覆盖 allow_new_
-        # open，见上面同一次改动的说明）。signal_type 的 buy/watch 标记现在
-        # 永远只看排名，不再额外按红灯强制改写——红灯不开新仓这件事由
-        # sleeve_combine.equity_budget/combine_by_light 唯一决定。
         return signal_schema.result_to_signals_df(
             result,
-            exit_universe_n=self._exit_universe_n(regime),
-            top_k=self._cfg_top_k(regime),
+            exit_universe_n=self._exit_universe_n(),
+            top_k=self._cfg_top_k(),
             allow_new_open=True,
         )
 
@@ -1586,7 +1574,7 @@ class StrategyPipeline(SignalFunnelMixin):
         """
         # config 覆盖必须先同步进 self.config，再派生 cfg：信号层(M1-M5，
         # _cfg_top_sectors/_cfg_sector_polarity/resolve_active_factors/
-        # detect_style/score_market_from_doc 等，见 _generate_signals 调用链)
+        # score_market_from_doc 等，见 _generate_signals 调用链)
         # 全部直接读 self.config/self.runtime 实例状态，从不接收这里的
         # config 参数；如果只用 _resolve_exec_config 派生出 cfg 给执行层
         # (_targets_by_light) 用，signal 和 execution 会读到两份不同配置
@@ -1645,10 +1633,6 @@ class StrategyPipeline(SignalFunnelMixin):
                 prebuilt_data=prebuilt_data,
             )
         results['signals'] = signals_df
-        style_regime = "neutral"
-        if hasattr(signals_df, "attrs") and signals_df.attrs.get("regime") is not None:
-            style_regime = str(signals_df.attrs.get("regime"))
-        results["style_regime"] = style_regime
         if book_decision is not None:
             decision = book_decision
         else:
@@ -1666,7 +1650,15 @@ class StrategyPipeline(SignalFunnelMixin):
                 held=held,
                 nav=float(total_capital) if total_capital else None,
             )
-        results["market_grade"] = str(decision.grade).lower()
+        from zstock.strategy_management.sleeve_combine import resolve_risk_gate
+
+        trend_grade = str(decision.grade).lower()
+        if trend_grade not in ("red", "yellow", "green"):
+            trend_grade = "yellow"
+        risk_gate = resolve_risk_gate(trend_grade)
+        results["trend_grade"] = trend_grade
+        results["risk_gate"] = risk_gate
+        results["market_grade"] = trend_grade
         results["book_state"] = _state_for_grade(results["market_grade"])
         self._stamp_grade(signals_df, results["market_grade"])
         try:
@@ -1689,39 +1681,20 @@ class StrategyPipeline(SignalFunnelMixin):
         finally:
             self._save_runtime_file()
 
+    def _volatility_brake_metrics(
+        self, index_closes: Optional[List[float]], brake: Dict[str, Any]
+    ) -> Tuple[float, str]:
+        """市场波动三档 → 风险仓缩放系数（股票+ETF）。"""
+        from zstock.strategy_management.market_book import resolve_volatility_brake
+
+        return resolve_volatility_brake(index_closes, brake)
+
     def _note_volatility_scale(
         self, index_closes: Optional[List[float]], brake: Dict[str, Any]
     ) -> float:
-        """沪深300波动率相对自己历史的分位，达到 start 分位开始线性缩风险仓，
-        到 limit 分位缩到 0。
-
-        2026-12-12：原来和它共用 min() 的账户净值回撤刹车（drawdown_brake /
-        _note_drawdown_scale）已按用户要求删除——不根据账户自己的盈亏历史做
-        判断，只按每个标的自己的走势管好自己（个股硬止损/移动止盈、ETF/黄金/
-        银行各自的止损）。这个波动率刹车保留且已启用（原来默认关闭，理由是
-        "没有跑过回测验证"；用户 2026-12-12 要求直接打开，没有先补这项验证——
-        这是一个已知的、用户知情接受的偏离，不是遗漏，上线后需要观察）：沪深
-        300 的波动率是指数层面的市场状态读数，不是账户自己的盈亏记录，在用户
-        "不依赖账户自身表现做判断"的要求下是允许保留的那一类输入。
-        """
-        from zstock.strategy_management.market_book import vol_percentile
-        from zstock.strategy_management.sleeve_combine import risk_scale_for_drawdown
-
-        if not brake or not brake.get("enabled", False):
-            return 1.0
-        if not index_closes or len(index_closes) < 2:
-            return 1.0
-        vol_window = int(brake.get("vol_window", 20) or 20)
-        lookback = int(brake.get("lookback_days", 252) or 252)
-        percentile = vol_percentile(index_closes, vol_window=vol_window, lookback=lookback)
-        if percentile is None:
-            return 1.0
-        limit = float(brake.get("max_percentile", 0.90))
-        start_raw = brake.get("start_percentile")
-        start = float(start_raw) if start_raw is not None else limit - 0.20
-        # risk_scale_for_drawdown 内部对入参取反（回撤语义，传入负数）；
-        # percentile 是正数（0~1），要先取负号才能复用同一套线性插值。
-        return risk_scale_for_drawdown(-percentile, limit, start)
+        """波动率刹车缩放系数（兼容旧调用方与单测）。"""
+        scale, _ = self._volatility_brake_metrics(index_closes, brake)
+        return scale
 
     async def _targets_by_light(
         self,
@@ -1749,10 +1722,15 @@ class StrategyPipeline(SignalFunnelMixin):
         """
         from zstock.common.book_codes import industry_etfs
         from zstock.strategy_management.sleeve_combine import (
+            RISK_GATE_CLOSED,
+            RISK_GATE_OPEN,
+            RISK_GATE_STOCK_NO_NEW,
+            RISK_GATE_REDUCE_ONLY,
             apply_drawdown_brake,
             cap_stock_budget,
+            combine_grade_for_gate,
             cross_sleeve_blocked,
-            equity_budget,
+            macro_risk_cap,
             combine_by_light,
             etf_sector_map,
             lock_same_day_buys,
@@ -1760,6 +1738,7 @@ class StrategyPipeline(SignalFunnelMixin):
             inverse_vol_weights,
             is_risky,
             is_stock,
+            resolve_risk_gate,
             theme_key,
         )
         from zstock.strategy_management.strategy_section.turnover_controller import (
@@ -1774,15 +1753,20 @@ class StrategyPipeline(SignalFunnelMixin):
             rank_stock_weights,
         )
 
-        # 灯和风格只放缩仓位。连续出现才买。卖掉看买入后的最高收盘回撤。
+        # 宏观：闸门开/关/只减不增；波动率刹车在后面缩仓。连续出现才买。
         fs = cfg.get("final_score") or {}
         n = int(fs.get("top_k", 5))
-        light_now = str(grade).lower()
-        stock_room = equity_budget(
-            light_now,
-            str(results.get("style_regime") or "neutral"),
-            (cfg.get("book_regime") or {}).get("equity_scale"),
-        )
+        risk_gate = str(results.get("risk_gate") or "").lower()
+        if risk_gate not in (
+            RISK_GATE_CLOSED,
+            RISK_GATE_STOCK_NO_NEW,
+            RISK_GATE_REDUCE_ONLY,
+            RISK_GATE_OPEN,
+        ):
+            risk_gate = resolve_risk_gate(str(results.get("trend_grade") or grade))
+            results["risk_gate"] = risk_gate
+        stock_room = macro_risk_cap(risk_gate)
+        stock_no_new = risk_gate in (RISK_GATE_STOCK_NO_NEW, RISK_GATE_REDUCE_ONLY)
         # 2026-12-12 修复：原来先读 cfg["portfolio_optimization"]["max_weight_
         # per_stock"]，读不到才回退到 cfg["portfolio"]——但 build_runtime_
         # config 从来不会往 portfolio_optimization 这个键里写值（只会从
@@ -1823,6 +1807,13 @@ class StrategyPipeline(SignalFunnelMixin):
         name_cap = _name_cap(cfg)
         eligible = intended_buys(rank_signals, n, name_cap)
         streak = self._entry_streak
+        # 黄灯：禁止股票新开，已持仓可维护；行业 ETF / 低波不受影响。
+        if stock_no_new:
+            held_buy_set = {normalize_code(c) for c in held_stocks if normalize_code(c)}
+            eligible = [c for c in eligible if c in held_buy_set]
+            for code in list(streak):
+                if code not in held_buy_set:
+                    streak.pop(code, None)
         eligible_set = set(eligible)
         for code in list(streak):
             if code not in eligible_set:
@@ -1836,6 +1827,8 @@ class StrategyPipeline(SignalFunnelMixin):
             ohlcv_by_code,
             trade_date,
             self._trail_pct(cfg),
+            requires_profit=self._trail_requires_profit(cfg),
+            arm_min_profit_pct=self._trail_arm_min_profit_pct(cfg),
         )
         if trailed:
             logger.info("%s 最高收盘回撤卖出: %s", trade_date, ",".join(sorted(trailed)))
@@ -1858,11 +1851,9 @@ class StrategyPipeline(SignalFunnelMixin):
         # 2026-12-13 删除：ma_stock_gate_window / index_mom20_gate(+floor) /
         # stock_mom_gate 三套独立的"再砍一次股票预算"机制。三者分别用沪深
         # 300 相对均线、指数20日动量、候选股平均动量 vs 全市场中位数动量
-        # 三种不同口径，在 equity_budget(灯,风格) 已经算出 stock_room 之后
-        # 再追加一次缩放/清零——这是和灯、风格并列、但没有被架构承认的第
-        # 三种宏观判断，而且被独立实现了三次。当前 book_regime 没有配置
-        # 这三个键中的任何一个，是关闭状态的死代码路径。按用户要求（外层
-        # 只能通过灯×风格这一个公式控制预算）整段删除，不保留"关着的
+        # 三种不同口径，在 equity_budget 已经算出 stock_room 之后
+        # 再追加一次缩放/清零——与灯/波动率并列的未承认宏观层。当前 book_regime
+        # 没有配置这三个键。按用户要求（外层仅灯+波动率+硬顶）整段删除，不保留"关着的
         # 开关"。budget 现在就是 equity_budget 算出的 stock_room 本身。
         stocks = cap_stock_budget(stocks, stock_room)
         stocks = self._apply_turnover_buffer(
@@ -1950,14 +1941,10 @@ class StrategyPipeline(SignalFunnelMixin):
         # 已删除的旁路（红灯二次判断 / industry_budget 显式覆盖 /
         # industry_empty_stock_cap 在股票空仓时把 ETF 预算放大到 0.8 /
         # industry_budget_cap 给 ETF 预算再封一次顶）见 docs/decisions.md
-        # 「2026-12-15 合成层旁路清理」。ETF 预算现在唯一来源就是下面的
-        # equity_budget(灯,风格)，单只上限唯一来源是 fit 的 per_code_cap。
+        # 「2026-12-15 合成层旁路清理」。非红灯宏观预算为满额；连续缩仓仅波动率刹车；
+        # 单只上限来自 fit 的 per_code_cap。
         stock_budget = stock_room
-        industry_room = equity_budget(
-            light_now,
-            str(results.get("style_regime") or "neutral"),
-            (cfg.get("book_regime") or {}).get("equity_scale"),
-        )
+        industry_room = stock_room
         industry = fit_industry_beside_stocks(
             industry,
             stocks,
@@ -1967,7 +1954,9 @@ class StrategyPipeline(SignalFunnelMixin):
             etf_sw2=etf_sector_map(cfg),
             per_code_cap=book.get("max_weight"),
         )
-        target = combine_by_light(grade, stocks, industry, low_vol)
+        target = combine_by_light(
+            combine_grade_for_gate(risk_gate), stocks, industry, low_vol
+        )
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         # 2026-12-12 删除：账户净值回撤刹车（drawdown_brake / _note_drawdown_
         # scale）——用户要求不根据账户自己的盈亏历史做判断，只靠每个标的自己
@@ -1975,11 +1964,11 @@ class StrategyPipeline(SignalFunnelMixin):
         # 波动率刹车这一个风险敞口缩放输入，它看的是沪深300指数自己的波动率
         # 分位，不是账户的盈亏，符合"不依赖账户自身表现"这条要求。
         vol_brake = (cfg.get("book_regime") or {}).get("volatility_brake") or {}
-        scale = self._note_volatility_scale(index_closes, vol_brake)
+        scale, vol_regime = self._volatility_brake_metrics(index_closes, vol_brake)
         if scale < 1.0 - 1e-12:
             target = apply_drawdown_brake(target, low_vol, scale)
         results["position_scale"] = scale
-        results["volatility_scale"] = scale
+        results["volatility_regime"] = vol_regime
         results["industry_weights"] = industry
         results["low_vol_weights"] = low_vol
         book_cfg = cfg.get("book_regime") or {}

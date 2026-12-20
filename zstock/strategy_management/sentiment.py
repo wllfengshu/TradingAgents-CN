@@ -5,9 +5,8 @@
 绿灯要等收盘回到均线才灭，红灯要等重新站上均线才灭。
 均线下方、但还没低到 3% 的是黄灯。
 离开当前灯色的条件连续 5 个交易日成立才换；这几天的目标颜色可以不同，第 5 天落到当天的颜色。
-detect_style 用成交额相对 120 日水平、再加近 20 日涨跌判断顺势或抛售。离开当前风格同样连续 5 天才换。没有成交额时用成交量。
 
-带宽与仓位缩放经 get_market_factors_config(params)。
+宏观仓位由灯与波动率控制，见 design_macro_regime_v2.md。
 
 旧灯曾用五个因子加权，不再参与打灯：20 日均线斜率 30%、布林位置 25%、
 量能 20%、5 日动量 15%、波动 10%，70 分以上绿、40 分以上黄、否则红。
@@ -24,11 +23,7 @@ from typing import Any, Dict, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from zstock.common.config.strategy_config import (
-    get_market_factors_config,
-    get_neutral_style,
-    get_style_detector_config,
-)
+from zstock.common.config.strategy_config import get_market_factors_config
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +49,7 @@ def _instant_grade(gap: float, green_band: float, red_band: float) -> str:
     return "yellow"
 
 
-def _apply_confirm(state: str, desired: str, count: int, confirm: int) -> tuple[str, int]:
+def apply_confirm_days(state: str, desired: str, count: int, confirm: int) -> tuple[str, int]:
     """离开当前状态连续 confirm 天才换。目标中途换成另一种，天数继续累加，第 confirm 天落到当天目标。"""
     if desired == state or confirm <= 1:
         return desired, 0
@@ -62,6 +57,10 @@ def _apply_confirm(state: str, desired: str, count: int, confirm: int) -> tuple[
     if count >= confirm:
         return desired, 0
     return state, count
+
+
+def _apply_confirm(state: str, desired: str, count: int, confirm: int) -> tuple[str, int]:
+    return apply_confirm_days(state, desired, count, confirm)
 
 
 def _hold_light(
@@ -97,7 +96,7 @@ def _light_result(
         "market_risk_level": grade,
         # 2026-12-12 删除：market_factors.scale_green/yellow/red 三个数——
         # sleeve_combine.py/pipeline.py 合成目标仓位从不读这个字段，仓位完全
-        # 由 book_regime.equity_scale（灯×风格）决定（README 原文已经写明）。
+        # 由 sleeve_combine 闸门与 book_regime.volatility_brake 决定。
         # 固定返回 1.0，和 _output_position_scale 的处理方式一致，避免有人
         # 误以为这是另一层在真正生效的仓位缩放。
         "position_scale_factor": 1.0,
@@ -313,151 +312,3 @@ def score_market_sentiment(
     out = score_market_from_closes(closes, params=params)
     out["detail"] = raw
     return out
-
-
-def _amount_series(frame: pd.DataFrame) -> pd.Series:
-    column = "amount" if "amount" in frame.columns else ("volume" if "volume" in frame.columns else "")
-    if not column:
-        return pd.Series(dtype=float)
-    series = pd.to_numeric(frame[column], errors="coerce")
-    return series.where(series > 0)
-
-
-def _style_gap(frame: pd.DataFrame, short_window: int, base_window: int) -> float:
-    """近端成交额平均 / 长期成交额平均 − 1。长期平均含近端，走得慢。"""
-    series = _amount_series(frame).dropna()
-    if len(series) < max(int(base_window), 2):
-        return float("nan")
-    tail = series.iloc[-int(base_window) :]
-    base = float(tail.mean())
-    short_n = max(1, min(int(short_window), len(tail)))
-    short = float(tail.iloc[-short_n:].mean())
-    if not np.isfinite(base) or base <= 0 or not np.isfinite(short):
-        return float("nan")
-    return short / base - 1.0
-
-
-def _price_return(frame: pd.DataFrame, price_window: int) -> float:
-    """收盘相对 price_window 天前收盘的涨跌。"""
-    if frame is None or "close" not in frame.columns:
-        return float("nan")
-    close = pd.to_numeric(frame["close"], errors="coerce").dropna()
-    close = close[close > 0]
-    step = max(1, int(price_window))
-    if len(close) <= step:
-        return float("nan")
-    prev = float(close.iloc[-1 - step])
-    last = float(close.iloc[-1])
-    if prev <= 0:
-        return float("nan")
-    return last / prev - 1.0
-
-
-def _hold_style(
-    previous: str,
-    gap: float,
-    price_ret: float,
-    hi: float,
-    release: float,
-    price_band: float,
-) -> str:
-    """成交额放缩 + 近 price_window 天涨跌 → 当天风格（连续天数在外面数）。
-
-    注意：reversal_threshold 原本打算作为"缩量反转"对称地限制 neutral→reversal
-    的触发条件（只有 price_ret 下跌 + 成交额萎缩到 lo 以下才算反转），但实际
-    实现里 neutral→reversal 只看 price_ret 是否下跌（down），从未用到 lo。
-    2026-12-15 整理中发现 lo 是死参数——配置里改它完全不影响任何行为，容易
-    误导调参（根 README 写"低出 20% 进反转"就是受它误导）。当前先删掉 lo
-    保持策略语义不变，要不要让它真正生效需要在单独的改动里重画决策表。
-    """
-    if not np.isfinite(gap):
-        return previous or "neutral"
-    up = np.isfinite(price_ret) and price_ret > price_band
-    down = np.isfinite(price_ret) and price_ret < -price_band
-    above = np.isfinite(price_ret) and price_ret > release
-    if previous == "momentum":
-        if down or (gap > hi and not above):
-            return "reversal"
-        if gap > release and above:
-            return "momentum"
-        return "neutral"
-    if previous == "reversal":
-        if gap > hi and up:
-            return "momentum"
-        if above:
-            return "neutral"
-        return "reversal"
-    if gap > hi and up:
-        return "momentum"
-    if down:
-        return "reversal"
-    return "neutral"
-
-
-def _style_on_frame(frame: pd.DataFrame, params: Optional[Dict[str, Any]]) -> Dict[str, object]:
-    cfg = get_style_detector_config(params)
-    hi = float(cfg["momentum_threshold"])
-    release = float(cfg["release"])
-    price_band = float(cfg["price_band"])
-    confirm = max(1, int(cfg["confirm_days"]))
-    short_n = int(cfg["short_window"])
-    base_n = int(cfg["base_window"])
-    price_n = int(cfg["price_window"])
-    if frame is None or len(frame) == 0:
-        return get_neutral_style()
-    state = "neutral"
-    count = 0
-    last_gap = float("nan")
-    last_price = float("nan")
-    strength = 0.0
-    for i in range(len(frame)):
-        sub = frame.iloc[: i + 1]
-        gap = _style_gap(sub, short_n, base_n)
-        price_ret = _price_return(sub, price_n)
-        if np.isfinite(price_ret):
-            last_price = price_ret
-        desired = _hold_style(state, gap, price_ret, hi, release, price_band)
-        state, count = _apply_confirm(state, desired, count, confirm)
-        if np.isfinite(gap):
-            last_gap = gap
-            strength = min(abs(gap) / max(abs(hi), 0.01), 1.0)
-    if state == "momentum":
-        momentum_weight = min(0.5 + strength * 0.5, 1.0)
-        reversal_weight = 1.0 - momentum_weight
-    elif state == "reversal":
-        reversal_weight = min(0.5 + strength * 0.5, 1.0)
-        momentum_weight = 1.0 - reversal_weight
-    else:
-        return get_neutral_style(
-            volume_gap=last_gap,
-            strength=float(strength),
-            price_return=float(last_price),
-        )
-    return {
-        "regime": state,
-        "volume_gap": float(last_gap),
-        "strength": float(strength),
-        "price_return": float(last_price),
-        "momentum_weight": float(momentum_weight),
-        "reversal_weight": float(reversal_weight),
-    }
-
-
-def detect_style(
-    index_ohlcv: Optional[pd.DataFrame] = None,
-    trade_date: Optional[str] = None,
-    *,
-    params: Optional[Dict[str, Any]] = None,
-) -> Dict[str, object]:
-    """成交额相对长期水平，进出用两条线。放量且价格上涨才追。没有成交额时用成交量。"""
-    if index_ohlcv is None or getattr(index_ohlcv, "empty", True):
-        logger.warning("detect_style: 无指数数据")
-        return get_neutral_style()
-
-    df = index_ohlcv.copy()
-    if trade_date and "trade_date" in df.columns:
-        df["trade_date"] = df["trade_date"].astype(str)
-        df = df.loc[df["trade_date"] <= trade_date]
-        if "trade_date" in df.columns:
-            df = df.sort_values("trade_date")
-    return _style_on_frame(df, params)

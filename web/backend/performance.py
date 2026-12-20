@@ -1,34 +1,36 @@
-"""订单页收益曲线：影子账目标组合净值 + 实盘资产对照点。
+"""订单页收益曲线：实际成交账户净值 + 实盘资产对照点。
 
-口径（与用户确认的「影子账净值 + 实盘点」一致）：
+口径（2026-12-19 按用户要求从「影子账目标组合」改为「实际成交订单」）：
 
-- 订单表只有委托/成交金额，没有成本基准，算不出已实现盈亏曲线；真正的
-  组合收益来源是每日影子账目标持仓（``shadow/<交易日>.json`` 的 holdings 权重）。
-- 用 ``zstock_ohlcv`` 日线 ``pct_chg`` 按当日生效的影子账权重加权合成日收益，
-  累乘成净值，再算累计收益率、回撤曲线与最大回撤。快照按交易日生效，
-  换仓日之前沿用上一份快照的权重。
+- 影子账是目标仓位，不一定全部成交；收益必须反映真实发生过的成交。唯一
+  数据源是 MongoDB ``zstock_orders`` 里**实际成交**的订单（fills 明细或
+  filled_volume>0），未成交/撤单/拒单一律不计入。
+- 用成交价成本法重建账户账本：买入按成交价扣现金、加持仓股数，卖出按成交价
+  回款、减持仓；首笔成交日的净投入作为固定本金，每日净值 =
+  (现金 + 持仓×当日收盘价) / 本金。买卖本身不改变净值（现金↔持仓等额转换），
+  只有价格变动和买卖价差驱动收益，这是标准的成本法口径。
+- ``zstock_ohlcv`` 日线 ``close`` 用于每日持仓估值。
 - ``daily_reconciliation.shadow_tracking.total_value`` 是 18:00 记下的实盘
-  账户总资产，只有交易日才有、从 2026-12-18 开始积累。归一到区间内首个
-  实盘点后叠加展示，用于和影子账净值对照（注意未扣除出入金）。
+  账户总资产，作为橙点叠加展示（注意未扣除出入金）；它是独立数据源，与
+  成交账本净值并列对照，不参与净值合成。
 
-净值起点是最早一份影子账快照日：在那之前没有目标持仓定义，不做虚拟回放。
-所有计算走纯 Python，不依赖 pandas，便于单测用内存 FakeDB 与临时快照目录。
+净值起点是首笔成交日：在那之前没有成交、不做虚拟回放。当前系统订单均为
+created（补跑跳过 QMT），无真实成交时曲线为空，直到 QMT 真正回报成交。
+所有计算走纯 Python，不依赖 pandas，便于单测用内存 FakeDB。
 """
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
-from web.backend.routers.shadow import SHADOW_DIR
-
 logger = logging.getLogger(__name__)
 
 COL_OHLCV = "zstock_ohlcv"
 COL_RECON = "daily_reconciliation"
+COL_ORDERS = "zstock_orders"
 
 # 快捷区间：按自然日回溯，最终仍会被「最早影子账快照日」截断。
 RANGE_PRESETS: Dict[str, Optional[int]] = {
@@ -59,48 +61,178 @@ def normalize_weight_code(raw: Any) -> str:
     return c.zfill(6) if c.isdigit() and len(c) <= 6 else c
 
 
-def load_shadow_snapshots(
-    shadow_dir: Optional[Any] = None,
-    today: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """读影子账快照，返回按交易日升序的 ``[{trade_date, weights}]``。
-
-    未来日期的快照（例如夜跑提前生成的下一工作日）不参与，避免把还没生效的
-    目标持仓算进历史收益。
-    """
-    directory = shadow_dir or SHADOW_DIR
-    day = (today or shanghai_today())[:10]
-    out: List[Dict[str, Any]] = []
-    try:
-        files = sorted(directory.glob("*.json"), key=lambda p: p.stem)
-    except OSError as e:
-        logger.warning("影子账快照目录不可读 %s: %s", directory, e)
-        return out
-    for path in files:
-        stem = path.stem[:10]
-        if not _DAY_RE.match(stem) or stem > day:
-            continue
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            weights: Dict[str, float] = {}
-            for h in payload.get("holdings") or []:
-                code = normalize_weight_code(h.get("code"))
-                if not code:
-                    continue
-                weights[code] = float(h.get("weight") or 0.0)
-            if weights:
-                out.append({"trade_date": stem, "weights": weights})
-        except Exception as e:  # 单个坏文件不影响整体
-            logger.warning("读取影子账快照 %s 失败: %s", path.name, e)
-    return out
-
-
 def weights_for_date(snapshots: List[Dict[str, Any]], day: str) -> Dict[str, float]:
-    """取该交易日生效的权重：最后一个不晚于当日的快照。"""
+    """取该交易日生效的权重：最后一个不晚于当日的快照。
+
+    仅供旧调用/旧测试使用（旧影子账口径的 build_nav_series）；主流程已改用
+    订单成交账本，不再走这里。
+    """
     for snap in reversed(snapshots):
         if snap["trade_date"] <= day:
             return snap["weights"]
     return {}
+
+
+def _fill_day(fill: Dict[str, Any], doc: Dict[str, Any]) -> str:
+    """成交归属交易日（YYYY-MM-DD）：成交时间优先，退到订单日期字段/order_id 前缀。"""
+    for key in ("trade_time", "fill_time", "traded_at", "trade_date"):
+        raw = fill.get(key)
+        if raw:
+            s = str(raw)[:10]
+            if _DAY_RE.match(s):
+                return s
+    td = str(doc.get("trade_date") or "")[:10]
+    if _DAY_RE.match(td):
+        return td
+    oid = str(doc.get("order_id") or "")
+    m = re.match(r"^(\d{8})", oid)
+    if m:
+        c = m.group(1)
+        return f"{c[:4]}-{c[4:6]}-{c[6:8]}"
+    ca = str(doc.get("created_at") or "")[:10]
+    if _DAY_RE.match(ca):
+        return ca
+    return ""
+
+
+async def load_filled_orders(
+    db: Any,
+    end: str,
+    today: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """从 MongoDB 读实际成交订单，展开为成交流水 ``[{day, code, direction, volume, price}]``。
+
+    只纳入真实成交：fills 明细里 filled_volume>0 的每一笔，或没有 fills 但顶层
+    filled_volume>0 的一笔（用顶层 filled_price）。未成交/撤单/拒单（filled_volume=0
+    且无 fills）一律跳过。未来日期（> today）的成交不参与。日期字段不统一，
+    在 Python 端归一，查询不坐下推条件以兼容历史文档。
+
+    db 是 motor 异步库（生产）或测试 FakeDB，cursor 统一用 ``async for`` 遍历。
+    """
+    day_limit = (today or end)[:10]
+    out: List[Dict[str, Any]] = []
+    try:
+        cursor = db[COL_ORDERS].find({})
+        async for doc in cursor:
+            code = normalize_weight_code(
+                doc.get("stock_code") or doc.get("code") or doc.get("broker_code")
+            )
+            direction = str(doc.get("direction") or "").strip().lower()
+            if not code or direction not in ("buy", "sell"):
+                continue
+            fills = [dict(f) for f in (doc.get("fills") or [])]
+            used: List[Dict[str, Any]] = []
+            for f in fills:
+                try:
+                    vol = int(f.get("filled_volume") or 0)
+                    px = float(f.get("filled_price") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if vol > 0 and px > 0:
+                    used.append({"day": _fill_day(f, doc), "code": code,
+                                 "direction": direction, "volume": vol, "price": px})
+            if not used:
+                # 没有 fills 明细时，退回顶层成交字段（只算真实成交）
+                try:
+                    vol = int(doc.get("filled_volume") or 0)
+                    px = float(doc.get("filled_price") or 0.0)
+                except (TypeError, ValueError):
+                    vol, px = 0, 0.0
+                if vol > 0 and px > 0:
+                    used.append({"day": _fill_day({}, doc), "code": code,
+                                 "direction": direction, "volume": vol, "price": px})
+            for rec in used:
+                if rec["day"] and rec["day"] <= day_limit:
+                    out.append(rec)
+    except Exception as e:
+        logger.warning("成交订单读取失败: %s", e)
+        return []
+    out.sort(key=lambda r: (r["day"], r["code"], r["direction"]))
+    return out
+
+
+async def load_daily_close(
+    db: Any,
+    start: str,
+    end: str,
+    codes: List[str],
+) -> Dict[str, Dict[str, float]]:
+    """按日线取收盘价，返回 {交易日: {代码: 收盘价}}（period=D，纯日期）。"""
+    if not codes or start > end:
+        return {}
+    cursor = db[COL_OHLCV].find(
+        {"code": {"$in": codes}, "period": "D", "trade_date": {"$gte": start, "$lte": end}},
+        {"code": 1, "trade_date": 1, "close": 1, "_id": 0},
+    )
+    out: Dict[str, Dict[str, float]] = {}
+    async for doc in cursor:
+        day = str(doc.get("trade_date") or "")[:10]
+        if not _DAY_RE.match(day):
+            continue
+        try:
+            close = float(doc.get("close") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if close > 0:
+            out.setdefault(day, {})[normalize_weight_code(doc.get("code"))] = close
+    return out
+
+
+def build_nav_from_fills(
+    fills: List[Dict[str, Any]],
+    close_map: Dict[str, Dict[str, float]],
+    dates: List[str],
+) -> List[Dict[str, Any]]:
+    """按成交重建现金+持仓账本，逐日合成净值（成本法）。
+
+    首笔成交日的净买入（买入额−卖出回款）作为固定本金；买卖只在现金与持仓
+    等额转换，不改变净值，只有持仓市值随收盘价变动才驱动净值变化。当日缺
+    收盘价的代码沿用最近一次已知收盘价（forward fill），仍无则不计估值。
+    """
+    if not fills or not dates:
+        return []
+    by_day: Dict[str, List[Dict[str, Any]]] = {}
+    for f in fills:
+        by_day.setdefault(f["day"], []).append(f)
+    first_day = min(by_day)
+    first = by_day[first_day]
+    buy_amt = sum(f["volume"] * f["price"] for f in first if f["direction"] == "buy")
+    sell_amt = sum(f["volume"] * f["price"] for f in first if f["direction"] == "sell")
+    principal = buy_amt - sell_amt
+    if principal <= 0:
+        principal = buy_amt if buy_amt > 0 else sum(f["volume"] * f["price"] for f in first)
+    if principal <= 0:
+        return []
+
+    cash = float(principal)
+    position: Dict[str, int] = {}
+    last_close: Dict[str, float] = {}
+    series: List[Dict[str, Any]] = []
+    prev_nav = 1.0
+    for day in dates:
+        for f in by_day.get(day, []):
+            amount = f["volume"] * f["price"]
+            if f["direction"] == "buy":
+                cash -= amount
+                position[f["code"]] = position.get(f["code"], 0) + f["volume"]
+            else:
+                cash += amount
+                position[f["code"]] = position.get(f["code"], 0) - f["volume"]
+        closes = close_map.get(day) or {}
+        holding = 0.0
+        for code, shares in position.items():
+            if shares <= 0:
+                continue
+            px = closes.get(code, last_close.get(code, 0.0))
+            if px > 0:
+                last_close[code] = px
+                holding += shares * px
+        equity = cash + holding
+        nav = equity / principal
+        daily = nav / prev_nav - 1.0 if prev_nav > 0 else 0.0
+        series.append({"date": day, "nav": round(nav, 8), "daily_return": round(daily, 8)})
+        prev_nav = nav
+    return series
 
 
 def _pct_change(doc: Dict[str, Any]) -> Optional[float]:
@@ -339,26 +471,35 @@ def continuous_chart_series(
 
 
 async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
-    """API 入口：返回区间内的净值/回撤序列与指标，异常收敛不打断页面。"""
+    """API 入口：返回区间内的净值/回撤序列与指标，异常收敛不打断页面。
+
+    数据源是 zstock_orders 的实际成交订单（成本法重建账户账本），不再是影子账
+    目标持仓。无成交时返回 available=False，不虚构收益。
+    """
     key = range_key if range_key in RANGE_PRESETS else DEFAULT_RANGE
     today = shanghai_today()
-    snapshots = load_shadow_snapshots(today=today)
-    if not snapshots:
-        return {
-            "available": False, "range": key, "start": None, "end": today,
-            "error": "暂无影子账快照，无法合成净值曲线",
-            "series": [], "actual_points": [], "metrics": {"trading_days": 0},
-        }
-    first_snap = snapshots[0]["trade_date"]
-    span = RANGE_PRESETS[key]
-    requested_start = (date.fromisoformat(today) - timedelta(days=span - 1)).isoformat() if span else None
-    range_clipped = requested_start is not None and requested_start < first_snap
-    start = max(requested_start or first_snap, first_snap)
     end = today
 
-    codes = sorted({c for s in snapshots for c in s["weights"]})
+    # 先读实际成交流水（不按 start 截断，先拿到首笔成交日再定区间起点）
+    fills = await load_filled_orders(db, end, today=today)
+    if not fills:
+        return {
+            "available": False, "range": key, "start": None, "end": today,
+            "error": "暂无实际成交订单，无法合成净值曲线",
+            "series": [], "actual_points": [], "metrics": {"trading_days": 0},
+        }
+    first_fill_day = min(f["day"] for f in fills if f["day"])
+
+    span = RANGE_PRESETS[key]
+    requested_start = (date.fromisoformat(today) - timedelta(days=span - 1)).isoformat() if span else None
+    range_clipped = requested_start is not None and requested_start < first_fill_day
+    start = max(requested_start or first_fill_day, first_fill_day)
+
+    # 只保留区间内的成交，确定涉及的代码
+    fills = [f for f in fills if f["day"] >= start]
+    codes = sorted({f["code"] for f in fills})
     try:
-        returns = await load_daily_returns(db, start, end, codes)
+        close_map = await load_daily_close(db, start, end, codes)
         actual_points = await load_actual_points(db, start, end)
     except Exception as e:
         logger.warning("收益曲线读取行情/实盘点失败: %s", e)
@@ -368,12 +509,11 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
             "metrics": {"trading_days": 0},
         }
 
-    dates = sorted(returns)
-    # 只有快照生效日之后的交易日才算目标组合收益
-    dates = [d for d in dates if d >= first_snap]
+    # 交易日序列 = 有收盘行情的交易日（区间内、首笔成交日之后）
+    dates = sorted(d for d in close_map if start <= d <= end)
     # 曲线交易日上的实盘点挂到对应行；非交易日记录不丢弃，由连续自然日图表轴补成散点。
     curve_actual = filter_actual_points(actual_points, dates)
-    nav_series = build_nav_series(dates, returns, snapshots)
+    nav_series = build_nav_from_fills(fills, close_map, dates)
     window = window_series(nav_series, start, end, curve_actual)
     metrics = window["metrics"]
     if actual_points:
@@ -390,10 +530,11 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
         "range": key,
         "start": start,
         "end": end,
-        "shadow_start": first_snap,
+        # 前端兼容字段：语义已从影子账快照起点改为首笔成交日
+        "shadow_start": first_fill_day,
         "range_clipped": range_clipped,
-        "snapshot_count": len(snapshots),
-        "source": "影子账目标组合：每日生效持仓权重 × 日线涨跌幅合成净值",
+        "snapshot_count": len(fills),  # 成交笔数
+        "source": "实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）",
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
         "series": window["series"],
         # 专供图表：自然日连续轴（休市日水平延续），橙点数 == 指标计数

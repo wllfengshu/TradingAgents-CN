@@ -384,3 +384,74 @@ def test_update_data_rejects_bad_clock_and_missing_exe(tmp_path):
     exe.write_bytes(b"")
     with pytest.raises(StockDbError, match="-run"):
         update_data(str(tmp_path), run_at="下午三点")
+
+
+def test_manifest_path_prefers_newest_existing_candidate(tmp_path):
+    """manifest 可能落在 data1/ 子目录（本机布局），目录探测要能找到并取最新。
+
+    旧代码只查根目录，本机 manifest 实际在 data1/.sync_manifest.json，
+    导致变化检测失效、夜跑误判数据更新失败。
+    """
+    from zstock.common.utils import stockdb_utils as su
+
+    root_m = tmp_path / ".sync_manifest.json"
+    data1 = tmp_path / "data1"
+    data1.mkdir()
+    data1_m = data1 / ".sync_manifest.json"
+
+    # 根目录没有、只有 data1 有 -> 必须找到 data1 的
+    data1_m.write_text("{}", encoding="utf-8")
+    assert su._manifest_path(str(tmp_path)) == str(data1_m)
+
+    # 根目录也有、但 data1 更新 -> 取 mtime 最新的
+    root_m.write_text("{}", encoding="utf-8")
+    os.utime(str(root_m), (1000, 1000))
+    os.utime(str(data1_m), (2000, 2000))
+    assert su._manifest_path(str(tmp_path)) == str(data1_m)
+
+    # 根目录更新 -> 取根目录的
+    os.utime(str(root_m), (3000, 3000))
+    assert su._manifest_path(str(tmp_path)) == str(root_m)
+
+    # 全都没有 -> 回退根目录路径（兼容旧测试/旧布局）
+    root_m.unlink()
+    data1_m.unlink()
+    assert su._manifest_path(str(tmp_path)) == str(root_m)
+
+
+def test_wait_updater_self_exit_reports_manifest_updated(tmp_path, monkeypatch):
+    """进程自行退出时，若 manifest 在本次运行被更新，要上报 manifest_updated=True。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    manifest = tmp_path / ".sync_manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    start_mtime = manifest.stat().st_mtime
+
+    class SelfExitProc:
+        pid = 777
+        returncode = 1
+
+        def __init__(self):
+            self._polled = False
+
+        def poll(self):
+            if not self._polled:
+                self._polled = True
+                return None
+            # 第二轮前先把 manifest 更新（模拟数据更新.exe 同步完写了库）
+            os.utime(str(manifest), (start_mtime + 100, start_mtime + 100))
+            return 1
+
+    monkeypatch.setattr(su.time, "sleep", lambda _s: None)
+
+    out = su._wait_updater_process(
+        SelfExitProc(),
+        stockdb_dir=str(tmp_path),
+        timeout=600.0,
+        kill_on_timeout=False,
+        idle_close_seconds=20.0,
+    )
+    assert out["running"] is False
+    assert out["returncode"] == 1
+    assert out["closed_after_idle"] is False
+    assert out["manifest_updated"] is True

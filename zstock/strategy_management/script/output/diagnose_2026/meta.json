@@ -1,0 +1,12 @@
+{
+  "start": "2026-01-02",
+  "end": "2026-11-13",
+  "n_trade_days": 208,
+  "buy_stats": {
+    "n_signals": 367,
+    "pct_down_next_day": 0.46174863387978143,
+    "pct_down_gt_1pct_next": 0.36065573770491804,
+    "median_ret_5d": -0.0026815181518150544,
+    "median_ret_10d": -0.012586936201897936
+  }
+}

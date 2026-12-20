@@ -33,11 +33,8 @@ logger = logging.getLogger(__name__)
 
 # 交易时段任务的 state 根目录（随 job 脚本一起放进 web 层）。
 OUTPUT_ROOT = Path(__file__).resolve().parent / "output"
-# 影子账快照目录：夜跑写入 shadow/<执行标签日>.json，早盘/盘中共读当天标签文件。
-SHADOW_DIR = PROJECT_ROOT / "zstock" / "strategy_management" / "script" / "output" / "shadow"
-# 调仓回执目录：早盘任务按「快照交易日」写一份，记录目标各标的当天是否完成调仓。
-# 放 web 层（执行产物），不写回 zstock，保持单向依赖。
-REBALANCE_DIR = OUTPUT_ROOT / "rebalance"
+# 影子账快照 / 调仓回执已迁 MongoDB（zstock.data_management.shadow_store），
+# 2026-12-19 起不再落 shadow/ 与 rebalance/ 下的 JSON 文件。
 # 盘前体检 / 夜跑的 state 文件（与旧调度器一致，不能改，前端与复盘都读这里）。
 PREMARKET_STATE_PATH = PROJECT_ROOT / "zstock" / "monitor_management" / "script" / "output" / "scheduler_state.json"
 NIGHTLY_STATE_PATH = PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly" / "scheduler_state.json"
@@ -227,13 +224,16 @@ def execution_strategy_for_shadow_live(
 
 
 def pipeline_for_shadow_live_submit(
-    *, auction_wide_price: bool = False, xtquant_executor=None
+    *, auction_wide_price: bool = False, xtquant_executor=None,
+    submit_to_broker: bool = True,
 ):
     """OrderManagementPipeline 实盘口径：只判定委托提交；对账在 18:00 复盘 + 日结。
 
     auction_wide_price=True 时早盘按集合竞价宽价定价（仅定时任务传），默认 False 保持现价。
     xtquant_executor 可注入盘中任务已建好、已 poll 过回报的执行器，避免重复建连；
     不传则 pipeline 自建（独立 CLI / 订单页行为不变）。
+    submit_to_broker=False 是补跑/回放专用：照常生成订单并以 created 落库，但在报单前
+    收口，不向 QMT 报单。默认 True，定时/立即跑/订单页行为不变。
     """
     from zstock.order_management.pipeline import OrderManagementPipeline
 
@@ -244,6 +244,7 @@ def pipeline_for_shadow_live_submit(
         execution_strategy=execution_strategy_for_shadow_live(
             open_auction_mode=True, auction_wide_price=auction_wide_price
         ),
+        submit_to_broker=submit_to_broker,
     )
 
 
@@ -252,7 +253,7 @@ def load_shadow_for_calendar_day(
     *,
     require_non_empty_holdings: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
-    """按自然日读 shadow/{trade_date}.json，校验 trade_date 字段与文件名一致。
+    """按自然日从 MongoDB 读影子账快照，校验 trade_date 字段与要求日期一致。
 
     与 09:15 早盘同一规则。成功返回 (snapshot, None)；失败返回 ({}, 错误说明)。
     require_non_empty_holdings=True 时，持仓列表为空也算失败（早盘下单用）。
@@ -265,14 +266,14 @@ def load_shadow_for_calendar_day(
     snapshot = load_shadow_payload_for_date(required_day)
     if not snapshot:
         return {}, (
-            f"缺少当天（{required_day}）的影子账快照 shadow/{required_day}.json"
+            f"MongoDB 里缺少当天（{required_day}）的影子账快照"
         )
     snapshot_date = str(snapshot.get("trade_date") or "").strip()[:10]
     if not snapshot_date:
         return {}, f"当天（{required_day}）影子账缺少 trade_date 字段"
     if snapshot_date != required_day:
         return {}, (
-            f"影子账 {required_day}.json 内 trade_date={snapshot_date}，"
+            f"影子账 {required_day} 快照内 trade_date={snapshot_date}，"
             f"与要求的 {required_day} 不一致"
         )
     holdings = snapshot.get("holdings") or []
@@ -282,22 +283,15 @@ def load_shadow_for_calendar_day(
 
 
 def _latest_shadow_snapshot() -> Dict[str, Any]:
-    """读 shadow 目录里文件名排序后最新一份快照（历史兼容，新任务请用 load_shadow_for_calendar_day）。
+    """从 MongoDB 读最新一份影子账快照（历史兼容，新任务请用 load_shadow_for_calendar_day）。
 
     读不到返回空 dict。
     """
-    if not SHADOW_DIR.is_dir():
-        logger.error("影子账目录不存在: %s", SHADOW_DIR)
-        return {}
-    files = sorted(SHADOW_DIR.glob("*.json"), key=lambda p: p.name)
-    if not files:
-        logger.error("影子账目录没有快照: %s", SHADOW_DIR)
-        return {}
-    latest = files[-1]
-    try:
-        payload = json.loads(latest.read_text(encoding="utf-8"))
-    except Exception as e:
-        logger.error("读取影子账 %s 失败: %s", latest.name, e)
+    from zstock.data_management import shadow_store
+
+    payload = shadow_store.latest_snapshot()
+    if not payload:
+        logger.error("影子账（MongoDB）里没有快照")
         return {}
     # 早盘/盘中/午盘/盘尾都从这里取目标；成功读取必须显式落到日志，
     # 否则「影子账目标来自哪份快照、几个标的」在执行日志里完全看不到。
@@ -305,19 +299,19 @@ def _latest_shadow_snapshot() -> Dict[str, Any]:
     targets = ", ".join(
         f"{h.get('code')}:{h.get('weight')}" for h in holdings
     )
+    label = f"trade_date={payload.get('trade_date')}"
     logger.info(
-        "影子账快照 %s trade_date=%s 灯色=%s 状态=%s 风格=%s 目标=%d 只 [%s]",
-        latest.name,
-        payload.get("trade_date"),
+        "影子账快照 %s 灯色=%s 状态=%s 市场波动=%s 目标=%d 只 [%s]",
+        label,
         payload.get("market_grade"),
         payload.get("book_state"),
-        payload.get("regime"),
+        payload.get("volatility_regime"),
         len(holdings),
         targets,
     )
     # 概要之外再落一份完整快照：盘中/盘后复盘要能核对影子账户的全部字段
-    # （交易日、灯色、状态、风格、逐只目标权重），不能只看到一行拼接串。
-    log_payload(f"影子账户快照 {latest.name} 完整内容", payload)
+    # （交易日、灯色、状态、逐只目标权重），不能只看到一行拼接串。
+    log_payload(f"影子账户快照 {label} 完整内容", payload)
     return payload
 
 

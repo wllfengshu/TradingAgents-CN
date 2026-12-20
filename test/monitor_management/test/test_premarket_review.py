@@ -162,7 +162,7 @@ def _fake_collectors(monkeypatch, targets=None, health=None, news=None):
     )
     monkeypatch.setattr(
         collectors, "collect_news",
-        lambda limit=20: news or {"available": True, "items": []},
+        lambda *args, **kwargs: news or {"available": True, "items": []},
     )
 
 
@@ -353,3 +353,84 @@ def test_run_no_push_flag_skips_wecom_even_with_high_risk(tmp_path, monkeypatch)
 
     result = pr.run(push=False)
     assert result["pushed"] is False
+
+
+# ------------------------------------------- 按结束日期补跑（交易日上下文） --
+
+def test_build_prompt_uses_as_of_in_title():
+    """补跑历史日时标题要写目标时刻，不能是运行当天 datetime.now()。"""
+    from datetime import datetime
+
+    text = pr.build_prompt(
+        {"available": False, "error": "x"},
+        {"nightly_scheduler": {"available": False, "error": "x"},
+         "nightly_log_errors": {"available": False, "error": "x"},
+         "web_backend_errors": {"available": False, "error": "x"},
+         "qmt_bridge": {"available": False, "error": "x"}},
+        {"available": False, "error": "x"},
+        as_of=datetime(2026, 12, 18, 8, 0),
+    )
+    assert text.startswith("# 盘前体检 2026-12-18 08:00")
+
+
+def test_run_collected_passes_shadow_day_as_market_day_bound(tmp_path, monkeypatch):
+    """补跑时 _run_collected 要把影子账日作为行情日上界传给规则引擎、
+    并把 now 传给 prompt。否则 signal 被误判过旧、risk_floor 抬到 high，
+    报告的标题与结论都是错的。"""
+    from datetime import datetime
+
+    import zstock.monitor_management.event_log as event_log
+    import zstock.monitor_management.premarket_rules as rules_mod
+
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    _fake_collectors(monkeypatch)  # calendar_today -> 2026-12-15
+    seen = {}
+
+    async def _rules(targets, health, *, calendar_shadow_day,
+                     market_day_before=None, backfill=False):
+        seen["shadow_day"] = calendar_shadow_day
+        seen["before"] = market_day_before
+        seen["backfill"] = backfill
+        return {
+            "pass_count": 1, "warn_count": 0, "fail_count": 0,
+            "risk_floor": "none", "checks": [], "market_day": "2026-12-14",
+            "qmt_ok": True,
+        }
+
+    monkeypatch.setattr(rules_mod, "evaluate_premarket_rules", _rules)
+    monkeypatch.setattr(event_log, "record_event", lambda *a, **kw: None)
+
+    now = datetime(2026, 12, 15, 8, 0)
+    pr._run_collected(
+        {"risk_alert_threshold": "medium", "news_limit": 20, "log_lookback_hours": 16},
+        now, use_llm=False, push=False, backfill=True,
+    )
+    assert seen == {"shadow_day": "2026-12-15", "before": "2026-12-15", "backfill": True}
+    text = (tmp_path / "2026-12-15.md").read_text(encoding="utf-8")
+    assert text.startswith("# 盘前体检 2026-12-15 08:00")
+
+
+def test_build_prompt_backfill_marks_skipped_news_and_state_snapshot():
+    """补跑时快讯跳过写成口径声明（不是故障），并标注调度状态是单份最新快照。"""
+    from datetime import datetime
+
+    targets = {"available": True, "trade_date": "2026-12-18", "holdings": []}
+    health = {"nightly_scheduler": {"available": False, "error": "x"},
+              "nightly_log_errors": {"available": False, "error": "x"},
+              "web_backend_errors": {"available": False, "error": "x"},
+              "qmt_bridge": {"available": False, "error": "x"}}
+    skipped_news = {
+        "available": False, "skipped": True, "items": [],
+        "error": "补跑历史日不采集实时快讯（akshare 仅提供最新快讯，避免前视偏差）",
+    }
+    text = pr.build_prompt(targets, health, skipped_news,
+                           as_of=datetime(2026, 12, 18, 8, 0), backfill=True)
+    assert "补跑历史日不采集实时快讯" in text
+    assert "⚠️ 拿不到新闻" not in text
+    assert "调度状态文件为单份最新快照" in text
+
+    # 实时路径：不写快照声明；普通抓取失败仍如实写成故障。
+    live = pr.build_prompt(targets, health,
+                           {"available": False, "error": "抓取失败: network down"})
+    assert "调度状态文件为单份最新快照" not in live
+    assert "⚠️ 拿不到新闻" in live

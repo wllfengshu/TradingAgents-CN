@@ -1,7 +1,10 @@
 """按灯把截面、行业 ETF、低波三份结果和当前持仓合成一个目标仓。
 
-绿灯和黄灯先放股票，再放行业 ETF，最后用低波补满。股票合计由灯和风格放缩。
-红灯卖掉股票和行业 ETF，全部换成低波。
+宏观两层：
+- **灯**（`trend_grade` = 对外 `market_grade`）：红灯清仓风险腿；黄灯禁止股票新开（可持有着的、可买 ETF/低波）；绿灯三腿均可。
+- **波动率**（`book_regime.volatility_brake`）：唯一连续缩仓，对股票+行业 ETF 整体缩放，减出的权重补低波。
+
+股票/ETF 个数与单票上限由选股与轮动配置决定（如最多 4 股×10%、最多 4 ETF×20%），不再另设宏观 cap 硬顶。
 """
 
 from __future__ import annotations
@@ -234,43 +237,72 @@ def inverse_vol_weights(
     return {code: weight for code, weight in assigned.items() if weight > 1e-12}
 
 
-_LIGHT_SCALE = {"green": 1.0, "yellow": 0.5, "red": 0.0}
-_STYLE_SCALE = {"momentum": 1.0, "neutral": 0.7, "reversal": 0.4}
+RISK_GATE_CLOSED = "closed"
+RISK_GATE_STOCK_NO_NEW = "stock_no_new"
+RISK_GATE_OPEN = "open"
+# 兼容旧名/测试引用
+RISK_GATE_REDUCE_ONLY = RISK_GATE_STOCK_NO_NEW
+
+
+def resolve_risk_gate(trend_grade: str, *args, **kwargs) -> str:
+    """趋势灯 → 开仓闸门（与对外 trend_grade / market_grade 一致，不再读风格）。
+
+    - closed（红灯）：清股票与行业 ETF，仅低波。
+    - stock_no_new（黄灯）：股票禁止新开，ETF 与低波可买。
+    - open（绿灯）：三腿均可买。
+
+    多出的位置/关键字参数仅为旧调用 ``resolve_risk_gate(light, style)`` 兼容。
+    """
+    _ = args, kwargs
+    trend = str(trend_grade or "yellow").lower()
+    if trend == "red":
+        return RISK_GATE_CLOSED
+    if trend == "yellow":
+        return RISK_GATE_STOCK_NO_NEW
+    if trend == "green":
+        return RISK_GATE_OPEN
+    return RISK_GATE_STOCK_NO_NEW
+
+
+def risk_gate_display_grade(gate: str) -> str:
+    """闸门 → 红黄绿（与 trend_grade 同义，仅供诊断字段）。"""
+    key = str(gate or "").lower()
+    if key == RISK_GATE_CLOSED:
+        return "red"
+    if key in (RISK_GATE_STOCK_NO_NEW, RISK_GATE_REDUCE_ONLY):
+        return "yellow"
+    return "green"
+
+
+def combine_grade_for_gate(gate: str) -> str:
+    """sleeve 结构用：仅 closed 走红灯全低波，其余与绿灯相同拼腿。"""
+    if str(gate or "").lower() == RISK_GATE_CLOSED:
+        return "red"
+    return "green"
+
+
+def macro_risk_cap(
+    gate: str,
+    table: Mapping[str, Mapping[str, float]] | None = None,
+) -> float:
+    """灯闸：红灯风险预算为 0，其余为 1（满额，仅供 cap_stock_budget/fit 的上界）。
+
+    连续缩仓只由 pipeline 里的波动率刹车负责；`table` 参数保留仅为旧调用兼容，忽略其中任何 cap。
+    """
+    _ = table
+    if str(gate or "").lower() == RISK_GATE_CLOSED:
+        return 0.0
+    return 1.0
 
 
 def equity_budget(
     grade: str,
-    regime: str,
+    regime: str | None = None,
     table: Mapping[str, Mapping[str, float]] | None = None,
 ) -> float:
-    """灯和风格一起决定股票最多占多少。红灯为 0。不超过截面自己算出的权重。
-
-    table 可选 "cap" 键：灯×风格算出的预算再叠加一个总硬顶（不改 light/style 两张表本身，
-    只在它们算出的结果上再封顶，比如 cap=0.4 时 green+momentum 从 100% 压到 40%，
-    原本就低于硬顶的组合不受影响）。
-    """
-    lights = dict(_LIGHT_SCALE)
-    styles = dict(_STYLE_SCALE)
-    cap = None
-    if table:
-        lights.update({str(k).lower(): float(v) for k, v in (table.get("light") or {}).items()})
-        styles.update({str(k).lower(): float(v) for k, v in (table.get("style") or {}).items()})
-        if table.get("cap") is not None:
-            cap = float(table["cap"])
-    light = str(grade or "yellow").lower()
-    style = str(regime or "neutral").lower()
-    if light not in lights:
-        light = "yellow"
-    if style not in styles:
-        style = "neutral"
-    room = float(lights[light]) * float(styles[style])
-    if room < 0:
-        room = 0.0
-    elif room > 1:
-        room = 1.0
-    if cap is not None:
-        room = min(room, max(0.0, cap))
-    return room
+    """趋势灯 → 闸门 → 风险预算（红灯 0，否则 1）。regime/table 已废弃，保留仅为旧调用兼容。"""
+    _ = regime
+    return macro_risk_cap(resolve_risk_gate(grade), table)
 
 
 def cap_stock_budget(stocks: Mapping[str, float], budget: float) -> Dict[str, float]:

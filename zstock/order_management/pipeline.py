@@ -106,7 +106,13 @@ class OrderManagementPipeline:
         settle_poll_interval_seconds: float = 2.0,
         reconcile_after_execution: bool = False,
         suppress_failure_alerts: bool = False,
+        submit_to_broker: bool = True,
     ):
+        """submit_to_broker=False：补跑/回放专用——照常 generate_orders + persist_orders
+        （订单以 created 落库并带 qmt_submitted=False/backfill=True 标记），但在报单前
+        收口：不调用 submit_order、不等成交、不做账户/持仓/对账。定时/立即跑不传，
+        默认 True，行为与原来完全一致。
+        """
         if order_generator is None:
             order_generator = OrderGenerator()
 
@@ -139,6 +145,8 @@ class OrderManagementPipeline:
         self._reconcile_after_execution = bool(reconcile_after_execution)
         # 早盘等场景由任务自己的企微收口推送，避免与 alert_session 汇总重复一条。
         self._suppress_failure_alerts = bool(suppress_failure_alerts)
+        # 补跑模式：只落库不报单（见 __init__ 说明）。默认 True 不影响任何既有调用方。
+        self._submit_to_broker = bool(submit_to_broker)
 
         logger.info("OrderManagementPipeline 初始化完成")
 
@@ -378,7 +386,18 @@ class OrderManagementPipeline:
                 }
 
             results["orders"] = orders
-            saved = await self._order_generator.persist_orders(orders, self._database_service)
+            # 补跑/回放：订单以 created 落库并带「未报单」标记，供订单列表/盘后对账
+            # 识别；真实链路不传 extra_fields，文档字段与改动前完全一致。
+            # trade_date 也一并写入：dry-run 不走 submit_order，没有 submitted_at，
+            # created_at 是运行时刻（补跑日≠交易日）。18:00 盘后 collect_today_orders
+            # 按 trade_date/created_at/submitted_at 取数，不写 trade_date 就会漏掉这些单。
+            persist_extra = (
+                {"qmt_submitted": False, "source": "backfill", "trade_date": trade_date}
+                if (not self._submit_to_broker and trade_date) else None
+            )
+            saved = await self._order_generator.persist_orders(
+                orders, self._database_service, extra_fields=persist_extra
+            )
             if not saved:
                 return {
                     "status": "failed",
@@ -389,6 +408,35 @@ class OrderManagementPipeline:
                         "orders_submitted": 0,
                     },
                 }
+
+            if not self._submit_to_broker:
+                # 只落库不报单：订单已按 created 落库，这里直接收口，不向 QMT 报单、
+                # 不等成交、不做账户/持仓/对账（补跑时这些既无意义又会误报偏差）。
+                # 用 success 让上层 morning_0927 映射为 ok，同时显式给出 orders_generated
+                # 与 submission_skipped，供报告/job.result 区分「生成了订单」与「报了单」。
+                skip_note = "补跑模式：订单已生成并落库（created），跳过 QMT 报单与对账"
+                logger.info(skip_note)
+                summary = {
+                    "status": "success",
+                    "submission_skipped": True,
+                    "message": skip_note,
+                    "statistics": {
+                        "target_positions": len(target_positions),
+                        "orders_generated": len(orders),
+                        "orders_submitted": 0,
+                        "orders_reused": 0,
+                        "orders_deferred": 0,
+                        "orders_failed": 0,
+                        "reconciliation_status": "skipped",
+                    },
+                    "results": {
+                        "orders": orders,
+                        "submitted_orders": [],
+                        "execution_report": {},
+                    },
+                }
+                self._pipeline_result = summary
+                return summary
 
             logger.info("\n" + "=" * 60)
             logger.info("第二步：🎯 策略执行")

@@ -31,7 +31,7 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 SIGNALS_FIXTURE = FIXTURES_DIR / "score_signals_bundle.json"
 OHLCV_FIXTURE = FIXTURES_DIR / "ohlcv_bundle.json"
 
-# 与 web.backend.scripts.signal_consistency_check 文档一致的历史交易日；若红灯则回退到隔夜覆盖的其他日期。
+# 历史交易日候选；若红灯则回退到隔夜覆盖的其他日期。
 CANDIDATE_SIGNAL_DATES = (
     "2024-06-03",
     "2024-06-04",

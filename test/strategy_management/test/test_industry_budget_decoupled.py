@@ -1,8 +1,6 @@
-"""2026-12-10：行业ETF预算从"股票剩多少拿多少"改成"灯×风格独立算一次"。
+"""行业 ETF 与股票共用 macro_risk_cap（灯闸门 × equity_scale.cap），不再跟风格叠乘。
 
-验证：黄灯+反转风格下，股票把自己的预算(equity_budget)用满时，ETF 仍然能
-拿到它自己独立算出的预算，不会被压到 0——这正是 2026-07-22~07-31 实测到的
-问题场景（见 pipeline.py::_targets_by_light 的改动注释）。
+验证：黄灯下股票把风险预算用满时，ETF 仍可按同一 cap 独立分到仓位。
 """
 
 from __future__ import annotations
@@ -13,11 +11,7 @@ import pytest
 from zstock.strategy_management.market_book import BookDecision
 from test.strategy_management.test.conftest import make_offline_pipeline
 
-EQUITY_SCALE = {
-    "light": {"green": 1.0, "yellow": 0.5, "red": 0.0},
-    "style": {"momentum": 1.0, "neutral": 0.7, "reversal": 0.4},
-    "cap": 0.4,
-}
+EQUITY_SCALE = {"cap": 0.4}
 
 
 def _four_stock_signals() -> pd.DataFrame:
@@ -28,12 +22,12 @@ def _four_stock_signals() -> pd.DataFrame:
             "final_score": 100.0 - i,
             "rank": i + 1,
             "sector_code": f"SEC{i}",
-            "market_grade": "yellow",
+            "market_grade": "green",
         }
         for i in range(4)
     ]
     df = pd.DataFrame(rows)
-    df.attrs["market_grade"] = "yellow"
+    df.attrs["market_grade"] = "green"
     df.attrs["regime"] = "reversal"
     return df
 
@@ -43,15 +37,12 @@ async def test_industry_room_independent_of_stock_budget_usage():
     pipe = make_offline_pipeline()
 
     def _step(**kwargs):
-        return BookDecision(state="neutral", weights=None, grade="yellow", detail={})
+        return BookDecision(state="attack", weights=None, grade="green", detail={})
 
     pipe.book.step = _step  # type: ignore[method-assign]
     pipe.book.prepare_for_date = lambda td: None  # type: ignore[method-assign]
 
     signals = _four_stock_signals()
-    # 候选权重故意给得很大（每只 30%），验证即使候选本身"够多"，ETF 最终
-    # 拿到的权重由 industry_room 这个独立预算决定，不会因为股票把自己的
-    # 预算用满就被挤成 0。
     industry_candidates = {"159928": 0.3, "512010": 0.3, "515220": 0.3, "561170": 0.3}
 
     out = await pipe.execute_full_pipeline(
@@ -84,21 +75,15 @@ async def test_industry_room_independent_of_stock_budget_usage():
         holdings.loc[holdings["code"].astype(str).isin(etf_codes), "weight"].sum()
     )
 
-    # 股票按 equity_budget('yellow','reversal')=0.2 被压满
-    assert stock_weight == pytest.approx(0.2, abs=1e-6)
-    # 修复前：industry_room = max(0, 0.2 - 0.2) = 0，ETF 分到 0。
-    # 修复后：ETF 独立算出同样的 0.2 预算，不受股票用掉多少影响。
-    assert etf_weight == pytest.approx(0.2, abs=1e-6)
+    # 绿灯：macro_risk_cap → 0.4；股票腿可吃满 cap
+    assert stock_weight == pytest.approx(0.4, abs=1e-6)
+    # ETF 独立 industry_room，同样 0.4 cap（与股票是否用满无关）
+    assert etf_weight == pytest.approx(0.4, abs=1e-6)
 
 
 @pytest.mark.asyncio
 async def test_industry_room_no_longer_widens_when_stock_sleeve_is_empty():
-    """2026-12-13：删除了"股票 sleeve 当天空仓就把 ETF 预算放宽到
-    industry_empty_stock_cap（0.8）"这条旁路。现在不管股票 sleeve 选出
-    候选没有，ETF 预算永远只从 equity_budget(灯,风格) 这一个公式算出——
-    这里股票候选为空，ETF 预算应该还是 0.2（和上面那条测试的正常路径
-    完全一样的值），不会跳到 0.8。多出来的仓位（1-0.2-0.2=0.6）落给低波。
-    """
+    """股票当天无候选时，ETF 预算仍为 cap（0.4），其余给低波。"""
     pipe = make_offline_pipeline()
 
     def _step(**kwargs):
@@ -139,5 +124,5 @@ async def test_industry_room_no_longer_widens_when_stock_sleeve_is_empty():
     low_vol_weight = float(
         holdings.loc[holdings["code"].astype(str) == "511260", "weight"].sum()
     )
-    assert etf_weight == pytest.approx(0.2, abs=1e-6)
-    assert low_vol_weight == pytest.approx(0.8, abs=1e-6)
+    assert etf_weight == pytest.approx(0.4, abs=1e-6)
+    assert low_vol_weight == pytest.approx(0.6, abs=1e-6)

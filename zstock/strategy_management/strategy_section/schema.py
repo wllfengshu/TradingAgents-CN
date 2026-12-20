@@ -55,7 +55,6 @@ def ranked_to_signals_df(
     position_scale: float,
     *,
     top_k: int,
-    regime: str = "neutral",
     allow_new_open: bool = True,
 ) -> pd.DataFrame:
     td = trade_date
@@ -85,7 +84,6 @@ def ranked_to_signals_df(
     df = pd.DataFrame(rows)
     df.attrs["market_grade"] = grade
     df.attrs["position_scale"] = scale
-    df.attrs["regime"] = regime
     df.attrs["top_k"] = int(top_k_final)
     df.attrs["m1_allow_new_open"] = allow_new_open
     logger.info(
@@ -127,8 +125,6 @@ def empty_signals_df(
     df.attrs["funnel_n_m4"] = int(extra.get("n_m4", 0))
     df.attrs["funnel_n_buy"] = int(extra.get("n_buy", 0))
     df.attrs["funnel_stop"] = str(extra.get("stop", "empty"))
-    if extra.get("regime") is not None:
-        df.attrs["regime"] = extra.get("regime")
     return df
 
 
@@ -155,7 +151,6 @@ def result_to_signals_df(
     """漏斗结果 → 策略层 signals DataFrame。"""
     td = str(result.get("trade_date") or "")
     grade = str(result.get("market_risk_level", "unknown"))
-    regime = str(result.get("regime", "neutral"))
     scale = float(result.get("position_scale_factor", 0.0))
     funnel = dict(result.get("funnel") or {})
     if result.get("early_exit") or not (result.get("ranked_all") or []):
@@ -170,7 +165,6 @@ def result_to_signals_df(
             grade,
             scale,
             top_k=top_k,
-            regime=regime,
             allow_new_open=allow_new_open,
         )
         n_buy = (

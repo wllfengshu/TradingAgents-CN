@@ -6,7 +6,7 @@ _run_async；不再作为独立常驻调度注册（不在 TRADING_KEYS / ALL_SC
 
 09:15~09:25 开盘集合竞价：统一价撮合，报价只决定能否成交、不决定成交价。
 用宽价报价（卖报跌停、买报涨停）保证以开盘价成交；9:20 前完成提交以保留撤单窗口。
-影子账由前一自然日 20:00 夜跑写入（trade_date 为今天）。缺文件则拒绝真实下单。
+影子账由前一自然日 20:00 夜跑写入 MongoDB（trade_date 为今天）。当天快照缺失则拒绝真实下单。
 与「订单」页走同一 pipeline_for_shadow_live_submit：只生成订单并提交委托。
 涨跌停硬风控在 XtQuantExecutor._ensure_limit_price 统一生效：跌停不买、涨停不卖。
 每次收口推送企微摘要；引用当日 8:00 盘前 risk/规则（仅标注，不因 high 拒绝下单）。
@@ -25,13 +25,11 @@ _run_async；不再作为独立常驻调度注册（不在 TRADING_KEYS / ALL_SC
 """
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from ._base import (
-    REBALANCE_DIR,
     SHADOW_LIVE_SUBMIT_STRATEGY,
     _load_env,
     _new_executor,
@@ -91,6 +89,15 @@ def build_rebalance_by_code(execution: Dict[str, Any], holdings: List[Dict[str, 
     results = execution.get("results") or {}
 
     if exec_status == "no_orders":
+        return by_code
+
+    if execution.get("submission_skipped"):
+        # 补跑只落库不报单：订单已生成（created），但没有委托可核对。标 pending
+        # （待执行/未报单），不能走下面的 pending→failed 兜底被误判成调仓失败。
+        for order in (results.get("orders") or []):
+            code = _code_key(getattr(order, "stock_code", None))
+            if code in by_code:
+                by_code[code] = "pending"
         return by_code
 
     generated = results.get("orders") or []
@@ -173,11 +180,13 @@ def write_rebalance_receipt(
         "orders_submitted": int((execution.get("statistics") or {}).get("orders_submitted") or 0),
         "by_code": by_code,
     }
+    from zstock.data_management import shadow_store
+
     try:
-        REBALANCE_DIR.mkdir(parents=True, exist_ok=True)
-        path = REBALANCE_DIR / f"{snapshot_date}.json"
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        return str(path)
+        if shadow_store.save_receipt(payload):
+            return f"mongodb://{shadow_store.COL_RECEIPTS}/{snapshot_date}"
+        logger.warning("写调仓回执失败: 存储层返回 False")
+        return None
     except Exception as e:
         logger.warning("写调仓回执失败: %s", e)
         return None
@@ -233,10 +242,19 @@ def _morning_report_text(
         pct = w * 100 if w <= 1 else w
         lines.append(f"  - {str(h.get('code') or '-')} {pct:.2f}%")
     if (snapshot or {}).get("market_grade"):
+        from zstock.common.config.strategy_config import load_strategy_params
+        from zstock.strategy_management.market_book import (
+            VOLATILITY_REGIME_LABELS,
+            normalize_volatility_regime,
+        )
+
+        brake = (load_strategy_params().get("book_regime") or {}).get("volatility_brake") or {}
+        vol_regime = normalize_volatility_regime(dict(snapshot), brake)
+        vol_label = VOLATILITY_REGIME_LABELS.get(vol_regime, vol_regime)
         lines.append(
             f"影子账灯色：{snapshot.get('market_grade')} / "
             f"仓位状态：{snapshot.get('book_state')} / "
-            f"市场状态：{snapshot.get('regime')}"
+            f"市场波动：{vol_label}"
         )
     lines += ["", "## 各标的调仓结果"]
     if by_code:
@@ -272,22 +290,31 @@ def _write_morning_report(
         logger.exception("早盘任务报告生成失败（不影响任务结果）")
 
 
-async def _latest_market_day() -> str:
+async def _latest_market_day(before: str = "") -> str:
     """全市场最新行情日（OHLCV 最大 trade_date），用于校验影子账 signal 是否过旧。
 
     影子账 JSON 的 trade_date 是「今天要执行的自然日标签」；signal_trade_date 才是
     夜跑选股用的行情截止日。若 signal_trade_date 落后于 market_day，说明目标基于旧行情。
+
+    ``before`` 传执行日标签时，只取**严格早于该执行日**的行情日：补跑过去某天时
+    行情库往往已经同步进了执行日当天乃至之后的行情，拿"库里最新的一天"去比昨晚
+    选股的 signal，必然判成过旧并拒绝下单。执行日开盘前真正可得的最新行情日只能是
+    前一交易日。实时定时跑/立即跑/CLI 不传 before（等价空串），仍按原口径取全库
+    最大行情日，下单决策与改动前完全一致；只有补跑路径才传执行日。
     """
     from zstock.common.utils.db_utils import get_database
 
+    query = {"period": "D"}
+    if before:
+        query = {"period": "D", "trade_date": {"$lt": before}}
     doc = await get_database()["zstock_ohlcv"].find_one(
-        {"period": "D"}, {"trade_date": 1}, sort=[("trade_date", -1)]
+        query, {"trade_date": 1}, sort=[("trade_date", -1)]
     )
     return str(doc.get("trade_date") or "")[:10] if doc else ""
 
 
 def run(*, trade_date: Optional[str] = None) -> Dict[str, Any]:
-    """读当天 shadow/{今天}.json → 生成订单 → 提交委托（同步入口，供调度器线程池调用）。"""
+    """从 MongoDB 读当天影子账快照 → 生成订单 → 提交委托（同步入口，供调度器线程池调用）。"""
     from zstock.monitor_management.event_log import event_source
 
     _load_env()
@@ -301,11 +328,14 @@ async def _run_async(
     *,
     executor: Any = None,
     poll_reports: bool = True,
+    submit_to_broker: bool = True,
 ) -> Dict[str, Any]:
     """早盘集合竞价执行体。
 
     executor/poll_reports 供并入盘中任务首拍时复用：盘中已建好执行器并 poll 过回报，
     这里不再重复建连与 poll。独立 CLI 调用时不传，行为与原来完全一致。
+    submit_to_broker=False 是补跑专用：走完整读影子账 → 生成订单 → created 落库，
+    但在报单前收口（pipeline 只落库不报单），不向 QMT 发真实委托；企微也跳过。
     """
     import pandas as pd
 
@@ -325,7 +355,7 @@ async def _run_async(
     by_code: Dict[str, str] = {}
     market_day = ""
     try:
-        logger.info("步骤1 读取影子账 shadow/%s.json", label_day)
+        logger.info("步骤1 从 MongoDB 读取影子账快照 trade_date=%s", label_day)
         snapshot, shadow_err = load_shadow_for_calendar_day(
             label_day, require_non_empty_holdings=True,
         )
@@ -335,12 +365,17 @@ async def _run_async(
             return result
         snapshot_date = str(snapshot.get("trade_date") or "").strip()[:10]
         result["snapshot_date"] = snapshot_date
-        log_payload(f"步骤1 影子账 {label_day}.json", snapshot)
+        log_payload(f"步骤1 影子账快照 {label_day}", snapshot)
         holdings = snapshot.get("holdings") or []
         result["target_count"] = len(holdings)
         signal_day = str(snapshot.get("signal_trade_date") or "").strip()[:10]
         logger.info("步骤2 校验 signal_trade_date（影子账 %s，行情库最新待查）", signal_day or "-")
-        market_day = await _latest_market_day()
+        # 口径收紧：只有补跑（submit_to_broker=False）才按「严格早于执行日」取行情日，
+        # 避免历史日已入库当日行情导致 signal 被误判过旧；实时定时跑/立即跑/CLI 一律
+        # 传空串走原来的「全库最大行情日」口径，下单决策与改动前完全一致。
+        market_day = await _latest_market_day(
+            label_day if not submit_to_broker else ""
+        )
         if market_day and signal_day and signal_day < market_day:
             result["error"] = (
                 f"影子账 signal_trade_date={signal_day} 落后于全市场最新行情日 "
@@ -375,7 +410,8 @@ async def _run_async(
                 except Exception:
                     logger.exception("早盘 CLI 轮询券商回报失败，按下单路径继续")
         pipe = pipeline_for_shadow_live_submit(
-            auction_wide_price=MORNING_AUCTION_WIDE_PRICE, xtquant_executor=executor
+            auction_wide_price=MORNING_AUCTION_WIDE_PRICE, xtquant_executor=executor,
+            submit_to_broker=submit_to_broker,
         )
         execution = await pipe.execute_full_pipeline(
             target_positions=frame,
@@ -390,7 +426,14 @@ async def _run_async(
         result["orders_submitted"] = int(stats.get("orders_submitted") or 0)
         result["orders_reused"] = int(stats.get("orders_reused") or 0)
         result["orders_deferred"] = int(stats.get("orders_deferred") or 0)
+        result["orders_generated"] = int(stats.get("orders_generated") or 0)
         result["execution_status"] = execution.get("status")
+        # 补跑只落库不报单：把「已生成 N 单、未报单」的口径带出去，供报告/job.result
+        # 区分「生成了订单」与「报了单」，避免 orders_submitted=0 被误读成没订单。
+        if execution.get("submission_skipped"):
+            result["submission_skipped"] = True
+            result["qmt_submitted"] = False
+            result["qmt_skip_note"] = execution.get("message") or "补跑模式：订单已落库，跳过 QMT 报单"
         pipe_err = execution.get("error")
         result["failure_details"] = list(exec_report.get("failure_details") or [])
         # partial 且仅有推迟、无提交失败：不把管道说明塞进 error/last_message（企微勿称「失败」）
@@ -434,17 +477,22 @@ async def _run_async(
         logger.exception("早盘任务执行失败")
     finally:
         _write_morning_report(result, snapshot, by_code, market_day)
-        from .morning_wecom import push_morning_wecom
+        if submit_to_broker:
+            from .morning_wecom import push_morning_wecom
 
-        pushed, skip = push_morning_wecom(
-            result,
-            snapshot,
-            by_code,
-            market_day,
-            trade_date=label_day,
-        )
-        result["wecom_pushed"] = pushed
-        result["wecom_skip_reason"] = skip
+            pushed, skip = push_morning_wecom(
+                result,
+                snapshot,
+                by_code,
+                market_day,
+                trade_date=label_day,
+            )
+            result["wecom_pushed"] = pushed
+            result["wecom_skip_reason"] = skip
+        else:
+            # 补跑历史日：不向企微推送「早盘完成」，避免把回放当成当日真实执行。
+            result["wecom_pushed"] = False
+            result["wecom_skip_reason"] = "补跑模式跳过企微推送"
     return result
 
 

@@ -5,8 +5,7 @@
 ``score_market_from_closes`` 逻辑：沪深300收盘相对120日均线的距离，离开当前
 灯色要连续 confirm_days 天才换），输出 CSV 报告和可选可视化。
 
-和 run_style_detector.py 是同一个模式，专门测灯色而不是测市场风格（两者是
-pipeline.py 里独立的两套状态机，灯管仓位缩放，风格管动量/反转权重）。
+与策略层 `sentiment.score_market_from_closes` 同一套状态机，仅用于诊断 M1 灯色。
 
 用法：
   python -m zstock.strategy_management.script.run_light_detector \
@@ -69,7 +68,7 @@ async def _run_detection(
 ) -> List[dict]:
     """逐日重放灯色状态机。
 
-    和 run_style_detector.py::_run_detection 同一个模式：先一次性加载整段
+    先一次性加载整段
     区间的指数收盘序列，再对每个交易日把"到那天为止"的收盘切片喂给
     score_market_from_closes——这正是 pipeline.py 在实盘/回测里传
     index_closes 给它的方式（最后一根是判定日），不是另起一套灯色逻辑。

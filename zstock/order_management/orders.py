@@ -596,13 +596,19 @@ class OrderGenerator:
         return None
 
     @staticmethod
-    async def persist_orders(orders: List[Order], database_service=None) -> bool:
+    async def persist_orders(
+        orders: List[Order], database_service=None, *, extra_fields: Optional[Dict] = None
+    ) -> bool:
         """把订单落库为 created（幂等：$setOnInsert，不覆盖已存在文档）。
 
         与 XtQuantExecutor 共用 zstock_orders，按 order_id 幂等：
           created  (OrderGenerator.persist_orders)
               → pending  (submit_order 成功后写 xt_order_id/status)
               → filled / partial / cancelled / rejected
+
+        extra_fields：补跑/回放等只落库不报单的场景写入的标记字段（如
+        qmt_submitted=False / source=backfill）。同样走 $setOnInsert，绝不覆盖
+        已存在的真实委托文档。
         """
         if not orders:
             return True
@@ -616,6 +622,8 @@ class OrderGenerator:
                 doc = o.to_dict()
                 # 落库必须是 created。对象默认若被写成 pending，提交侧会把它当成已发送而跳过。
                 doc["status"] = "created"
+                if extra_fields:
+                    doc.update(extra_fields)
                 await db.update_one(
                     ORDER_COLLECTION_NAME,
                     {"order_id": doc["order_id"]},

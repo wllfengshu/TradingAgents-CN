@@ -33,12 +33,22 @@ def has_validation_failure(rules: Optional[Dict[str, Any]]) -> bool:
     return bool(failed_validation_checks(rules))
 
 
-async def latest_market_trade_date() -> str:
+async def latest_market_trade_date(before: Optional[str] = None) -> str:
+    """全市场最新行情日；before 给定则只取严格早于该日的行情。
+
+    补跑历史交易日时行情库通常已有执行日当天乃至之后的行情，若仍取全库最大值，
+    signal_trade_date 必然被判成「落后于最新行情日」，risk_floor 抬到 high 并
+    推出假的严重告警。before 语义是「执行日开盘前可得的最新行情日」，与
+    morning_0927._latest_market_day 的口径一致。实时运行不传 before，口径不变。
+    """
     try:
         from zstock.common.utils.db_utils import get_database
 
+        query: Dict[str, Any] = {"period": "D"}
+        if before:
+            query["trade_date"] = {"$lt": str(before)[:10]}
         doc = await get_database()["zstock_ohlcv"].find_one(
-            {"period": "D"}, {"trade_date": 1}, sort=[("trade_date", -1)]
+            query, {"trade_date": 1}, sort=[("trade_date", -1)]
         )
         return str(doc.get("trade_date") or "")[:10] if doc else ""
     except Exception:
@@ -89,12 +99,23 @@ async def evaluate_premarket_rules(
     health: Dict[str, Any],
     *,
     calendar_shadow_day: str,
+    market_day_before: Optional[str] = None,
+    backfill: bool = False,
 ) -> Dict[str, Any]:
-    """返回 checks、pass/warn/fail 计数、risk_floor（AI 不得低于此级别）。"""
+    """返回 checks、pass/warn/fail 计数、risk_floor（AI 不得低于此级别）。
+
+    market_day_before 为「按结束日期补跑」传入的目标交易日，把最新行情日
+    截断到执行日之前；实时体检不传，仍按全库最大行情日判断。
+    backfill=True 时不做 QMT 实时 ping：桥状态属于运行时刻、不可回溯，
+    不能拿来给历史日定 risk_floor。
+    """
     checks: List[Dict[str, Any]] = []
     floor = "none"
-    market_day = await latest_market_trade_date()
-    qmt_ok, qmt_msg = await asyncio.to_thread(check_qmt_ping_sync)
+    market_day = await latest_market_trade_date(before=market_day_before)
+    if backfill:
+        qmt_ok, qmt_msg = None, "补跑历史日跳过实时 ping（桥状态不可回溯）"
+    else:
+        qmt_ok, qmt_msg = await asyncio.to_thread(check_qmt_ping_sync)
 
     # 1 影子账（盘前入口已强制存在，这里记录规则项）
     if targets.get("available"):
@@ -103,7 +124,7 @@ async def evaluate_premarket_rules(
             check_id="shadow_file",
             name="当天影子账文件",
             status="pass",
-            detail=f"shadow/{calendar_shadow_day}.json 可读",
+            detail=f"MongoDB 中影子账快照 {calendar_shadow_day} 可读",
             risk_floor="high",
             current_floor=floor,
         )
@@ -230,23 +251,13 @@ async def evaluate_premarket_rules(
             current_floor=floor,
         )
 
-    # 5 QMT 桥
-    if qmt_ok:
+    # 5 QMT 桥（补跑历史日跳过实时 ping，不生成检查项也不抬 risk_floor）
+    if not backfill:
         floor = _add_check(
             checks,
             check_id="qmt_ping",
             name="QMT HTTP 桥 ping",
-            status="pass",
-            detail=qmt_msg,
-            risk_floor="high",
-            current_floor=floor,
-        )
-    else:
-        floor = _add_check(
-            checks,
-            check_id="qmt_ping",
-            name="QMT HTTP 桥 ping",
-            status="fail",
+            status="pass" if qmt_ok else "fail",
             detail=qmt_msg,
             risk_floor="high",
             current_floor=floor,
@@ -295,6 +306,7 @@ async def evaluate_premarket_rules(
         "fail_count": failed,
         "risk_floor": floor,
         "market_day": market_day,
+        "market_day_before": market_day_before,
         "qmt_ok": qmt_ok,
     }
 
@@ -306,7 +318,9 @@ def format_rules_for_prompt(rules: Dict[str, Any]) -> List[str]:
         f"失败 {rules.get('fail_count', 0)}；**risk_floor={rules.get('risk_floor')}**（AI 的 risk_level 不得低于此值）",
     ]
     if rules.get("market_day"):
-        lines.append(f"- 全市场最新行情日（Mongo）: {rules['market_day']}")
+        bound = rules.get("market_day_before")
+        suffix = f"，截至 {bound} 之前" if bound else ""
+        lines.append(f"- 全市场最新行情日（Mongo{suffix}）: {rules['market_day']}")
     for c in rules.get("checks") or []:
         icon = {"pass": "✓", "warn": "△", "fail": "✗"}.get(c.get("status"), "?")
         lines.append(f"- [{icon}] {c.get('name')}: {c.get('detail')}")

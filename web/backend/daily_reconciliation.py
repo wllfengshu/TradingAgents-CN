@@ -5,7 +5,7 @@
 这里把「一天一条」的组合级结论按 trade_date upsert 进 Mongo，作为权威源：
 
 - shadow_tracking：影子权重 vs 实盘权重、L1 跟踪误差、逐代码偏离
-- tasks / orders / shadow：任务状态、委托汇总、影子账快照信息
+- tasks / orders / shadow：任务状态、委托汇总+逐笔委托明细、影子账快照信息
 - limit_blocks 汇总、orders_unfilled_or_failed、order_reconciliation 回写统计
 - analysis：AI 复盘结论（risk_level / summary / issues / recommendation）
 
@@ -32,8 +32,9 @@ def build_reconciliation_doc(
 ) -> Dict[str, Any]:
     """把日结摘要 + AI 结论 + 复盘结果 + 订单回写统计合成一条对账文档。
 
-    刻意不塞 ``limit_blocks.items`` / 完整 prompt：那些是逐笔明细，属于
-    jsonl / 本地报告，塞进 Mongo 一天一条的文档只会把集合撑大。
+    ``orders.items``（逐笔委托明细，采集端已限量 50 笔）保留，和影子账逐代码
+    偏离对称，供日结对账页逐笔核对。刻意不塞的是 ``limit_blocks.items`` / 完整
+    prompt：那些属于 jsonl / 本地报告，塞进 Mongo 一天一条的文档只会把集合撑大。
     """
     summary = summary or {}
     analysis = analysis or {}

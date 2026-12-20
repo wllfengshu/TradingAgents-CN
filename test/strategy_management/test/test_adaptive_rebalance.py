@@ -34,9 +34,8 @@ def test_clamp_to_min_max(strategy_params):
     # 这条只验证"按 regime/灯色取值后再夹到 min/max"的算法本身，
     # 与生产是否开启自适应无关，显式打开以免受配置开关变化影响。
     cfg["enabled"] = True
-    cfg["by_regime"] = {"volatile": 1}
     cfg["by_market_grade"] = {"yellow": 1}
     freq = Backtester._resolve_rebalance_freq(
-        cfg, regime="volatile", market_grade="yellow", default_freq=5
+        cfg, market_grade="yellow", default_freq=5
     )
     assert freq == int(cfg["min_freq"])

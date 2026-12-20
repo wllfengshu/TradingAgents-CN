@@ -1,4 +1,4 @@
-"""订单页收益曲线接口：影子账净值 / 回撤 / 实盘资产对照点。"""
+"""订单页收益曲线接口：实际成交账户净值 / 回撤 / 实盘资产对照点。"""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query

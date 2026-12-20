@@ -9,6 +9,25 @@ import pytest
 from web.backend.routers import orders as order_router
 
 
+@pytest.fixture(autouse=True)
+def _shadow_db(monkeypatch):
+    """2026-12-19 迁库：影子账权重从 MongoDB 读，注入内存 FakeDB。
+
+    提供 2026-12-18 快照（511090 / 511260 各 0.5），供 _shadow_ref 关联测试用。
+    """
+    from test.shadow_store_fake import FakeShadowDB
+    from zstock.data_management import shadow_store
+
+    db = FakeShadowDB()
+    monkeypatch.setattr(shadow_store, "_db_override", db)
+    shadow_store.save_snapshot(
+        {"trade_date": "2026-12-18",
+         "holdings": [{"code": "511090", "weight": 0.5}, {"code": "511260", "weight": 0.5}]},
+        db=db,
+    )
+    return db
+
+
 def _fill(trade_id, price, volume, trade_time, commission_id="20261218-511090-B#01"):
     return {
         "broker_trade_id": trade_id,
@@ -112,7 +131,7 @@ def test_shadow_ref_matched_absent_none():
     assert matched["match"] == "matched"
     assert matched["weight"] == 0.5
     assert matched["trade_date"] == "2026-12-18"
-    assert matched["snapshot_file"] == "shadow/2026-12-18.json"
+    assert matched["snapshot_file"] == "zstock_shadow_snapshots/2026-12-18"
 
     # 卖出清仓单：影子账当天没有该 code，也是一条 1:1 关系
     absent = order_router._shadow_ref(_base_doc(
@@ -140,22 +159,16 @@ def test_shadow_ref_missing_snapshot_file_is_none():
     assert ref["trade_date"] == "2026-01-01"
 
 
-def test_shadow_weights_cache_invalidates_on_mtime(tmp_path, monkeypatch):
-    import json
+def test_shadow_weights_reflects_db_upsert_immediately(_shadow_db):
+    """2026-12-19 迁库：同日快照被夜跑覆盖后，订单对照的权重即时更新（无文件 mtime 缓存）。"""
+    from zstock.data_management import shadow_store
 
-    fake_dir = tmp_path / "shadow"
-    fake_dir.mkdir()
-    path = fake_dir / "2026-12-18.json"
-    path.write_text(json.dumps({"holdings": [{"code": "511090", "weight": 0.4}]}), encoding="utf-8")
-    monkeypatch.setattr(order_router, "SHADOW_DIR", fake_dir)
-    monkeypatch.setattr(order_router, "_SHADOW_CACHE", {})
-    assert order_router._shadow_weights("2026-12-18") == {"511090": 0.4}
-    assert order_router._shadow_weights("2026-12-18") == {"511090": 0.4}  # 命中缓存
-    path.write_text(json.dumps({"holdings": [{"code": "511090", "weight": 0.9}]}), encoding="utf-8")
-    # mtime_ns 粒度下重写同日文件必须失效
-    import os
-    st = os.stat(path)
-    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert order_router._shadow_weights("2026-12-18") == {"511090": 0.5, "511260": 0.5}
+    # 覆盖同日快照（upsert），下次读取必须拿到新权重
+    shadow_store.save_snapshot(
+        {"trade_date": "2026-12-18", "holdings": [{"code": "511090", "weight": 0.9}]},
+        db=_shadow_db,
+    )
     assert order_router._shadow_weights("2026-12-18") == {"511090": 0.9}
 
 
