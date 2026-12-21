@@ -490,6 +490,7 @@ def _rows_from_docs(
     # 今日过滤必须用同一口径，不能混用本机 datetime.now()。
     today = shanghai_now_iso()[:10]
     skipped: Dict[str, int] = {"pending_cancel": 0, "cancel_failed": 0}
+    unsubmitted = 0
 
     def _row(doc: Dict[str, Any], status: str, ref: str) -> Dict[str, Any]:
         return {
@@ -512,12 +513,26 @@ def _rows_from_docs(
                   or doc.get("created_at") or "")
         if today_only and ref[:10] and ref[:10] != today:
             continue
+        # created/failed/error 且没有 xt_order_id：从未提交到券商（例如现金不足
+        # 被推迟、最后标记失败的买单），券商侧根本没有这笔委托，午盘/盘尾撤挂
+        # 不能对它发撤单请求（发了只会返回失败并把状态误写成 cancel_failed）。
+        if (
+            doc.get("xt_order_id") in (None, "", 0)
+            and status.strip().lower() in {"created", "failed", "error"}
+        ):
+            unsubmitted += 1
+            continue
         if status in _CANCEL_FLOW_STATUSES:
             skipped[status] += 1
             if skipped_rows is not None:
                 skipped_rows.append(_row(doc, status, ref))
             continue
         rows.append(_row(doc, status, ref))
+    if unsubmitted:
+        logger.info(
+            "跳过 %d 笔未提交到券商的委托（created/failed/error 且无 xt_order_id），无需撤单",
+            unsubmitted,
+        )
     if stats is not None:
         stats.update(skipped)
     return rows

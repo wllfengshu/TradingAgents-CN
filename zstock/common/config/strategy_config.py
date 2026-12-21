@@ -19,26 +19,40 @@ import copy
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 _STRATEGY_PARAMS_PATH = Path(__file__).resolve().parent / "strategy_params.json"
 _params_cache: Optional[Dict[str, Any]] = None
+# 缓存对应的文件签名 (mtime_ns, size)：配置在进程启动后被修改（如 20:00 夜跑
+# 前调整参数、回滚版本）时，下一次 load_strategy_params() 自动重新读盘，
+# 避免长时间运行的 Web 后端一直用启动时的旧配置算影子账/信号。
+_params_cache_sig: Optional[Tuple[int, int]] = None
 _market_factors_cfg_cache: Optional[Dict[str, Any]] = None
+
+
+def _file_sig(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _clear_cache() -> None:
     """测试夹具用：清空缓存，强制下次重新读盘。"""
-    global _params_cache, _market_factors_cfg_cache
+    global _params_cache, _params_cache_sig, _market_factors_cfg_cache
     _params_cache = None
+    _params_cache_sig = None
     _market_factors_cfg_cache = None
 
 
 def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
     """读策略参数 JSON。
 
-    path 为 None：读生产 SSOT（进程内缓存）。
+    path 为 None：读生产 SSOT（按文件 mtime/size 校验的进程内缓存；文件被
+    修改后自动失效重读）。
     path 有值：读指定文件，不写入缓存（网格搜索 / 消融实验）。
     """
     if path is not None:
@@ -46,16 +60,26 @@ def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
         with open(p, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    global _params_cache
-    if _params_cache is not None:
+    global _params_cache, _params_cache_sig, _market_factors_cfg_cache
+    sig = _file_sig(_STRATEGY_PARAMS_PATH)
+    if _params_cache is not None and sig is not None and sig == _params_cache_sig:
         return _params_cache
 
     try:
         with open(_STRATEGY_PARAMS_PATH, "r", encoding="utf-8") as f:
-            _params_cache = json.load(f)
+            loaded = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError) as e:
         logger.error("❌ 加载策略参数失败: %s, %s", _STRATEGY_PARAMS_PATH, e)
         raise RuntimeError(f"strategy_params 加载失败: {_STRATEGY_PARAMS_PATH}") from e
+    if _params_cache_sig is not None and sig != _params_cache_sig:
+        logger.info(
+            "策略参数文件已变更，重新加载: %s (sig %s -> %s)",
+            _STRATEGY_PARAMS_PATH, _params_cache_sig, sig,
+        )
+    _params_cache = loaded
+    _params_cache_sig = sig if sig is not None else _file_sig(_STRATEGY_PARAMS_PATH)
+    # 派生缓存基于旧配置，必须随原始配置一起失效。
+    _market_factors_cfg_cache = None
     return _params_cache
 
 

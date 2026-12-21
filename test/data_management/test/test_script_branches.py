@@ -486,9 +486,13 @@ async def test_run_stockdb_update_idle_close_nonzero_code_ok(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_stockdb_update_real_failure_exit_code(monkeypatch):
-    """退出码非0 + 非 idle 结束 + manifest 未更新 = 真失败，仍阻断影子账。"""
+    """退出码非0 + 非 idle 结束 + manifest 未更新 + 本地库也没有目标日数据 = 真失败。"""
     from zstock.data_management.script import nightly_pipeline as np
 
+    async def _not_fresh(day):
+        return False
+
+    monkeypatch.setattr(np, "_stockdb_has_daily_bar", _not_fresh)
     monkeypatch.setattr(
         "zstock.common.utils.stockdb_utils.update_data",
         lambda **k: {
@@ -500,6 +504,30 @@ async def test_run_stockdb_update_real_failure_exit_code(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="退出码 1"):
         await np._run_stockdb_update()
+
+
+@pytest.mark.asyncio
+async def test_run_stockdb_update_noop_success_when_local_db_already_fresh(monkeypatch):
+    """退出码 1 + manifest 未变，但本地 stockdb 已有目标日数据 = 无需更新（不误报）。"""
+    from zstock.data_management.script import nightly_pipeline as np
+
+    async def _fresh(day):
+        return True
+
+    monkeypatch.setattr(np, "_stockdb_has_daily_bar", _fresh)
+    monkeypatch.setattr(
+        "zstock.common.utils.stockdb_utils.update_data",
+        lambda **k: {
+            "running": False,
+            "returncode": 1,
+            "closed_after_idle": False,
+            "manifest_updated": False,
+        },
+    )
+    out = await np._run_stockdb_update("2026-12-21")
+    assert out["ok"] is True
+    assert out["noop_verified"] is True
+    assert out["returncode"] == 1
 
 
 @pytest.mark.asyncio

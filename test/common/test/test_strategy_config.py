@@ -40,6 +40,32 @@ def test_load_missing_file_raises(tmp_path, monkeypatch):
         sc.load_strategy_params()
 
 
+def test_load_strategy_params_reloads_when_file_changes(
+    strategy_params, tmp_path, monkeypatch
+):
+    """长时间运行的 Web 进程在配置被改后必须读到新值（不能永久用启动时缓存）。"""
+    target = tmp_path / "params.json"
+    payload = json.loads(json.dumps(strategy_params))
+    payload["final_score"]["top_k"] = 5
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(sc, "_STRATEGY_PARAMS_PATH", target)
+    sc._clear_cache()
+
+    first = sc.load_strategy_params()
+    assert first["final_score"]["top_k"] == 5
+    assert sc.load_strategy_params() is first  # 文件未变仍命中缓存
+    mf = sc.get_market_factors_config()
+    assert sc.get_market_factors_config() is mf
+
+    payload["final_score"]["top_k"] = 999
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    second = sc.load_strategy_params()
+    assert second is not first
+    assert second["final_score"]["top_k"] == 999
+    # 依赖原始配置的派生缓存一并失效
+    assert sc.get_market_factors_config() is not mf
+
+
 def test_market_factors_config(strategy_params):
     mf = sc.get_market_factors_config()
     assert mf["ma_window"] == int(strategy_params["market_factors"]["ma_window"])

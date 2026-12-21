@@ -35,12 +35,14 @@ _STATE_LABEL = {"defense": "防守", "attack": "进攻", "neutral": "中性", "b
 # 影子账「是否完成调仓」只展示最终结论，细节（拒单/涨跌停/撤单失败等）去订单页看。
 # 盘后按订单终态收敛；没有盘后数据时（历史快照/未跑盘后）用早盘状态兜底。
 _REBALANCE_RESULT_LABELS = {
-    "completed": "完成调仓", "partial": "部分完成",
-    "pending": "待执行", "unchanged": "无需调仓",
+    "completed": "完成调仓", "partial": "部分完成", "failed": "调仓失败",
+    "unfilled": "未成交", "pending": "待执行", "unchanged": "无需调仓",
 }
 _POSTMARKET_TO_RESULT = {
     "filled": "completed", "partial": "partial", "unchanged": "unchanged",
-    # unfilled / cancelled / cancel_failed / rejected / limit_blocked / no_order 都是没调到目标
+    "rejected": "failed", "cancel_failed": "failed", "limit_blocked": "failed",
+    "unfilled": "unfilled", "cancelled": "unfilled",
+    "no_order": "pending",
 }
 _EARLY_TO_RESULT = {
     "submitted": "pending", "pending": "pending", "deferred": "pending",

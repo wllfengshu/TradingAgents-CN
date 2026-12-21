@@ -556,7 +556,7 @@ export type MongoQueryResult = {
 }
 
 /** 单只标的的调仓最终结论（18:00 盘后按订单终态收敛；详情去订单页看）。 */
-export type RebalanceStatus = 'completed' | 'partial' | 'pending' | 'unchanged'
+export type RebalanceStatus = 'completed' | 'partial' | 'failed' | 'unfilled' | 'pending' | 'unchanged'
 
 export type ShadowHolding = {
   code: string

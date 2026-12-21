@@ -39,12 +39,15 @@ def test_build_postmarket_by_code_empty_orders_keeps_unchanged():
     assert out == {"518880": "unchanged"}
 
 
-def test_all_unfilled_reasons_converge_to_pending_in_router():
-    """所有未调到目标的终态在影子账页都收敛成 pending（细节去订单页）。"""
+def test_terminal_states_are_not_reported_as_pending_in_router():
+    """拒单/撤单失败/涨跌停=失败，未成交/撤单=未成交；只有无委托才是待执行。"""
     from web.backend.routers.shadow import _conclude_rebalance
 
-    for detail in ("unfilled", "cancelled", "cancel_failed", "rejected", "limit_blocked", "no_order"):
-        assert _conclude_rebalance(detail, "submitted") == "pending"
+    for detail in ("cancel_failed", "rejected", "limit_blocked"):
+        assert _conclude_rebalance(detail, "submitted") == "failed"
+    for detail in ("unfilled", "cancelled"):
+        assert _conclude_rebalance(detail, "submitted") == "unfilled"
+    assert _conclude_rebalance("no_order", "submitted") == "pending"
     assert _conclude_rebalance("partial", "submitted") == "partial"
     assert _conclude_rebalance("filled", "submitted") == "completed"
     assert _conclude_rebalance(None, "unchanged") == "unchanged"

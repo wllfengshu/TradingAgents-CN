@@ -17,16 +17,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from ._base import (
     NIGHTLY_STATE_PATH,
+    _STOP_WAIT_SECONDS,
     JobScheduler,
     _next_weekday,
     _now,
     _parse_hhmm,
     default_hhmm,
+    run_async_with_isolated_db,
     run_standalone,
     write_task_report,
 )
@@ -55,11 +59,28 @@ class NightlyScheduler(JobScheduler):
             executor=self._noop_executor,
             state_path=NIGHTLY_STATE_PATH,
         )
+        # 跨事件循环/线程的收口信号：stop() 用它等待夜跑执行体结束。
+        self._exec_done_event = threading.Event()
+        self._exec_done_event.set()
+        self._bg_task: Optional[asyncio.Task] = None
 
     @staticmethod
     def _noop_executor() -> Dict[str, Any]:
         # 夜跑走重写的 _execute，不用基类的 executor 通道。
         return {"status": "ok"}
+
+    @staticmethod
+    def _other_process_running() -> bool:
+        """另一个存活进程是否正持有夜跑锁（即夜跑正在执行）。"""
+        try:
+            from zstock.data_management.script.nightly_pipeline_lock import (
+                active_lock_holder,
+            )
+
+            holder = active_lock_holder()
+        except Exception:
+            return False
+        return bool(holder and holder != os.getpid())
 
     def _load(self) -> None:
         # 与基类一致地读状态，但额外做漏跑补偿。
@@ -68,6 +89,7 @@ class NightlyScheduler(JobScheduler):
             self._recompute_next()
             self._save()
             return
+        live_elsewhere = False
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.enabled = bool(data.get("enabled", True))
@@ -78,10 +100,23 @@ class NightlyScheduler(JobScheduler):
             self.last_message = str(data.get("last_message") or "")
             self.next_run = data.get("next_run")
             if self.last_status == "running":
-                self.last_status = "error"
-                self.last_message = "进程重启，上次夜跑已中断"
+                # 另一个进程正在跑（夜跑锁仍被存活进程持有）时，import 本模块
+                # / CLI --help / 测试不能把它的状态改写成「进程重启」并落盘，
+                # 否则会把正在执行中的任务状态直接覆盖坏。
+                if self._other_process_running():
+                    live_elsewhere = True
+                    self.running = True
+                    logger.info(
+                        "检测到夜跑正在另一进程执行（pipeline.lock 持有中），"
+                        "本次仅读取状态、不改写调度文件",
+                    )
+                else:
+                    self.last_status = "error"
+                    self.last_message = "进程重启，上次夜跑已中断"
         except Exception as e:
             logger.warning("读取夜跑调度状态失败，使用默认: %s", e)
+        if live_elsewhere:
+            return
         if not self._recover_missed_run():
             self._recompute_next()
         self._save()
@@ -112,7 +147,12 @@ class NightlyScheduler(JobScheduler):
         return True
 
     async def run_now(self, *, background: bool = False) -> Dict[str, Any]:
-        """background=True：提交后台任务立刻返回（Web「立即跑夜跑」）。"""
+        """background=True：提交后台任务立刻返回（Web「立即跑夜跑」）。
+
+        后台执行必须走隔离线程 + 独立事件循环 + 临时 Mongo 会话：夜跑收尾会
+        调 ``db_manager.close_connections()``，只有处于隔离会话时才 no-op；
+        若直接在 uvicorn 主循环里跑会把 Web 后端共用的全局 Mongo 连接关掉。
+        """
         if self.running:
             return {**self.status(), "message": "夜跑已在执行中", "accepted": False}
         if background:
@@ -121,11 +161,37 @@ class NightlyScheduler(JobScheduler):
             self.last_status = "running"
             self.last_message = "已提交，后台执行中"
             self._save()
-            asyncio.create_task(self._execute(claimed=True), name="zstock-nightly-run-now")
+
+            async def _bg() -> None:
+                try:
+                    await asyncio.to_thread(
+                        run_async_with_isolated_db,
+                        lambda: self._execute(claimed=True),
+                    )
+                except Exception:
+                    logger.exception("夜跑后台任务执行异常")
+                    self.running = False
+                    self._recompute_next()
+                    self._save()
+                    self._exec_done_event.set()
+
+            self._bg_task = asyncio.create_task(_bg(), name="zstock-nightly-run-now")
             await asyncio.sleep(0)
             return {**self.status(), "message": "已提交立即执行", "accepted": True}
         await self._execute()
         return {**self.status(), "accepted": True}
+
+    async def stop(self) -> None:
+        await super().stop()
+        ev = getattr(self, "_exec_done_event", None)
+        if ev is not None and not ev.is_set():
+            logger.info("%s 等待夜跑执行体收口（最多 %ss）", self.cn_name, _STOP_WAIT_SECONDS)
+            done = await asyncio.to_thread(ev.wait, _STOP_WAIT_SECONDS)
+            if not done:
+                logger.warning(
+                    "%s 夜跑执行体仍在线程中且无法中断，进程退出时会被强制结束",
+                    self.cn_name,
+                )
 
     def _write_report(self) -> None:
         """与其余 6 个任务同一做法：把本次夜跑流水线日志落成最近一份报告。
@@ -167,6 +233,17 @@ class NightlyScheduler(JobScheduler):
             logger.exception("夜跑任务报告生成失败（不影响任务结果）")
 
     async def _execute(self, *, claimed: bool = False) -> None:
+        from zstock.common.logging_setup import (
+            attach_file_log,
+            reset_active_log_script,
+            set_active_log_script,
+        )
+        from zstock.monitor_management.alerts import (
+            alert_session,
+            flush_current,
+            send_alert_async,
+        )
+
         if self._stopping and not claimed:
             return
         if not claimed:
@@ -177,53 +254,57 @@ class NightlyScheduler(JobScheduler):
         self.last_status = "running"
         self.last_message = "nightly_pipeline 执行中"
         self._save()
+        self._exec_done_event.clear()
         code = 1
-        # 与基类一致：标记本任务日志脚本名，避免与其他任务日志串台。
-        from zstock.common.logging_setup import (
-            attach_file_log,
-            reset_active_log_script,
-            set_active_log_script,
-        )
-        script_token = set_active_log_script(self.log_name)
-        try:
-            from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
+        # 与基类一致：告警先缓冲，任务收口时合并成一条推送（一次任务最多一条企微）。
+        async with alert_session(f"{self.cn_name} ({self.key})"):
+            script_token = set_active_log_script(self.log_name)
+            try:
+                from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
 
-            log_path = attach_file_log("nightly_pipeline")
-            self.last_log_file = str(log_path)
-            logger.info("夜跑日志文件: %s", log_path)
-            logger.info("夜跑开始执行 at=%s", self.last_run)
-            args = _parse_args([])
-            code = await run_nightly(args)
-            self.last_status = "ok" if code == 0 else "error"
-            if code == 0:
-                self.last_message = "完成"
-            else:
-                detail = "；".join(getattr(args, "errors", None) or [])
-                self.last_message = detail or f"退出码 {code}"
-        except Exception as e:
-            self.last_status = "error"
-            self.last_message = str(e)[:240]
-            logger.exception("夜跑执行失败")
-        finally:
-            # 结束日志在 reset 前打，保证落进本任务文件。
-            logger.info("夜跑执行结束 status=%s exit=%s message=%s",
-                        self.last_status, code, self.last_message)
-            self._write_report()
-            self.running = False
-            self._recompute_next()
-            self._save()
-        # 告警段也保持日志归属，整段结束才释放标记。
-        try:
-            if self.last_status == "error":
-                from zstock.monitor_management.alerts import send_alert_async
-
-                await send_alert_async(
-                    f"### 🚨 夜跑失败\n- 时间: {self.last_run}\n- 消息: {self.last_message}"
-                )
-        except Exception:
-            logger.exception("夜跑失败告警发送异常")
-        finally:
-            reset_active_log_script(script_token)
+                log_path = attach_file_log("nightly_pipeline")
+                self.last_log_file = str(log_path)
+                logger.info("夜跑日志文件: %s", log_path)
+                logger.info("夜跑开始执行 at=%s", self.last_run)
+                args = _parse_args([])
+                code = await run_nightly(args)
+                self.last_status = "ok" if code == 0 else "error"
+                if code == 0:
+                    self.last_message = "完成"
+                else:
+                    detail = "；".join(getattr(args, "errors", None) or [])
+                    self.last_message = detail or f"退出码 {code}"
+            except asyncio.CancelledError:
+                self.last_status = "error"
+                self.last_message = "任务被取消（调度关闭）"
+                raise
+            except Exception as e:
+                self.last_status = "error"
+                self.last_message = str(e)[:240]
+                logger.exception("夜跑执行失败")
+            finally:
+                try:
+                    if self.last_status == "error":
+                        try:
+                            await send_alert_async(
+                                f"### 🚨 夜跑失败\n- 时间: {self.last_run}\n- 消息: {self.last_message}"
+                            )
+                        except Exception:
+                            logger.exception("夜跑失败告警发送异常")
+                    try:
+                        await flush_current()
+                    except Exception:
+                        logger.exception("企微告警汇总推送异常（不影响主流程）")
+                    # 结束日志在 reset 前打，保证落进本任务文件。
+                    logger.info("夜跑执行结束 status=%s exit=%s message=%s",
+                                self.last_status, code, self.last_message)
+                    self._write_report()
+                    reset_active_log_script(script_token)
+                    self.running = False
+                    self._recompute_next()
+                    self._save()
+                finally:
+                    self._exec_done_event.set()
 
 
 scheduler = NightlyScheduler()

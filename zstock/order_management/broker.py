@@ -90,16 +90,51 @@ def infer_batch(order_id: str, now_iso: str = "") -> str:
 
 
 def _commission_index(doc: Dict[str, Any], xt_order_id: Any):
-    """按 xt_order_id 在 commissions 台账里定位委托，返回 (index, commission)。"""
+    """按 xt_order_id 在 commissions 台账里定位委托，返回 (index, commission)。
+
+    倒序扫描：桥入队队列号是负数（-1、-2…），同一父订单重提时可能重复出现，
+    最新的一条才是当前活跃委托，不能被更早的历史委托抢占匹配。
+    """
     if xt_order_id in (None, "", 0):
         return None, None
-    for i, comm in enumerate(doc.get("commissions") or []):
+    commissions = doc.get("commissions") or []
+    for i in range(len(commissions) - 1, -1, -1):
+        comm = commissions[i]
         try:
             if int(comm.get("xt_order_id")) == int(xt_order_id):
                 return i, comm
         except (TypeError, ValueError):
             continue
     return None, None
+
+
+def _new_commission_entry(
+    order: "Order",
+    xt_order_id: Any,
+    broker_code: str,
+    submit_iso: str,
+    seq: int,
+) -> Dict[str, Any]:
+    """构造一笔委托台账记录。
+
+    QMT 桥的 order_id 负数（含 -1）也代表「已经发出去过一次委托」，
+    必须照常落台账，否则订单页「委托台账」会漏掉被拒/未进柜台的委托。
+    成功与否由后续回报或超时核对推进状态，不能在建台账时先过滤。
+    """
+    return {
+        "commission_id": f"{order.order_id}#{seq:02d}",
+        "xt_order_id": xt_order_id,
+        "broker_code": broker_code,
+        "direction": order.direction,
+        "volume": order.volume,
+        "price": order.price,
+        "price_type": getattr(order, "price_type", "limit"),
+        "status": "pending",
+        "submitted_at": submit_iso,
+        "batch": infer_batch(order.order_id, submit_iso),
+        "source": getattr(order, "source", "") or "",
+        "fills": [],
+    }
 
 
 def _all_trade_ids(doc: Dict[str, Any]) -> set:
@@ -488,6 +523,9 @@ class XtQuantExecutor:
             return None
 
         succeeded_xt_id: Optional[int] = None
+        commission_snapshot: Optional[List[Dict[str, Any]]] = None
+        pre_commission_id: Optional[str] = None
+        broker_code = ""
         try:
             broker_code = self._to_broker_code(order.stock_code)
             self._ensure_limit_price(order, broker_code)
@@ -505,23 +543,62 @@ class XtQuantExecutor:
                 except Exception:
                     logger.debug("LIMIT_BLOCK 落盘失败", exc_info=True)
                 return None
+            if order.direction not in ("buy", "sell"):
+                logger.error(f"❌ 未知的交易方向: {order.direction}")
+                return None
             logger.info(
                 f"📤 提交订单: {order.order_id} {broker_code} "
                 f"{order.direction} x{order.volume}"
             )
 
+            # 写前台账（2026-12-21）：只要调用 QMT 桥，就先把这条委托以
+            # status=submitting 落库，再发单。这样即使桥调用中途进程退出、落库
+            # 抛异常，或者稍后补写失败，「这次委托已经发出去过」在库里也有凭证；
+            # 桥受理后把同一条记录推进为 pending + xt_order_id，桥明确拒收
+            # （返回 0/None）再撤回预登记。每笔新提交都追加一条（commission_id
+            # 序号区分），不再按 xt_order_id 去重——队列负号（-1 等）在重提时
+            # 可能重复，按它去重会把真实发生的委托漏记。
+            pre_iso = shanghai_now_iso()
+            prev = await self._db().query_one(
+                _ORDERS_COLLECTION, {"order_id": order.order_id}
+            ) or {}
+            commissions = [dict(c) for c in (prev.get("commissions") or [])]
+            entry = _new_commission_entry(
+                order, None, broker_code, pre_iso, len(commissions) + 1,
+            )
+            entry["status"] = "submitting"
+            commissions.append(entry)
+            commission_snapshot = commissions
+            pre_commission_id = entry["commission_id"]
+            # 预登记写库失败就不发单：记不下来宁可不报，避免出现「已提交但库里
+            # 查不到」的幽灵委托。
+            await self._db().update_one(
+                _ORDERS_COLLECTION,
+                {"order_id": order.order_id},
+                {
+                    "$set": {
+                        "stock_code": normalize_code(order.stock_code),
+                        "broker_code": broker_code,
+                        "direction": order.direction,
+                        "volume": order.volume,
+                        "price": order.price,
+                        "updated_at": pre_iso,
+                        "created_at": prev.get("created_at") or pre_iso,
+                        "commissions": commissions,
+                    }
+                },
+                upsert=True,
+            )
+
             if order.direction == "buy":
                 xt_order_id = self._buy(order, broker_code)
-            elif order.direction == "sell":
+            else:
                 xt_order_id = self._qmt_util.sell(
                     code=broker_code,
                     volume=order.volume,
                     price=order.price,
                     remark=f"Order:{order.order_id}",
                 )
-            else:
-                logger.error(f"❌ 未知的交易方向: {order.direction}")
-                return None
 
             # 桥入队成功时 order_id 为负的队列序号；正数是柜台号。0 / None 才是失败。
             queued_id = None
@@ -544,29 +621,14 @@ class XtQuantExecutor:
                 #    再 insert_one 会 DuplicateKey；
                 # 2) 抢占步骤已经把这条记录建好/占住了，这里只是把它推进到 pending。
                 submit_iso = shanghai_now_iso()
-                # 方案 B：每笔委托追加到父订单的 commissions 台账（1:N），不再
-                # 只留一个会被覆盖的 xt_order_id 单值。顶层字段仍指向最近一笔
-                # （活跃）委托，撤单/补发/按日守卫等既有链路语义不变。
-                prev = await self._db().query_one(
-                    _ORDERS_COLLECTION, {"order_id": order.order_id}
-                ) or {}
-                commissions = [dict(c) for c in (prev.get("commissions") or [])]
-                _, dup = _commission_index(prev, xt_order_id)
-                if dup is None:
-                    commissions.append({
-                        "commission_id": f"{order.order_id}#{len(commissions) + 1:02d}",
-                        "xt_order_id": xt_order_id,
-                        "broker_code": broker_code,
-                        "direction": order.direction,
-                        "volume": order.volume,
-                        "price": order.price,
-                        "price_type": getattr(order, "price_type", "limit"),
-                        "status": "pending",
-                        "submitted_at": submit_iso,
-                        "batch": infer_batch(order.order_id, submit_iso),
-                        "source": getattr(order, "source", "") or "",
-                        "fills": [],
-                    })
+                # 预登记的那条委托推进为已受理：补上 xt_order_id 与提交时间。
+                for comm in commissions:
+                    if comm.get("commission_id") == pre_commission_id:
+                        comm["xt_order_id"] = xt_order_id
+                        comm["status"] = "pending"
+                        comm["submitted_at"] = submit_iso
+                        break
+                commission_snapshot = commissions
                 await self._db().update_one(
                     _ORDERS_COLLECTION,
                     {"order_id": order.order_id},
@@ -602,7 +664,22 @@ class XtQuantExecutor:
                 succeeded_xt_id = xt_order_id
                 return xt_order_id
 
+            # 桥明确拒收（返回 0 / None / 非数字）：这次没有真正提交到券商，
+            # 撤回预登记记录，订单由 finally 退回 created 等待下次重试。
             logger.error(f"❌ 订单提交失败: {order.order_id}")
+            try:
+                kept = [
+                    c for c in commissions
+                    if c.get("commission_id") != pre_commission_id
+                ]
+                commission_snapshot = kept
+                await self._db().update_one(
+                    _ORDERS_COLLECTION,
+                    {"order_id": order.order_id},
+                    {"$set": {"commissions": kept, "updated_at": shanghai_now_iso()}},
+                )
+            except Exception:
+                logger.exception("撤回订单 %s 预登记委托记录失败", order.order_id)
             return None
 
         except Exception as e:
@@ -612,6 +689,20 @@ class XtQuantExecutor:
                 # 让这笔真实委托在库里留下凭证；补写也失败时保持 submitting
                 # （不可被重新抢占），宁可人工核对也不能重复下单。
                 try:
+                    fallback_iso = shanghai_now_iso()
+                    if commission_snapshot is None:
+                        # 主落库异常发生在预登记之前：兜底把这条委托追加到已有
+                        # commissions 末尾（不能只写一条覆盖历史委托台账）。
+                        latest = await self._db().query_one(
+                            _ORDERS_COLLECTION, {"order_id": order.order_id}
+                        ) or {}
+                        kept = [dict(c) for c in (latest.get("commissions") or [])]
+                        kept.append(_new_commission_entry(
+                            order, succeeded_xt_id,
+                            broker_code or self._to_broker_code(order.stock_code),
+                            fallback_iso, len(kept) + 1,
+                        ))
+                        commission_snapshot = kept
                     await self._db().update_one(
                         _ORDERS_COLLECTION,
                         {"order_id": order.order_id},
@@ -619,7 +710,9 @@ class XtQuantExecutor:
                             "$set": {
                                 "xt_order_id": succeeded_xt_id,
                                 "status": "pending",
-                                "updated_at": shanghai_now_iso(),
+                                "submitted_at": fallback_iso,
+                                "updated_at": fallback_iso,
+                                "commissions": commission_snapshot,
                             }
                         },
                     )
@@ -628,6 +721,33 @@ class XtQuantExecutor:
                         "订单 %s 已被桥受理(broker id=%s)但落库失败，保持 submitting 状态待人工核对",
                         order.order_id,
                         succeeded_xt_id,
+                    )
+            elif pre_commission_id:
+                # 桥调用抛异常（HTTP 超时/断连等）：委托可能已经发出去了，结果
+                # 未知。预登记的记录必须留在台账并标 submit_unknown，不能悄悄
+                # 丢掉；订单退回 created 后若下次重试会追加新的 commission，
+                # 旧的这条仍可在订单页委托台账里核对。
+                try:
+                    for comm in (commission_snapshot or []):
+                        if comm.get("commission_id") == pre_commission_id:
+                            comm["status"] = "submit_unknown"
+                            comm["rejection_reason"] = (
+                                f"QMT 桥调用异常，提交结果未知：{str(e)[:200]}"
+                            )
+                            break
+                    await self._db().update_one(
+                        _ORDERS_COLLECTION,
+                        {"order_id": order.order_id},
+                        {
+                            "$set": {
+                                "commissions": commission_snapshot,
+                                "updated_at": shanghai_now_iso(),
+                            }
+                        },
+                    )
+                except Exception:
+                    logger.exception(
+                        "标记订单 %s 预登记委托为提交结果未知失败", order.order_id
                     )
             return None
         finally:
@@ -718,6 +838,24 @@ class XtQuantExecutor:
             return False
 
         xt_order_id = doc.get("xt_order_id")
+        # created 且没有 xt_order_id：从未提交到券商（如现金不足被推迟的买单），
+        # 券商侧没有委托可撤，也没有"撤单失败"可言；本地直接作废为 cancelled。
+        if not xt_order_id and str(doc.get("status") or "").lower() == "created":
+            note = doc.get("rejection_reason") or "订单未提交到券商（created 无委托号），本地撤销，无需券商撤单"
+            await self._db().update_one(
+                _ORDERS_COLLECTION,
+                {"order_id": order_id},
+                {"$set": {
+                    "status": "cancelled",
+                    "rejection_reason": note,
+                    "updated_at": shanghai_now_iso(),
+                }},
+            )
+            logger.info(
+                "订单 %s 从未提交到券商（created 无 xt_order_id），本地标记 cancelled，不发券商撤单",
+                order_id,
+            )
+            return True
         cancel_ok = False
         if xt_order_id:
             try:

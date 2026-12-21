@@ -139,7 +139,7 @@ def build_daily_summary(
             st = str(it.get("status") or "").lower()
             if st in terminal_ok:
                 continue
-            if st in {"failed", "rejected", "error"} or st in {"pending", "submitted", "partial"}:
+            if st in {"failed", "rejected", "error", "cancel_failed"} or st in {"pending", "submitted", "partial"}:
                 unfilled_limit_like.append(
                     {
                         "order_id": it.get("order_id"),
@@ -147,7 +147,7 @@ def build_daily_summary(
                         "direction": it.get("direction"),
                         "status": it.get("status"),
                         "price": it.get("price"),
-                        "reject_reason": it.get("reject_reason"),
+                        "reject_reason": it.get("reject_reason") or it.get("rejection_reason"),
                     }
                 )
 

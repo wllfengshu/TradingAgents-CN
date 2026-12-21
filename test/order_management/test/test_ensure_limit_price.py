@@ -40,15 +40,37 @@ class _RealShapedQMT:
 
 
 @pytest.fixture
-def executor():
+def executor(monkeypatch):
     qmt = _RealShapedQMT({})
     ex = XtQuantExecutor(qmt_util=qmt)
     ex._db_service = FakeDB()
+    # 涨跌停拦截会调用 record_limit_block 写 logs/limit_blocks/<当天>.jsonl（生产日志目录）。
+    # 单测必须隔离这个副作用，否则跑一次测试就往生产日结摘要里灌 4 条 601398 假拦截。
+    from web.backend import limit_order_audit as audit
+    monkeypatch.setattr(audit, "record_limit_block", lambda **kwargs: None)
     return ex, qmt
 
 
 def _now_ms():
     return int(datetime.now(ZoneInfo("Asia/Shanghai")).timestamp() * 1000)
+
+
+def test_limit_block_never_writes_production_log(executor, monkeypatch, tmp_path):
+    """涨跌停单测不得把假拦截写进 logs/limit_blocks/<当天>.jsonl（会污染日结摘要）。"""
+    from web.backend import limit_order_audit as audit
+
+    called = []
+    monkeypatch.setattr(audit, "record_limit_block", lambda **kw: called.append(kw))
+    # 把日志目录指到临时目录，作为第二道保险：即使有人绕过 mock 也不会碰生产目录。
+    monkeypatch.setattr(audit, "_LIMIT_LOG_DIR", tmp_path)
+
+    ex, qmt = executor
+    qmt._tick = {"lastClose": 8.9, "open": 8.01, "lastPrice": 8.05, "time": _now_ms()}
+    order = Order("o-dn-test", "601398", "buy", 100, price_type="limit", price=None)
+    assert ex._ensure_limit_price(order, "601398.SH") is None
+    assert order.price is None
+    assert called and called[0]["code"] == "601398"
+    assert not list(tmp_path.glob("*.jsonl")), "不应真的落盘"
 
 
 def test_buy_at_computed_limit_up_price_is_accepted_for_queue(executor):

@@ -56,6 +56,8 @@ const VOLATILITY_HINT =
 const REBALANCE_BADGE: Record<string, { color: string; text: string }> = {
   completed: { color: 'success', text: '完成调仓' },
   partial: { color: 'warning', text: '部分完成' },
+  failed: { color: 'error', text: '调仓失败' },
+  unfilled: { color: 'warning', text: '未成交' },
   pending: { color: 'processing', text: '待执行' },
   unchanged: { color: 'default', text: '无需调仓' },
 }

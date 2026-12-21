@@ -815,6 +815,7 @@ def test_postmarket_run_no_llm_no_push_writes_report(tmp_path, monkeypatch):
     pm = _load("postmarket_1800")
     out = tmp_path / "output/postmarket"
     monkeypatch.setattr(pm, "OUTPUT_DIR", out)
+    monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
     monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {
         "9:15早盘任务": {"available": True, "ran_today": True, "last_status": "ok", "last_message": "done"},
     })
@@ -861,6 +862,7 @@ def test_postmarket_shadow_missing_marks_status_error(tmp_path, monkeypatch, cap
     pm = _load("postmarket_1800")
     out = tmp_path / "output/postmarket"
     monkeypatch.setattr(pm, "OUTPUT_DIR", out)
+    monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
     monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {})
     monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {"available": True, "total": 0,
         "by_status": {}, "by_direction": {}, "bond_bought": 0})
@@ -905,6 +907,7 @@ def test_postmarket_logs_every_step_and_order_details(tmp_path, monkeypatch, cap
     """盘后复盘四步（采集 → AI → AI 返回 → 企微）+ 影子账户、逐笔委托都要进日志。"""
     pm = _load("postmarket_1800")
     monkeypatch.setattr(pm, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
     monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {
         "9:15早盘任务": {"available": True, "ran_today": True, "last_status": "ok", "last_message": "done"},
     })
@@ -955,6 +958,7 @@ def test_postmarket_main_no_llm_no_push(tmp_path, monkeypatch):
     pm = _load("postmarket_1800")
     out = tmp_path / "output/postmarket"
     monkeypatch.setattr(pm, "OUTPUT_DIR", out)
+    monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
     monkeypatch.setattr(pm, "_setup_logging", lambda name: tmp_path / "test.log")
     monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {})
     monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {"available": False, "total": 0,
@@ -1221,6 +1225,40 @@ def test_postmarket_build_prompt_contains_sections():
     assert prompt and isinstance(prompt, str)
     for kw in ("早盘", "委托", "影子账", "日志", "快讯", "511090", "2026-12-15"):
         assert kw in prompt, kw
+
+
+def test_postmarket_prompt_distinguishes_today_from_stale_task_failures():
+    """prompt 必须明确标注：今日已跑才算新故障；未运行/往日 error 是历史遗留。"""
+    pm = _load("postmarket_1800")
+    tasks = {
+        "今日失败任务": {"available": True, "ran_today": True,
+                     "last_run": "2026-12-21 10:00:00", "last_status": "error",
+                     "last_message": "今天真失败"},
+        "历史遗留任务": {"available": True, "ran_today": False,
+                     "last_run": "2026-12-19 18:08:13", "last_status": "error",
+                     "last_message": "data_update 退出码 1"},
+    }
+    prompt = pm.build_prompt(tasks, {"available": True, "total": 0},
+                             {"web_backend_errors": {"available": True, "lines": []}},
+                             {"available": True, "items": []})
+    assert "判定口径" in prompt
+    assert "【今日已跑】" in prompt
+    assert "【今日未运行｜历史状态，非今日故障】" in prompt
+    assert "2026-12-21 10:00:00" in prompt
+    assert "2026-12-19 18:08:13" in prompt
+
+
+def test_postmarket_degraded_message_excludes_stale_failures():
+    """降级告警不能把往日 error 报成「今日失败任务」。"""
+    pm = _load("postmarket_1800")
+    tasks = {
+        "今日挂": {"available": True, "ran_today": True, "last_status": "error"},
+        "往日挂": {"available": True, "ran_today": False, "last_status": "error"},
+    }
+    msg = pm._format_degraded_message(tasks, {"available": True, "total": 0}, "AI 不可用")
+    assert "今日失败任务: 今日挂(error)" in msg
+    assert "往日挂" not in msg.split("今日失败任务:")[1].split("\n")[0]
+    assert "今天无运行记录" in msg
 
 
 def test_postmarket_collect_today_orders_uses_isolated_session(monkeypatch, caplog):
@@ -4169,3 +4207,178 @@ async def test_deferred_submit_resets_failed_parent_before_resubmit(monkeypatch)
         for u in db.updates
         if u[1].get("$set")
     )
+
+
+def test_read_tail_web_backend_only_task_logger_lines(tmp_path):
+    """web_backend.log 兜底预览不能把复盘正文里的「夜跑/盘前」字样当成任务日志。"""
+    from web.backend.routers import jobs
+
+    log = tmp_path / "web_backend.log"
+    log.write_text(
+        "\n".join([
+            '2026-12-21 18:00:05 INFO web.backend.job_scripts.postmarket_1800: '
+            '"summary": "夜间计算任务未运行，8:00盘前体检失败"',
+            "2026-12-21 20:00:01 INFO zstock.data_management.script.nightly_pipeline: "
+            "每晚流水线开始",
+            "2026-12-21 20:00:02 INFO web.backend.job_scripts._base: "
+            "20:00夜间计算任务执行结束 status=ok",
+        ]),
+        encoding="utf-8",
+    )
+    lines = jobs._read_tail(log, 10)
+    assert len(lines) == 2
+    assert all("postmarket_1800" not in ln for ln in lines)
+    assert any("每晚流水线开始" in ln for ln in lines)
+
+
+def test_nightly_load_preserves_running_state_when_other_process_holds_lock(
+    tmp_path, monkeypatch
+):
+    """import/CLI 进程读到 running 且夜跑锁仍被存活进程持有时，不能改写 state。"""
+    from web.backend.job_scripts import nightly_2000
+
+    state = tmp_path / "scheduler_state.json"
+    original = {
+        "enabled": True,
+        "task_name": "ZStockNightlyPipeline",
+        "hour": 20,
+        "minute": 0,
+        "last_run": "2026-12-21 20:00:00",
+        "last_status": "running",
+        "last_message": "nightly_pipeline 执行中",
+        "next_run": "2026-12-21 20:00:00",
+    }
+    state.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(nightly_2000, "NIGHTLY_STATE_PATH", state)
+    monkeypatch.setattr(
+        nightly_2000.NightlyScheduler, "_other_process_running",
+        staticmethod(lambda: True),
+    )
+    sched = nightly_2000.NightlyScheduler()
+    assert sched.running is True
+    assert json.loads(state.read_text(encoding="utf-8")) == original
+
+
+def test_nightly_load_resets_running_when_no_live_lock(tmp_path, monkeypatch):
+    from web.backend.job_scripts import nightly_2000
+
+    state = tmp_path / "scheduler_state.json"
+    state.write_text(json.dumps({
+        "enabled": True, "hour": 20, "minute": 0,
+        "last_run": "2026-12-21 20:00:00", "last_status": "running",
+        "last_message": "nightly_pipeline 执行中",
+        "next_run": "2026-12-21 20:00:00",
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(nightly_2000, "NIGHTLY_STATE_PATH", state)
+    monkeypatch.setattr(
+        nightly_2000.NightlyScheduler, "_other_process_running",
+        staticmethod(lambda: False),
+    )
+    sched = nightly_2000.NightlyScheduler()
+    assert sched.last_status == "error"
+    assert "中断" in sched.last_message
+
+
+# ---------- 2026-12-21 补发买单：资金腿失败止损 + 未提交单不参与撤挂 ----------
+def test_funding_source_state_classification():
+    from web.backend.job_scripts import morning_deferred_buys as mdb
+
+    day = "2026-12-21"
+    assert mdb.funding_source_state([], day) == "none"
+    assert mdb.funding_source_state([
+        {"order_id": "20261221-511090-S", "direction": "sell", "status": "rejected",
+         "xt_order_id": -1},
+    ], day) == "dead"
+    assert mdb.funding_source_state([
+        {"order_id": "20261221-511090-S", "direction": "sell", "status": "pending",
+         "xt_order_id": -1},
+        {"order_id": "20261221-511260-S", "direction": "sell", "status": "rejected"},
+    ], day) == "live"
+    assert mdb.funding_source_state([
+        {"order_id": "20261221-511090-S", "direction": "sell", "status": "filled",
+         "xt_order_id": 123},
+    ], day) == "filled"
+    # 别的交易日的卖单不算今天回款来源
+    assert mdb.funding_source_state([
+        {"order_id": "20261218-511090-S", "direction": "sell", "status": "pending",
+         "xt_order_id": -1, "created_at": "2026-12-18T09:15:00+08:00"},
+    ], day) == "none"
+
+
+@pytest.mark.asyncio
+async def test_deferred_buy_dead_funding_sell_marks_failed_and_stops(monkeypatch):
+    """卖单已拒单、无在途卖单回款时：买单不能每拍空等现金，直接标失败并告警一次。"""
+    from datetime import datetime
+    from web.backend.job_scripts import morning_deferred_buys as mdb
+    import web.backend.job_scripts._base as base
+
+    day = "2026-12-21"
+    pending_buy = {"order_id": "20261221-511260-B", "status": "created",
+                   "direction": "buy", "stock_code": "511260",
+                   "volume": 2600, "price": 136.9,
+                   "created_at": "2026-12-21T09:15:03+08:00"}
+    dead_sell = {"order_id": "20261221-511090-S", "status": "rejected",
+                 "direction": "sell", "stock_code": "511090",
+                 "volume": 2900, "price": 123.96, "xt_order_id": -1,
+                 "created_at": "2026-12-21T09:15:03+08:00"}
+
+    class Strategy:
+        async def execute_with_strategy(self, orders, executor, strategy=None):
+            return {"submitted": 0, "reused": 0, "deferred": 1, "failed": 0,
+                    "failure_details": [
+                        "511260 买单推迟：第 1 批约需 356060 元，可用现金 8065 元"
+                    ]}
+
+    sent = []
+
+    async def _alert(text):
+        sent.append(text)
+
+    monkeypatch.setattr(mdb, "_alert_resubmit_issue", _alert)
+    monkeypatch.setattr(base, "execution_strategy_for_shadow_live",
+                        lambda **kw: Strategy())
+    monkeypatch.setattr(mdb, "load_shadow_weights", lambda d: {})
+    mdb._unfunded_alert_day = ""
+    db = _FakeDBForDeferred({
+        "20261221-511260-B": {"status": "created", "deferred_attempts": 0},
+    })
+    ex = _FakeExecForDeferred(db, orders=[pending_buy, dead_sell])
+    out = await mdb.submit_deferred_morning_buys(
+        ex, day, now=datetime(2026, 12, 21, 10, 16)
+    )
+    assert out["status"] == "unresolved"
+    assert out["unfunded_order_ids"] == ["20261221-511260-B"]
+    assert "20261221-511260-B" in out["exhausted_order_ids"]
+    patch = db.updates[-1][1]["$set"]
+    assert patch["status"] == "failed" and patch["funding_failed"] is True
+    assert "无在途卖单回款" in patch["rejection_reason"]
+    assert patch["deferred_attempts"] == 1
+    assert len(sent) == 1 and "无资金补发" in sent[0]
+
+    # 库里已标 funding_failed：下一拍不再捞它重试，也不再重复告警
+    pending_buy["status"] = "failed"
+    pending_buy["funding_failed"] = True
+    out2 = await mdb.submit_deferred_morning_buys(
+        ex, day, now=datetime(2026, 12, 21, 10, 17)
+    )
+    assert out2["status"] == "skipped"
+    assert len(sent) == 1
+
+
+def test_rows_from_docs_skips_unsubmitted_created_and_failed():
+    """从未提交到券商的 created/failed 买单（无 xt_order_id）不参与午盘/盘尾撤挂。"""
+    base = _load("_base")
+    today = datetime.now().strftime("%Y-%m-%d")
+    docs = [
+        {"order_id": "U1", "code": "511260", "status": "created", "volume": 2600,
+         "direction": "buy", "xt_order_id": None,
+         "created_at": f"{today}T09:15:03+08:00"},
+        {"order_id": "U2", "code": "511260", "status": "failed", "volume": 2600,
+         "direction": "buy", "funding_failed": True, "xt_order_id": None,
+         "created_at": f"{today}T09:15:03+08:00"},
+        {"order_id": "P1", "code": "511090", "status": "pending", "volume": 100,
+         "direction": "sell", "xt_order_id": -1,
+         "created_at": f"{today}T09:15:03+08:00"},
+    ]
+    rows = base._rows_from_docs(docs)
+    assert [r["order_id"] for r in rows] == ["P1"]

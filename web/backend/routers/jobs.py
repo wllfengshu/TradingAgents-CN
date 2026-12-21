@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import List
 
@@ -51,15 +52,23 @@ def _last_run_lines(text: List[str]) -> List[str]:
     return text[last:] if last >= 0 else text
 
 
+# web_backend.log 兜底预览只认任务自身 logger/标题开头的行；不能用泛泛的
+# 「夜跑/盘前」关键字——复盘 AI 结论里引用「8:00盘前体检失败」这类正文会被
+# 误当成夜跑日志显示在页面上（2026-12-21 实测）。
+_TASK_LOG_HINT_RE = re.compile(
+    r"(nightly_pipeline|nightly_2000|nightly_scheduler|20:00夜间计算任务|每晚流水线|"
+    r"premarket_review|premarket_0800|premarket_scheduler|8:00盘前体检任务)"
+)
+
+
 def _read_tail(path: Path, n: int) -> List[str]:
     text = path.read_text(encoding="utf-8", errors="replace").splitlines()
     if path.name == "web_backend.log":
-        keyed = [
+        return [
             ln
             for ln in text[-max(400, n * 5) :]
-            if "nightly" in ln.lower() or "夜跑" in ln or "每晚流水线" in ln or "premarket" in ln.lower() or "盘前" in ln
-        ]
-        return (keyed or text)[-n:]
+            if _TASK_LOG_HINT_RE.search(ln)
+        ][-n:]
     # 任务日志：只看最近一次运行，避免旧错误混入；再取最后 n 行。
     return _last_run_lines(text)[-n:]
 

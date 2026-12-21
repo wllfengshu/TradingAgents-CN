@@ -149,7 +149,9 @@ def collect_today_orders(day: Optional[str] = None) -> Dict[str, Any]:
                 "filled_volume": doc.get("filled_volume"),
                 "filled_price": doc.get("filled_price"),
                 "xt_order_id": doc.get("xt_order_id"),
-                "reject_reason": doc.get("reject_reason"),
+                # 券商拒单/撤单失败的原因写在 rejection_reason，早期单据用 reject_reason；
+                # 只取后一个会让「未成交 / 失败订单」的拒单原因整列显示「—」。
+                "reject_reason": doc.get("reject_reason") or doc.get("rejection_reason"),
                 "submitted_at": doc.get("submitted_at"),
                 "created_at": doc.get("created_at"),
                 "trade_date": doc.get("trade_date"),
@@ -212,18 +214,23 @@ def build_prompt(tasks: Dict[str, Any], orders: Dict[str, Any],
     lines = [f"# 盘后复盘 {(as_of or _now()).strftime('%Y-%m-%d %H:%M')}", ""]
 
     lines.append("## 1. 今天各定时任务执行情况")
+    lines.append("判定口径：只有「今日已跑」且 last_status 为失败时，才算今天的新故障；"
+                 "「今天没有运行记录」或 last_status 失败但 last_run 是往日，均为历史遗留状态，"
+                 "不要当成今日新发生的问题写入 issues。")
     for label, st in tasks.items():
         if not st.get("available"):
             lines.append(f"- {label}: ⚠️ {st.get('error')}")
         elif st.get("ran_today"):
             lines.append(
-                f"- {label}: 今日已跑 last_status={st.get('last_status')} "
+                f"- {label}: 【今日已跑】last_run={st.get('last_run') or '—'} "
+                f"last_status={st.get('last_status')} "
                 f"last_message={st.get('last_message')}"
             )
         else:
             lines.append(
-                f"- {label}: ⚠️ 今天没有运行记录（上次 {st.get('last_run') or '—'}，"
-                f"status={st.get('last_status')}），enabled={st.get('enabled')}"
+                f"- {label}: 【今日未运行｜历史状态，非今日故障】"
+                f"上次 {st.get('last_run') or '—'} status={st.get('last_status')} "
+                f"enabled={st.get('enabled')}"
             )
     lines.append("")
 
@@ -327,8 +334,10 @@ def _format_wecom_message(analysis: Dict[str, Any]) -> str:
 def _format_degraded_message(tasks: Dict[str, Any], orders: Dict[str, Any], reason: Optional[str],
                              shadow: Optional[Dict[str, Any]] = None) -> str:
     lines = ["### 盘后复盘：AI 不可用（降级告警）", f"> 原因：{reason or '未知'}", ""]
+    # 只有「今天真跑了且失败」才算今日故障；往日 error 是历史遗留，单独归到 not_run 一类。
     failed = [f"{k}({v.get('last_status')})" for k, v in tasks.items()
-              if v.get("available") and str(v.get("last_status") or "").lower() in {"error", "fail"}]
+              if v.get("available") and v.get("ran_today")
+              and str(v.get("last_status") or "").lower() in {"error", "fail"}]
     not_run = [k for k, v in tasks.items() if v.get("available") and not v.get("ran_today")]
     if failed:
         lines.append(f"- 今日失败任务: {', '.join(failed)}")

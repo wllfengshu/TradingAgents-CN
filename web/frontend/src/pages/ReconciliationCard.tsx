@@ -72,6 +72,7 @@ const RECON_LABELS: Record<string, StatusLabel> = {
   unfilled: { text: '未成交', color: 'warning' },
   rejected: { text: '拒单', color: 'error' },
   cancelled: { text: '已撤单', color: 'default' },
+  cancel_failed: { text: '撤单失败', color: 'error' },
   limit_blocked: { text: '涨跌停拦截', color: 'error' },
   unknown: { text: '待核对', color: 'default' },
 }
@@ -86,6 +87,7 @@ const ORDER_STATUS_LABELS: Record<string, StatusLabel> = {
   filled: { text: '已成交', color: 'success' },
   cancelled: { text: '已撤单', color: 'default' },
   rejected: { text: '拒单', color: 'error' },
+  cancel_failed: { text: '撤单失败', color: 'error' },
   failed: { text: '失败', color: 'error' },
   error: { text: '错误', color: 'error' },
 }
@@ -109,7 +111,10 @@ const UNFILLED_COLUMNS: ColumnsType<UnfilledRow> = [
   { title: 'order_id', dataIndex: 'order_id', key: 'order_id', width: 230, render: (v) => <Text code>{str(v)}</Text> },
   { title: '代码', dataIndex: 'code', key: 'code', width: 110, render: (v) => str(v) },
   { title: '方向', dataIndex: 'direction', key: 'direction', width: 90, render: (v) => str(v) },
-  { title: '状态', dataIndex: 'status', key: 'status', width: 120, render: (v) => <Tag>{str(v)}</Tag> },
+  { title: '状态', dataIndex: 'status', key: 'status', width: 120, render: (v) => {
+    const label = ORDER_STATUS_LABELS[str(v)]
+    return label ? <Tag color={label.color}>{label.text}</Tag> : <Tag>{str(v)}</Tag>
+  } },
   { title: '委托价', dataIndex: 'price', key: 'price', width: 110, render: (v) => (num(v) === null ? '—' : num(v)!.toFixed(3)) },
   { title: '拒单原因', dataIndex: 'reject_reason', key: 'reject_reason', ellipsis: true, render: (v) => str(v) },
 ]
@@ -225,9 +230,7 @@ function Body({ doc }: { doc: ReconciliationDoc }) {
         { key: 'day', label: '交易日', children: str(doc.trade_date) },
         { key: 'generated', label: '生成时间', children: formatDateTime(doc.generated_at) || '—' },
         { key: 'risk', label: 'AI 风险等级', children: <Tag color={risk.color}>{risk.text}</Tag> },
-        { key: 'l1', label: 'L1 跟踪误差', children: pct(tracking.l1_tracking_error) },
         { key: 'cash', label: '现金占比', children: pct(tracking.cash_pct) },
-        { key: 'bond', label: '511090 实盘占比', children: pct(tracking.bond_511090_pct) },
         { key: 'limit', label: '涨跌停拦截', children: `${str(limits.count ?? 0)} 条` },
         { key: 'pushed', label: '企微推送', children: <Tag color={doc.pushed ? 'success' : 'default'}>{doc.pushed ? '已推送' : '未推送'}</Tag> },
         { key: 'recon', label: '订单回写', children: `${str(recon.total ?? 0)} 笔（精确 ${str(recon.blocks_exact_by_order_id ?? 0)}）` },

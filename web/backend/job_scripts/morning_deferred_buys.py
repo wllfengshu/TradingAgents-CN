@@ -41,6 +41,61 @@ _PREOPEN_BATCH_END_MIN = 9 * 60 + 30
 _MAX_HARD_FAILURES = 3
 # 硬失败达上限的企微告警按日只发一次（窗口内每拍重试，逐拍告警会刷屏）。
 _hard_failure_alert_day: str = ""
+# 资金腿失败导致买单无回款来源的告警，同样按日只发一次。
+_unfunded_alert_day: str = ""
+
+# 当日卖单状态分类：在途仍可能回款 / 已成交但现金可能还没刷新 / 确定不会回款。
+_SELL_LIVE_STATUSES = frozenset(
+    {"pending", "submitted", "partial", "partial_filled", "pending_cancel"}
+)
+_SELL_FILLED_STATUSES = frozenset({"filled"})
+_SELL_DEAD_STATUSES = frozenset({"rejected", "cancelled", "cancel_failed", "failed", "error"})
+
+
+def _doc_belongs_to_day(doc: Dict[str, Any], day: str) -> bool:
+    d = str(day or "").strip()[:10]
+    if not d:
+        return False
+    for key in ("trade_date", "submitted_at", "created_at"):
+        val = doc.get(key)
+        if val and str(val)[:10] == d:
+            return True
+    compact = d.replace("-", "")
+    return bool(compact) and compact in str(doc.get("order_id") or "")
+
+
+def funding_source_state(docs: Optional[List[Dict[str, Any]]], day: str) -> str:
+    """判定当日卖单是否还可能给推迟买单回款。
+
+    返回 live / filled / dead / none：
+    - live：有在途卖单（含部分成交、撤单在途），可能回款，继续等现金；
+    - filled：已有成交卖单但实时现金没刷新（回报/清算延迟），再等等；
+    - dead：当日卖单全部拒单/撤单/失败 → 回款不会再来，继续补发是空转；
+    - none：当日没有卖单记录，无法判断，保持原有等待逻辑。
+    """
+    live = filled = dead = False
+    for doc in docs or []:
+        if not isinstance(doc, dict):
+            continue
+        direction = str(doc.get("direction") or doc.get("side") or "").strip().lower()
+        if direction != "sell":
+            continue
+        if not _doc_belongs_to_day(doc, day):
+            continue
+        st = str(doc.get("status") or "").strip().lower()
+        if st in _SELL_LIVE_STATUSES and doc.get("xt_order_id") not in (None, "", 0):
+            live = True
+        elif st in _SELL_FILLED_STATUSES:
+            filled = True
+        elif st in _SELL_DEAD_STATUSES:
+            dead = True
+    if live:
+        return "live"
+    if filled:
+        return "filled"
+    if dead:
+        return "dead"
+    return "none"
 
 
 def is_morning_rebalance_order_id(order_id: Any, day: str) -> bool:
@@ -164,6 +219,8 @@ def exhausted_hard_failures(doc: Dict[str, Any]) -> bool:
     """
     if doc.get("xt_order_id") not in (None, "", 0):
         return False
+    if doc.get("funding_failed"):
+        return True
     st = str(doc.get("status") or "").lower()
     if st == "created":
         try:
@@ -186,6 +243,8 @@ def list_pending_morning_buy_orders(docs: Optional[List[Dict]], day: str) -> Lis
     out: List[Dict[str, Any]] = []
     for doc in docs or []:
         if not isinstance(doc, dict):
+            continue
+        if doc.get("funding_failed"):
             continue
         st = str(doc.get("status") or "").strip().lower()
         if st not in _REISSUABLE_BUY_STATUSES:
@@ -229,6 +288,46 @@ async def reset_deferred_buy_for_resubmit(executor: Any, order_id: str) -> bool:
         },
     )
     return True
+
+
+async def _mark_funding_failed(executor: Any, order_id: str, reason: str) -> bool:
+    """资金腿（卖单）已失败、买单不会再有回款时，把买单标记 failed 并停止补发。
+
+    补发窗口内每拍都会重试 created 买单；若无在途卖单可回款，继续等现金只是
+    空转（例如 2026-12-21 卖单被拒后买单 58 次卡在现金检查）。标记 failed +
+    funding_failed 后 list_pending_morning_buy_orders 不再捞它，等资金腿真的
+    回款时也不会再补发——由人工处理（告警里列出 order_id）。
+    """
+    oid = str(order_id or "").strip()
+    if not oid:
+        return False
+    try:
+        db = executor._db()
+        from zstock.common.utils.common_utils import shanghai_now_iso
+        from zstock.order_management.orders import ORDER_COLLECTION_NAME
+
+        doc = await db.query_one(ORDER_COLLECTION_NAME, {"order_id": oid})
+        if not doc:
+            return False
+        try:
+            n = int(doc.get("deferred_attempts") or 0) + 1
+        except (TypeError, ValueError):
+            n = 1
+        await db.update_one(
+            ORDER_COLLECTION_NAME,
+            {"order_id": oid},
+            {"$set": {
+                "status": "failed",
+                "deferred_attempts": n,
+                "funding_failed": True,
+                "rejection_reason": reason,
+                "updated_at": shanghai_now_iso(),
+            }},
+        )
+        return True
+    except Exception as e:
+        logger.warning("标记买单资金腿失败状态异常 %s: %s", oid, e)
+        return False
 
 
 async def _bump_deferred_attempt(executor: Any, order_id: str, *, failed: bool = False) -> None:
@@ -297,7 +396,7 @@ async def submit_deferred_morning_buys(
     窗口 09:25~11:30；窗口外不提交（返回 skipped），由调用方决定是否终局告警。
     窗口内按影子账权重从大到小排序，实时重算限价与现金；失败/推迟累计次数。
     """
-    global _hard_failure_alert_day
+    global _hard_failure_alert_day, _unfunded_alert_day
 
     result: Dict[str, Any] = {
         "status": "error",
@@ -413,6 +512,8 @@ async def submit_deferred_morning_buys(
     for d in pending:
         pending_by_code.setdefault(str(d.get("stock_code") or ""), d)
     failures = [str(x) for x in (result.get("failure_details") or [])]
+    funding_state = funding_source_state(docs, day)
+    unfunded_ids: List[str] = []
     for code, doc in pending_by_code.items():
         code_details = [p for p in failures if code and code in p]
         if not code_details:
@@ -420,9 +521,53 @@ async def submit_deferred_morning_buys(
         # 只有真硬失败（拒单/废单/参数无效等）才记 last_hard_failure；
         # "买单推迟/等待卖单回款/可用现金暂不够"是正常等待，只累计 deferred_attempts。
         is_hard = any(_is_hard_failure_text(p) for p in code_details)
-        await _bump_deferred_attempt(executor, str(doc.get("order_id") or ""), failed=is_hard)
+        is_cash_wait = (
+            not is_hard
+            and any(("推迟" in p) or ("可用现金" in p) for p in code_details)
+        )
+        oid = str(doc.get("order_id") or "")
+        # 资金腿已全部失败（卖单拒单/撤单/失败）→ 回款永远不会来：继续每拍等
+        # 现金只会空转，午盘还会把从未提交的单当“未成交委托”去撤单。直接标
+        # failed + funding_failed 收口，并给出需人工处理的告警。
+        if is_cash_wait and funding_state == "dead":
+            reason = (
+                "可用现金不足且当日卖单已拒单/失败（无在途卖单回款），"
+                "无法补发，已停止重试；需人工处理"
+            )
+            if await _mark_funding_failed(executor, oid, reason):
+                unfunded_ids.append(oid)
+        else:
+            await _bump_deferred_attempt(executor, oid, failed=is_hard)
 
-    if failed > 0:
+    result["unfunded_order_ids"] = unfunded_ids
+    if unfunded_ids:
+        result["exhausted_order_ids"] = list(dict.fromkeys(
+            list(result.get("exhausted_order_ids") or []) + unfunded_ids
+        ))
+    pending_oids = [str(d.get("order_id") or "") for d in pending]
+    all_unfunded = bool(unfunded_ids) and all(
+        oid in unfunded_ids for oid in pending_oids
+    )
+    if all_unfunded:
+        result["status"] = "unresolved"
+        result["error"] = (
+            f"可用现金不足且资金腿已失败（无在途卖单回款），{len(unfunded_ids)} 笔"
+            f"买单无法补发并已标记失败，需人工处理：{unfunded_ids}"
+        )
+        logger.error("早盘买单无回款来源，停止补发并标记失败：%s", unfunded_ids)
+        if _unfunded_alert_day != day:
+            _unfunded_alert_day = day
+            await _alert_resubmit_issue(
+                f"【早盘买单无资金补发】{day} 卖单已拒单/失败、无在途回款，"
+                f"{len(unfunded_ids)} 笔买单无法补发：{unfunded_ids}，需人工处理"
+            )
+    elif unfunded_ids:
+        result["status"] = "partial" if (submitted or reused) else "error"
+        result["error"] = (
+            f"补发完成但 {len(unfunded_ids)} 笔买单因资金腿已失败（无回款来源）"
+            f"无法补发并已标记失败：{unfunded_ids}"
+        )
+    elif failed > 0:
         result["status"] = "partial" if (submitted or reused) else "error"
         result["error"] = (
             f"补发完成但有 {failed} 只未成功；新提交 {submitted}、复用 {reused}、"

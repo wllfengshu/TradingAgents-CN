@@ -57,7 +57,7 @@ type Props = { variant?: 'actual' | 'shadow' }
 export default function PerformanceCard({ variant = 'actual' }: Props) {
   const isShadow = variant === 'shadow'
   const curveName = isShadow ? '影子账组合累计收益率' : '成交账户累计收益率'
-  const [range, setRange] = useState('3m')
+  const [range, setRange] = useState('1y')
   const [doc, setDoc] = useState<PerformanceResult | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -118,6 +118,18 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
     () => new Set(series.filter((p) => p.is_trading === false).map((p) => p.date)),
     [series],
   )
+  // 显式给出 X 轴刻度：短区间（≤10 天）全部显示，保证周末/休市日（如 12-20）
+  // 也出现在轴上；长区间均匀抽样约 8 个刻度，避免标签重叠。
+  const xTicks = useMemo(() => {
+    const dates = series.map((p) => p.date)
+    if (dates.length <= 10) return dates
+    const maxTicks = 8
+    const step = Math.ceil((dates.length - 1) / (maxTicks - 1))
+    const out: string[] = []
+    for (let i = 0; i < dates.length; i += step) out.push(dates[i])
+    if (out[out.length - 1] !== dates[dates.length - 1]) out.push(dates[dates.length - 1])
+    return out
+  }, [series])
   const holidayLabel = (v: unknown) => `${String(v)}${offDaySet.has(String(v)) ? '（休市）' : ''}`
   const totalColor = Number(m.total_return_pct ?? 0) >= 0 ? UP : DOWN
   const hasActual = (doc?.actual_points || []).length > 0
@@ -237,9 +249,10 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                   ))}
                   <XAxis
                     dataKey="date"
+                    ticks={xTicks}
+                    interval={0}
                     tickFormatter={(v) => String(v).slice(5)}
                     tick={{ fill: '#64748b', fontSize: 11 }}
-                    minTickGap={28}
                     axisLine={false}
                     tickLine={false}
                   />
@@ -256,7 +269,10 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                     labelFormatter={holidayLabel}
                     formatter={(value, name) => [
                       pctText(value),
-                      name === 'return_pct' ? curveName : '实盘资产（归一化）',
+                      // recharts 的 name 是 Line 的 name 属性（不是 dataKey），
+                      // 主曲线 name 由 curveName 传入，不能再按 'return_pct' 判断，
+                      // 否则两条线都会落到「实盘资产（归一化）」。
+                      name === curveName ? curveName : '实盘资产（归一化）',
                     ]}
                   />
                   <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="3 3" />
@@ -276,7 +292,9 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                       name="实盘资产（归一化）"
                       stroke={ACTUAL}
                       strokeWidth={1.5}
-                      connectNulls={false}
+                      // 连续自然日轴上休市日/无对账记录日为 null；连起来避免橙线被周末切断，
+                      // 空值处不画点，橙点数量仍与指标计数一致。
+                      connectNulls
                       dot={{ r: 4, fill: ACTUAL, strokeWidth: 0 }}
                       activeDot={{ r: 5 }}
                     />
@@ -296,9 +314,10 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                   ))}
                   <XAxis
                     dataKey="date"
+                    ticks={xTicks}
+                    interval={0}
                     tickFormatter={(v) => String(v).slice(5)}
                     tick={{ fill: '#64748b', fontSize: 11 }}
-                    minTickGap={28}
                     axisLine={false}
                     tickLine={false}
                   />

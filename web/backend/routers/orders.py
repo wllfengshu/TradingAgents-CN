@@ -155,6 +155,53 @@ def order_group_key(doc: Dict[str, Any], ref: Optional[Dict[str, Any]] = None) -
     return f"order|{doc.get('order_id') or ''}"
 
 
+def _synthesize_commission(
+    doc: Dict[str, Any],
+    fills: List[Dict[str, Any]],
+    submitted_iso: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """历史文档缺委托台账时的只读补齐（不落库）。
+
+    2026-12-21：早盘/盘中提交过的委托，若当时落库异常或旧版本只在顶层写了
+    xt_order_id（例如 QMT 返回 -1），commissions 会是空数组，订单页「委托台账」
+    就显示 0 笔、把已提交的委托整个藏掉。只要顶层有提交痕迹（xt_order_id 非空，
+    含 -1；或 submitted_at 存在），就按订单字段重建一条委托记录展示。
+    """
+    xt = doc.get("xt_order_id")
+    has_xt = xt not in (None, "", 0)
+    if not has_xt and not submitted_iso:
+        return None
+    oid = str(doc.get("order_id") or "ORDER")
+    # 旧文档只写了顶层 xt_order_id、没有 submitted_at：用领取/创建时间兜底，
+    # 让委托台账的「委托提交时间」有值可看（不伪造不存在的提交时刻）。
+    actual_submitted = submitted_iso or to_shanghai_iso(
+        doc.get("claimed_at") or doc.get("created_at")
+    )
+    try:
+        from zstock.order_management.broker import infer_batch
+
+        batch = infer_batch(oid, str(actual_submitted or ""))
+    except Exception:
+        batch = ""
+    return {
+        "commission_id": f"{oid}#01",
+        "xt_order_id": xt,
+        "broker_code": doc.get("broker_code") or _order_stock_code(doc),
+        "direction": doc.get("direction") or doc.get("side"),
+        "volume": doc.get("volume"),
+        "price": doc.get("price"),
+        "price_type": doc.get("price_type") or "limit",
+        "status": doc.get("status") or "unknown",
+        "submitted_at": actual_submitted,
+        "batch": batch,
+        "source": doc.get("source") or "",
+        "filled_volume": doc.get("filled_volume") or 0,
+        "rejection_reason": doc.get("rejection_reason"),
+        "fills": fills,
+        "synthesized": True,
+    }
+
+
 def aggregate_order(doc: Dict[str, Any]) -> Dict[str, Any]:
     """把扁平订单文档展开成订单页需要的聚合视图（不落库、不改原文档）。
 
@@ -192,12 +239,18 @@ def aggregate_order(doc: Dict[str, Any]) -> Dict[str, Any]:
     stamps = [c.get("submitted_at") for c in commissions if c.get("submitted_at")]
     if stamps:
         submitted_at = max(stamps)  # 最近一笔委托，配 commission_count 角标
+    submitted_iso = to_shanghai_iso(submitted_at)
+    if not commissions:
+        rebuilt = _synthesize_commission(doc, fills, submitted_iso)
+        if rebuilt:
+            commissions = [rebuilt]
+            submitted_iso = rebuilt.get("submitted_at") or submitted_iso
     times.sort()
     out = dict(doc)
     shadow_ref = _shadow_ref(doc)
     out.update({
         "created_at": to_shanghai_iso(doc.get("created_at")),
-        "submitted_at": to_shanghai_iso(submitted_at),
+        "submitted_at": submitted_iso,
         "filled_volume": filled_volume,
         "avg_fill_price": (amount / vol_sum) if vol_sum else None,
         "filled_amount": amount,

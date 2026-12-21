@@ -100,7 +100,7 @@ def test_rebalance_status_from_receipt(monkeypatch):
 
 
 def test_rebalance_conclusion_prefers_postmarket_over_early(monkeypatch):
-    """“是否完成调仓”只展示四类结论：盘后终态优先，早盘兜底，细节留 rebalance_detail。"""
+    """“是否完成调仓”展示最终结论：盘后终态优先，早盘兜底，细节留 rebalance_detail。"""
     db = _use_db(monkeypatch)
     _seed(db, snapshots=[
         {"trade_date": "2026-12-21",
@@ -115,10 +115,22 @@ def test_rebalance_conclusion_prefers_postmarket_over_early(monkeypatch):
     by_code = {h["code"]: h for h in snap["holdings"]}
     assert by_code["511090"]["rebalance_status"] == "completed"
     assert by_code["511090"]["rebalance_result_label"] == "完成调仓"
-    assert by_code["511260"]["rebalance_status"] == "pending"
-    assert by_code["511260"]["rebalance_result_label"] == "待执行"
+    assert by_code["511260"]["rebalance_status"] == "failed"
+    assert by_code["511260"]["rebalance_result_label"] == "调仓失败"
     # 细节仍在，供排查 tooltip；主表不展示
     assert by_code["511260"]["rebalance_detail"] == {"early": "deferred", "postmarket": "cancel_failed"}
+
+
+def test_rebalance_conclusion_maps_all_postmarket_states():
+    """盘后终态完整映射：拒单/撤单失败/涨跌停=失败，未成交/撤单=未成交，不能落到待执行。"""
+    cases = {
+        "filled": "completed", "partial": "partial", "unchanged": "unchanged",
+        "rejected": "failed", "cancel_failed": "failed", "limit_blocked": "failed",
+        "unfilled": "unfilled", "cancelled": "unfilled", "no_order": "pending",
+    }
+    for postmarket, expected in cases.items():
+        assert shadow_mod._conclude_rebalance(postmarket, "submitted") == expected, postmarket
+        assert shadow_mod._REBALANCE_RESULT_LABELS[expected]
 
 
 def test_rebalance_conclusion_falls_back_to_early_status(monkeypatch):

@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Union
+from typing import Dict, Optional, Union
 
 PathLike = Union[str, Path]
 
@@ -34,10 +35,29 @@ _active_log_day: ContextVar[Optional[str]] = ContextVar(
 
 def set_active_log_script(name: Optional[str]):
     """返回 token，调用方负责 reset（ContextVar 语义）。"""
-    return _active_log_script.set(name)
+    global _active_script_total
+    cv_token = _active_log_script.set(name)
+    if name:
+        with _active_script_lock:
+            _active_script_runs[name] = _active_script_runs.get(name, 0) + 1
+            _active_script_total += 1
+    return _LogScriptToken(cv_token, name)
 
 
 def reset_active_log_script(token) -> None:
+    global _active_script_total
+    if isinstance(token, _LogScriptToken):
+        _active_log_script.reset(token.cv_token)
+        name = token.script
+        if name:
+            with _active_script_lock:
+                left = _active_script_runs.get(name, 0) - 1
+                if left > 0:
+                    _active_script_runs[name] = left
+                else:
+                    _active_script_runs.pop(name, None)
+                _active_script_total = max(0, _active_script_total - 1)
+        return
     _active_log_script.reset(token)
 
 
@@ -50,8 +70,28 @@ def reset_active_log_day(token) -> None:
     _active_log_day.reset(token)
 
 
+class _LogScriptToken:
+    """set_active_log_script 的返回句柄：ContextVar token + 活跃计数归属。"""
+
+    __slots__ = ("cv_token", "script")
+
+    def __init__(self, cv_token, script: Optional[str]) -> None:
+        self.cv_token = cv_token
+        self.script = script
+
+
+# 进程内当前处于「活跃运行」的任务脚本计数（跨线程/上下文）。
+# 用于区分两种情况下的 current=None：
+#   - 独立 CLI 单任务、从未设置过归属标记 → 放行全部 handler（历史兼容）；
+#   - Web 后端里某个任务正在执行 → 主循环/其它线程的日志 current 也是 None，
+#     不能放行，否则会漏进正在执行任务的文件。
+_active_script_runs: Dict[str, int] = {}
+_active_script_total = 0
+_active_script_lock = threading.Lock()
+
+
 class _ScriptLogFilter(logging.Filter):
-    """只让当前任务（或上下文未标记时）的日志进入本文件 handler。"""
+    """只让当前任务（或进程内无任务运行时）的日志进入本文件 handler。"""
 
     def __init__(self, script_name: str) -> None:
         super().__init__()
@@ -59,7 +99,12 @@ class _ScriptLogFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         current = _active_log_script.get()
-        return current is None or current == self.script_name
+        if current is not None:
+            return current == self.script_name
+        # 未标记归属：只有进程内没有任何活跃任务时才放行（CLI 单任务兼容）。
+        # 否则这条记录来自主循环/其它线程，不能串进正在写的任务文件。
+        with _active_script_lock:
+            return _active_script_total == 0
 
 
 def project_root() -> Path:

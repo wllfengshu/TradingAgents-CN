@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
   "description": "宏观两维：灯=开仓闸门（黄灯A：股不新开、ETF/低波可买），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。",
-  "version": "1.38.0",
+  "version": "1.38.3",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
@@ -13,9 +13,10 @@
     "_comment_gold_hard_stop_pct": "2026-12-13：原来行业ETF轮动池和黄金共用同一个etf_hard_stop_pct止损比例，按用户要求拆成两个独立变量（本键只管行业ETF+银行，黄金单独见gold_hard_stop_pct）。默认值都还是-0.06，这次拆分本身不改变任何已验证过的历史回测结果，只是以后调整一个不会牵连另一个。",
     "etf_hard_stop_pct": -0.06,
     "gold_hard_stop_pct": -0.06,
-    "_comment_industry_rel_index_gate": "2026-12-12 从 0.0 改为 0.01：ETF 轮动准入门槛从'不输大盘即可'提高到'至少跑赢1个百分点'。7 年（2020-2026）回测验证过：均值年化从 6.25% 提升到 6.97%，5 年改善（2021/2025 提升明显）、2 年变差（2020/2024，温和上涨但动量不够强的年份）。采纳前已明确接受这个权衡，详见 docs/decisions.md。",
+    "_comment_industry_rel_index_gate": "2026-12-21 1.38.1 试 rel_gate=0 + exit_grace 修复，全样本验收 FAIL（年化/回撤穿线），优化方向不对，回滚到 1.38.0 的 0.01；exit_grace 代码修复保留。",
     "industry_rel_index_gate": 0.01,
-    "industry_exit_confirm_days": 2,
+    "_comment_industry_exit_confirm_days": "2026-12-21：exit_grace 排名 bug 已修；确认期由 2 改为 1（门槛连续失败满 1 日即退出）。",
+    "industry_exit_confirm_days": 1,
     "_comment_industry_min_hold_days": "2026-12-12 新增：行业ETF最短持有天数（日历日）。之前没有任何机制保证最短持有——用2024/2025两年真实持仓核实过，73笔持有期低于10个交易日的仓位里，21%是门槛仍通过、纯粹被排名挤出前top_n+rank_buffer名额（0天保护），其余79%属于动量/相对强度门槛失败但宽限期（industry_exit_confirm_days）也常被排名提前截断。用户确认先设为2天。",
     "industry_min_hold_days": 2,
     "industry_min_positive_mom": 2,

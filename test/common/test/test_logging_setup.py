@@ -143,6 +143,31 @@ def test_logs_flow_to_all_when_no_active_script(_isolate_logs_dir):
     assert "SHARED_LINE" in b.read_text(encoding="utf-8")
 
 
+def test_untagged_thread_logs_do_not_leak_into_active_task_file(_isolate_logs_dir):
+    """Web 进程里某任务执行期间，主循环/其它线程（未设置归属标记）的日志
+    不能漏进正在写入的任务日志文件。"""
+    import threading
+
+    a = attach_file_log("script_a")
+    b = attach_file_log("script_b")
+    token = set_active_log_script("script_a")
+    try:
+        logging.getLogger().info("OWN_TASK_LINE")
+        t = threading.Thread(
+            target=lambda: logging.getLogger().info("OTHER_THREAD_LINE")
+        )
+        t.start()
+        t.join()
+    finally:
+        reset_active_log_script(token)
+
+    a_text = a.read_text(encoding="utf-8")
+    b_text = b.read_text(encoding="utf-8")
+    assert "OWN_TASK_LINE" in a_text
+    assert "OTHER_THREAD_LINE" not in a_text
+    assert "OTHER_THREAD_LINE" not in b_text
+
+
 def test_active_log_day_names_file_by_trade_date(_isolate_logs_dir):
     """补跑历史交易日时，日志文件名按交易日而非运行当天，且 reset 后恢复。"""
     today_path = default_log_path("trading_intraday")

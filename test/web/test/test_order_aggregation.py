@@ -211,3 +211,52 @@ def test_order_group_key_falls_back_to_origin_then_order_id():
     assert order_router.order_group_key(doc) == "order|MISC-1"
     orphan = _base_doc(order_id="20261218-511090-B_B1", stock_code="")
     assert order_router.order_group_key(orphan) == "origin|20261218-511090-B"
+
+
+def test_aggregate_synthesizes_commission_when_qmt_minus_one_has_no_ledger():
+    """2026-12-21：QMT 返回 -1 的已提交委托曾出现 commissions 为空（只写了顶层
+    xt_order_id），订单页委托台账显示 0 笔。现在应只读补齐一条委托记录展示。"""
+    doc = {
+        "order_id": "20261221-511090-S",
+        "stock_code": "511090",
+        "direction": "sell",
+        "volume": 2900,
+        "price": 123.96,
+        "price_type": "limit",
+        "status": "rejected",
+        "xt_order_id": -1,
+        "commissions": [],
+        "fills": [],
+        "filled_volume": 0,
+        "rejection_reason": "桥队列序号 -1 超过 60 秒未出现在券商委托列表（柜台未受理/废单，模拟盘不接单也会触发）",
+        "created_at": "2026-12-21T09:15:03.137626+08:00",
+        "updated_at": "2026-12-21T13:00:01.364763+08:00",
+    }
+    out = order_router.aggregate_order(doc)
+    assert out["commission_count"] == 1
+    comm = out["commissions"][0]
+    assert comm["commission_id"] == "20261221-511090-S#01"
+    assert comm["xt_order_id"] == -1
+    assert comm["status"] == "rejected"
+    assert comm["synthesized"] is True
+    assert comm["volume"] == 2900 and comm["price"] == 123.96
+    assert comm["rejection_reason"]
+    assert out["submitted_at"]
+
+
+def test_aggregate_keeps_zero_commissions_for_unsubmitted_created_order():
+    """从未报出的 created 单（无 xt_order_id / submitted_at）不应凭空补委托。"""
+    doc = {
+        "order_id": "20261221-511260-B",
+        "stock_code": "511260",
+        "direction": "buy",
+        "volume": 100,
+        "price": 100.0,
+        "status": "created",
+        "commissions": [],
+        "fills": [],
+        "created_at": "2026-12-21T09:15:03+08:00",
+    }
+    out = order_router.aggregate_order(doc)
+    assert out["commission_count"] == 0
+    assert out["commissions"] == []

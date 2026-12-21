@@ -47,7 +47,8 @@ def result_from_order(doc: Dict[str, Any]) -> str:
     """单笔订单 → 盘后调仓结果 code。优先用订单对账终态，回退原始 status。"""
     recon = str(doc.get("reconcile_status") or "").strip().lower()
     st = str(doc.get("status") or "").strip().lower()
-    if recon in ("filled", "partial", "limit_blocked", "rejected", "cancelled"):
+    if recon in ("filled", "partial", "limit_blocked", "rejected", "cancelled",
+                 "cancel_failed", "unfilled"):
         return recon
     if st in ("filled",):
         return "filled"

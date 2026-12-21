@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import functools
 import logging
 import os
 import sys
@@ -81,7 +80,42 @@ DATA_UPDATE_TIMEOUT_SECONDS = float(
 )
 
 
-async def _run_stockdb_update() -> Dict[str, Any]:
+def _probe_stockdb_latest_daily(day: str) -> str:
+    """读本地 stockdb 里基准股 000001 的最新日线日期（YYYY-MM-DD），失败返回空串。"""
+    from zstock.common.utils.stockdb_utils import StockDbClient
+
+    start = (
+        datetime.strptime(day, "%Y-%m-%d") - timedelta(days=14)
+    ).strftime("%Y-%m-%d")
+    client = StockDbClient()
+    client.connect()
+    frames = client.get_bars(["000001"], start, day, frequency="1d")
+    frame = frames.get("000001")
+    if frame is None or getattr(frame, "empty", True):
+        return ""
+    if "trade_date" not in getattr(frame, "columns", []):
+        return ""
+    dates = [
+        str(x)[:10]
+        for x in frame["trade_date"].tolist()
+        if str(x or "").strip()
+    ]
+    return max(dates) if dates else ""
+
+
+async def _stockdb_has_daily_bar(day: str) -> bool:
+    """校验本地 stockdb 是否已有 day 当天的日线（用于「无需更新」误报兜底）。"""
+    try:
+        latest = await asyncio.to_thread(_probe_stockdb_latest_daily, day)
+    except Exception as e:
+        logger.warning("校验 stockdb 本地库最新日线失败: %s", e)
+        return False
+    if latest:
+        logger.info("stockdb 本地库最新日线=%s（目标日 %s）", latest, day)
+    return bool(latest and latest >= day)
+
+
+async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
     """夜跑准备步骤：先跑 stockdb 数据更新.exe，把当天本地库同步到最新。
 
     这是 2026-12-15 事故后补的：之前夜跑只从 stockdb 本地库读、从不更新它，
@@ -90,20 +124,19 @@ async def _run_stockdb_update() -> Dict[str, Any]:
     根本看不出来（六步全"成功"，只有抽查失败）。
 
     update_data() 内部是同步阻塞的 subprocess 调用（等 GUI 客户端退出），放
-    线程池里跑，避免卡住和 Web API/Monitor 共享的事件循环。
+    线程池里跑，避免卡住和 Web API/Monitor 共享的事件循环。用 asyncio.to_thread
+    而不是 run_in_executor：后者不复制 ContextVar，子线程日志会丢掉当前任务
+    的日志归属（夜跑日志里看不到"启动 stockdb 数据更新"这类关键行）。
     """
     from zstock.common.utils.stockdb_utils import terminate_stockdb_updater_orphans, update_data
 
+    target_day = str(day or _today())[:10]
     terminate_stockdb_updater_orphans()
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        None,
-        functools.partial(
-            update_data,
-            wait=True,
-            timeout=DATA_UPDATE_TIMEOUT_SECONDS,
-            kill_on_timeout=True,
-        ),
+    result = await asyncio.to_thread(
+        update_data,
+        wait=True,
+        timeout=DATA_UPDATE_TIMEOUT_SECONDS,
+        kill_on_timeout=True,
     )
     # update_data 在 Windows 上会按 manifest 空闲强关 GUI；再清一遍残留子进程。
     terminate_stockdb_updater_orphans()
@@ -122,9 +155,24 @@ async def _run_stockdb_update() -> Dict[str, Any]:
     #   - 库已最新/周末无增量时程序自行退出，退出码也常为 1。
     # 这两种都不代表同步失败。真正可信的"确实写了本地库"信号是 manifest 在本次
     # 运行期间被更新（manifest_updated）或 GUI 被 idle 规则结束（closed_after_idle）。
-    # 只有"退出码非0 + 非 idle 结束 + manifest 没更新"才算真失败（如 disk full /
-    # 连不上服务器），仍会阻断并跳过影子账，保留对真实故障的检测能力。
+    # 但「库已最新/无增量自行退出」时 manifest 也不会变——这时不能再只看
+    # manifest，否则会把一次正常的 no-op 误判成失败（2026-12-19 误报的残留
+    # 分支）。退出码非0 + 非 idle + manifest 未变时，先核对本地 stockdb 是否
+    # 已经有目标日数据：有就按「无需更新」成功处理；没有/核对失败才判真失败。
     if returncode not in (0, None) and not closed_after_idle and not manifest_updated:
+        if await _stockdb_has_daily_bar(target_day):
+            logger.warning(
+                "数据更新.exe 退出码 %s 且 manifest 未更新，但 stockdb 本地库"
+                "已有 %s 日线，按「无需更新」处理",
+                returncode, target_day,
+            )
+            return {
+                "ok": True,
+                "returncode": returncode,
+                "closed_after_idle": False,
+                "manifest_updated": False,
+                "noop_verified": True,
+            }
         raise RuntimeError(
             f"数据更新.exe 退出码 {returncode}: "
             f"{(result.get('stderr') or result.get('stdout') or '')[-500:]}"
@@ -350,7 +398,7 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
     if not args.skip_data_update:
         logger.info("[准备] stockdb 数据更新.exe")
         try:
-            result = await _run_stockdb_update()
+            result = await _run_stockdb_update(end)
             summary["steps"]["data_update"] = {"ok": True, **(result or {})}
         except Exception as e:
             errors.append(f"data_update: {e}")

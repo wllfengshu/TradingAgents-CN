@@ -27,15 +27,20 @@ def test_build_daily_summary_drops_order_items(monkeypatch):
     assert summary["orders"]["total"] == len(items)  # 汇总总数仍是全量
     assert summary["orders"]["by_status"] == {"created": len(items)}
 
-    # 未成交/失败清单从原始 orders 筛，不受 items 移除影响：rejected 单要进，created 不进。
-    orders2 = {"available": True, "total": 2, "by_status": {"rejected": 1, "created": 1},
+    # 未成交/失败清单从原始 orders 筛，不受 items 移除影响：rejected / cancel_failed 要进，
+    # created / cancelled 不进。
+    orders2 = {"available": True, "total": 4,
+               "by_status": {"rejected": 1, "cancel_failed": 1, "created": 1, "cancelled": 1},
                "items": [
                    {"order_id": "R1", "stock_code": "511090", "status": "rejected",
                     "price": 1.0, "reject_reason": "废单"},
+                   {"order_id": "CF1", "stock_code": "511260", "status": "cancel_failed",
+                    "price": 2.0},
                    {"order_id": "C1", "stock_code": "511260", "status": "created"},
+                   {"order_id": "CX1", "stock_code": "511090", "status": "cancelled"},
                ]}
     summary2 = dts.build_daily_summary("2026-12-17", tasks={}, orders=orders2,
                                        shadow={"available": False})
     unfilled = summary2["orders_unfilled_or_failed"]
-    assert [u["order_id"] for u in unfilled] == ["R1"]
+    assert [u["order_id"] for u in unfilled] == ["R1", "CF1"]
 

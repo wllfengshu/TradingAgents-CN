@@ -86,3 +86,20 @@ async def test_buy_without_volume_kwarg(executor, real_price_map, monkeypatch):
     order = Order("o-amt", "603201", "buy", 100, price_type="limit", price=px)
     xt = await ex.submit_order(order)
     assert xt == 20001
+
+
+@pytest.mark.asyncio
+async def test_cancel_created_without_xt_marks_cancelled_locally(executor):
+    """从未提交到券商的 created 单（无 xt_order_id）：本地作废 cancelled，
+    不应返回 False 让调用方误记为 cancel_failed。"""
+    ex, db, qmt = executor
+    await db.insert_one("zstock_orders", {
+        "order_id": "20261221-511260-B", "stock_code": "511260",
+        "status": "created", "direction": "buy", "volume": 2600,
+        "price": 136.981, "xt_order_id": None, "fills": [], "commissions": [],
+        "created_at": "2026-12-21T09:15:03+08:00",
+    })
+    assert await ex.cancel_order("20261221-511260-B") is True
+    doc = await db.query_one("zstock_orders", {"order_id": "20261221-511260-B"})
+    assert doc["status"] == "cancelled"
+    assert "未提交到券商" in doc["rejection_reason"]

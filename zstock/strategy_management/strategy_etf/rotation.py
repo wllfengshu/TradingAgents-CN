@@ -7,7 +7,7 @@
 
 买入没有宽限：新候选当天不达标（动量转负/跑输指数）就不能入选。已经持有的
 有 `industry_exit_confirm_days`（默认 2）天确认期：要连续不达标满这个天数才
-真退出。持有侧 `industry_exit_below_ma20`：均线仍多头时，收盘连续 N 日跌破
+真退出；确认期内强制保留，不被 `pick_codes` 排名挤出。持有侧 `industry_exit_below_ma20`：均线仍多头时，收盘连续 N 日跌破
 MA20 也退出（新仓不要求站上 MA20 才买）。`industry_cluster_cap_enabled`：
 粗分主题簇内同时持有不超过 `industry_cluster_max_per_group` 只。
 
@@ -228,6 +228,7 @@ def industry_targets(
         )
         return {}
     ranked: List[tuple[float, str]] = []
+    exit_grace_set: set[str] = set()
     positive_n = 0
     for code in industry_etfs:
         series = closes.get(code) or []
@@ -257,16 +258,16 @@ def industry_targets(
         if not mom_rel_ok:
             # 动量转负或跑输指数：新候选当天直接淘汰；已经持有的给
             # exit_confirm_days 天确认期，要连续失败满这个天数才真退出，避免
-            # 一天的噪音（比如大盘单日异动）就把换手成本打出去。确认期内按
-            # 最低分（0.0）留在候选里，靠 rank_buffer 的容忍带继续被 pick_codes
-            # carry 住，不参与和真正达标的候选竞争排名。
+            # 一天的噪音（比如大盘单日异动）就把换手成本打出去。确认期内不进
+            # ranked（避免 0 分垫底的排名位次把 top_n+rank_buffer 挤出），由
+            # exit_grace_set 在 pick_codes 之后强制并入 chosen。
             if code in held_set and exit_confirm_days > 0:
                 fail_streak = _gate_fail_streak(
                     closes, code, i, index_series, index_i,
                     mom_window, rel_gate, exit_confirm_days,
                 )
                 if fail_streak < exit_confirm_days:
-                    ranked.append((0.0, code))
+                    exit_grace_set.add(code)
             continue
         score = combo_rank.get(code, 0.0) if rank_score_mode == "combo" else float(etf_ret)
         ranked.append((score, code))
@@ -274,17 +275,10 @@ def industry_targets(
     chosen = pick_codes(
         ranked, held_list, top_n=top_n, rank_buffer=rank_buffer
     )
-    if cluster_of:
-        chosen = apply_cluster_cap(
-            chosen,
-            ranked,
-            top_n=top_n,
-            cluster_of=cluster_of,
-            max_per_cluster=cluster_cap,
-        )
-    if protected_set:
-        # 最短持有：强制留住；但持有侧 MA20 连续下破已触发则不再保护（同止损
-        # 优先级：风控出场 > 最短持有）。
+    forced: set[str] = set()
+    if protected_set or exit_grace_set:
+        # 最短持有 / 退出确认宽限：强制留住；但持有侧 MA20 连续下破已触发则不再
+        # 保护（同止损优先级：风控出场 > 宽限）。
         ma20_exited = {
             code
             for code in held_set
@@ -297,18 +291,26 @@ def industry_targets(
                 enabled=exit_ma20,
             )
         }
-        protected_set -= ma20_exited
-        for code in protected_set:
-            if code not in chosen:
-                chosen.append(code)
-        if cluster_of:
-            chosen = apply_cluster_cap(
-                chosen,
-                ranked,
-                top_n=top_n,
-                cluster_of=cluster_of,
-                max_per_cluster=cluster_cap,
-            )
+        if protected_set:
+            protected_set -= ma20_exited
+        if exit_grace_set:
+            exit_grace_set -= ma20_exited
+        forced = set(protected_set) | set(exit_grace_set)
+        if forced:
+            for code in industry_etfs:
+                if code in forced and code not in chosen:
+                    chosen.append(code)
+    if cluster_of:
+        # 簇上限只在最终名单上施加一次，并把 forced 传进去作为最高优先级，
+        # 避免第二次选簇把宽限/最短持有股按排名挤掉。
+        chosen = apply_cluster_cap(
+            chosen,
+            ranked,
+            top_n=top_n,
+            cluster_of=cluster_of,
+            max_per_cluster=cluster_cap,
+            forced=forced,
+        )
     if not chosen:
         return {}
 

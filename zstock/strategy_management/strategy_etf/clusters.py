@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Mapping, Optional
+from typing import Dict, Iterable, Mapping, Optional
 
 from zstock.common.utils.common_utils import normalize_code
 
@@ -51,24 +51,45 @@ def apply_cluster_cap(
     top_n: int,
     cluster_of: Mapping[str, str],
     max_per_cluster: int,
+    forced: Optional[Iterable[str]] = None,
 ) -> list[str]:
-    """在排名顺序下重建名单：每簇最多 max_per_cluster 只，尽量填满 top_n。"""
+    """在排名顺序下重建名单：每簇最多 max_per_cluster 只，尽量填满 top_n。
+
+    forced：必须无条件保留的代码（最短持有保护 / 退出确认宽限期）。这些代码
+    不在 ranked 里（或分数垫底），必须优先保留且不受 top_n / 簇上限裁剪，
+    否则第二次 apply_cluster_cap 会按排名把它们排在队尾直接挤掉，强制留住失效。
+    """
     if not cluster_of or max_per_cluster <= 0:
         return chosen
+    forced_set = {str(c) for c in (forced or []) if str(c or "").strip()}
     order = [code for _score, code in ranked]
     rank_idx = {code: idx for idx, code in enumerate(order)}
     # 已选里排名靠前的先保留（再按簇上限筛），不足再从全序补足。
     seed = sorted(set(chosen), key=lambda c: rank_idx.get(c, 10_000))
-    stream: list[str] = []
+
+    picked: list[str] = []
+    counts: Dict[str, int] = {}
     seen: set[str] = set()
+    # 强制保留的代码最先入队，且不占用 top_n / 簇上限名额。
+    forced_order = [c for c in chosen if c in forced_set]
+    for c in order:
+        if c in forced_set and c not in forced_order:
+            forced_order.append(c)
+    for code in forced_order:
+        if code in seen:
+            continue
+        seen.add(code)
+        picked.append(code)
+        cid = cluster_of.get(code, f"_solo_{code}")
+        counts[cid] = counts.get(cid, 0) + 1
+
+    stream: list[str] = []
     for code in seed + order:
         if code in seen:
             continue
         seen.add(code)
         stream.append(code)
 
-    picked: list[str] = []
-    counts: Dict[str, int] = {}
     for code in stream:
         if len(picked) >= top_n:
             break

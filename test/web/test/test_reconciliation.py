@@ -141,6 +141,7 @@ def test_block_reason_maps_prefers_order_id_then_code_side():
     ({"status": "pending", "volume": 100, "filled_volume": 0}, "unfilled"),
     ({"status": "rejected", "reject_reason": "资金不足"}, "rejected"),
     ({"status": "cancelled", "volume": 100}, "cancelled"),
+    ({"status": "cancel_failed", "volume": 100}, "cancel_failed"),
     ({"status": "weird"}, "unknown"),
 ])
 def test_classify_order(doc, expected):

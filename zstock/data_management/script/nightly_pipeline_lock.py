@@ -65,6 +65,24 @@ def _lock_is_stale(path: Path) -> bool:
     return False
 
 
+def active_lock_holder(path: Optional[Path] = None) -> Optional[int]:
+    """当前持有夜跑锁且仍存活的进程 pid；无锁/锁已过期返回 None。
+
+    只读检查，不清理锁文件（清理仍由 acquire 负责）。供调度器/CLI 在
+    读取 state 时判断「另一个进程正在跑夜跑」，避免 import 时把运行中的
+    last_status='running' 误改写成「进程重启，上次夜跑已中断」。
+    """
+    target = path or _LOCK_PATH
+    if not target.is_file():
+        return None
+    if _lock_is_stale(target):
+        return None
+    pid, _ = _read_lock(target)
+    if pid is not None and _pid_alive(pid):
+        return pid
+    return None
+
+
 class NightlyPipelineLock:
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = path or _LOCK_PATH

@@ -3,7 +3,7 @@
 postmarket_1800 只负责只读地汇总订单，本模块负责把订单级结论写回订单文档：
 
 - ``reconcile_status``：终态分类（filled / partial / unfilled / rejected /
-  cancelled / limit_blocked / unknown）
+  cancelled / cancel_failed / limit_blocked / unknown）
 - ``limit_block_reason``：涨跌停拦截原因，能按 order_id 精确匹配就精确，
   历史 jsonl 没有 order_id 时退化为 (code, side) 匹配
 - ``reconciled_at`` / ``reconcile_trade_date``：回写时间与所属交易日
@@ -65,6 +65,9 @@ def classify_order(doc: Dict[str, Any], block_reason: Optional[str] = None) -> s
         return "rejected"
     if st == "cancelled":
         return "cancelled"
+    if st == "cancel_failed":
+        # 撤单失败：委托仍在场、未成交，既不是已撤(cancelled)也不是拒单(rejected)。
+        return "cancel_failed"
     vol = _num(doc.get("volume"))
     filled = _num(doc.get("filled_volume"))
     if st == "filled" or (vol and vol > 0 and filled is not None and filled >= vol):

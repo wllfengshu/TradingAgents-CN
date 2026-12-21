@@ -5,8 +5,6 @@ import {
   Card,
   Collapse,
   DatePicker,
-  Descriptions,
-  Divider,
   Drawer,
   Form,
   Input,
@@ -94,6 +92,8 @@ type OrderCommission = {
   volume?: number
   submitted_at?: string
   filled_volume?: number
+  rejection_reason?: string
+  synthesized?: boolean
   fills?: OrderFill[]
 }
 type ShadowRef = {
@@ -144,6 +144,7 @@ const RECON_STATUS: Record<string, { color: string; text: string }> = {
   unfilled: { color: 'warning', text: '对账·未成交' },
   rejected: { color: 'error', text: '对账·拒单' },
   cancelled: { color: 'default', text: '对账·已撤' },
+  cancel_failed: { color: 'error', text: '对账·撤单失败' },
   limit_blocked: { color: 'error', text: '对账·被拦截' },
   unknown: { color: 'default', text: '对账·待核对' },
 }
@@ -151,9 +152,6 @@ const RECON_STATUS: Record<string, { color: string; text: string }> = {
 function reconBadge(o: OrderRow) {
   return RECON_STATUS[String(o.reconcile_status || '')]
 }
-
-// 展开行只预览最近 3 笔，完整 1:N 列表交给「查看全部」抽屉，避免展开行无限拉长。
-const PREVIEW_ROWS = 3
 
 // 主表只保留「委托台账 / 成交台账」入口，完整明细走「查看全部」抽屉。
 
@@ -181,10 +179,17 @@ const DETAIL_TITLE: Record<DetailKind, string> = {
   fills: '成交明细',
 }
 
+// 委托台账状态：提交前会先以 submitting 预登记；桥调用异常（结果未知）保留
+// submit_unknown 记录待核对。其余状态沿用后台原值显示。
+const COMMISSION_STATUS_LABELS: Record<string, { text: string; color?: string }> = {
+  submitting: { text: '提交中', color: 'processing' },
+  submit_unknown: { text: '提交结果未知', color: 'warning' },
+}
+
 const COMMISSION_COLUMNS: ColumnsType<OrderCommission> = [
   { title: '委托号', dataIndex: 'commission_id', key: 'commission_id', width: 220, render: (v) => <Text code>{dash(v)}</Text> },
   {
-    title: <Tooltip title="QMT 桥返回的委托编号：正数为券商柜台委托号，负数为桥入队队列序号；撤单与成交回报靠它回定位委托">QMT 委托号</Tooltip>,
+    title: <Tooltip title="QMT 桥返回的委托编号：正数为券商柜台委托号，负数为桥入队队列序号（-1 也代表确实提交过一次、但未被柜台受理，仍保留在台账里）；撤单与成交回报靠它回定位委托">QMT 委托号</Tooltip>,
     dataIndex: 'xt_order_id', key: 'xt_order_id', width: 130, render: (v) => dash(v),
   },
   { title: '批次', dataIndex: 'batch', key: 'batch', width: 160, render: (v) => dash(v) },
@@ -197,7 +202,17 @@ const COMMISSION_COLUMNS: ColumnsType<OrderCommission> = [
   } },
   { title: '委托提交时间', dataIndex: 'submitted_at', key: 'submitted_at', width: 190, render: (v) => fmtTime(v) },
   { title: '已成交量', dataIndex: 'filled_volume', key: 'filled_volume', width: 100, render: (v) => fmtNum(v, 0) },
-  { title: '状态', dataIndex: 'status', key: 'status', width: 110, render: (v) => <Tag>{dash(v)}</Tag> },
+  {
+    title: '状态',
+    dataIndex: 'status',
+    key: 'status',
+    width: 110,
+    render: (v, c) => {
+      const label = COMMISSION_STATUS_LABELS[String(v ?? '')]
+      const tag = <Tag color={label?.color}>{label?.text ?? dash(v)}</Tag>
+      return c.rejection_reason ? <Tooltip title={c.rejection_reason}>{tag}</Tooltip> : tag
+    },
+  },
 ]
 
 const FILL_COLUMNS: ColumnsType<OrderFill> = [
@@ -217,7 +232,7 @@ const RELATED_ORDER_COLUMNS: ColumnsType<OrderRow> = [
   { title: '订单生成时间', key: 'created_at', width: 190, render: (_, o) => fmtTime(o.created_at) },
   { title: '委托/成交笔数', key: 'counts', width: 140, render: (_, o) => `${Number(o.commission_count ?? 0)} / ${Number(o.fill_count ?? 0)}` },
   // 同组订单必然由同一条影子账记录派生，shadow_ref 是恒定值，
-  // 已在主表与展开行 Descriptions 展示，这里不再重复一列。
+  // 已在主表列展示，这里不再重复一列。
 ]
 
 // 订单与影子账记录 1:1，但一条影子账记录当天会派生多个订单（父单、TWAP 子单、
@@ -228,90 +243,6 @@ function relatedOrdersOf(record: OrderRow, items: OrderRow[]): OrderRow[] {
   if (!key) return [record]
   const same = items.filter((o) => String(o.order_group_key ?? '') === key)
   return same.length ? same : [record]
-}
-
-function DetailTable<T>({ rows, columns, rowKey, empty, onViewAll, label }: {
-  rows: T[]
-  columns: ColumnsType<T>
-  rowKey: (row: T, index?: number) => string
-  empty: string
-  onViewAll: () => void
-  label: string
-}) {
-  const preview = rows.slice(-PREVIEW_ROWS)
-  return (
-    <div>
-      <Space style={{ marginBottom: 8 }}>
-        <Text strong>{label}（{rows.length} 笔，预览最近 {preview.length} 笔）</Text>
-        <Button type="link" size="small" onClick={onViewAll}>
-          查看全部{rows.length > PREVIEW_ROWS ? `（${rows.length}）` : ''}
-        </Button>
-      </Space>
-      <Table
-        rowKey={rowKey}
-        size="small"
-        pagination={false}
-        columns={columns}
-        dataSource={preview}
-        scroll={{ x: 'max-content' }}
-        locale={{ emptyText: empty }}
-      />
-    </div>
-  )
-}
-
-function OrderDetail({ record, related, onViewAll }: {
-  record: OrderRow
-  related: OrderRow[]
-  onViewAll: (kind: DetailKind) => void
-}) {
-  const commissions = asArray<OrderCommission>(record.commissions)
-  const fills = asArray<OrderFill>(record.fills)
-  const ref = asRecord(record.shadow_ref) as unknown as ShadowRef
-  return (
-    <div className="page-stack">
-      <Descriptions size="small" bordered column={4} items={[
-        { key: 'ref', label: '影子账交易日', children: dash(ref.trade_date) },
-        { key: 'weight', label: '影账目标权重', children: ref.weight == null ? '—' : `${(Number(ref.weight) * 100).toFixed(2)}%` },
-        { key: 'file', label: '快照文件', children: <Text code>{dash(ref.snapshot_file)}</Text> },
-        { key: 'origin', label: '父订单', children: dash(record.origin_order_id ?? ref.origin_order_id) },
-        // 组合级对账结论（L1 跟踪误差、AI 结论等）一天一条，在页面下方
-        // 「日结对账」卡片；这里只放本订单自己的盘后回写结果。
-        { key: 'recon', label: '盘后对账', children: (() => {
-          const badge = reconBadge(record)
-          return badge ? <Tag color={badge.color}>{badge.text}</Tag> : <Text type="secondary">未回写</Text>
-        })() },
-        { key: 'recon_at', label: '对账时间', children: fmtTime(record.reconciled_at) },
-        { key: 'recon_day', label: '对账交易日', children: dash(record.reconcile_trade_date) },
-        { key: 'recon_reason', label: '拦截/拒单原因', children: dash(record.limit_block_reason || record.reject_reason) },
-      ]} />
-      <DetailTable
-        rows={related}
-        columns={RELATED_ORDER_COLUMNS}
-        rowKey={(o, i) => String(o.id ?? o.order_id ?? i)}
-        empty="暂无关联订单"
-        label="同组订单（同一影子账记录派生）"
-        onViewAll={() => onViewAll('orders')}
-      />
-      <Divider style={{ margin: '4px 0' }} />
-      <DetailTable
-        rows={commissions}
-        columns={COMMISSION_COLUMNS}
-        rowKey={(c, i) => String(c.commission_id ?? c.xt_order_id ?? i)}
-        empty="暂无委托记录（历史订单未记录委托台账）"
-        label="委托明细（一笔订单可对应多笔委托）"
-        onViewAll={() => onViewAll('commissions')}
-      />
-      <DetailTable
-        rows={fills}
-        columns={FILL_COLUMNS}
-        rowKey={(f, i) => String(f.broker_trade_id ?? i)}
-        empty="暂无成交明细"
-        label="成交明细（加权均价与成交金额由这些逐笔汇总）"
-        onViewAll={() => onViewAll('fills')}
-      />
-    </div>
-  )
 }
 
 function DetailDrawer({ view, items, onClose }: {
@@ -539,7 +470,7 @@ export default function OrdersPage() {
   }, [])
 
   // 主表全部拍平为普通列，不再有分组表头/主题色；委托/成交只留台账入口，
-  // 点「查看全部」看完整明细（展开行只预览 3 笔）。
+  // 点「查看全部」在抽屉里看完整明细。
   const openDetail = (kind: DetailKind, record: OrderRow) => setDetailView({ kind, record })
   const columns: ColumnsType<OrderRow> = [
     {
@@ -633,8 +564,8 @@ export default function OrdersPage() {
     },
     { title: '订单生成时间', key: 'created_at', width: 175, render: (_, o) => <Text type="secondary">{fmtTime(o.created_at)}</Text> },
     {
-      // 交易日/代码/权重在筛选条件和展开行的 Descriptions 里都有，
-      // 主表只留对照结论 + 跳影子账的入口，避免同一串信息出现三次。
+      // 交易日/代码/权重在筛选条件和影子账页都有，
+      // 主表只留对照结论 + 跳影子账的入口，避免同一串信息出现多次。
       title: '影子账对照',
       key: 'shadow',
       width: 140,
@@ -837,19 +768,6 @@ export default function OrdersPage() {
           // + 委托台账 120 + 成交台账 120 = 1413。
           // 横向滚动即可，各列都不固定。
           scroll={{ x: 1413 }}
-          expandable={{
-            expandedRowRender: (o) => (
-              <OrderDetail
-                record={o}
-                related={relatedOrdersOf(o, items)}
-                onViewAll={(kind) => openDetail(kind, o)}
-              />
-            ),
-            rowExpandable: (o) =>
-              relatedOrdersOf(o, items).length > 1 ||
-              asArray(o.commissions).length > 0 ||
-              asArray(o.fills).length > 0,
-          }}
           pagination={{ pageSize: 20, hideOnSinglePage: true }}
           locale={{ emptyText: '暂无成交/委托' }}
         />
