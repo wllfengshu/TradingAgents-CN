@@ -9,7 +9,7 @@ from zstock.factor_management.registry_bootstrap import ensure_factors_loaded
 
 
 def _enrich_row(item: Dict[str, Any]) -> Dict[str, Any]:
-    """补齐 catalog/eval；Web 因子库不再依赖 regimes 分类。"""
+    """补齐 catalog/eval 与因子规格元数据；UI 使用扁平 active_factors，不依赖 regimes 分类。"""
     out = dict(item)
     spec = FactorRegistry.get(str(out.get("field") or ""))
     if spec is not None:
@@ -28,8 +28,6 @@ def _enrich_row(item: Dict[str, Any]) -> Dict[str, Any]:
         out.setdefault("definition", "")
         out.setdefault("inputs", [])
         out.setdefault("outputs", [])
-    # regimes 字段保留兼容旧元数据；UI 使用扁平 active_factors
-    out.setdefault("regimes", [])
     return out
 
 

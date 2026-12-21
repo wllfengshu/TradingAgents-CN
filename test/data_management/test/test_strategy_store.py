@@ -42,6 +42,10 @@ def test_count_active_factors_and_template():
     assert n > 0
     assert ss.count_active_factors(None) == 0
     assert ss.count_active_factors({"sector": "bad"}) == 0
+    # 旧 momentum/reversal 嵌套结构不再兼容，取不到因子
+    assert ss.count_active_factors(
+        {"sector": {"momentum": [{"field": "f_x", "weight": 1.0}]}}
+    ) == 0
     tpl = ss.default_template_params()
     assert tpl["final_score"]["top_k"] == params["final_score"]["top_k"]
     tpl["final_score"]["top_k"] = 99
@@ -55,19 +59,19 @@ async def test_strategy_crud_lifecycle(db):
         db,
         name="ut-overnight",
         description="真实参数模板",
-        active_factors={"sector": {"momentum": [{"field": "f_x", "weight": 1.0}]}},
+        active_factors={"sector": [{"field": "f_x", "weight": 1.0}]},
         backtest={"start_date": "2024-01-02", "end_date": "2024-01-16"},
     )
     assert created["name"] == "ut-overnight"
     assert created["id"]
     assert created["params"]["strategy_name"] == "ut-overnight"
-    assert created["params"]["active_factors"]["sector"]["momentum"][0]["field"] == "f_x"
+    assert created["params"]["active_factors"]["sector"][0]["field"] == "f_x"
     assert created["params"]["backtest"]["start_date"] == "2024-01-02"
 
     listed = await ss.list_strategies(db)
     assert listed
     assert "params" not in listed[0]
-    assert listed[0]["factor_summary"]["sector"]["momentum"] == 1
+    assert listed[0]["factor_summary"]["sector"] == {"default": 1}
 
     got = await ss.get_strategy(db, created["id"])
     assert got["params"]["description"] == "真实参数模板"
@@ -77,11 +81,11 @@ async def test_strategy_crud_lifecycle(db):
         created["id"],
         name="ut-overnight-2",
         description="updated",
-        active_factors={"dragon": {"momentum": []}},
+        active_factors={"dragon": []},
         backtest={"end_date": "2024-02-01"},
     )
     assert updated["name"] == "ut-overnight-2"
-    assert updated["params"]["active_factors"]["dragon"]["momentum"] == []
+    assert updated["params"]["active_factors"]["dragon"] == []
     assert updated["params"]["backtest"]["end_date"] == "2024-02-01"
 
     full = await ss.update_strategy(
@@ -101,8 +105,8 @@ async def test_strategy_crud_lifecycle(db):
 async def test_operator_layers_are_preserved(db):
     """ETF 轮动 / 低波策略因子是扁平序列算子层，保存截面因子时不能被丢掉。
 
-    2026-12-20：策略详情页要展示 etf/low 两层；前端编辑器只动截面三层，
-    create/update 的合并与列表摘要都必须兼容这两层的扁平 list 形。
+    策略详情页要展示 etf/low 两层；前端编辑器只动截面三层，
+    create/update 的合并与列表摘要都要带上这两层（各层统一扁平 list）。
     """
     etf = [{"field": "etf_mom", "polarity": "positive", "role": "动量门槛"}]
     low = [
@@ -113,7 +117,7 @@ async def test_operator_layers_are_preserved(db):
         db,
         name="ut-operator-layers",
         active_factors={
-            "sector": {"momentum": [{"field": "f_x", "weight": 1.0}]},
+            "sector": [{"field": "f_x", "weight": 1.0}],
             "etf": etf,
             "low": low,
         },
@@ -130,7 +134,7 @@ async def test_operator_layers_are_preserved(db):
     updated = await ss.update_strategy(
         db,
         created["id"],
-        active_factors={"dragon": {"momentum": [{"field": "f_y", "weight": 1.0}]}},
+        active_factors={"dragon": [{"field": "f_y", "weight": 1.0}]},
     )
     assert updated["params"]["active_factors"]["etf"] == etf
     assert updated["params"]["active_factors"]["low"] == low

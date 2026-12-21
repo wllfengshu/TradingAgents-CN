@@ -15,3 +15,12 @@ async def performance(
     db=Depends(get_db),
 ):
     return await perf.build_performance(db, range)
+
+
+@router.get("/shadow")
+async def shadow_performance(
+    range: str = Query(perf.DEFAULT_RANGE, description="1m | 3m | 6m | 1y | all"),
+    db=Depends(get_db),
+):
+    """影子账页收益曲线：按影子账目标持仓计算（订单页按实际成交订单计算）。"""
+    return await perf.build_shadow_performance(db, range)

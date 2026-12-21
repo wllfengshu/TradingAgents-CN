@@ -410,6 +410,49 @@ def test_run_collected_passes_shadow_day_as_market_day_bound(tmp_path, monkeypat
     assert text.startswith("# 盘前体检 2026-12-15 08:00")
 
 
+def test_run_collected_reads_nightly_log_by_previous_trading_day(tmp_path, monkeypatch):
+    """周一盘前：系统日志读自然日前一天（周日），夜跑日志读上一交易日（周五）。"""
+    from datetime import datetime
+
+    import zstock.monitor_management.collectors as collectors
+    import zstock.monitor_management.event_log as event_log
+    import zstock.monitor_management.premarket_rules as rules_mod
+
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    _fake_collectors(monkeypatch)
+    monkeypatch.setattr(
+        collectors, "calendar_yesterday", lambda ref=None: "2026-12-20"
+    )
+    seen = {}
+
+    def _health(*args, **kwargs):
+        seen.update(kwargs)
+        return {
+            "nightly_scheduler": {"available": False, "error": "x"},
+            "log_date": kwargs.get("log_date"),
+            "nightly_log_date": kwargs.get("nightly_log_date"),
+        }
+
+    monkeypatch.setattr(collectors, "collect_system_health", _health)
+
+    async def _rules(targets, health, **kwargs):
+        return {
+            "pass_count": 0, "warn_count": 0, "fail_count": 0,
+            "risk_floor": "none", "checks": [], "qmt_ok": True,
+        }
+
+    monkeypatch.setattr(rules_mod, "evaluate_premarket_rules", _rules)
+    monkeypatch.setattr(event_log, "record_event", lambda *a, **kw: None)
+
+    pr._run_collected(
+        {"risk_alert_threshold": "high", "news_limit": 20, "log_lookback_hours": 16},
+        datetime(2026, 12, 21, 8, 0), use_llm=False, push=False,
+    )
+    assert seen == {"log_date": "2026-12-20", "nightly_log_date": "2026-12-18"}
+    text = (tmp_path / "2026-12-21.md").read_text(encoding="utf-8")
+    assert "系统日志仅统计自然日 2026-12-20；夜跑日志读执行日 2026-12-18" in text
+
+
 def test_build_prompt_backfill_marks_skipped_news_and_state_snapshot():
     """补跑时快讯跳过写成口径声明（不是故障），并标注调度状态是单份最新快照。"""
     from datetime import datetime

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from zstock.monitor_management.premarket_strategy_brief import expected_posture_hint
+
+logger = logging.getLogger(__name__)
 
 _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 
@@ -41,17 +44,24 @@ async def latest_market_trade_date(before: Optional[str] = None) -> str:
     推出假的严重告警。before 语义是「执行日开盘前可得的最新行情日」，与
     morning_0927._latest_market_day 的口径一致。实时运行不传 before，口径不变。
     """
-    try:
-        from zstock.common.utils.db_utils import get_database
+    def _query() -> str:
+        # 必须用同步 pymongo：盘前体检在工作线程里 asyncio.run 本函数，Motor
+        # 全局客户端绑定 Web 后端主循环，跨 loop 查询会抛 "attached to a
+        # different loop"，此前被 except 吞掉后固定误报「无法查询行情日」。
+        from zstock.data_management.shadow_store import get_sync_database
 
         query: Dict[str, Any] = {"period": "D"}
         if before:
             query["trade_date"] = {"$lt": str(before)[:10]}
-        doc = await get_database()["zstock_ohlcv"].find_one(
+        doc = get_sync_database()["zstock_ohlcv"].find_one(
             query, {"trade_date": 1}, sort=[("trade_date", -1)]
         )
         return str(doc.get("trade_date") or "")[:10] if doc else ""
-    except Exception:
+
+    try:
+        return await asyncio.to_thread(_query)
+    except Exception as e:
+        logger.warning("查询全市场最新行情日失败: %s", e)
         return ""
 
 

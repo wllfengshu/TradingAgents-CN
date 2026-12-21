@@ -75,15 +75,16 @@ async def test_industry_room_independent_of_stock_budget_usage():
         holdings.loc[holdings["code"].astype(str).isin(etf_codes), "weight"].sum()
     )
 
-    # 绿灯：macro_risk_cap → 0.4；股票腿可吃满 cap
+    # 绿灯：macro_risk_cap 满额；股票腿受单只 0.1 × 4 上限合计 0.4
     assert stock_weight == pytest.approx(0.4, abs=1e-6)
-    # ETF 独立 industry_room，同样 0.4 cap（与股票是否用满无关）
-    assert etf_weight == pytest.approx(0.4, abs=1e-6)
+    # ETF 独立 industry_room 同为满额，经单只上限/同行业屏蔽后分得 0.6，
+    # 与股票是否用满无关；equity_scale.cap 已于 2026-12-15 失效不再封顶
+    assert etf_weight == pytest.approx(0.6, abs=1e-6)
 
 
 @pytest.mark.asyncio
 async def test_industry_room_no_longer_widens_when_stock_sleeve_is_empty():
-    """股票当天无候选时，ETF 预算仍为 cap（0.4），其余给低波。"""
+    """股票当天无候选时，ETF 预算不因空仓而另开放大旁路，仍走统一公式；多余仓位给低波。"""
     pipe = make_offline_pipeline()
 
     def _step(**kwargs):
@@ -124,5 +125,6 @@ async def test_industry_room_no_longer_widens_when_stock_sleeve_is_empty():
     low_vol_weight = float(
         holdings.loc[holdings["code"].astype(str) == "511260", "weight"].sum()
     )
-    assert etf_weight == pytest.approx(0.4, abs=1e-6)
-    assert low_vol_weight == pytest.approx(0.6, abs=1e-6)
+    # 无空仓放大旁路：ETF 按统一公式分得 0.8，剩余 0.2 自然落给低波
+    assert etf_weight == pytest.approx(0.8, abs=1e-6)
+    assert low_vol_weight == pytest.approx(0.2, abs=1e-6)

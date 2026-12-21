@@ -27,22 +27,11 @@ class _Host(SignalFunnelMixin):
                 "min_sustained_days": 0,
             },
             "active_factors": {
-                "sector": {
-                    "momentum": [{"field": "f21_rps_10d", "weight": 1.0, "polarity": "positive"}],
-                    "reversal": [{"field": "f21_rps_10d", "weight": 1.0, "polarity": "positive"}],
-                },
-                "dragon": {
-                    "momentum": [{"field": "f32_amount", "weight": 1.0, "polarity": "positive"}],
-                    "reversal": [{"field": "f32_amount", "weight": 1.0, "polarity": "positive"}],
-                },
-                "force": {
-                    "momentum": [
-                        {"field": "fcoop1_main_net_ratio", "weight": 1.0, "polarity": "positive"}
-                    ],
-                    "reversal": [
-                        {"field": "fcoop1_main_net_ratio", "weight": 1.0, "polarity": "positive"}
-                    ],
-                },
+                "sector": [{"field": "f21_rps_10d", "weight": 1.0, "polarity": "positive"}],
+                "dragon": [{"field": "f32_amount", "weight": 1.0, "polarity": "positive"}],
+                "force": [
+                    {"field": "fcoop1_main_net_ratio", "weight": 1.0, "polarity": "positive"}
+                ],
             },
         }
         self.prefilters = None

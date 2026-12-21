@@ -66,6 +66,20 @@ def next_weekday_after(ref: Optional[datetime] = None) -> str:
     return candidate.strftime("%Y-%m-%d")
 
 
+def previous_weekday_before(ref: Optional[datetime] = None) -> str:
+    """从 ref 所在自然日的前一天开始，回溯到上一个工作日（跳过周六日）。
+
+    夜跑日志文件按执行当晚的自然日命名；周一盘前应读上周五那次夜跑的日志，
+    而不是自然日前一天（周日）——周末不排夜跑，读周日必然报「文件不存在」。
+    尚未接入法定节假日日历，口径与调度器的工作日判断保持一致。
+    """
+    base = (ref or datetime.now()).date()
+    candidate = base - timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate -= timedelta(days=1)
+    return candidate.strftime("%Y-%m-%d")
+
+
 def label_day_after_signal_day(signal_day: str) -> str:
     """行情截止日 signal_day 对应的影子账标签日（下一工作日）。"""
     from zstock.common.utils.common_utils import normalize_date
@@ -241,17 +255,25 @@ def collect_system_health(
     lookback_hours: int = 16,
     *,
     log_date: Optional[str] = None,
+    nightly_log_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """夜跑调度状态 + 错误日志。
 
-    log_date 指定时（盘前：前一天 YYYY-MM-DD）只读该日的夜跑日志
-    logs/nightly_pipeline/{log_date}.log——文件名是夜跑**执行当晚**的日期，与影子账
-    落盘的下一工作日无关；web/桥日志也只保留该自然日的 ERROR/WARNING 行。否则用 lookback_hours 窗口。
+    log_date 指定时（盘前：自然日前一天）web/桥日志只保留该自然日的
+    ERROR/WARNING 行；夜跑日志另按 nightly_log_date 读
+    logs/nightly_pipeline/{nightly_log_date}.log——文件名是夜跑**执行当晚**的日期，
+    与影子账落盘的下一工作日无关。周一盘前应传上一交易日（周五），否则按自然日
+    读周日必然报「文件不存在」。nightly_log_date 不传时沿用 log_date（兼容旧调用）。
+    两者都不传时用 lookback_hours 窗口。
     """
     day = str(log_date or "").strip()[:10] if log_date else None
+    nightly_day = (
+        str(nightly_log_date).strip()[:10]
+        if nightly_log_date else day
+    )
     nightly_scheduler = _read_nightly_scheduler_state()
     if day:
-        log_path = LOGS_DIR / "nightly_pipeline" / f"{day}.log"
+        log_path = LOGS_DIR / "nightly_pipeline" / f"{nightly_day}.log"
         anchor = nightly_log_filter_anchor(log_path, nightly_scheduler)
         nightly_log = _tail_errors_in_file(
             log_path, None, max_lines=80, min_time_str=anchor
@@ -274,6 +296,7 @@ def collect_system_health(
         "qmt_bridge": bridge,
         "trading_tasks": collect_trading_task_states(),
         "log_date": day,
+        "nightly_log_date": nightly_day,
     }
     return out
 

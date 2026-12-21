@@ -20,6 +20,7 @@ import { QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { useSearchParams } from 'react-router-dom'
 import { api, type RebalanceStatus, type ShadowHolding, type ShadowSnapshot, type ShadowSnapshotResult } from '../api'
+import PerformanceCard from './PerformanceCard'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -246,6 +247,10 @@ export default function ShadowPage() {
       ) : (
         <Card className="panel-card"><Empty description="暂无快照" /></Card>
       )}
+
+      <div style={{ marginTop: 16 }}>
+        <PerformanceCard variant="shadow" />
+      </div>
     </div>
   )
 }

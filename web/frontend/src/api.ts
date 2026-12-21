@@ -166,9 +166,12 @@ export const api = {
     request<{ items: ReconciliationDoc[]; count: number }>(`/api/reconciliation?limit=${limit}`),
   getReconciliation: (tradeDate: string) =>
     request<ReconciliationDoc>(`/api/reconciliation/${encodeURIComponent(tradeDate)}`),
-  // 影子账目标组合净值 / 回撤 / 实盘资产对照，range: 1m | 3m | 6m | 1y | all。
+  // 订单页：实际成交订单成本法净值 / 回撤 / 实盘资产对照。
   getPerformance: (range: string) =>
     request<PerformanceResult>(`/api/performance?range=${encodeURIComponent(range)}`),
+  // 影子账页：影子账目标持仓口径净值 / 回撤 / 实盘资产对照。
+  getShadowPerformance: (range: string) =>
+    request<PerformanceResult>(`/api/performance/shadow?range=${encodeURIComponent(range)}`),
 }
 
 export type ReconciliationAnalysis = {
@@ -335,8 +338,6 @@ export type FactorMeta = {
   default_polarity: string
   catalog?: boolean
   eval?: boolean
-  /** 后端仍可能返回；因子库 UI 不再按此分类 */
-  regimes?: string[]
 }
 
 export type FactorEntry = { field: string; weight: number; polarity: string }
@@ -345,12 +346,11 @@ export type FactorEntry = { field: string; weight: number; polarity: string }
 export type OperatorFactorEntry = { field: string; polarity?: string; role: string }
 
 export type ActiveFactors = {
-  sector?: Record<string, FactorEntry[]>
-  dragon?: Record<string, FactorEntry[]>
-  force?: Record<string, FactorEntry[]>
+  sector?: FactorEntry[]
+  dragon?: FactorEntry[]
+  force?: FactorEntry[]
   etf?: OperatorFactorEntry[]
   low?: OperatorFactorEntry[]
-  profiles?: unknown
 }
 
 export type StrategyTemplate = {

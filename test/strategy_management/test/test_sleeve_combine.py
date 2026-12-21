@@ -57,12 +57,19 @@ def test_red_drops_stocks_keeps_wanted_industry_and_buys_low_vol():
     assert abs(sum(weights.values()) - 1.0) < 1e-8
 
 
-def test_equity_budget_is_gate_cap_only():
+def test_equity_budget_is_gate_only():
+    """2026-12-15 合成层旁路清理后只看灯闸门：红灯 0，非红灯满额 1。
+
+    regime / table 是保留给旧调用方的废弃参数（equity_scale.cap 已失效），
+    不再参与预算计算；连续缩仓由 pipeline 的波动率刹车单独负责。
+    """
     table = {"cap": 0.4}
-    assert abs(equity_budget("green", "momentum", table) - 0.4) < 1e-12
-    assert abs(equity_budget("green", "reversal", table) - 0.4) < 1e-12
-    assert abs(equity_budget("yellow", "momentum", table) - 0.4) < 1e-12
+    assert equity_budget("green", "momentum", table) == 1.0
+    assert equity_budget("green", "reversal", table) == 1.0
+    assert equity_budget("yellow", "momentum", table) == 1.0
     assert equity_budget("red", "momentum", table) == 0.0
+    assert equity_budget("green") == 1.0
+    assert equity_budget("green", table={"cap": 0.05}) == 1.0
 
 
 def test_stock_budget_scales_down_and_does_not_scale_up():

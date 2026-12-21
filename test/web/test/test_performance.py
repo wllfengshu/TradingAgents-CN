@@ -413,3 +413,104 @@ def test_router_performance_delegates(fixed_today, ohlcv_docs):
     assert d["range"] == "all" and d["available"] is True
     assert d["shadow_start"] == "2026-12-03"
     assert d["range_clipped"] is False  # all 以首笔成交日为起点
+
+
+# ---- 影子账页收益曲线（目标持仓口径） ---------------------------------------
+def _snap(day, holdings):
+    return {"_id": day, "trade_date": day, "holdings": holdings}
+
+
+def _shadow_ohlcv():
+    return [
+        _row("2026-12-03", "511090", 10.0, 1.0),
+        _row("2026-12-03", "511260", 20.0, 0.0),
+        _row("2026-12-04", "511090", 10.2, 2.0),
+        _row("2026-12-04", "511260", 20.2, 1.0),
+        _row("2026-12-05", "511090", 10.1, -1.0),
+        _row("2026-12-05", "511260", 20.2, 0.0),
+    ]
+
+
+def test_load_shadow_snapshots_filters_future_and_normalizes_codes():
+    db = _DB(zstock_shadow_snapshots=[
+        _snap("2026-12-04", [{"code": "511260.SH", "weight": 0.5},
+                             {"code": "1234", "weight": 0.5}]),
+        _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
+        _snap("2026-12-06", [{"code": "511090", "weight": 1.0}]),  # 未来标签不参与
+    ])
+    out = asyncio.run(perf.load_shadow_snapshots(db, "2026-12-05"))
+    assert [s["trade_date"] for s in out] == ["2026-12-03", "2026-12-04"]
+    assert out[0]["weights"] == {"511090": 1.0}
+    assert out[1]["weights"] == {"001234": 0.5, "511260": 0.5}
+
+
+def test_build_shadow_performance_uses_target_weights(fixed_today):
+    db = _DB(
+        zstock_shadow_snapshots=[
+            _snap("2026-12-03", [{"code": "511090", "weight": 0.5},
+                                 {"code": "511260", "weight": 0.5}]),
+        ],
+        zstock_ohlcv=_shadow_ohlcv(),
+        daily_reconciliation=[
+            {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
+        ],
+    )
+    d = asyncio.run(perf.build_shadow_performance(db, "1m"))
+    assert d["available"] is True and d["range"] == "1m"
+    assert d["shadow_start"] == "2026-12-03" and d["snapshot_count"] == 1
+    assert "影子账目标组合" in d["source"]
+    assert [p["date"] for p in d["series"]] == ["2026-12-03", "2026-12-04", "2026-12-05"]
+    # 12-04 = 0.5×2% + 0.5×1% = +1.5%；12-05 = 0.5×(-1%) = -0.5%
+    assert d["metrics"]["total_return_pct"] == pytest.approx(0.9925, abs=1e-4)
+    assert d["metrics"]["max_drawdown_pct"] == pytest.approx(-0.5, abs=1e-4)
+    assert d["metrics"]["trading_days"] == 3
+    assert d["metrics"]["actual_points"] == 1
+    assert [p["date"] for p in d["chart_series"]] == ["2026-12-03", "2026-12-04", "2026-12-05"]
+
+
+def test_build_shadow_performance_switches_to_latest_snapshot(fixed_today):
+    """12-04 换仓到只持 511260，当日收益应按新目标权重算，不沿用旧权重。"""
+    db = _DB(
+        zstock_shadow_snapshots=[
+            _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
+            _snap("2026-12-04", [{"code": "511260", "weight": 1.0}]),
+        ],
+        zstock_ohlcv=_shadow_ohlcv(),
+    )
+    d = asyncio.run(perf.build_shadow_performance(db, "1m"))
+    assert d["snapshot_count"] == 2
+    assert d["metrics"]["total_return_pct"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_build_shadow_performance_no_snapshot_is_empty(fixed_today):
+    d = asyncio.run(perf.build_shadow_performance(_DB(), "all"))
+    assert d["available"] is False and "影子账快照" in d["error"]
+    assert d["series"] == [] and d["chart_series"] == []
+
+
+def test_build_shadow_performance_range_clipped(fixed_today):
+    db = _DB(zstock_shadow_snapshots=[
+        _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
+    ], zstock_ohlcv=_shadow_ohlcv())
+    d = asyncio.run(perf.build_shadow_performance(db, "3m"))
+    assert d["range_clipped"] is True and d["start"] == "2026-12-03"
+
+
+def test_build_shadow_performance_db_failure_is_contained(fixed_today):
+    class Boom:
+        def __getitem__(self, name):
+            raise RuntimeError("mongo down")
+
+    d = asyncio.run(perf.build_shadow_performance(Boom(), "3m"))
+    assert d["available"] is False and d["error"]
+    assert d["series"] == []
+
+
+def test_router_shadow_performance_delegates(fixed_today):
+    db = _DB(zstock_shadow_snapshots=[
+        _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
+    ], zstock_ohlcv=_shadow_ohlcv())
+    d = asyncio.run(router.shadow_performance("all", db))
+    assert d["range"] == "all" and d["available"] is True
+    assert d["shadow_start"] == "2026-12-03"
+    assert d["range_clipped"] is False

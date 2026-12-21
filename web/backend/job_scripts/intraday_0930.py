@@ -570,7 +570,7 @@ _DEFAULT_HHMM = default_hhmm("intraday", (9, 15))
 scheduler = JobScheduler(
     key="intraday",
     task_name="ZStockIntradayRisk",
-    cn_name="9:15~14:55盘中任务（含9:15早盘报单/14:00撤挂/14:55盘尾避险）",
+    cn_name="9:15~14:55盘中任务",
     hour=_DEFAULT_HHMM[0], minute=_DEFAULT_HHMM[1],
     log_name="trading_intraday",
     executor=run,

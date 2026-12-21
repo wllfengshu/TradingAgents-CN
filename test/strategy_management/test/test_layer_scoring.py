@@ -34,9 +34,7 @@ def test_scores_from_raw_gates_and_top_n(strategy_params):
     gated = score_sectors_from_raw(
         raw,
         active_factors={
-            "sector": {
-                "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
-            }
+            "sector": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
         },
         top_n=2,
         gates=None,
@@ -47,9 +45,7 @@ def test_scores_from_raw_gates_and_top_n(strategy_params):
     both = score_sectors_from_raw(
         raw,
         active_factors={
-            "sector": {
-                "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
-            }
+            "sector": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
         },
         top_n=1,
         gates=[],
@@ -80,11 +76,9 @@ def test_scores_from_raw_gates_and_minmax():
         C: {"f31_excess_return_5d": 0.0, "f35_bollinger_trend": 40.0},
     }
     cfg = {
-        "dragon": {
-            "momentum": [
-                {"field": "f31_excess_return_5d", "weight": 1.0, "polarity": "positive"}
-            ]
-        }
+        "dragon": [
+            {"field": "f31_excess_return_5d", "weight": 1.0, "polarity": "positive"}
+        ]
     }
     gated = score_dragons_from_raw(raw, active_factors=cfg, gates=None)
     assert set(gated) == {A, C}
@@ -186,7 +180,7 @@ def test_m5_weighted_blend_with_known_scores():
         cands,
         top_sectors=[(SEC, 90.0)],
         m5_weights={"sector": 0.4, "dragon": 0.35, "cooperative": 0.25},
-        active_factors={"force": {"momentum": []}},
+        active_factors={"force": []},
         m4_threshold=0.03,
         gate_mode="inflow",
     )

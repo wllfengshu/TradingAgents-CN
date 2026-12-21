@@ -29,9 +29,7 @@ def test_sector_alias_and_empty_gates():
         score_sectors_from_raw(
             raw,
             active_factors={
-                "sector": {
-                    "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
-                }
+                "sector": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
             },
             top_n=2,
             gates=None,
@@ -47,9 +45,7 @@ def test_sector_alias_and_empty_gates():
     scores = score_sectors_from_raw(
         raw2,
         active_factors={
-            "sector": {
-                "momentum": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
-            }
+            "sector": [{"field": "f21_rps_20d", "weight": 1.0, "polarity": "positive"}]
         },
         top_n=1,
         gates=[],
@@ -63,12 +59,10 @@ def test_dragon_alias_and_compose_missing_map():
         "B": {"f31_excess_return_5d": 0.0, "f35_bollinger_trend": 40.0},
     }
     cfg = {
-        "dragon": {
-            "momentum": [
-                {"field": "f31_excess_return_5d", "weight": 0.7, "polarity": "positive"},
-                {"field": "f34_resonance_pct_5d", "weight": 0.3, "polarity": "positive"},
-            ]
-        }
+        "dragon": [
+            {"field": "f31_excess_return_5d", "weight": 0.7, "polarity": "positive"},
+            {"field": "f34_resonance_pct_5d", "weight": 0.3, "polarity": "positive"},
+        ]
     }
     scores = score_dragons_from_raw(raw, active_factors=cfg, gates=[])
     assert "A" in scores
@@ -81,11 +75,9 @@ def test_dragon_alias_and_compose_missing_map():
         gate_mode="inflow",
         min_sustained_days=1,
         active_factors={
-            "force": {
-                "momentum": [
-                    {"field": "fcoop1_main_net_ratio", "weight": 1.0, "polarity": "positive"}
-                ]
-            }
+            "force": [
+                {"field": "fcoop1_main_net_ratio", "weight": 1.0, "polarity": "positive"}
+            ]
         },
     )
     assert ranked and ranked[0]["code"] == "A"

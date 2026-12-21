@@ -60,6 +60,13 @@ def test_layer_factor_list_flat(strategy_params):
     assert isinstance(lst, list) and lst and "field" in lst[0]
 
 
+def test_layer_factor_list_rejects_legacy_nested():
+    """旧 momentum/reversal 嵌套结构不再兼容：取不到因子（各层统一扁平 list）。"""
+    legacy = {"sector": {"momentum": [{"field": "f_x", "weight": 1.0}]}}
+    assert sc.layer_factor_list(legacy, "sector") == []
+    assert sc.layer_factor_list({"sector": "bad"}, "sector") == []
+
+
 def test_build_runtime_config(strategy_params):
     # 2026-12-12：原来这里还测 build_risk_limits 和
     # runtime["portfolio_optimization"]——两者都已经删除。build_risk_limits

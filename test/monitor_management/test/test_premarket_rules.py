@@ -63,6 +63,20 @@ def test_evaluate_signal_freshness(
         assert out["risk_floor"] == "high"
 
 
+def test_latest_market_trade_date_logs_exception(monkeypatch, caplog):
+    from zstock.data_management import shadow_store
+
+    class _BrokenDB:
+        def __getitem__(self, name):
+            raise RuntimeError("跨 event loop 的旧错误")
+
+    monkeypatch.setattr(shadow_store, "_db_override", _BrokenDB())
+    with caplog.at_level("WARNING", logger="zstock.monitor_management.premarket_rules"):
+        assert asyncio.run(rules.latest_market_trade_date()) == ""
+    assert "查询全市场最新行情日失败" in caplog.text
+    assert "跨 event loop 的旧错误" in caplog.text
+
+
 def test_qmt_ping_fail_is_validation_fail(monkeypatch):
     async def _market(*args, **kwargs):
         return "2026-12-17"
@@ -114,12 +128,12 @@ def test_latest_market_trade_date_bounds_query_to_before(monkeypatch):
     最新行情日必须按 before 截断到执行日开盘前可得的行情，否则
     signal_trade_date 必然被判过旧。实时运行（不传 before）口径不变。
     """
-    import zstock.common.utils.db_utils as dbu
+    from zstock.data_management import shadow_store
 
     captured = {}
 
     class FakeCollection:
-        async def find_one(self, query, projection=None, sort=None):
+        def find_one(self, query, projection=None, sort=None):
             captured.update(query=query, projection=projection, sort=sort)
             return {"trade_date": "2026-12-17"}
 
@@ -128,7 +142,7 @@ def test_latest_market_trade_date_bounds_query_to_before(monkeypatch):
             captured["collection"] = key
             return FakeCollection()
 
-    monkeypatch.setattr(dbu, "get_database", lambda: FakeDB())
+    monkeypatch.setattr(shadow_store, "_db_override", FakeDB())
 
     assert asyncio.run(rules.latest_market_trade_date(before="2026-12-18")) == "2026-12-17"
     assert captured["collection"] == "zstock_ohlcv"

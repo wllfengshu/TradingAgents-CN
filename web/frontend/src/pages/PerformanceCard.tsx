@@ -51,8 +51,12 @@ const TOOLTIP_STYLE = {
   fontSize: 12,
 }
 
-/** 收益曲线：实际成交账户累计收益率 + 实盘资产对照点（归一到首个 18:00 记录点）。 */
-export default function PerformanceCard() {
+type Props = { variant?: 'actual' | 'shadow' }
+
+/** 收益曲线 + 最大回撤。actual 按实际成交订单，shadow 按影子账目标持仓；共用图表与指标。 */
+export default function PerformanceCard({ variant = 'actual' }: Props) {
+  const isShadow = variant === 'shadow'
+  const curveName = isShadow ? '影子账组合累计收益率' : '成交账户累计收益率'
   const [range, setRange] = useState('3m')
   const [doc, setDoc] = useState<PerformanceResult | null>(null)
   const [error, setError] = useState('')
@@ -64,7 +68,9 @@ export default function PerformanceCard() {
     const load = async () => {
       setLoading(true)
       try {
-        const d = await api.getPerformance(range)
+        const d = isShadow
+          ? await api.getShadowPerformance(range)
+          : await api.getPerformance(range)
         if (!alive) return
         setDoc(d)
         setError('')
@@ -79,7 +85,7 @@ export default function PerformanceCard() {
     return () => {
       alive = false
     }
-  }, [range, tick])
+  }, [range, tick, isShadow])
 
   const m = doc?.metrics || {}
   const series = useMemo(() => {
@@ -123,9 +129,6 @@ export default function PerformanceCard() {
       title={
         <Space size={8} wrap>
           <span>收益率曲线 / 最大回撤</span>
-          <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
-            实际成交账户
-          </Text>
         </Space>
       }
       extra={
@@ -149,8 +152,8 @@ export default function PerformanceCard() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          title={`所选区间被首笔成交日截断：目前只有 ${doc.shadow_start} 起的 ${m.trading_days ?? 0} 个交易日数据`}
-          description="切换更长的快捷区间会返回同一段曲线；随实际成交订单与 18:00 对账积累，各区间会自然区分开。"
+          title={`所选区间被${isShadow ? '首个影子账快照日' : '首笔成交日'}截断：目前只有 ${doc.shadow_start} 起的 ${m.trading_days ?? 0} 个交易日数据`}
+          description={`切换更长的快捷区间会返回同一段曲线；随${isShadow ? '影子账快照' : '实际成交订单'}与 18:00 对账积累，各区间会自然区分开。`}
         />
       )}
 
@@ -253,14 +256,14 @@ export default function PerformanceCard() {
                     labelFormatter={holidayLabel}
                     formatter={(value, name) => [
                       pctText(value),
-                      name === 'return_pct' ? '成交账户累计收益率' : '实盘资产（归一化）',
+                      name === 'return_pct' ? curveName : '实盘资产（归一化）',
                     ]}
                   />
                   <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="3 3" />
                   <Line
                     type="monotone"
                     dataKey="return_pct"
-                    name="成交账户累计收益率"
+                    name={curveName}
                     stroke={UP}
                     strokeWidth={2.25}
                     dot={false}
@@ -332,8 +335,10 @@ export default function PerformanceCard() {
 
       <div style={{ marginTop: 12 }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          {doc?.source || '实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）'}
-          ；生效区间 {m.start || '—'} ~ {m.end || '—'}，成交 {doc?.snapshot_count ?? 0} 笔。
+          {doc?.source || (isShadow
+            ? '影子账目标组合：按每日目标权重 × 个股当日涨跌幅累乘（权重不足 1 视为现金）'
+            : '实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）')}
+          ；生效区间 {m.start || '—'} ~ {m.end || '—'}，{isShadow ? '快照' : '成交'} {doc?.snapshot_count ?? 0} {isShadow ? '份' : '笔'}。
           {doc?.actual_note ? ` ${doc.actual_note}。` : ''}
           {' '}X 轴按自然日连续展开，灰色带为休市日，净值在该日沿用前一交易日（水平段）；实盘对照点与图上橙色点一一对应。
           {m.actual_points ? ` 实盘区间变动 ${pctText(m.actual_total_return_pct)}。` : ' 实盘资产点由 18:00 盘后对账逐日积累。'}

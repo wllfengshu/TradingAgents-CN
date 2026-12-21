@@ -89,7 +89,7 @@ function kindLabel(kind: string) {
     'data:light_detector': '市场灯色检测',
     'data:volatility_detector': '市场波动检测',
     'scheduler:premarket': '8:00盘前体检',
-    'scheduler:trading/intraday': '盘中任务（含9:15早盘报单/午盘撤挂/盘尾避险）',
+    'scheduler:trading/intraday': '盘中任务',
     'scheduler:trading/postmarket': '18:00盘后复盘',
     'data:task_premarket': '8:00盘前体检（结束日）',
     'data:task_intraday': '9:15~14:55盘中（结束日）',

@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 COL_STRATEGIES = "zstock_strategies"
 COL_BACKTESTS = "zstock_backtests"
 
-# active_factors 下允许写回的全部层。前三层的 momentum/reversal 是截面打分因子；
-# etf/low 是 ETF 轮动与低波防御的序列算子/门槛（扁平 list、无打分权重），
-# 2026-12-20 起随策略文档一起保存，生产打分只消费前三层。
+# active_factors 下允许写回的全部层。各层统一为扁平 list（与 strategy_params.json
+# 同构）；前三层的条目带 weight/polarity 是截面打分因子，etf/low 是 ETF 轮动与
+# 低波防御的序列算子/门槛（无打分权重），生产打分只消费前三层。
 ACTIVE_FACTOR_LAYERS = ("sector", "dragon", "force", "etf", "low")
 SCORING_FACTOR_LAYERS = ("sector", "dragon", "force")
 
@@ -63,9 +63,8 @@ def default_template_params() -> Dict[str, Any]:
 def count_active_factors(active_factors: Optional[Dict[str, Any]]) -> int:
     """统计截面打分层（sector/dragon/force）的因子条数。
 
-    兼容两种形状：旧策略文档的 {momentum/reversal: [...]} 嵌套形，以及当前
-    strategy_params.json 的扁平 list 形（layer_factor_list 同样兼容两者）。
-    etf/low 是序列算子层，不参与"至少选一个打分因子"的保存校验，故不计数。
+    active_factors 各层统一为扁平 list。etf/low 是序列算子层，不参与
+    "至少选一个打分因子"的保存校验，故不计数。
     """
     if not active_factors or not isinstance(active_factors, dict):
         return 0
@@ -74,13 +73,6 @@ def count_active_factors(active_factors: Optional[Dict[str, Any]]) -> int:
         layer_data = active_factors.get(layer)
         if isinstance(layer_data, list):
             n += sum(1 for e in layer_data if isinstance(e, dict) and e.get("field"))
-            continue
-        if not isinstance(layer_data, dict):
-            continue
-        for regime in ("momentum", "reversal"):
-            entries = layer_data.get(regime)
-            if isinstance(entries, list):
-                n += len(entries)
     return n
 
 
@@ -99,13 +91,10 @@ async def create_strategy(
     if description:
         params["description"] = description
     if active_factors is not None:
-        # 保留 profiles（若模板有），前端可只传部分层
         merged = copy.deepcopy(params.get("active_factors") or {})
         for layer in ACTIVE_FACTOR_LAYERS:
             if layer in active_factors:
                 merged[layer] = active_factors[layer]
-        if "profiles" in active_factors:
-            merged["profiles"] = active_factors["profiles"]
         params["active_factors"] = merged
     if backtest:
         bt = copy.deepcopy(params.get("backtest") or {})
@@ -136,18 +125,12 @@ async def list_strategies(db, *, limit: int = 100) -> List[Dict[str, Any]]:
             item["strategy_name"] = params.get("strategy_name") or item.get("name")
             item["version"] = params.get("version")
             af = params.get("active_factors") or {}
-            # 截面层是 {momentum/reversal: [...]}，序列算子层（etf/low）是扁平
-            # list；统一成 {层: {口径: 条数}}，前端 StrategiesPage 按层取 max。
+            # 各层统一为扁平 list；摘要成 {层: {"default": 条数}}，
+            # 前端 StrategiesPage 按层取条数。
             summary: Dict[str, Dict[str, int]] = {}
             for layer in ACTIVE_FACTOR_LAYERS:
                 block = af.get(layer)
-                if isinstance(block, dict):
-                    summary[layer] = {
-                        regime: len(entries or [])
-                        for regime, entries in block.items()
-                        if isinstance(entries, list)
-                    }
-                elif isinstance(block, list):
+                if isinstance(block, list):
                     summary[layer] = {"default": len(block)}
             item["factor_summary"] = summary
             rows.append(item)
@@ -183,7 +166,7 @@ async def update_strategy(
         body["description"] = description
     if active_factors is not None:
         merged = copy.deepcopy(body.get("active_factors") or {})
-        for layer in (*ACTIVE_FACTOR_LAYERS, "profiles"):
+        for layer in ACTIVE_FACTOR_LAYERS:
             if layer in active_factors:
                 merged[layer] = active_factors[layer]
         body["active_factors"] = merged

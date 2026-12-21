@@ -816,22 +816,6 @@ export default function OrdersPage() {
 
       {error && <Alert type="error" showIcon closable title={error} onClose={() => setError('')} />}
 
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 16 }}
-        title="目标仓与影子账"
-        description={
-          <>
-            夜跑（20:00）按最新行情算策略，写入{' '}
-            <Text code>shadow/&#123;下一工作日&#125;.json</Text>；当天盘前/早盘/盘中读{' '}
-            <Text code>shadow/&#123;今天&#125;.json</Text>（即「今天」要执行的那份影子账）。定时{' '}
-            <Text strong>9:15 早盘任务</Text>{' '}
-            是推荐的主链路。本页「立即下单」与 09:15 早盘相同，只读当天影子文件下单，缺文件时请先完成夜跑；日内风控与 14:00 午盘撤挂由定时盘中任务承担。
-          </>
-        }
-      />
-
       <Card className="panel-card" title="手动下单">
         <Paragraph type="secondary" style={{ marginTop: 0 }}>
           按自然日「今天」的目标持仓通过 QMT 桥发出真实委托（当前账户为模拟盘）。点一下会先弹确认，提交后这里会显示进度和结果。

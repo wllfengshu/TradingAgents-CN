@@ -40,12 +40,13 @@ async def test_run_detection_preload_window_covers_ma_window_trading_days(monkey
             dates = pd.date_range(start, periods=min(n, 300), freq="B").strftime("%Y-%m-%d").tolist()
             return pd.DataFrame({"trade_date": dates, "close": range(len(dates))}), "fixture"
 
+    # _run_detection 在函数内部 from ... import，需 patch 真正的定义模块
     monkeypatch.setattr(
-        "zstock.strategy_management.script.run_light_detector.get_data_query_service",
+        "zstock.data_management.query_service.get_data_query_service",
         lambda: _QS(),
     )
     monkeypatch.setattr(
-        "zstock.strategy_management.script.run_light_detector.get_market_factors_config",
+        "zstock.common.config.strategy_config.get_market_factors_config",
         lambda: {"ma_window": 120, "confirm_days": 5, "trend_band": 0.03, "trend_band_green": 0.0, "trend_release": 0.0},
     )
 

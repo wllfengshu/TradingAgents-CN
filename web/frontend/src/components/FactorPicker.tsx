@@ -26,25 +26,14 @@ export const OPERATOR_LAYER_HINT: Record<OperatorLayer, string> = {
   low: '低波防御 sleeve 黄金机动档的趋势 / 价格确认（factor_management.factors_low）',
 }
 
-/** 扁平算子层：按 field 去重，兼容可选的嵌套 dict 形（防御旧数据） */
+/** 序列算子层：按 field 去重 */
 export function flattenOperatorEntries(
   src: ActiveFactors | undefined,
   layer: OperatorLayer,
 ): OperatorFactorEntry[] {
-  const block = src?.[layer]
-  let raw: OperatorFactorEntry[] = []
-  if (Array.isArray(block)) raw = block
-  else if (block && typeof block === 'object') {
-    for (const v of Object.values(block)) {
-      if (Array.isArray(v)) {
-        raw = v
-        break
-      }
-    }
-  }
   const seen = new Set<string>()
   const out: OperatorFactorEntry[] = []
-  for (const e of raw) {
+  for (const e of src?.[layer] || []) {
     if (!e?.field || seen.has(e.field)) continue
     seen.add(e.field)
     out.push(e)
@@ -69,23 +58,15 @@ export function canCrossSectionEval(meta: { layer: string; eval?: boolean }) {
   return meta.eval !== false && meta.layer !== 'market' && meta.layer !== 'etf' && meta.layer !== 'low'
 }
 
-/** 展平：同层取 momentum（缺则 reversal），按 field 去重；兼容扁平 list 模板 */
+/** 取单层因子列表（扁平 list），按 field 去重 */
 export function flattenLayerEntries(
   src: ActiveFactors | undefined,
   layer: ScoringLayer,
 ): FactorEntry[] {
   const layerCfg = src?.[layer]
-  let raw: FactorEntry[] = []
-  if (Array.isArray(layerCfg)) {
-    raw = layerCfg as FactorEntry[]
-  } else if (layerCfg && typeof layerCfg === 'object') {
-    const preferred = Array.isArray(layerCfg.momentum) ? layerCfg.momentum : []
-    const fallback = Array.isArray(layerCfg.reversal) ? layerCfg.reversal : []
-    raw = preferred.length ? preferred : fallback
-  }
   const seen = new Set<string>()
   const out: FactorEntry[] = []
-  for (const e of raw) {
+  for (const e of layerCfg || []) {
     if (!e?.field || seen.has(e.field)) continue
     seen.add(e.field)
     out.push({
@@ -97,28 +78,22 @@ export function flattenLayerEntries(
   return out
 }
 
-/** 写回 zstock：同一组因子镜像到 momentum / reversal */
+/** 写回 zstock：扁平 list 直接落库，与 strategy_params.json 同构 */
 export function toZstockActiveFactors(
   flat: Record<ScoringLayer, FactorEntry[]>,
-  profiles?: unknown,
   operators?: Pick<ActiveFactors, 'etf' | 'low'>,
 ): ActiveFactors {
   const out: ActiveFactors = {}
   for (const layer of LAYERS) {
-    const entries = (flat[layer] || []).map((e) => ({
+    out[layer] = (flat[layer] || []).map((e) => ({
       field: e.field,
       weight: Number(e.weight) || 0,
       polarity: e.polarity || 'positive',
     }))
-    out[layer] = {
-      momentum: entries.map((e) => ({ ...e })),
-      reversal: entries.map((e) => ({ ...e })),
-    }
   }
   // 编辑截面层时原样带上 etf/low，避免保存策略时把序列算子层丢掉
   if (operators?.etf) out.etf = operators.etf
   if (operators?.low) out.low = operators.low
-  if (profiles !== undefined) out.profiles = profiles
   return out
 }
 
@@ -132,7 +107,7 @@ export function cloneActive(src: ActiveFactors): ActiveFactors {
     dragon: flattenLayerEntries(src, 'dragon'),
     force: flattenLayerEntries(src, 'force'),
   }
-  return toZstockActiveFactors(flat, src.profiles, src)
+  return toZstockActiveFactors(flat, src)
 }
 
 export function countFactors(active: ActiveFactors): number {
@@ -187,7 +162,7 @@ export default function FactorPicker({
       force: flattenLayerEntries(active, 'force'),
     }
     flat[layer] = entries
-    onChange(toZstockActiveFactors(flat, active.profiles, active))
+    onChange(toZstockActiveFactors(flat, active))
   }
 
   function toggle(meta: FactorMeta, on: boolean) {

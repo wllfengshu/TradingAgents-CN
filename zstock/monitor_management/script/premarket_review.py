@@ -155,8 +155,14 @@ def build_prompt(
     lines.append("")
 
     log_day = (health.get("log_date") or targets.get("trade_date") or "")
+    nightly_log_day = health.get("nightly_log_date") or log_day
     if log_day:
-        lines.append(f"（系统日志仅统计自然日 {log_day}）")
+        if nightly_log_day and nightly_log_day != log_day:
+            lines.append(
+                f"（系统日志仅统计自然日 {log_day}；夜跑日志读执行日 {nightly_log_day}）"
+            )
+        else:
+            lines.append(f"（系统日志仅统计自然日 {log_day}）")
     lines.append("")
     lines.append("## 2. 系统运行状况")
     if backfill:
@@ -373,16 +379,21 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
 
     shadow_day = collectors.calendar_today(now)
     log_day = collectors.calendar_yesterday(now)
+    # 夜跑日志文件按执行当晚的自然日命名：周一盘前要读上周五的，
+    # 不能用自然日前一天（周日）——周末不排夜跑，那样必然误报文件不存在。
+    nightly_log_day = collectors.previous_weekday_before(now)
     logger.info(
-        "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s；补跑=%s）",
-        shadow_day, log_day, backfill,
+        "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s；夜跑日志读执行日 %s；补跑=%s）",
+        shadow_day, log_day, nightly_log_day, backfill,
     )
     targets = collectors.collect_target_positions(required_trade_date=shadow_day)
     if not targets.get("available"):
         err = str(targets.get("error") or "当天影子账不可用")
         logger.error("盘前体检终止: %s", err)
         raise RuntimeError(err)
-    health = collectors.collect_system_health(log_date=log_day)
+    health = collectors.collect_system_health(
+        log_date=log_day, nightly_log_date=nightly_log_day
+    )
     news = collectors.collect_news(limit=int(cfg["news_limit"]), backfill=backfill)
     # 每一步的原始数据全部落日志：调仓目标、系统状况、财经快讯。
     _log_payload("步骤1 收集数据·调仓目标 targets", targets)

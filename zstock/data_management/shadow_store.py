@@ -59,6 +59,15 @@ def _get_db() -> Any:
     return _client[_db_name]
 
 
+def get_sync_database() -> Any:
+    """供其它同步消费方复用同一个 pymongo 句柄（无事件循环约束）。
+
+    盘前体检等工作线程里再起 asyncio.run 的场景不能用 Motor 全局客户端——
+    它绑定 Web 后端主循环，跨 loop 查询会抛异常。同步 pymongo 没有这个限制。
+    """
+    return _get_db()
+
+
 def _strip_id(doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not doc:
         return {}

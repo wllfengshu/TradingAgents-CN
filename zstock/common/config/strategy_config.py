@@ -6,7 +6,7 @@
 对外提供：
 - load_strategy_params()         读并缓存原始配置 JSON；可传入备用文件路径
 - get_market_factors_config()    派生 M1 均线窗口、带宽与仓位缩放
-- layer_factor_list()            从 active_factors 取单层因子列表（兼容旧嵌套 dict）
+- layer_factor_list()            从 active_factors 取单层因子列表（扁平 list）
 - resolve_active_factors()       当日因子画像（可选 factor_decay）
 - build_runtime_config()         派生各阶段运行态配置（含自适应/仓位 overlay）
 - resolve_runtime_config()       统一解析：完整 JSON 派生 / 深合并覆盖 / 默认 SSOT
@@ -84,19 +84,9 @@ def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
 
 
 def layer_factor_list(active_factors: Optional[Dict[str, Any]], layer: str) -> list:
-    """sector/dragon/force 因子列表；支持扁平 list 或遗留的 momentum/reversal dict。"""
+    """sector/dragon/force 因子列表；active_factors 各层统一为扁平 list。"""
     block = (active_factors or {}).get(layer)
-    if isinstance(block, list):
-        return list(block)
-    if isinstance(block, dict):
-        for key in ("default", "momentum", "neutral", "reversal"):
-            val = block.get(key)
-            if isinstance(val, list) and val:
-                return list(val)
-        for val in block.values():
-            if isinstance(val, list) and val:
-                return list(val)
-    return []
+    return list(block) if isinstance(block, list) else []
 
 
 def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 COL_OHLCV = "zstock_ohlcv"
 COL_RECON = "daily_reconciliation"
 COL_ORDERS = "zstock_orders"
+COL_SHADOW = "zstock_shadow_snapshots"
 
 # 快捷区间：按自然日回溯，最终仍会被「最早影子账快照日」截断。
 RANGE_PRESETS: Dict[str, Optional[int]] = {
@@ -233,6 +234,39 @@ def build_nav_from_fills(
         series.append({"date": day, "nav": round(nav, 8), "daily_return": round(daily, 8)})
         prev_nav = nav
     return series
+
+
+async def load_shadow_snapshots(db: Any, end: str) -> List[Dict[str, Any]]:
+    """读影子账目标持仓快照，转成 build_nav_series 需要的 [{trade_date, weights}]。
+
+    夜跑在 T 日晚写库、trade_date 标签为下一工作日，故只取标签不晚于 end 的
+    快照（未来标签不参与）；按 trade_date 升序返回，供 weights_for_date 取
+    「最后一个不晚于当日的快照」。权重按代码归一（去后缀、补 6 位），非正权重忽略。
+    """
+    out: List[Dict[str, Any]] = []
+    try:
+        cursor = db[COL_SHADOW].find({})
+        async for doc in cursor:
+            day = str(doc.get("trade_date") or "")[:10]
+            if not _DAY_RE.match(day) or day > end:
+                continue
+            weights: Dict[str, float] = {}
+            for h in (doc.get("holdings") or []):
+                if not isinstance(h, dict):
+                    continue
+                code = normalize_weight_code(h.get("code"))
+                try:
+                    weight = float(h.get("weight") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if code and weight > 0:
+                    weights[code] = weight
+            out.append({"trade_date": day, "weights": weights})
+    except Exception as e:
+        logger.warning("影子账快照读取失败: %s", e)
+        return []
+    out.sort(key=lambda s: s["trade_date"])
+    return out
 
 
 def _pct_change(doc: Dict[str, Any]) -> Optional[float]:
@@ -538,6 +572,77 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
         "series": window["series"],
         # 专供图表：自然日连续轴（休市日水平延续），橙点数 == 指标计数
+        "chart_series": continuous_chart_series(window["series"], actual_points, start, end),
+        "actual_points": actual_points,
+        "metrics": metrics,
+        "error": None if window["series"] else "所选区间暂无行情数据",
+    }
+
+
+async def build_shadow_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
+    """影子账页收益曲线：按每日目标权重 × 个股当日涨跌幅累乘（目标组合口径）。
+
+    与订单页的唯一区别是数据源：这里读 zstock_shadow_snapshots 的目标持仓
+    快照，模拟「如果按影子账目标持有」的收益；订单页读 zstock_orders 的实际
+    成交订单、按成交价成本法重建账户账本。两者共用区间裁剪/回撤指标/连续
+    自然日图表轴，实盘资产对照点也沿用同一口径（独立数据源，不参与净值合成）。
+    """
+    key = range_key if range_key in RANGE_PRESETS else DEFAULT_RANGE
+    today = shanghai_today()
+    end = today
+
+    snapshots = await load_shadow_snapshots(db, end)
+    if not snapshots:
+        return {
+            "available": False, "range": key, "start": None, "end": end,
+            "error": "暂无影子账快照，无法合成目标组合净值曲线",
+            "series": [], "chart_series": [], "actual_points": [],
+            "metrics": {"trading_days": 0},
+        }
+    first_day = snapshots[0]["trade_date"]
+
+    span = RANGE_PRESETS[key]
+    requested_start = (date.fromisoformat(today) - timedelta(days=span - 1)).isoformat() if span else None
+    range_clipped = requested_start is not None and requested_start < first_day
+    start = max(requested_start or first_day, first_day)
+    snapshots = [s for s in snapshots if s["trade_date"] >= start]
+    codes = sorted({code for s in snapshots for code in s["weights"]})
+    try:
+        returns = await load_daily_returns(db, start, end, codes)
+        actual_points = await load_actual_points(db, start, end)
+    except Exception as e:
+        logger.warning("影子账收益曲线读取行情/实盘点失败: %s", e)
+        return {
+            "available": False, "range": key, "start": start, "end": end,
+            "error": str(e)[:300], "series": [], "chart_series": [],
+            "actual_points": [], "metrics": {"trading_days": 0},
+        }
+
+    dates = sorted(d for d in returns if start <= d <= end)
+    nav_series = build_nav_series(dates, returns, snapshots)
+    curve_actual = filter_actual_points(actual_points, dates)
+    window = window_series(nav_series, start, end, curve_actual)
+    metrics = window["metrics"]
+    if actual_points:
+        metrics["actual_points"] = len(actual_points)
+        metrics["actual_total_return_pct"] = round((actual_points[-1]["nav"] - 1.0) * 100, 6)
+        metrics["actual_latest_value"] = actual_points[-1]["total_value"]
+    else:
+        metrics["actual_points"] = 0
+        metrics["actual_total_return_pct"] = None
+        metrics["actual_latest_value"] = None
+
+    return {
+        "available": bool(window["series"]),
+        "range": key,
+        "start": start,
+        "end": end,
+        "shadow_start": first_day,
+        "range_clipped": range_clipped,
+        "snapshot_count": len(snapshots),
+        "source": "影子账目标组合：按每日目标权重 × 个股当日涨跌幅累乘（权重不足 1 视为现金）",
+        "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
+        "series": window["series"],
         "chart_series": continuous_chart_series(window["series"], actual_points, start, end),
         "actual_points": actual_points,
         "metrics": metrics,

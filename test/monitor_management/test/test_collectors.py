@@ -211,7 +211,36 @@ def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
         "qmt_bridge",
         "trading_tasks",
         "log_date",
+        "nightly_log_date",
     }
+
+
+def test_previous_weekday_before_skips_weekend():
+    # 周一盘前要读上周五的夜跑日志，而不是自然日前一天（周日）。
+    monday = datetime(2026, 12, 21, 8, 0)
+    assert collectors.previous_weekday_before(monday) == "2026-12-18"
+    tuesday = datetime(2026, 12, 22, 8, 0)
+    assert collectors.previous_weekday_before(tuesday) == "2026-12-21"
+
+
+def test_collect_system_health_uses_separate_nightly_log_date(tmp_path, monkeypatch):
+    nightly_dir = tmp_path / "nightly_pipeline"
+    nightly_dir.mkdir()
+    (nightly_dir / "2026-12-18.log").write_text("2026-12-18 20:00:01  INFO  ok\n", encoding="utf-8")
+    monkeypatch.setattr(collectors, "NIGHTLY_STATE_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(collectors, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(collectors, "WEB_BACKEND_LOG", tmp_path / "web_backend.log")
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "bridge.log")
+
+    out = collectors.collect_system_health(
+        log_date="2026-12-20", nightly_log_date="2026-12-18"
+    )
+    assert out["log_date"] == "2026-12-20"
+    assert out["nightly_log_date"] == "2026-12-18"
+    # 自然日 12-20 没有夜跑日志文件，但按执行日 12-18 能读到。
+    assert out["nightly_log_errors"]["available"] is True
+    assert out["nightly_log_errors"]["file"] == "2026-12-18.log"
+    assert not (nightly_dir / "2026-12-20.log").exists()
 
 
 # ------------------------------------------------------------------- news ----
