@@ -122,3 +122,170 @@ def test_router_registered():
 
     main_src = (Path(__file__).resolve().parents[3] / "web" / "backend" / "main.py").read_text(encoding="utf-8")
     assert "app.include_router(shadow.router)" in main_src
+
+
+# ---------- 2026-12-21 市场灯色/波动与检测脚本口径一致 ----------
+def test_load_snapshots_recomputes_status_from_index_like_detector(monkeypatch):
+    """影子账按 signal_trade_date 截到当日收盘重算，覆盖快照里旧/缺失字段。"""
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        # 旧快照：缺 volatility_regime；市场灯色/波动先故意存错，应被重算覆盖
+        {"trade_date": "2026-12-18", "signal_trade_date": "2026-12-17",
+         "market_grade": "green", "volatility_regime": "high",
+         "holdings": [{"code": "511090", "weight": 1.0}]},
+        {"trade_date": "2026-12-21", "signal_trade_date": "2026-12-18",
+         "market_grade": "red", "volatility_regime": "normal",
+         "holdings": [{"code": "511090", "weight": 0.5}]},
+    ])
+    dates = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"]
+    closes = [1.0, 2.0, 3.0, 9.0, 10.0]
+    monkeypatch.setattr(shadow_mod, "_load_index_closes", lambda: (dates, closes))
+    monkeypatch.setattr(
+        shadow_mod, "_volatility_brake_cfg",
+        lambda: {"vol_window": 1, "confirm_days": 1},
+    )
+
+    grade_calls, vol_calls = [], []
+
+    def _fake_score(series, *, params=None):
+        grade_calls.append(list(series))
+        return {
+            "market_risk_level": "green" if series[-1] >= 10.0 else "red",
+            "detail": {},
+        }
+
+    def _fake_vol(series, brake):
+        vol_calls.append((list(series), brake))
+        return 0.5, "high" if series[-1] >= 10.0 else "normal"
+
+    monkeypatch.setattr(shadow_mod, "score_market_from_closes", _fake_score)
+    monkeypatch.setattr(shadow_mod, "resolve_volatility_brake", _fake_vol)
+
+    result = shadow_mod.load_shadow_snapshots()
+    by_date = {x["trade_date"]: x for x in result["history"]}
+    old = by_date["2026-12-18"]   # signal 12-17 → 截止 12-17
+    new = by_date["2026-12-21"]   # signal 12-18 → 截止 12-18
+    assert old["market_grade"] == "red"
+    assert old["book_state"] == "defense"
+    assert old["volatility_regime"] == "normal"
+    assert old["volatility_regime_label"] == "常态"
+    assert new["market_grade"] == "green"
+    assert new["book_state"] == "attack"
+    assert new["market_grade_label"] == "绿灯（进攻）"
+    assert new["volatility_regime"] == "high"
+    assert new["volatility_regime_label"] == "高波"
+    # history 最新在前：先算 12-21(signal 12-18)，再算 12-18(signal 12-17)
+    assert grade_calls == [[1.0, 2.0, 3.0, 9.0, 10.0], [1.0, 2.0, 3.0, 9.0]]
+    assert [c[0] for c in vol_calls] == [[1.0, 2.0, 3.0, 9.0, 10.0], [1.0, 2.0, 3.0, 9.0]]
+    assert all(c[1].get("enabled") is True for c in vol_calls)
+
+
+def test_load_snapshots_falls_back_to_stored_status_when_index_unavailable(monkeypatch):
+    """指数行情缺失/异常时保留快照存储字段，不影响影子账展示。"""
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        {"trade_date": "2026-12-21", "signal_trade_date": "2026-12-18",
+         "market_grade": "red", "book_state": "defense",
+         "volatility_regime": "high",
+         "holdings": [{"code": "511090", "weight": 1.0}]},
+    ])
+
+    def _boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(shadow_mod, "_load_index_closes", _boom)
+    result = shadow_mod.load_shadow_snapshots()
+    snap = result["latest"]
+    assert snap["market_grade"] == "red"
+    assert snap["volatility_regime"] == "high"
+    assert snap["volatility_regime_label"] == "高波"
+
+
+def test_load_snapshots_keeps_stored_status_when_score_data_insufficient(monkeypatch):
+    """检测函数返回数据不足/异常 → 回退快照存储值，不写错档位。"""
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        {"trade_date": "2026-12-21", "signal_trade_date": "2026-12-18",
+         "market_grade": "red", "book_state": "defense",
+         "volatility_regime": "high",
+         "holdings": [{"code": "511090", "weight": 1.0}]},
+    ])
+    monkeypatch.setattr(shadow_mod, "_load_index_closes", lambda: (["2026-12-18"], [10.0]))
+    monkeypatch.setattr(
+        shadow_mod, "score_market_from_closes",
+        lambda series, params=None: {
+            "market_risk_level": "yellow",
+            "detail": {"reason": "data_insufficient"},
+        },
+    )
+    out = shadow_mod.load_shadow_snapshots()["latest"]
+    assert out["market_grade"] == "red"
+    assert out["volatility_regime"] == "high"
+
+    # 检测函数抛异常也同样回退
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(shadow_mod, "score_market_from_closes", _boom)
+    out2 = shadow_mod.load_shadow_snapshots()["latest"]
+    assert out2["market_grade"] == "red"
+    assert out2["volatility_regime"] == "high"
+
+
+def test_load_snapshots_skips_recompute_when_too_few_bars(monkeypatch):
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        {"trade_date": "2026-12-21", "signal_trade_date": "2026-12-18",
+         "market_grade": "red", "volatility_regime": "high",
+         "holdings": []},
+    ])
+    monkeypatch.setattr(shadow_mod, "_load_index_closes", lambda: (["2026-12-18"], [10.0]))
+    monkeypatch.setattr(
+        shadow_mod, "score_market_from_closes",
+        lambda series, params=None: {"market_risk_level": "green", "detail": {}},
+    )
+    called = []
+    monkeypatch.setattr(
+        shadow_mod, "resolve_volatility_brake",
+        lambda series, brake: (called.append(True) or (1.0, "normal")),
+    )
+    out = shadow_mod.load_shadow_snapshots()["latest"]
+    # 样本不足 vol_window+confirm+2（默认 27）→ 不重算波动、回退 stored high
+    assert out["volatility_regime"] == "high"
+    assert called == []
+
+
+def test_load_snapshots_skips_recompute_before_index_history(monkeypatch):
+    """signal_trade_date 早于指数行情起点 → 保持快照存储状态。"""
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        {"trade_date": "2020-01-01", "signal_trade_date": "2019-12-31",
+         "market_grade": "red", "volatility_regime": "normal",
+         "holdings": []},
+    ])
+    monkeypatch.setattr(shadow_mod, "_load_index_closes", lambda: (["2026-12-18"], [10.0]))
+    out = shadow_mod.load_shadow_snapshots()["latest"]
+    assert out["market_grade"] == "red"
+    assert out["volatility_regime"] == "normal"
+
+
+def test_load_index_closes_reads_sorted_positive_close(monkeypatch):
+    """_load_index_closes：按日期排序、跳过坏 close；读库异常返回空序列。"""
+    db = _use_db(monkeypatch)
+    col = db["zstock_ohlcv"]
+    col.docs.update({
+        1: {"code": "399300", "period": "D", "trade_date": "2026-12-18", "close": 3990.7},
+        2: {"code": "399300", "period": "D", "trade_date": "2026-12-17", "close": "bad"},
+        3: {"code": "399300", "period": "D", "trade_date": "2026-12-16", "close": 3995.2},
+        4: {"code": "399300", "period": "D", "trade_date": "2026-12-15", "close": 0},
+        5: {"code": "399300", "period": "D", "trade_date": "2026-12-14", "close": 3991.3},
+    })
+    dates, closes = shadow_mod._load_index_closes()
+    assert dates == ["2026-12-14", "2026-12-16", "2026-12-18"]
+    assert closes == [3991.3, 3995.2, 3990.7]
+
+    def _boom():
+        raise RuntimeError("mongo down")
+
+    monkeypatch.setattr(shadow_store, "get_sync_database", _boom)
+    assert shadow_mod._load_index_closes() == ([], [])

@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 from ._base import (
     _rows_from_docs,
     classify_submit,
+    gate_cancels_before_next_action,
+    parse_available_cash,
     write_task_report,
 )
 
@@ -133,8 +135,9 @@ async def run_tail_hedge_async(
     day = now.strftime("%Y-%m-%d")
     result: Dict[str, Any] = {
         "task": "tail", "trade_date": day, "status": "error",
-        # cancelled 记的是"撤单请求已发送"，最终状态要等 broker 回执。
-        "cancelled": 0, "cancel_failed": 0, "cancel_flow_skipped": 0,
+        # cancelled 记的是"撤单请求已发送"，最终是否撤掉由 confirm_order_cancels 确认。
+        "cancelled": 0, "cancel_failed": 0, "cancel_unconfirmed": 0,
+        "cancel_flow_skipped": 0,
         "bond_code": normalize_code(BOND30), "bond_volume": 0, "bond_price": 0.0,
         "cash": 0.0, "error": None, "message": None,
     }
@@ -165,6 +168,7 @@ async def run_tail_hedge_async(
                 result["cancel_flow_skipped"], flow_stats,
             )
         logger.info("盘尾避险：%d 笔未成交委托待撤销", len(rows))
+        cancel_sent_ids = []
         for row in rows:
             order_id = str(row.get("order_id") or "")
             if not order_id:
@@ -180,6 +184,7 @@ async def run_tail_hedge_async(
             })
             if ok:
                 result["cancelled"] += 1
+                cancel_sent_ids.append(order_id)
             else:
                 result["cancel_failed"] += 1
                 logger.error("盘尾撤单失败 %s", order_id)
@@ -194,10 +199,37 @@ async def run_tail_hedge_async(
                     d.get("reason") or "-",
                 )
 
-        account = executor.get_account_info() or {}
-        cash = float(account.get("cash") or 0.0)
+        # 2026-12-21 修复（1）：撤单是异步的，cancel_order 返回 True 只代表请求
+        # 已发到桥。必须等回报确认旧委托已撤/成交/拒绝，才能用现金买国债；
+        # 撤单失败或未确认时禁止继续下单并明确报 error（不能当"撤单成功"用）。
+        gate_err, unconfirmed, statuses = await gate_cancels_before_next_action(
+            executor,
+            cancel_sent_ids=cancel_sent_ids,
+            cancel_failed_count=result["cancel_failed"],
+            blocked_action_label="国债买入",
+        )
+        result["cancel_unconfirmed"] = len(unconfirmed)
+        if gate_err:
+            if unconfirmed:
+                for d in cancel_details:
+                    if d.get("order_id") in unconfirmed:
+                        d["result"] = "cancel_unconfirmed"
+                        d["status"] = statuses.get(d.get("order_id")) or d.get("status")
+                        d["reason"] = "撤单请求已发但未确认落地，暂停国债买入"
+            result["status"] = "error"
+            result["error"] = gate_err
+            logger.error("盘尾避险：%s", result["error"])
+            return result
+
+        account = executor.get_account_info()
+        cash, cash_err = parse_available_cash(account)
+        if cash_err:
+            result["status"] = "error"
+            result["error"] = f"{cash_err}，未买入"
+            logger.error("盘尾避险：%s", result["error"])
+            return result
         result["cash"] = cash
-        price_map = executor.get_price_map([normalize_code(BOND30)])
+        price_map = executor.get_price_map([normalize_code(BOND30)]) or {}
         px = float(price_map.get(normalize_code(BOND30), 0.0) or 0.0)
         result["bond_price"] = px
         # 盘尾是"把剩余现金扫成国债"的现金管理动作。没钱 / 钱不够一手

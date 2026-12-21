@@ -5,7 +5,7 @@
   sentiment.py   红/黄/绿
   market_book.py 红黄绿账户
 
-流程：取数 → 情绪 → 风格 → 板块 → 龙头 → 合力合成 → 信号表
+流程：取数 → 情绪 → 板块 → 龙头 → 合力合成 → 信号表
       → Book(红黄绿) → 组合 → 风控 → 换手
 
 因子公式在 factor_management；本包只消费 raw。
@@ -1735,7 +1735,6 @@ class StrategyPipeline(SignalFunnelMixin):
             etf_sector_map,
             lock_same_day_buys,
             fit_industry_beside_stocks,
-            inverse_vol_weights,
             is_risky,
             is_stock,
             resolve_risk_gate,
@@ -1842,12 +1841,6 @@ class StrategyPipeline(SignalFunnelMixin):
             max_per_sector=name_cap,
             remembered_sectors=self._sector_of,
         )
-        if str((cfg.get("book_regime") or {}).get("stock_weighting") or "") == "inverse_vol":
-            stocks = inverse_vol_weights(
-                stocks,
-                _vol_by_code(stocks, ohlcv_by_code),
-                cap,
-            )
         # 2026-12-13 删除：ma_stock_gate_window / index_mom20_gate(+floor) /
         # stock_mom_gate 三套独立的"再砍一次股票预算"机制。三者分别用沪深
         # 300 相对均线、指数20日动量、候选股平均动量 vs 全市场中位数动量
@@ -1938,11 +1931,7 @@ class StrategyPipeline(SignalFunnelMixin):
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
-        # 已删除的旁路（红灯二次判断 / industry_budget 显式覆盖 /
-        # industry_empty_stock_cap 在股票空仓时把 ETF 预算放大到 0.8 /
-        # industry_budget_cap 给 ETF 预算再封一次顶）见 docs/decisions.md
-        # 「2026-12-15 合成层旁路清理」。非红灯宏观预算为满额；连续缩仓仅波动率刹车；
-        # 单只上限来自 fit 的 per_code_cap。
+        # 非红灯：stock_room/industry_room=1，不在灯层缩放；波动率三档在合成后统一缩风险腿。
         stock_budget = stock_room
         industry_room = stock_room
         industry = fit_industry_beside_stocks(

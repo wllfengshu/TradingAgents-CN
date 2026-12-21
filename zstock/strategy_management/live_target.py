@@ -86,7 +86,9 @@ async def write_shadow_snapshot(
         logger.info("影子账快照 %s 已存在，本次强制重算并覆盖", label_day)
 
     current_positions = _load_previous_shadow_positions(label_day)
-    book = await load_book_market_inputs(signal_day)
+    # 夜跑在 signal_day 收盘后运行：必须包含 signal_day 当日收盘，否则灯色/
+    # 波动/目标仓会整体晚一天（detector 是按含当日收盘重放的）。
+    book = await load_book_market_inputs(signal_day, include_trade_date=True)
     summary = await run_daily_target(
         signal_day,
         current_positions=current_positions,

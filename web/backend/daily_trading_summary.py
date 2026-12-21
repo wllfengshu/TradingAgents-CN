@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SUMMARY_DIR = _PROJECT_ROOT / "logs" / "daily_summary"
 
-# 逐笔委托明细进日结摘要/对账文档的上限：够页面一屏核对，又不把一天一条的
-# Mongo 文档撑大。完整的逐笔明细仍在 logs/postmarket_review/<day>.log 与报告 json。
-MAX_ORDER_ITEM_DETAILS = 50
+# 注：逐笔委托明细不写进日结摘要（orders.items 已移除）。订单表 zstock_orders
+# 是权威源，日结页按 trade_date 实时查 /api/orders。逐笔明细仍留在 18:00 的
+# markdown 报告（build_prompt 用原始采集 orders）与 logs/postmarket_review/<day>.log。
 
 
 def compute_weight_diff(
@@ -133,6 +133,8 @@ def build_daily_summary(
     unfilled_limit_like: List[Dict[str, Any]] = []
     if orders.get("available"):
         terminal_ok = {"filled", "partial_filled", "cancelled"}
+        # 从原始采集 orders 里筛未成交/失败单；这份清单有业务价值，保留。
+        # 但逐笔明细本身不再写进摘要 orders.items。
         for it in orders.get("items") or []:
             st = str(it.get("status") or "").lower()
             if st in terminal_ok:
@@ -160,9 +162,7 @@ def build_daily_summary(
             "by_direction": orders.get("by_direction"),
             "bond_bought": orders.get("bond_bought"),
             "error": orders.get("error"),
-            # 逐笔委托明细：与影子账逐代码偏离对称，供日结对账页核对。
-            # 采集端 collect_today_orders 已带 items，这里透传并限量，不再丢弃。
-            "items": list(orders.get("items") or [])[:MAX_ORDER_ITEM_DETAILS],
+            # 逐笔委托明细不写这里：订单表是权威源，日结页实时查 /api/orders。
         },
         "shadow": {
             "available": shadow.get("available"),

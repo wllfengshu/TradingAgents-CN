@@ -295,3 +295,7 @@ web/backend/job_scripts/output/**/scheduler_state.json
 /.tmp_cleanup_zombie_orders.py
 /.tmp_clear_all_orders.py
 /.tmp_delete_today_orders.py
+/_data_backup_20261221_122000
+/_data_backup_20261221_103220
+/_data_backup_20261221_103932
+/_data_backup_20261221_104709

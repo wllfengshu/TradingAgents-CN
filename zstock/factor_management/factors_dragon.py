@@ -779,7 +779,7 @@ class DragonFactors:
                 if not (prev > 0) or not np.isfinite(highs[i]) or not np.isfinite(closes[i]):
                     continue
                 n_total += 1
-                lim = limit_price(prev, limit_ratio(code, dates[i]), up=True)
+                lim = limit_price(prev, limit_ratio(code, dates[i]), up=True, code=code)
                 if not np.isfinite(lim) or lim <= 0:
                     continue
                 touched = highs[i] + 1e-6 >= lim

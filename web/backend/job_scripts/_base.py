@@ -207,10 +207,13 @@ def execution_strategy_for_shadow_live(
     open_auction_mode: bool = True,
     auction_wide_price: bool = False,
     buy_cap_at_open: bool = False,
+    cash_shortage_deferred: bool = False,
 ):
     """小资金单笔提交：不拆 TWAP 批；早盘 9:15 用 open_auction_mode=True。
 
     auction_wide_price / buy_cap_at_open 默认关闭，只有早盘任务与补发路径显式开启。
+    cash_shortage_deferred 同样只有推迟买单补发路径开启：补发批次只有买单腿，
+    现金不足按 deferred 等下一拍，不判成 hard failure。
     """
     from zstock.order_management.timing import ExecutionStrategy
 
@@ -220,6 +223,7 @@ def execution_strategy_for_shadow_live(
         open_auction_mode=open_auction_mode,
         auction_wide_price=auction_wide_price,
         buy_cap_at_open=buy_cap_at_open,
+        cash_shortage_deferred=cash_shortage_deferred,
     )
 
 
@@ -333,6 +337,118 @@ def _new_executor():
 # 这两种状态不是"可以再撤再挂的未成交委托"：重复撤只会刷 ERROR、把本地
 # 账本和券商侧越拉越远，交给 broker 回报或收盘对账处理。
 _CANCEL_FLOW_STATUSES = frozenset({"pending_cancel", "cancel_failed"})
+
+# 撤单已确认/委托已不再活跃的终态：只有落到这些状态，重挂或动用现金才安全。
+_CANCEL_SETTLED_STATUSES = frozenset({"cancelled", "filled", "rejected"})
+# 撤单请求发出后等券商回报落地的确认轮询：次数与间隔（秒）。
+_CANCEL_CONFIRM_ATTEMPTS = 5
+_CANCEL_CONFIRM_INTERVAL_SECONDS = 0.5
+
+
+async def confirm_order_cancels(
+    executor: Any,
+    order_ids: List[str],
+    *,
+    attempts: Optional[int] = None,
+    interval_seconds: Optional[float] = None,
+) -> Dict[str, str]:
+    """撤单请求发出后，轮询回报/重新查询订单，返回每笔单最新状态。
+
+    2026-12-21 修复：broker.cancel_order 返回 True 只代表撤单请求已发给桥、
+    本地状态置 pending_cancel；真正撤掉要等券商回报。调用方（14:00 午盘撤挂、
+    14:55 盘尾避险）不能拿 True 当"已撤"就立刻重挂/用现金买入，否则旧单未撤掉
+    时新旧两笔同时在场，可能超买/超卖。
+
+    每轮先 poll 券商回报（executor 支持时），再 query_all_orders 取最新状态；
+    全部落到 _CANCEL_SETTLED_STATUSES 就提前返回。查不到/报错时保留已拿到的
+    最后状态，由调用方把未确认的单当"仍可能有效"处理。
+    """
+    ids = [str(x) for x in (order_ids or []) if str(x or "").strip()]
+    if not ids:
+        return {}
+    idset = set(ids)
+    rounds = max(
+        1, int(attempts if attempts is not None else _CANCEL_CONFIRM_ATTEMPTS)
+    )
+    gap = float(
+        interval_seconds
+        if interval_seconds is not None
+        else _CANCEL_CONFIRM_INTERVAL_SECONDS
+    )
+    statuses: Dict[str, str] = {}
+    for i in range(rounds):
+        poll = getattr(executor, "poll_broker_reports", None)
+        if callable(poll):
+            try:
+                await poll()
+            except Exception:
+                logger.warning(
+                    "撤单确认：轮询券商回报失败（用已有订单状态继续核对）",
+                    exc_info=True,
+                )
+        try:
+            docs = await executor.query_all_orders()
+        except Exception:
+            logger.warning("撤单确认：重新查询订单失败", exc_info=True)
+            docs = []
+        for doc in docs or []:
+            if not isinstance(doc, dict):
+                continue
+            oid = str(doc.get("order_id") or "")
+            if oid in idset:
+                statuses[oid] = str(doc.get("status") or "").strip().lower()
+        if all(statuses.get(oid) in _CANCEL_SETTLED_STATUSES for oid in idset):
+            break
+        if i < rounds - 1 and gap > 0:
+            await asyncio.sleep(gap)
+    return statuses
+
+
+def parse_available_cash(account: Any) -> Tuple[Optional[float], Optional[str]]:
+    """解析账户可用现金；失败返回 (None, 错误说明)。空 dict / 缺 cash 视为查询无效。"""
+    if not isinstance(account, dict) or not account:
+        return None, "账户资金查询失败（未取得有效账户信息），无法判断可用现金"
+    if "cash" not in account:
+        return None, "账户资金查询失败（缺少 cash 字段），无法判断可用现金"
+    try:
+        return float(account.get("cash") or 0.0), None
+    except (TypeError, ValueError):
+        return None, f"账户可用现金字段异常（{account.get('cash')!r}）"
+
+
+async def gate_cancels_before_next_action(
+    executor: Any,
+    *,
+    cancel_sent_ids: List[str],
+    cancel_failed_count: int,
+    blocked_action_label: str,
+) -> Tuple[Optional[str], List[str], Dict[str, str]]:
+    """撤单请求发出后的统一闸门：失败或未确认则返回 error 文案，禁止后续重挂/动用现金。
+
+    返回 (error_or_none, unconfirmed_ids, statuses_by_order_id)。
+    """
+    if cancel_failed_count > 0:
+        return (
+            f"撤单失败 {cancel_failed_count} 笔，旧委托仍可能在场，"
+            f"取消本轮{blocked_action_label}避免并发委托",
+            [],
+            {},
+        )
+    ids = [str(x) for x in (cancel_sent_ids or []) if str(x or "").strip()]
+    if not ids:
+        return None, [], {}
+    statuses = await confirm_order_cancels(executor, ids)
+    unconfirmed = [
+        oid for oid in ids if statuses.get(oid) not in _CANCEL_SETTLED_STATUSES
+    ]
+    if unconfirmed:
+        return (
+            f"撤单未确认 {len(unconfirmed)} 笔（仍可能有效），"
+            f"暂停{blocked_action_label}避免新旧委托并存：{unconfirmed[:5]}",
+            unconfirmed,
+            statuses,
+        )
+    return None, [], statuses
 
 
 def classify_submit(result: Any) -> str:

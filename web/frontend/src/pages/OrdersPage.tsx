@@ -20,7 +20,7 @@ import {
   message,
 } from 'antd'
 import { PlayCircleOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
-import type { ColumnsType, ColumnType } from 'antd/es/table'
+import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import { useNavigate } from 'react-router-dom'
 import { formatDateTime, shanghaiToday } from '../datetime'
@@ -155,11 +155,7 @@ function reconBadge(o: OrderRow) {
 // 展开行只预览最近 3 笔，完整 1:N 列表交给「查看全部」抽屉，避免展开行无限拉长。
 const PREVIEW_ROWS = 3
 
-// 主表「委托」组显示最近一笔委托的四个字段，完整台账走「查看全部」。
-function latestCommission(o: OrderRow): OrderCommission {
-  const cs = asArray<OrderCommission>(o.commissions)
-  return cs.length ? cs[cs.length - 1] : {}
-}
+// 主表只保留「委托台账 / 成交台账」入口，完整明细走「查看全部」抽屉。
 
 function ViewAllCell({ count, label, onClick }: {
   count: number
@@ -174,34 +170,6 @@ function ViewAllCell({ count, label, onClick }: {
       </Button>
     </Space>
   )
-}
-
-// 三个模块各一个主题色（与 index.css 的 .og-* 对应）：订单蓝 / 委托橙 / 成交紫。
-type GroupTone = 'order' | 'commission' | 'fill'
-
-function GroupTitle({ text }: { text: string }) {
-  return (
-    <span className="og-group-title">
-      {text}
-      <span className="og-group-badge">1:N</span>
-    </span>
-  )
-}
-
-// 给组内每个表头/单元格打上同一色调的类，首末列再加粗边框类，
-// 配合 CSS 形成「一组一个大颜色边框」的视觉效果。
-function withGroupTone(children: ColumnType<OrderRow>[], tone: GroupTone): ColumnType<OrderRow>[] {
-  const last = children.length - 1
-  const cellClass = (i: number) =>
-    `og-cell og-${tone}${i === 0 ? ' og-first' : ''}${i === last ? ' og-last' : ''}`
-  return children.map((col, i) => ({
-    ...col,
-    className: `${col.className ?? ''} ${cellClass(i)}`.trim(),
-    onCell: (record: OrderRow, index?: number) => ({
-      ...(col.onCell?.(record, index) ?? {}),
-      className: cellClass(i),
-    }),
-  }))
 }
 
 type DetailKind = 'orders' | 'commissions' | 'fills'
@@ -570,228 +538,151 @@ export default function OrdersPage() {
     }
   }, [])
 
-  // 分组表头把同一维度的字段收在一起：订单 / 委托 / 成交。
-  // 每组末尾都有「查看全部」入口（展开行只预览 3 笔，抽屉看完整 1:N）。
+  // 主表全部拍平为普通列，不再有分组表头/主题色；委托/成交只留台账入口，
+  // 点「查看全部」看完整明细（展开行只预览 3 笔）。
   const openDetail = (kind: DetailKind, record: OrderRow) => setDetailView({ kind, record })
   const columns: ColumnsType<OrderRow> = [
     {
       title: 'order_id',
       key: 'order_id',
       width: 168,
-      fixed: 'left',
       render: (_, o) => {
         const oid = dash(o.order_id ?? o.id)
         return (
           <Tooltip title={oid}>
-            <Text code copyable={{ text: oid }} ellipsis style={{ maxWidth: 148 }}>{oid}</Text>
+            <Text code ellipsis style={{ maxWidth: 148 }}>{oid}</Text>
           </Tooltip>
         )
       },
     },
     {
-      title: <GroupTitle text="订单" />,
-      key: 'order_group',
-      className: 'og-head-cell og-order og-first',
-      children: withGroupTone([
-        {
-          // 代码 + 名称合并成一列：两列并排占宽度，名称多数为空或就是代码本身。
-          title: '标的',
-          key: 'code',
-          width: 130,
-          render: (_, o) => {
-            const code = String(o.stock_code ?? o.code ?? o.broker_code ?? '')
-            const name = String(o.stock_name ?? o.name ?? '').trim()
-            return (
-              <Space direction="vertical" size={0}>
-                <Text code>{code || '—'}</Text>
-                {name && name !== code && <Text type="secondary" style={{ fontSize: 12 }}>{name}</Text>}
-              </Space>
-            )
-          },
-        },
-        { title: '方向', key: 'direction', width: 80, render: (_, o) => dash(o.side ?? o.direction) },
-        {
-          // 环境单独占一列意义不大，收成状态列的小字副文本；盘后对账标签、
-          // 拒单/拦截原因也挂在这一列，避免新增盘后才有值的空列。
-          title: '状态',
-          key: 'status',
-          width: 150,
-          render: (_, o) => {
-            const env = o.env ?? o.account_type ?? o.mode
-            const badge = reconBadge(o)
-            const reject = String(o.reject_reason || '').trim()
-            const block = String(o.limit_block_reason || '').trim()
-            const reconHint = badge
-              ? [
-                  `18:00 盘后对账：${badge.text.slice(3)}`,
-                  block ? `拦截原因：${block}` : '',
-                  o.reconciled_at ? `回写时间：${fmtTime(o.reconciled_at)}` : '',
-                ].filter(Boolean).join(' · ')
-              : ''
-            return (
-              <Space direction="vertical" size={0}>
-                <Space size={4} wrap>
-                  <Tooltip title={reject ? `拒单原因：${reject}` : undefined}>
-                    <Tag>{dash(o.status)}</Tag>
-                  </Tooltip>
-                  {badge && <Tooltip title={reconHint}><Tag color={badge.color}>{badge.text}</Tag></Tooltip>}
-                </Space>
-                {env != null && env !== '' && <Text type="secondary" style={{ fontSize: 12 }}>{dash(env)}</Text>}
-                {!badge && block && <Text type="secondary" style={{ fontSize: 12 }} ellipsis>{block}</Text>}
-              </Space>
-            )
-          },
-        },
-        {
-          // 交易日/代码/权重在筛选条件和展开行的 Descriptions 里都有，
-          // 主表只留对照结论 + 跳影子账的入口，避免同一串信息出现三次。
-          title: '影子账对照',
-          key: 'shadow',
-          width: 140,
-          render: (_, o) => {
-            const ref = asRecord(o.shadow_ref) as unknown as ShadowRef
-            const badge = SHADOW_MATCH[ref.match || 'none'] ?? SHADOW_MATCH.none
-            const date = ref.trade_date || String(o.trade_date || '')
-            return (
-              <Space direction="vertical" size={0}>
-                <Tooltip title={badge.hint}><Tag color={badge.color}>{badge.text}</Tag></Tooltip>
-                {ref.match === 'matched' && date && (
-                  <Button
-                    type="link"
-                    size="small"
-                    style={{ padding: 0, height: 'auto' }}
-                    onClick={() => navigate(`/trade/shadow?trade_date=${encodeURIComponent(date)}&code=${encodeURIComponent(String(ref.code || ''))}`)}
-                  >
-                    查看影子账
-                  </Button>
-                )}
-              </Space>
-            )
-          },
-        },
-        { title: '订单生成时间', key: 'created_at', width: 175, render: (_, o) => <Text type="secondary">{fmtTime(o.created_at)}</Text> },
-        {
-          title: '关联订单',
-          key: 'related_orders',
-          width: 120,
-          render: (_, o) => (
-            <ViewAllCell
-              count={relatedOrdersOf(o, items).length}
-              label="同组"
-              onClick={() => openDetail('orders', o)}
-            />
-          ),
-        },
-      ], 'order'),
+      // 代码 + 名称合并成一列：两列并排占宽度，名称多数为空或就是代码本身。
+      title: '标的',
+      key: 'code',
+      width: 130,
+      render: (_, o) => {
+        const code = String(o.stock_code ?? o.code ?? o.broker_code ?? '')
+        const name = String(o.stock_name ?? o.name ?? '').trim()
+        return (
+          <Space direction="vertical" size={0}>
+            <Text code>{code || '—'}</Text>
+            {name && name !== code && <Text type="secondary" style={{ fontSize: 12 }}>{name}</Text>}
+          </Space>
+        )
+      },
     },
     {
-      title: <GroupTitle text="委托" />,
-      key: 'commission_group',
-      className: 'og-head-cell og-commission',
-      children: withGroupTone([
-        {
-          title: '委托数量',
-          key: 'commission_volume',
-          width: 110,
-          render: (_, o) => {
-            const v = num(latestCommission(o).volume) ?? num(o.volume) ?? num(o.qty) ?? num(o.quantity)
-            return v === null ? '—' : fmtNum(v, 0)
-          },
-        },
-        {
-          title: '委托价格',
-          key: 'commission_price',
-          width: 110,
-          render: (_, o) => {
-            const p = num(latestCommission(o).price) ?? num(o.price) ?? num(o.filled_price)
-            return p === null ? '—' : p.toFixed(3)
-          },
-        },
-        {
-          title: '委托金额',
-          key: 'commission_amount',
-          width: 130,
-          render: (_, o) => {
-            const c = latestCommission(o)
-            const p = num(c.price) ?? num(o.price) ?? num(o.filled_price)
-            const v = num(c.volume) ?? num(o.volume) ?? num(o.qty) ?? num(o.quantity)
-            return p === null || v === null ? '—' : fmtNum(p * v)
-          },
-        },
-        {
-          // 外层是「最近一笔委托」的提交时间，内层「委托提交时间」才是逐笔台账自己的时间。
-          title: '最后提交时间',
-          key: 'submitted_at',
-          width: 175,
-          render: (_, o) => <Text type="secondary">{fmtTime(o.submitted_at)}</Text>,
-        },
-        {
-          title: '委托台账',
-          key: 'commission_all',
-          width: 120,
-          render: (_, o) => (
-            <ViewAllCell
-              count={asArray(o.commissions).length}
-              label="共"
-              onClick={() => openDetail('commissions', o)}
-            />
-          ),
-        },
-      ], 'commission'),
+      title: '数量',
+      key: 'volume',
+      width: 100,
+      align: 'right',
+      render: (_, o) => fmtNum(num(o.volume) ?? num(o.qty) ?? num(o.quantity), 0),
     },
     {
-      title: <GroupTitle text="成交" />,
-      key: 'fill_group',
-      className: 'og-head-cell og-fill og-last',
-      children: withGroupTone([
-        {
-          title: '成交数量',
-          key: 'filled_volume',
-          width: 105,
-          // 分母 = 订单目标量，和「委托数量」几乎总是同一个值，去掉避免重复。
-          render: (_, o) => (num(o.filled_volume) === null ? '—' : fmtNum(o.filled_volume, 0)),
-        },
-        {
-          title: '成交价格',
-          key: 'avg_fill_price',
-          width: 110,
-          render: (_, o) => <Tooltip title="按逐笔成交金额/成交量计算的加权均价">{fmtPrice(o.avg_fill_price)}</Tooltip>,
-        },
-        {
-          title: '成交金额',
-          key: 'filled_amount',
-          width: 130,
-          render: (_, o) => (num(o.filled_amount) === null ? '—' : `¥${fmtNum(o.filled_amount)}`),
-        },
-        {
-          // 只显示最后一笔成交时间；首次成交时间收进 Tooltip，逐笔时间在成交明细抽屉里。
-          title: '最后成交时间',
-          key: 'fill_time',
-          width: 190,
-          render: (_, o) => {
-            const first = fmtTime(o.first_fill_at)
-            const last = fmtTime(o.last_fill_at)
-            if (last === '—') return <Text type="secondary">—</Text>
-            return (
-              <Tooltip title={first !== '—' && first !== last ? `首次成交 ${first}` : undefined}>
-                <Text type="secondary">{last}</Text>
+      title: <Tooltip title="订单生成时（9:15 按影子账快照）的参考价；历史订单按信号交易日收盘价回填，报单成功后以委托价为准">价格</Tooltip>,
+      key: 'price',
+      width: 100,
+      align: 'right',
+      render: (_, o) => fmtPrice(num(o.price)),
+    },
+    {
+      title: <Tooltip title="数量 × 价格（订单快照金额）">总金额</Tooltip>,
+      key: 'amount',
+      width: 130,
+      align: 'right',
+      render: (_, o) => {
+        const stored = num(o.amount)
+        const p = num(o.price)
+        const v = num(o.volume) ?? num(o.qty) ?? num(o.quantity)
+        const amount = stored ?? (p !== null && v !== null ? p * v : null)
+        return amount === null ? '—' : `¥${fmtNum(amount)}`
+      },
+    },
+    { title: '方向', key: 'direction', width: 80, render: (_, o) => dash(o.side ?? o.direction) },
+    {
+      // 环境单独占一列意义不大，收成状态列的小字副文本；盘后对账标签、
+      // 拒单/拦截原因也挂在这一列，避免新增盘后才有值的空列。
+      title: '状态',
+      key: 'status',
+      width: 150,
+      render: (_, o) => {
+        const env = o.env ?? o.account_type ?? o.mode
+        const badge = reconBadge(o)
+        const reject = String(o.reject_reason || '').trim()
+        const block = String(o.limit_block_reason || '').trim()
+        const reconHint = badge
+          ? [
+              `18:00 盘后对账：${badge.text.slice(3)}`,
+              block ? `拦截原因：${block}` : '',
+              o.reconciled_at ? `回写时间：${fmtTime(o.reconciled_at)}` : '',
+            ].filter(Boolean).join(' · ')
+          : ''
+        return (
+          <Space direction="vertical" size={0}>
+            <Space size={4} wrap>
+              <Tooltip title={reject ? `拒单原因：${reject}` : undefined}>
+                <Tag>{dash(o.status)}</Tag>
               </Tooltip>
-            )
-          },
-        },
-        {
-          title: '成交台账',
-          key: 'fill_all',
-          width: 120,
-          render: (_, o) => (
-            <ViewAllCell
-              count={asArray(o.fills).length}
-              label="共"
-              onClick={() => openDetail('fills', o)}
-            />
-          ),
-        },
-      ], 'fill'),
+              {badge && <Tooltip title={reconHint}><Tag color={badge.color}>{badge.text}</Tag></Tooltip>}
+            </Space>
+            {env != null && env !== '' && <Text type="secondary" style={{ fontSize: 12 }}>{dash(env)}</Text>}
+            {!badge && block && <Text type="secondary" style={{ fontSize: 12 }} ellipsis>{block}</Text>}
+          </Space>
+        )
+      },
+    },
+    { title: '订单生成时间', key: 'created_at', width: 175, render: (_, o) => <Text type="secondary">{fmtTime(o.created_at)}</Text> },
+    {
+      // 交易日/代码/权重在筛选条件和展开行的 Descriptions 里都有，
+      // 主表只留对照结论 + 跳影子账的入口，避免同一串信息出现三次。
+      title: '影子账对照',
+      key: 'shadow',
+      width: 140,
+      render: (_, o) => {
+        const ref = asRecord(o.shadow_ref) as unknown as ShadowRef
+        const badge = SHADOW_MATCH[ref.match || 'none'] ?? SHADOW_MATCH.none
+        const date = ref.trade_date || String(o.trade_date || '')
+        return (
+          <Space direction="vertical" size={0}>
+            <Tooltip title={badge.hint}><Tag color={badge.color}>{badge.text}</Tag></Tooltip>
+            {ref.match === 'matched' && date && (
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto' }}
+                onClick={() => navigate(`/trade/shadow?trade_date=${encodeURIComponent(date)}&code=${encodeURIComponent(String(ref.code || ''))}`)}
+              >
+                查看影子账
+              </Button>
+            )}
+          </Space>
+        )
+      },
+    },
+
+    {
+      title: '委托台账',
+      key: 'commission_all',
+      width: 120,
+      render: (_, o) => (
+        <ViewAllCell
+          count={asArray(o.commissions).length}
+          label="共"
+          onClick={() => openDetail('commissions', o)}
+        />
+      ),
+    },
+    {
+      title: '成交台账',
+      key: 'fill_all',
+      width: 120,
+      render: (_, o) => (
+        <ViewAllCell
+          count={asArray(o.fills).length}
+          label="共"
+          onClick={() => openDetail('fills', o)}
+        />
+      ),
     },
   ]
 
@@ -937,15 +828,15 @@ export default function OrdersPage() {
           </Form.Item>
         </Form>
         <Table
-          className="orders-group-table"
           rowKey="id"
           loading={loading}
           columns={columns}
           dataSource={items}
-          // 叶子列宽合计：order_id 168 + 订单 795 + 委托 645 + 成交 655 = 2263。
-          // 以前 x=1900 小于列宽总和，列被压缩导致 order_id 看不见；固定列宽后
-          // 横向滚动即可，order_id 还额外 fixed 在左侧。
-          scroll={{ x: 2263 }}
+          // 列宽合计：order_id 168 + 标的 130 + 数量 100 + 价格 100 + 总金额 130
+          // + 方向 80 + 状态 150 + 影子账对照 140 + 订单生成时间 175
+          // + 委托台账 120 + 成交台账 120 = 1413。
+          // 横向滚动即可，各列都不固定。
+          scroll={{ x: 1413 }}
           expandable={{
             expandedRowRender: (o) => (
               <OrderDetail

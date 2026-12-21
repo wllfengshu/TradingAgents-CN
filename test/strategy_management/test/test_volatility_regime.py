@@ -15,10 +15,14 @@ def test_classify_three_tiers():
     assert classify_volatility_regime(0.7, low_max=0.5, high_min=0.7) == VOL_REGIME_HIGH
 
 
-def test_risk_scale_only_high_tier():
-    brake = {"high_regime_scale": 0.5}
+def test_risk_scale_three_tiers():
+    brake = {
+        "low_regime_scale": 1.0,
+        "normal_regime_scale": 0.8,
+        "high_regime_scale": 0.5,
+    }
     assert risk_scale_for_volatility_regime(VOL_REGIME_LOW, brake) == 1.0
-    assert risk_scale_for_volatility_regime(VOL_REGIME_NORMAL, brake) == 1.0
+    assert risk_scale_for_volatility_regime(VOL_REGIME_NORMAL, brake) == 0.8
     assert risk_scale_for_volatility_regime(VOL_REGIME_HIGH, brake) == 0.5
 
 

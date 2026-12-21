@@ -15,7 +15,7 @@ import {
 } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { api, type ReconciliationDoc, type ReconciliationOrderItem } from '../api'
+import { api, type OrderRow, type ReconciliationDoc } from '../api'
 import { formatDateTime } from '../datetime'
 
 const { Text, Paragraph } = Typography
@@ -30,7 +30,8 @@ type UnfilledRow = {
   price?: number
   reject_reason?: string
 }
-type OrderItemRow = ReconciliationOrderItem
+// 当日订单改为实时查订单表，行类型与订单列表一致。
+type OrderItemRow = OrderRow
 
 function rec(value: unknown): Dict {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Dict) : {}
@@ -182,12 +183,29 @@ function Body({ doc }: { doc: ReconciliationDoc }) {
   const shadow = rec(doc.shadow)
   const limits = rec(doc.limit_blocks)
   const recon = rec(doc.order_reconciliation)
+
+  // 逐笔委托明细实时取自订单表：日结文档只保留 orders 汇总，不再固化 items。
+  // 按 trade_date 查，切换交易日时重新拉取；订单表状态会被持续回写，实时数据才准。
+  const [liveOrders, setLiveOrders] = useState<OrderRow[]>([])
+  const [ordersLoading, setOrdersLoading] = useState(false)
+  useEffect(() => {
+    const day = doc.trade_date
+    if (!day) return
+    let cancelled = false
+    setOrdersLoading(true)
+    api.listOrders({ trade_date: day, limit: 500 })
+      .then((res) => { if (!cancelled) setLiveOrders(res.items || []) })
+      .catch(() => { if (!cancelled) setLiveOrders([]) })
+      .finally(() => { if (!cancelled) setOrdersLoading(false) })
+    return () => { cancelled = true }
+  }, [doc.trade_date])
+
   const risk = analysis.risk_level
     ? (RISK[String(analysis.risk_level)] ?? { color: 'default', text: str(analysis.risk_level) })
     : { color: 'default', text: 'AI 未分析' }
   const diffRows = arr<DiffRow>(tracking.rows)
   const unfilled = arr<UnfilledRow>(doc.orders_unfilled_or_failed)
-  const orderItems = arr<OrderItemRow>(orders.items)
+  const orderItems = liveOrders
   const issues = arr<string>(analysis.issues)
   const failed = String(doc.status || '').toLowerCase() === 'error'
   const degraded = failed ? null : degradedReason(doc)
@@ -261,17 +279,18 @@ function Body({ doc }: { doc: ReconciliationDoc }) {
 
       <div>
         <Space style={{ marginBottom: 8 }}>
-          <Text strong>当日委托明细</Text>
-          <Text type="secondary">{orderItems.length} 笔 · 与影子账目标对照</Text>
+          <Text strong>订单</Text>
+          <Text type="secondary">{orderItems.length} 笔 · 实时取自订单表，与影子账目标对照</Text>
         </Space>
         <Table
-          rowKey={(r, i) => String(r.order_id ?? i)}
+          rowKey={(r, i) => String(r.order_id ?? r.id ?? i)}
           size="small"
           pagination={false}
+          loading={ordersLoading}
           columns={ORDER_ITEM_COLUMNS}
           dataSource={orderItems}
           scroll={{ x: 'max-content' }}
-          locale={{ emptyText: '当日无逐笔委托明细（含补跑 created 单）' }}
+          locale={{ emptyText: '当日无委托记录（订单表实时查询）' }}
         />
       </div>
 
@@ -385,7 +404,7 @@ export default function ReconciliationCard() {
             style={{ width: 170 }}
             loading={loading}
             options={days.map((d) => ({
-              label: `${d.trade_date}${d.analysis?.risk_level ? ` · ${RISK[d.analysis.risk_level]?.text ?? d.analysis.risk_level}` : ''}`,
+              label: `${d.trade_date}`,
               value: d.trade_date,
             }))}
             onChange={(v) => void selectDay(v)}

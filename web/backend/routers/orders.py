@@ -331,7 +331,15 @@ async def execute_orders(body: ExecuteOrdersRequest):
             prefer_precomputed=body.prefer_precomputed,
         )
         execution = result.get("execution") or {}
-        job_store.log(job.id, f"status={execution.get('status')}")
+        exec_status = str(execution.get("status") or "")
+        job_store.log(job.id, f"status={exec_status}")
+        # 2026-12-21 修复（4）：管道返回 failed/no_target 等业务失败时不会抛异常，
+        # job_store 一律记 ok，手动「立即下单」失败也显示成功。这里显式抛错让
+        # 任务收口为 error 并带上管道错误文案（partial 等推迟类结果仍算已受理）。
+        if exec_status not in ("success", "partial", "no_orders"):
+            raise RuntimeError(
+                str(execution.get("error") or f"下单执行失败 status={exec_status or 'unknown'}")
+            )[:400]
         return result
 
     job = await job_store.run(

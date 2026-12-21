@@ -238,20 +238,22 @@ def test_build_reconciliation_doc_merges_sources_without_bulk_items():
     assert "极长 prompt" not in body
 
 
-def test_build_reconciliation_doc_keeps_order_items():
-    """逐笔委托明细要进对账文档（与影子账逐代码表对称），供页面逐笔核对。"""
+def test_build_reconciliation_doc_drops_order_items_keeps_summary():
+    """逐笔委托明细不进对账文档（订单表是权威源），但 orders 汇总要保留。"""
     items = [
         {"order_id": "20261217-511090-S", "stock_code": "511090", "direction": "sell",
          "volume": 2900, "price": None, "status": "created"},
         {"order_id": "20261217-511260-B", "stock_code": "511260", "direction": "buy",
          "volume": 2600, "price": None, "status": "created"},
     ]
-    summary = {"orders": {"total": 2, "by_status": {"created": 2}, "items": items},
+    summary = {"orders": {"total": 2, "by_status": {"created": 2},
+                          "by_direction": {"sell": 1, "buy": 1}, "items": items},
                "shadow_tracking": {"rows": []}}
     doc = daily.build_reconciliation_doc("2026-12-17", summary=summary)
-    assert doc["orders"]["items"] == items
-    assert [i["order_id"] for i in doc["orders"]["items"]] == [
-        "20261217-511090-S", "20261217-511260-B"]
+    assert "items" not in doc["orders"], "逐笔明细不应再写入日结文档"
+    assert doc["orders"]["total"] == 2
+    assert doc["orders"]["by_status"] == {"created": 2}
+    assert doc["orders"]["by_direction"] == {"sell": 1, "buy": 1}
 
 
 def test_build_reconciliation_doc_handles_empty_inputs():

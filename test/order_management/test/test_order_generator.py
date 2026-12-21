@@ -31,6 +31,10 @@ def test_weight_to_lots_from_real_holdings(target_holdings, real_price_map, init
         w = float(target_holdings.loc[target_holdings["code"].astype(str) == o.stock_code, "weight"].iloc[0])
         expected = int((initial_capital * w) / px) // 100 * 100
         assert o.volume == expected
+        # 订单落库前就带上生成时的快照价，供订单列表展示；提交阶段再按
+        # 集合竞价/涨跌停策略重定价，不影响这里记录的快照。
+        assert o.price == px
+        assert o.to_dict()["price"] == px
 
 
 def test_generate_orders_logs_each_order_detail(

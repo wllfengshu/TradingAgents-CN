@@ -40,6 +40,12 @@ class Order:
         self.updated_at = now_str
 
     def to_dict(self) -> Dict:
+        # 总金额 = 数量 × 快照价；缺价时留 None（页面显示「—」，不伪造金额）。
+        # 报单阶段若按集合竞价/涨跌停重定价，broker 会另行 $set price，
+        # 这里记录的是订单生成那一刻的快照金额。
+        amount = None
+        if self.price is not None and self.volume:
+            amount = round(float(self.volume) * float(self.price), 2)
         return {
             'order_id': self.order_id,
             'stock_code': self.stock_code,
@@ -47,6 +53,7 @@ class Order:
             'volume': self.volume,
             'price_type': self.price_type,
             'price': self.price,
+            'amount': amount,
             'source': self.source,
             'status': self.status,
             'filled_volume': self.filled_volume,

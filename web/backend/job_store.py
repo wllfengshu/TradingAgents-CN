@@ -140,6 +140,7 @@ class JobStore:
         isolated: bool = False,
         params: Optional[Dict[str, Any]] = None,
         wait: bool = False,
+        on_finally: Optional[Callable[[Job], Any]] = None,
     ) -> Job:
         """提交后台任务。
 
@@ -155,46 +156,67 @@ class JobStore:
             await self._prune_scheduled(kind)
 
         async def _runner() -> None:
-            if job.abort_requested:
-                await self._persist(job)
-                return
-            # 非隔离：立刻 running。隔离：等锁期间保持 queued，获锁后再标 running。
-            if not isolated:
-                job.status = "running"
-                await self._persist(job)
-            else:
-                job.logs.append(f"排队等待并发名额（最多 {ISOLATED_MAX_CONCURRENCY} 个）…")
-                await self._persist(job)
             try:
-                if isolated:
-                    job.result = await asyncio.to_thread(
-                        self._run_isolated, job, coro_factory
-                    )
-                else:
-                    token = job_context.set_current_job_id(job.id)
-                    try:
-                        ensure_job_log_handler()
-                        self.raise_if_aborted(job.id)
-                        job.result = await coro_factory(job)
-                    finally:
-                        job_context.reset_current_job_id(token)
                 if job.abort_requested:
+                    # 2026-12-21 修复（5）：排队中就被终止时旧逻辑直接 return，
+                    # 任务永久停在 queued（无 error/无 finished_at）；这里正常收口。
                     job.status = "error"
                     job.message = "已手动终止"
+                    job.finished_at = job.finished_at or datetime.now(timezone.utc).isoformat()
+                    await self._persist(job)
+                    return
+                # 非隔离：立刻 running。隔离：等锁期间保持 queued，获锁后再标 running。
+                if not isolated:
+                    job.status = "running"
+                    await self._persist(job)
                 else:
-                    job.status = "ok"
-                    job.message = job.message or "完成"
-            except Exception as e:
-                if job.abort_requested or "已手动终止" in str(e):
-                    job.status = "error"
-                    job.message = "已手动终止"
-                else:
-                    job.status = "error"
-                    job.message = str(e)
-                    job.logs.append(traceback.format_exc())
+                    job.logs.append(f"排队等待并发名额（最多 {ISOLATED_MAX_CONCURRENCY} 个）…")
+                    await self._persist(job)
+                try:
+                    if isolated:
+                        job.result = await asyncio.to_thread(
+                            self._run_isolated, job, coro_factory
+                        )
+                    else:
+                        token = job_context.set_current_job_id(job.id)
+                        try:
+                            ensure_job_log_handler()
+                            self.raise_if_aborted(job.id)
+                            job.result = await coro_factory(job)
+                        finally:
+                            job_context.reset_current_job_id(token)
+                    if job.abort_requested:
+                        job.status = "error"
+                        job.message = "已手动终止"
+                    else:
+                        from web.backend.job_result import interpret_job_result
+
+                        st, msg = interpret_job_result(job.result)
+                        job.status = st
+                        job.message = (
+                            msg if st == "error" else (job.message or msg)
+                        )
+                except Exception as e:
+                    if job.abort_requested or "已手动终止" in str(e):
+                        job.status = "error"
+                        job.message = "已手动终止"
+                    else:
+                        job.status = "error"
+                        job.message = str(e)
+                        job.logs.append(traceback.format_exc())
+                finally:
+                    job.finished_at = job.finished_at or datetime.now(timezone.utc).isoformat()
+                    await self._persist(job)
             finally:
-                job.finished_at = job.finished_at or datetime.now(timezone.utc).isoformat()
-                await self._persist(job)
+                # 不管 runner 是否真正进入 coro（排队中被终止时不会调用 _run），
+                # 都要执行清理回调（调度器占位释放等），避免占位泄漏到超时自愈。
+                if on_finally is not None:
+                    try:
+                        res = on_finally(job)
+                        if hasattr(res, "__await__"):
+                            await res
+                    except Exception:
+                        logger.exception("job on_finally 清理回调失败")
 
         if wait:
             await _runner()
@@ -222,7 +244,7 @@ class JobStore:
 
             await upsert_job(job)
         except Exception as e:
-            logger.debug("job persist skip: %s", e)
+            logger.warning("job 状态写库失败（进程内任务仍有效）: %s", e)
 
     @staticmethod
     def _acquire_isolated_slot(job: Job) -> None:

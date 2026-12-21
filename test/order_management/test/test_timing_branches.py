@@ -228,3 +228,21 @@ async def test_new_sell_still_waits_for_settlement():
     report = await strat.execute_with_strategy([sell, buy], stub, strategy="twap_buy")
     assert report["submitted"] == 2
     assert stub.poll_count == 2
+
+
+@pytest.mark.asyncio
+async def test_twap_buy_cash_shortage_deferred_flag_for_resubmit():
+    """2026-12-21 修复：补发买单路径只有买单腿，现金不足应记 deferred（等待回款），
+    而不是记 failed/error 当硬失败处理。"""
+    strat = ExecutionStrategy(
+        twap_slices=1, twap_interval_seconds=0, settle_poll_rounds=0,
+        cash_shortage_deferred=True,
+    )
+    buy = Order("b1", "603201", "buy", 100, price_type="limit", price=15.0)
+    stub = _SettleTrackingExec(cash_after_settle=1000.0)
+    report = await strat.execute_with_strategy([buy], stub, strategy="twap_buy")
+    assert report["submitted"] == 0
+    assert report["deferred"] == 1
+    assert report["failed"] == 0
+    assert any("推迟" in d for d in report["failure_details"])
+    assert stub.submitted == []

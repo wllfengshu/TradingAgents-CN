@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -195,17 +196,28 @@ def classify_volatility_regime(
     return VOL_REGIME_HIGH
 
 
+def _clamp_regime_scale(raw: Any, default: float) -> float:
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except (TypeError, ValueError):
+        return max(0.0, min(1.0, float(default)))
+
+
 def risk_scale_for_volatility_regime(
     regime: str, brake: Optional[Dict[str, Any]] = None
 ) -> float:
-    """三档风险仓系数：仅高波档缩仓，系数取自 high_regime_scale（默认 0.5）。"""
+    """三档风险仓系数（股票+行业 ETF 整体缩放，低波/常态/高波各一档）。
+
+    默认：低波档 1.0、常态 0.8、高波 0.5；由 book_regime.volatility_brake 的
+    low_regime_scale / normal_regime_scale / high_regime_scale 覆盖。
+    """
     brake = brake or {}
-    if str(regime or "").lower() == VOL_REGIME_HIGH:
-        try:
-            return max(0.0, min(1.0, float(brake.get("high_regime_scale", 0.5))))
-        except (TypeError, ValueError):
-            return 0.5
-    return 1.0
+    key = str(regime or "").lower()
+    if key == VOL_REGIME_HIGH:
+        return _clamp_regime_scale(brake.get("high_regime_scale"), 0.5)
+    if key == VOL_REGIME_NORMAL:
+        return _clamp_regime_scale(brake.get("normal_regime_scale"), 0.8)
+    return _clamp_regime_scale(brake.get("low_regime_scale"), 1.0)
 
 
 
@@ -223,7 +235,17 @@ def replay_volatility_brake(
     closes: Optional[Sequence[float]],
     brake: Dict[str, Any],
 ) -> List[Optional[VolatilityDaySnapshot]]:
-    """一次 O(n) 重放：每个可算分位的交易日得到确认后档位（检测脚本用，避免按日重复重放）。"""
+    """一次重放：每个可算分位的交易日得到确认后档位（检测脚本用，避免按日重复重放）。
+
+    2026-12-21 性能修复：原实现每天调用 vol_percentile(series[:end+1])，
+    而 vol_percentile 内部又重算最近 lookback 个 vol_window 日波动，整体
+    O(n * lookback * vol_window)。6055 个交易日重放一次要 10s+，影子账页
+    按 6 份快照逐日重算就要 60s+，把 Web 事件循环堵死。
+
+    这里把「每日滚动年化波动」预计算一次，再用滑动窗口维护最近 lookback
+    个有效波动值；结果与逐日调用 vol_percentile 完全一致（含零/负价跳过、
+    有效值不足返回 None 的边界），只是把重复计算消掉。
+    """
     from zstock.strategy_management.sentiment import apply_confirm_days
 
     series = list(closes or [])
@@ -238,10 +260,33 @@ def replay_volatility_brake(
     state = VOL_REGIME_NORMAL
     count = 0
     min_end = max(vol_window + 1, 2)
-    for end in range(min_end, n):
-        percentile = vol_percentile(series[: end + 1], vol_window=vol_window, lookback=lookback)
-        if percentile is None:
+
+    # daily_vol[d] 对应原 vol_percentile 里 end2=d+1 的那一个滚动窗口。
+    daily_vol: Dict[int, float] = {}
+    for d in range(vol_window - 1, n):
+        window = series[d - vol_window + 1 : d + 1]
+        rets = [
+            window[k] / window[k - 1] - 1.0
+            for k in range(1, len(window))
+            if window[k - 1] > 0
+        ]
+        if len(rets) >= 2:
+            daily_vol[d] = annual_vol(rets)
+
+    recent: deque[Tuple[int, float]] = deque()
+    for end in range(vol_window - 1, n):
+        vol = daily_vol.get(end)
+        if vol is not None:
+            recent.append((end, vol))
+        lo = max(vol_window - 1, end - lookback)
+        while recent and recent[0][0] < lo:
+            recent.popleft()
+        # 原实现从 min_end 才开始算分位；前面的日子只用来预热滑动窗口。
+        if end < min_end or len(recent) < 2:
             continue
+        latest = recent[-1][1]
+        rank = sum(1 for _, v in recent if v <= latest)
+        percentile = rank / float(len(recent))
         raw = classify_volatility_regime(percentile, low_max=low_max, high_min=high_min)
         if confirm <= 1:
             state, count = raw, 0
@@ -605,15 +650,25 @@ def _date_before(trade_date: str, days: int = 1) -> str:
     return (td - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
-def _filter_through_exclusive(df: pd.DataFrame, trade_date: str) -> pd.DataFrame:
+def _filter_through(
+    df: pd.DataFrame, trade_date: str, *, include_trade_date: bool = False
+) -> pd.DataFrame:
+    """按日期截断行情：默认不含 trade_date 当日（盘中只看昨日及以前），
+    include_trade_date=True 时含当日（夜跑按当日收盘算次日目标用）。"""
     if df is None or df.empty:
         return pd.DataFrame()
     out = df.copy()
     if "trade_date" not in out.columns:
         return out
     out["trade_date"] = out["trade_date"].astype(str).map(normalize_date)
-    end_exclusive = normalize_date(trade_date)
-    return out[out["trade_date"] < end_exclusive].sort_values("trade_date")
+    cutoff = normalize_date(trade_date)
+    if include_trade_date:
+        return out[out["trade_date"] <= cutoff].sort_values("trade_date")
+    return out[out["trade_date"] < cutoff].sort_values("trade_date")
+
+
+def _filter_through_exclusive(df: pd.DataFrame, trade_date: str) -> pd.DataFrame:
+    return _filter_through(df, trade_date, include_trade_date=False)
 
 
 def build_index_bars(index_df: pd.DataFrame) -> List[dict]:
@@ -648,8 +703,13 @@ def build_index_bars(index_df: pd.DataFrame) -> List[dict]:
     return rows
 
 
-def build_asset_closes(ohlcv_map: Dict[str, pd.DataFrame], trade_date: str) -> Dict[str, List[float]]:
-    """各 BOOK 代码的收盘价序列（不含 trade_date 当日）。"""
+def build_asset_closes(
+    ohlcv_map: Dict[str, pd.DataFrame],
+    trade_date: str,
+    *,
+    include_trade_date: bool = False,
+) -> Dict[str, List[float]]:
+    """各 BOOK 代码的收盘价序列（默认不含 trade_date 当日）。"""
     out: Dict[str, List[float]] = {}
     for code in BOOK_OHLCV_CODES:
         code_s = normalize_code(code)
@@ -658,7 +718,7 @@ def build_asset_closes(ohlcv_map: Dict[str, pd.DataFrame], trade_date: str) -> D
             df = ohlcv_map.get(code)
         if df is None or df.empty:
             continue
-        hist = _filter_through_exclusive(df, trade_date)
+        hist = _filter_through(df, trade_date, include_trade_date=include_trade_date)
         if hist.empty or "close" not in hist.columns:
             continue
         closes: List[float] = []
@@ -677,6 +737,8 @@ def build_asset_closes(ohlcv_map: Dict[str, pd.DataFrame], trade_date: str) -> D
 def compose_book_inputs(
     trade_date: str,
     ohlcv_map: Dict[str, pd.DataFrame],
+    *,
+    include_trade_date: bool = False,
 ) -> BookMarketInputs:
     td = normalize_date(trade_date)
     index_key = normalize_code(INDEX_CODE)
@@ -685,10 +747,12 @@ def compose_book_inputs(
         index_df = ohlcv_map.get(INDEX_CODE)
     if index_df is None:
         index_df = pd.DataFrame()
-    index_df = _filter_through_exclusive(index_df, td)
+    index_df = _filter_through(index_df, td, include_trade_date=include_trade_date)
     index_bars = build_index_bars(index_df)
     index_closes = [float(r["close"]) for r in index_bars]
-    asset_closes = build_asset_closes(ohlcv_map, td)
+    asset_closes = build_asset_closes(
+        ohlcv_map, td, include_trade_date=include_trade_date
+    )
     return BookMarketInputs(
         trade_date=td,
         index_bars=index_bars,
@@ -701,8 +765,13 @@ async def load_book_market_inputs(
     trade_date: str,
     *,
     lookback_calendar_days: int = _LOOKBACK_CALENDAR_DAYS,
+    include_trade_date: bool = False,
 ) -> BookMarketInputs:
-    """从 DataQueryService 加载 Book 所需 OHLCV。"""
+    """从 DataQueryService 加载 Book 所需 OHLCV。
+
+    include_trade_date=True 时包含 trade_date 当日收盘（夜跑按当日收盘算
+    下一交易日目标用；盘中实盘/盘前仍默认排除当日）。
+    """
     from zstock.data_management.query_service import get_data_query_service
 
     td = normalize_date(trade_date)
@@ -720,7 +789,9 @@ async def load_book_market_inputs(
         normalized[normalize_code(code)] = df
     if not normalized:
         logger.warning("Book 行情为空: trade_date=%s", td)
-    return compose_book_inputs(td, normalized)
+    return compose_book_inputs(
+        td, normalized, include_trade_date=include_trade_date
+    )
 
 
 def positions_to_weights_frame(
@@ -774,11 +845,6 @@ def positions_to_weights_frame(
     if not rows:
         return pd.DataFrame(columns=["code", "weight", "score", "entry_price"])
     return pd.DataFrame(rows)
-
-
-def book_enabled(cfg: Dict[str, Any]) -> bool:
-    book = (cfg or {}).get("book_regime") or {}
-    return bool(book.get("enabled", False))
 
 
 def book_result(

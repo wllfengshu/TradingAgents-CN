@@ -258,7 +258,7 @@ class QMTUtil:
                 except (TypeError, ValueError):
                     pre_close = 0.0
                 ratio = limit_ratio(original)
-                computed = limit_price(pre_close, ratio, up=True) if pre_close > 0 else float("nan")
+                computed = limit_price(pre_close, ratio, up=True, code=original) if pre_close > 0 else float("nan")
                 high_limit = computed if computed == computed else 0.0  # nan 兜底为 0
             if raw_low and float(raw_low) > 0:
                 low_limit = float(raw_low)
@@ -268,7 +268,7 @@ class QMTUtil:
                 except (TypeError, ValueError):
                     pre_close = 0.0
                 ratio = limit_ratio(original)
-                computed = limit_price(pre_close, ratio, up=False) if pre_close > 0 else float("nan")
+                computed = limit_price(pre_close, ratio, up=False, code=original) if pre_close > 0 else float("nan")
                 low_limit = computed if computed == computed else 0.0
 
             try:

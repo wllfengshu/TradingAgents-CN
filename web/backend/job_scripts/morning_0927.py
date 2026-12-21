@@ -447,12 +447,18 @@ async def _run_async(
             and int(result["orders_deferred"] or 0) > 0
             and int(stats.get("orders_failed") or 0) > 0
         )
-        if defer_only or sell_fail_buy_defer:
+        if defer_only:
+            # partial 且仅推迟（等卖单回款）：不是失败，说明留在 defer_note，不报 error。
             result["defer_note"] = pipe_err
             result["error"] = None
-            if sell_fail_buy_defer:
-                result["status"] = "ok"
-                result["execution_status"] = "partial"
+        elif sell_fail_buy_defer:
+            # 2026-12-21 修复（4）：卖单/其它单提交失败（orders_failed>0、管道 failed）
+            # 是真实业务失败，必须保持 status=error 并带错误文案，不能强改 ok 掩盖。
+            result["defer_note"] = pipe_err
+            result["error"] = pipe_err or (
+                f"早盘报单失败 {int(stats.get('orders_failed') or 0)} 笔"
+                f"（另有 {int(result['orders_deferred'] or 0)} 笔买单推迟）"
+            )
         else:
             result["error"] = pipe_err
         logger.info(

@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "灯和风格一起放缩股票仓。4 个板块，每个板块 2 只龙头里留合力最高的 1 只。一个板块手里只留 1 只，满 4 只不再买。最高收盘回撤 5% 卖，买入价跌 8% 也卖。买入当天不能卖。红灯清零。行业 ETF 最多 20%，其余低波。",
-  "version": "1.37.1",
+  "description": "宏观两维：灯=开仓闸门（黄灯A：股不新开、ETF/低波可买），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。",
+  "version": "1.38.0",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
@@ -97,7 +97,10 @@
       "confirm_days": 5,
       "_comment_confirm": "与 market_factors.confirm_days 同规则：离开当前波动档位连续 N 个交易日指向新档位才切换。",
       "_legacy_start_percentile": 0.7,
-      "_legacy_max_percentile": 0.9
+      "_legacy_max_percentile": 0.9,
+      "low_regime_scale": 1.0,
+      "normal_regime_scale": 0.8,
+      "_comment_scales": "低波档/常态/高波对应股票+ETF整体缩放系数（见 design_macro_regime_v2.md）"
     },
     "_comment_stock_sleeve_lock_removed": "2026-12-12 删除（用户确认）：stock_sleeve_lock（单日跌幅≥8%锁仓）/stock_sleeve_drawdown_lock（多日回撤≥8%锁仓）两套机制已从 backtester.py/pipeline.py 整段删除，不只是配置没开。这两个键在本次之前就不存在于这份 JSON 里（之前有一条注释错误地声称对应代码『已经整段移除』，实际当时代码还在，只是配置没开——这次会话核实并纠正了那条注释，然后按用户要求把代码也真正删掉了）。删除理由和已删除的 drawdown_brake 相同：不根据账户/sleeve自己的盈亏历史做仓位判断。backtester.py 自己的注释记录过 stock_sleeve_lock 验证结果更差（2026全年：不锁年化9.40%/回撤-10.91%，锁着年化4.34%/回撤-13.46%），stock_sleeve_drawdown_lock 还有『锁住后净值冻结、无法合理解锁』的已知设计缺陷。"
   },

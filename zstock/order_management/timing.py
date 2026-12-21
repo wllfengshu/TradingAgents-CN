@@ -66,6 +66,7 @@ class ExecutionStrategy:
         open_auction_mode: bool = False,
         auction_wide_price: bool = False,
         buy_cap_at_open: bool = False,
+        cash_shortage_deferred: bool = False,
     ):
         """初始化执行策略管理器
 
@@ -89,9 +90,14 @@ class ExecutionStrategy:
                 以开盘价成交（只要开盘价没封死在板上）。缺涨跌停价时退回昨收±10%估算，
                 仍缺则不动原价。涨跌停裁剪由 broker._ensure_limit_price 兜底，不废单。
             buy_cap_at_open: 买单限价不高于开盘价（min(开盘价, 现价)），用于 9:25 起补发不追高。
+            cash_shortage_deferred: 现金不足时一律记为 deferred（不记 failed）。
+                用于 9:25~11:30 补发推迟买单：补发批次只有买单腿、没有卖单腿，
+                余额不足通常只是卖单回款尚未落地，不是硬失败；按推迟处理等下一拍
+                再试，不能判成"买单未提交"硬失败。默认 False 保持普通下单路径行为。
         """
         self.auction_wide_price = bool(auction_wide_price)
         self.buy_cap_at_open = bool(buy_cap_at_open)
+        self.cash_shortage_deferred = bool(cash_shortage_deferred)
         self.twap_slices = twap_slices
         self.twap_interval_seconds = twap_interval_seconds
         self.settle_poll_rounds = int(settle_poll_rounds)
@@ -317,11 +323,13 @@ class ExecutionStrategy:
                 # 集合竞价宽价：报价只决定能否成交，按开盘价撮合 → 报边界价保成交
                 if direction == "buy":
                     px = high_limit or (
-                        limit_price(pre_close, limit_ratio(code), up=True) if pre_close > 0 else 0.0
+                        limit_price(pre_close, limit_ratio(code), up=True, code=code)
+                        if pre_close > 0 else 0.0
                     )
                 else:
                     px = low_limit or (
-                        limit_price(pre_close, limit_ratio(code), up=False) if pre_close > 0 else 0.0
+                        limit_price(pre_close, limit_ratio(code), up=False, code=code)
+                        if pre_close > 0 else 0.0
                     )
                 if px and px > 0:
                     o.price = round(px, 3)
@@ -488,17 +496,17 @@ class ExecutionStrategy:
                         sell_not_settled = had_sell_batch and (
                             new_sell_submits > 0 or report["reused"] > 0
                         )
-                        if sell_not_settled or skip_sell_wait:
+                        if sell_not_settled or skip_sell_wait or self.cash_shortage_deferred:
                             logger.warning(
                                 "%s 第 %s 批金额 %.0f 超过实时可用现金 %.0f，"
-                                "卖单回款未到或静默期不等待成交，推迟该标的买单",
+                                "等待卖单回款或静默期/补发不追单，推迟该标的买单",
                                 order.stock_code, batch_idx, cost, real_cash,
                             )
                             report["deferred"] += 1
                             _defer(
                                 f"{order.stock_code} 买单推迟：第 {batch_idx + 1} 批约需 "
                                 f"{cost:.0f} 元，可用现金 {real_cash:.0f} 元"
-                                f"（成交回报可能尚未推送/现金不足；9:25~11:30 窗口内下一拍再试）"
+                                f"（等待卖单回款或现金补足；9:25~11:30 窗口内下一拍再试）"
                             )
                             deferred_order = True
                             all_ok = True

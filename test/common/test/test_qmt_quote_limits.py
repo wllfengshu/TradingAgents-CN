@@ -75,3 +75,30 @@ def test_time_field_passthrough_prefers_epoch_ms_over_timetag(client, monkeypatc
     )
     out = client.get_realtime_quote(["601398"])
     assert out["601398"]["time"] == 1796799349000
+
+
+def test_etf_limits_use_three_decimal_tick(client, monkeypatch):
+    """2026-12-21 补强：ETF 511090 缺涨跌停价时按 0.001 tick 估算（111.564/136.356）。"""
+    monkeypatch.setattr(
+        client, "rpc",
+        _fake_rpc({"511090.SH": {"lastPrice": 123.0, "lastClose": 123.96}}),
+    )
+    out = client.get_realtime_quote(["511090"])
+    assert out["511090"]["lowLimit"] == 111.564
+    assert out["511090"]["highLimit"] == 136.356
+
+
+def test_bad_last_close_falls_back_to_zero_limits(client, monkeypatch):
+    monkeypatch.setattr(
+        client, "rpc",
+        _fake_rpc({"601398.SH": {"lastPrice": 8.81, "lastClose": "bad"}}),
+    )
+    out = client.get_realtime_quote(["601398"])
+    assert out["601398"]["highLimit"] == 0.0
+    assert out["601398"]["lowLimit"] == 0.0
+
+
+def test_non_dict_tick_is_skipped(client, monkeypatch):
+    monkeypatch.setattr(client, "rpc", _fake_rpc({"601398.SH": "not-a-dict"}))
+    out = client.get_realtime_quote(["601398"])
+    assert out == {}

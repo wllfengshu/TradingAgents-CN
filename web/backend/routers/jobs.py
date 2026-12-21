@@ -311,24 +311,21 @@ async def nightly_action(body: SchedulerAction):
             }
 
         async def _run(job):
-            try:
-                job_store.log(job.id, "scheduler:nightly 开始（isolated）")
-                await sched._execute(claimed=True)
-                job_store.log(
-                    job.id,
-                    f"结束 last_status={sched.last_status} {sched.last_message}",
-                )
-                if sched.last_status != "ok":
-                    raise RuntimeError(sched.last_message or "夜跑失败")
-                return {
-                    "ok": True,
-                    "last_status": sched.last_status,
-                    "last_message": sched.last_message,
-                    "last_run": sched.last_run,
-                    "log_file": sched.last_log_file,
-                }
-            finally:
-                sched.release_claim()
+            job_store.log(job.id, "scheduler:nightly 开始（isolated）")
+            await sched._execute(claimed=True)
+            job_store.log(
+                job.id,
+                f"结束 last_status={sched.last_status} {sched.last_message}",
+            )
+            if sched.last_status != "ok":
+                raise RuntimeError(sched.last_message or "夜跑失败")
+            return {
+                "ok": True,
+                "last_status": sched.last_status,
+                "last_message": sched.last_message,
+                "last_run": sched.last_run,
+                "log_file": sched.last_log_file,
+            }
 
         try:
             job = await job_store.run(
@@ -337,6 +334,7 @@ async def nightly_action(body: SchedulerAction):
                 message="立即跑夜跑",
                 isolated=True,
                 params={"action": "nightly", "note": "调度器默认区间（非页面自选）"},
+                on_finally=lambda _job: sched.release_claim(),
             )
         except Exception:
             sched.release_claim()
@@ -407,24 +405,21 @@ async def premarket_action(body: SchedulerAction):
             }
 
         async def _run(job):
-            try:
-                job_store.log(job.id, "scheduler:premarket 开始（isolated）")
-                await sched._execute(claimed=True)
-                job_store.log(
-                    job.id,
-                    f"结束 last_status={sched.last_status} {sched.last_message}",
-                )
-                if sched.last_status != "ok":
-                    raise RuntimeError(sched.last_message or "盘前体检失败")
-                return {
-                    "ok": True,
-                    "last_status": sched.last_status,
-                    "last_message": sched.last_message,
-                    "last_run": sched.last_run,
-                    "log_file": sched.last_log_file,
-                }
-            finally:
-                sched.release_claim()
+            job_store.log(job.id, "scheduler:premarket 开始（isolated）")
+            await sched._execute(claimed=True)
+            job_store.log(
+                job.id,
+                f"结束 last_status={sched.last_status} {sched.last_message}",
+            )
+            if sched.last_status != "ok":
+                raise RuntimeError(sched.last_message or "盘前体检失败")
+            return {
+                "ok": True,
+                "last_status": sched.last_status,
+                "last_message": sched.last_message,
+                "last_run": sched.last_run,
+                "log_file": sched.last_log_file,
+            }
 
         try:
             job = await job_store.run(
@@ -433,6 +428,7 @@ async def premarket_action(body: SchedulerAction):
                 message="立即跑盘前体检",
                 isolated=True,
                 params={"action": "premarket"},
+                on_finally=lambda _job: sched.release_claim(),
             )
         except Exception:
             sched.release_claim()
@@ -553,21 +549,18 @@ def _make_trading_routes(key: str):
                 return {**sched.status(), "message": f"{cn}已在执行中", "accepted": False}
 
             async def _run(job):
-                try:
-                    job_store.log(job.id, f"scheduler:trading/{key} 开始（isolated）")
-                    await sched._execute(claimed=True)
-                    job_store.log(job.id, f"结束 last_status={sched.last_status} {sched.last_message}")
-                    if sched.last_status != "ok":
-                        raise RuntimeError(sched.last_message or f"{cn}失败")
-                    return {
-                        "ok": True,
-                        "last_status": sched.last_status,
-                        "last_message": sched.last_message,
-                        "last_run": sched.last_run,
-                        "log_file": sched.last_log_file,
-                    }
-                finally:
-                    sched.release_claim()
+                job_store.log(job.id, f"scheduler:trading/{key} 开始（isolated）")
+                await sched._execute(claimed=True)
+                job_store.log(job.id, f"结束 last_status={sched.last_status} {sched.last_message}")
+                if sched.last_status != "ok":
+                    raise RuntimeError(sched.last_message or f"{cn}失败")
+                return {
+                    "ok": True,
+                    "last_status": sched.last_status,
+                    "last_message": sched.last_message,
+                    "last_run": sched.last_run,
+                    "log_file": sched.last_log_file,
+                }
 
             try:
                 job = await job_store.run(
@@ -576,6 +569,7 @@ def _make_trading_routes(key: str):
                     message=f"立即跑{cn}",
                     isolated=True,
                     params={"action": key},
+                    on_finally=lambda _job: sched.release_claim(),
                 )
             except Exception:
                 sched.release_claim()

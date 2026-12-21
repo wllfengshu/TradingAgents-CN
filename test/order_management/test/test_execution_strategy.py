@@ -225,3 +225,22 @@ async def test_buy_cap_at_open_never_chases():
     strat2 = ExecutionStrategy(twap_slices=1, twap_interval_seconds=0, buy_cap_at_open=True)
     await strat2.execute_with_strategy([buy], exe2, strategy="twap_buy")
     assert exe2.submitted[0].price == 9.7
+
+
+@pytest.mark.asyncio
+async def test_resubmit_repricing_edges_keep_original_price():
+    """2026-12-21 补强：宽价/封顶重定价拿不到有效价时保持原价不动。"""
+    from zstock.common.entity.order_entity import Order
+
+    buy = Order("b1", "511090", "buy", 100, price_type="limit", price=10.5)
+    strat = ExecutionStrategy(twap_slices=1, twap_interval_seconds=0, buy_cap_at_open=True)
+    exe = QuoteStubExecutor(quotes={"511090": {}}, cash=5000.0)
+    await strat.execute_with_strategy([buy], exe, strategy="twap_buy")
+    assert exe.submitted[0].price == 10.5
+
+    sell = Order("s1", "601107", "sell", 100, price_type="limit", price=20.0)
+    buy2 = Order("b2", "511090", "buy", 100, price_type="limit", price=10.0)
+    strat2 = ExecutionStrategy(twap_slices=1, twap_interval_seconds=0, auction_wide_price=True)
+    exe2 = QuoteStubExecutor(quotes={"601107": {}, "511090": {}}, cash=5000.0)
+    await strat2.execute_with_strategy([sell, buy2], exe2, strategy="twap_buy")
+    assert {o.order_id: o.price for o in exe2.submitted} == {"s1": 20.0, "b2": 10.0}

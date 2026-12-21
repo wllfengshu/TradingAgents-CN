@@ -139,8 +139,27 @@ def limit_up_threshold(code: str, trade_date: Optional[str] = None, name: str = 
     return limit_ratio(code, trade_date, name)
 
 
-def limit_price(pre_close: float, ratio: float, *, up: bool) -> float:
-    """涨跌停价：前收 × (1±比例)，四舍五入到分。"""
+def price_tick(code: str) -> float:
+    """最小申报价格变动单位：ETF/LOF/债基等基金及债券 0.001，股票 0.01。
+
+    2026-12-21 修复：此前 limit_price 一律 round(..., 2)，ETF 的 0.001 价位
+    被抹掉（511090 前收 123.96 的 10% 跌停价应 111.564，旧逻辑算成 111.56，
+    低于真实跌停价 0.004，宽价报单/裁剪都会被交易所拒单或失效）。
+    """
+    c = normalize_code(code)
+    if c.startswith(("5", "1")):
+        return 0.001
+    return 0.01
+
+
+def limit_price(
+    pre_close: float, ratio: float, *, up: bool, code: Optional[str] = None
+) -> float:
+    """涨跌停价：前收 × (1±比例)，按该证券最小变动单位四舍五入（半入）。
+
+    code 传入时按品种取 tick（ETF 0.001 / 股票 0.01）；不传保持旧口径 0.01
+    以兼容既有调用方与测试。
+    """
     try:
         pre = float(pre_close)
         r = float(ratio)
@@ -149,7 +168,17 @@ def limit_price(pre_close: float, ratio: float, *, up: bool) -> float:
     if not (pre > 0) or not math.isfinite(pre) or not math.isfinite(r):
         return float("nan")
     raw = pre * (1.0 + r if up else 1.0 - r)
-    return round(raw + 1e-8, 2)
+    tick = price_tick(code) if code else 0.01
+    try:
+        from decimal import Decimal, ROUND_HALF_UP
+
+        raw_d = Decimal(str(raw))
+        tick_d = Decimal(str(tick))
+        steps = (raw_d / tick_d).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return float(steps * tick_d)
+    except Exception:
+        decimals = 3 if tick < 0.01 else 2
+        return round(raw + 1e-8, decimals)
 
 
 def clamp_price_to_limits(
@@ -258,7 +287,7 @@ def is_limit_up(
         return False
     if not (px > 0) or not (pre > 0):
         return False
-    lim = limit_price(pre, limit_ratio(code, trade_date, name), up=True)
+    lim = limit_price(pre, limit_ratio(code, trade_date, name), up=True, code=code)
     return math.isfinite(lim) and px + 1e-6 >= lim
 
 
@@ -277,7 +306,7 @@ def is_limit_down(
         return False
     if not (px > 0) or not (pre > 0):
         return False
-    lim = limit_price(pre, limit_ratio(code, trade_date, name), up=False)
+    lim = limit_price(pre, limit_ratio(code, trade_date, name), up=False, code=code)
     return math.isfinite(lim) and px <= lim + 1e-6
 
 

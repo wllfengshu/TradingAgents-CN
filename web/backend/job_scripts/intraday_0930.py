@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 
@@ -42,7 +43,7 @@ from ._base import (
 from .morning_auction import run_morning_auction_async, should_run_morning_auction
 from .morning_broker_check import (
     check_morning_orders_reached_broker,
-    in_check_window,
+    should_check_morning_orders,
 )
 from .morning_deferred_buys import submit_deferred_morning_buys
 from .tail_hedge import run_tail_hedge_async, should_run_tail_hedge
@@ -52,23 +53,23 @@ logger = logging.getLogger(__name__)
 # 进程内持久的 IntradayBook（浮盈峰值要跨分钟保留），按自然日重置。
 _intraday_book = None
 _intraday_book_day: str = ""
-# 9:15 集合竞价报单已并入盘中首拍：每天至多成功收口一次，error 时窗口内下一拍重试。
-_morning_auction_day: str = ""
-# 9:15 委托「进柜台」核对每天只做一次（含告警），桥暂不可用时窗口内下一拍重试。
-_morning_check_day: str = ""
-# 早盘推迟买单补发：9:25~9:30 静默期首批预埋（集合竞价回款当日已可用，但回报有
-# 秒级延迟，partial 时下一拍继续试，成功/无候选才收口），9:30~11:30 开盘后
-# 第二批 + 每拍重试，全部成功/无候选才收口；partial/unresolved 留到下一拍。
-# 窗口结束（≥11:30）的终局告警每天只发一次。
-_morning_buy_925_day: str = ""
-_morning_buy_complete_day: str = ""
-# 9:30~11:30 开盘后补发未完成（partial/error）的企微告警每天只发一次：
-# 静默期完全不发，9:30 批次提示一次，11:30 终局告警（列出 order_id）再收口。
-_morning_buy_incomplete_alert_day: str = ""
-_morning_buy_unresolved_alert_day: str = ""
-_noon_resubmit_day: str = ""
-# 盘尾避险：并入 14:55 最后一拍，每天至多成功/正常跳过收口一次。
-_tail_hedge_day: str = ""
+
+
+@dataclass
+class _IntradayDayGuards:
+    """各子步骤「当天只成功收口一次」的进程内守卫（按自然日字段，非单例跨日不清）。"""
+
+    morning_auction_day: str = ""
+    morning_check_day: str = ""
+    morning_buy_925_day: str = ""
+    morning_buy_complete_day: str = ""
+    morning_buy_incomplete_alert_day: str = ""
+    morning_buy_unresolved_alert_day: str = ""
+    noon_resubmit_day: str = ""
+    tail_hedge_day: str = ""
+
+
+_guards = _IntradayDayGuards()
 
 def _morning_buy_complete_alert(
     day: str, buy: Dict[str, Any], batch: str
@@ -225,6 +226,100 @@ def _write_intraday_report(
         logger.exception("盘中任务报告生成失败（不影响任务结果）")
 
 
+# 2026-12-21 新增：按日守卫持久化。这些标志原先只在进程内存，Web 重启后
+# 「每天至多一次」全部失效（重复告警、重复核对/补发、浮盈峰值丢失）。
+# 只落 JSON 轻量状态（不含 IntradayBook 对象本身，峰值仍为进程内）。
+_GUARD_FIELDS = (
+    "morning_auction_day",
+    "morning_check_day",
+    "morning_buy_925_day",
+    "morning_buy_complete_day",
+    "morning_buy_incomplete_alert_day",
+    "morning_buy_unresolved_alert_day",
+    "noon_resubmit_day",
+    "tail_hedge_day",
+)
+
+
+def _guard_state_path(day: str):
+    from ._base import OUTPUT_ROOT
+
+    return OUTPUT_ROOT / "intraday" / f"guards_{day}.json"
+
+
+def _load_guard_state(day: str) -> None:
+    """恢复当天已收口的守卫；文件不存在/损坏不影响执行。"""
+    import json
+
+    global _guards
+    try:
+        data = json.loads(_guard_state_path(day).read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    for field in _GUARD_FIELDS:
+        val = str(data.get(field) or data.get(f"_guards.{field}") or "")
+        if val:
+            setattr(_guards, field, val)
+
+
+def _save_guard_state(day: str) -> None:
+    """保存当天守卫状态（写失败只告警，不影响主流程）。"""
+    import json
+
+    try:
+        path = _guard_state_path(day)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {}
+        for field in _GUARD_FIELDS:
+            val = str(getattr(_guards, field, "") or "")
+            payload[field] = val if val == day else ""
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        logger.warning("盘中任务守卫状态保存失败（不影响执行）", exc_info=True)
+
+
+def _finalize_intraday_status(result: Dict[str, Any]) -> None:
+    """各子步骤失败汇总到顶层；午盘 partial 抬升为 status=partial（job_result 会带 message）。"""
+    sub_errors: List[str] = []
+    auction_r = result.get("morning_auction")
+    if isinstance(auction_r, dict) and auction_r.get("status") == "error":
+        sub_errors.append(
+            f"9:15 集合竞价报单失败：{auction_r.get('error') or '未知原因'}"
+        )
+    check_r = result.get("morning_broker_check")
+    if isinstance(check_r, dict):
+        if check_r.get("status") == "error":
+            sub_errors.append(
+                f"9:30 委托进柜台核对失败：{check_r.get('error') or '未知原因'}"
+            )
+        elif check_r.get("missing"):
+            miss = ",".join(str(x) for x in list(check_r.get("missing") or [])[:5])
+            sub_errors.append(f"9:15 委托未进柜台：{miss}")
+    buy_result = result.get("morning_deferred_buys")
+    if isinstance(buy_result, dict) and buy_result.get("status") in ("error", "unresolved"):
+        sub_errors.append(str(buy_result.get("error") or "早盘推迟买单补发失败"))
+    noon_r = result.get("noon_resubmit")
+    if isinstance(noon_r, dict) and noon_r.get("status") == "error":
+        sub_errors.append(f"14:00 午盘撤挂失败：{noon_r.get('error') or '未知原因'}")
+    tail_r = result.get("tail_hedge")
+    if isinstance(tail_r, dict) and tail_r.get("status") == "error":
+        sub_errors.append(f"14:55 盘尾避险失败：{tail_r.get('error') or '未知原因'}")
+    if sub_errors:
+        result["status"] = "error"
+        result["error"] = "；".join(sub_errors)[:400]
+        return
+    if isinstance(noon_r, dict) and noon_r.get("status") == "partial":
+        result["status"] = "partial"
+        result["error"] = str(noon_r.get("error") or "14:00 午盘撤挂未完全落地")[:400]
+        return
+    result["status"] = "ok"
+    result["error"] = None
+
+
 def run(*, now: Optional[datetime] = None,
         skip_qmt_orders: bool = False) -> Dict[str, Any]:
     """skip_qmt_orders 只由「按结束日期补跑」传入，跳过全部 QMT 报单/撤单步骤。
@@ -234,11 +329,17 @@ def run(*, now: Optional[datetime] = None,
     """
     from zstock.monitor_management.event_log import event_source
 
+    day = (now or datetime.now()).strftime("%Y-%m-%d")
+    _load_guard_state(day)
     _load_env()
-    with event_source("trading_intraday"):
-        return run_async_with_isolated_db(
-            lambda: _run_async(now=now, skip_qmt_orders=skip_qmt_orders)
-        )
+    try:
+        with event_source("trading_intraday"):
+            result = run_async_with_isolated_db(
+                lambda: _run_async(now=now, skip_qmt_orders=skip_qmt_orders)
+            )
+    finally:
+        _save_guard_state(day)
+    return result
 
 
 async def _run_async(*, now: Optional[datetime] = None,
@@ -247,7 +348,7 @@ async def _run_async(*, now: Optional[datetime] = None,
 
     from .intraday_book import IntradayBook
 
-    global _intraday_book, _intraday_book_day, _morning_auction_day, _morning_check_day, _morning_buy_925_day, _morning_buy_complete_day, _morning_buy_incomplete_alert_day, _morning_buy_unresolved_alert_day, _noon_resubmit_day, _tail_hedge_day
+    global _intraday_book, _intraday_book_day, _guards
 
     now = now or datetime.now()
     day = now.strftime("%Y-%m-%d")
@@ -320,7 +421,7 @@ async def _run_async(*, now: Optional[datetime] = None,
         # 9:15~9:25 窗口内首拍读影子账 → 校验 → 集合竞价宽价报单 → 回执/报告/企微。
         # 复用本拍 executor（已 poll），不再重复建连/poll；每天至多成功一次，
         # error 时窗口内下一拍重试。9:30 前不跑浮盈保护（见下方 on_prices 守卫）。
-        if skip_qmt_orders and should_run_morning_auction(now, done_day=_morning_auction_day):
+        if skip_qmt_orders and should_run_morning_auction(now, done_day=_guards.morning_auction_day):
             # 补跑历史日：照常读影子账 → 生成集合竞价调仓订单 → created 落库（带
             # qmt_submitted=False/backfill 标记），但绝不向 QMT 桥报单。这样 MongoDB
             # 里当天有订单数据，供订单列表 / 18:00 盘后对账 / 影子跟踪使用；真实委托
@@ -331,36 +432,37 @@ async def _run_async(*, now: Optional[datetime] = None,
             )
             result["morning_auction"] = auction_result
             if auction_result.get("status") == "ok":
-                _morning_auction_day = day
-        elif should_run_morning_auction(now, done_day=_morning_auction_day):
+                _guards.morning_auction_day = day
+        elif should_run_morning_auction(now, done_day=_guards.morning_auction_day):
             logger.info("步骤：9:15 集合竞价报单（并入盘中首拍）")
             auction_result = await run_morning_auction_async(day, executor=executor, now=now)
             result["morning_auction"] = auction_result
             if auction_result.get("status") == "ok":
-                _morning_auction_day = day
+                _guards.morning_auction_day = day
             else:
                 logger.error(
                     "9:15 集合竞价报单失败（窗口内下一拍重试）：%s",
                     auction_result.get("error"),
                 )
 
-        # 09:30 首拍：核对 9:15 早盘委托是否真的进了券商柜台。9:25-9:30
-        # 交易所主机不接收申报，靠国金 QMT 柜台暂存；暂存失败会变废单，
-        # 而 9:30~14:00 之间原本没有任何任务检查这件事。核对失败不抛异常，
-        # 不影响下面的浮盈保护。
+        # 09:30 起首次可核对拍：核对 9:15 早盘委托是否真的进了券商柜台。
+        # 9:25-9:30 交易所主机不接收申报，靠国金 QMT 柜台暂存；暂存失败会变废单。
+        # 2026-12-21 修复：不再限制在 9:30~9:36 窗口（错过/重启会整天漏查），
+        # 9:30 后当天第一拍只要未核对过就补做一次，失败则下一拍重试。
+        # 核对失败不抛异常，不影响下面的浮盈保护。
         # 补跑时不核对「9:15 委托是否进柜台」：既没有报单，也不该发核对告警。
-        if not skip_qmt_orders and in_check_window(now) and _morning_check_day != day:
+        if not skip_qmt_orders and should_check_morning_orders(now, done_day=_guards.morning_check_day):
             check = await check_morning_orders_reached_broker(executor, day)
             result["morning_broker_check"] = check
             if check.get("status") in ("ok", "skipped"):
-                _morning_check_day = day
+                _guards.morning_check_day = day
             if check.get("status") == "error" or check.get("missing"):
                 from zstock.monitor_management.alerts import send_alert_async
 
                 await send_alert_async(_morning_check_alert(day, check))
 
         # 补发买单会向 QMT 报单，补跑时整段跳过（也不发窗口内告警）。
-        if not skip_qmt_orders and _morning_buy_complete_day != day:
+        if not skip_qmt_orders and _guards.morning_buy_complete_day != day:
             # list_pending_morning_buy_orders 在此局部导入：它只被本段用到；
             # submit_deferred_morning_buys 用模块顶层绑定（勿重导入，会绕过 monkeypatch 桩）。
             from .morning_deferred_buys import (
@@ -388,19 +490,19 @@ async def _run_async(*, now: Optional[datetime] = None,
                 window_ended = resubmit_window_ended(now)
                 preopen = in_preopen_batch(now)
                 in_window = in_resubmit_window(now)
-                # 窗口结束后本拍仍要跑一次终局告警，但从下一拍起外层守卫收口，
-                # 不再每拍全量查订单表（11:30~14:55 只剩浮盈保护）。
+                # 窗口结束后本拍仍要跑一次终局告警，但收口标志必须等执行成功
+                # 返回后再置位（2026-12-21 修复：旧逻辑先置 complete_day，补发/
+                # 告警若抛异常整段跳过，当天再没机会重试终局告警）。
                 if window_ended:
-                    _morning_buy_complete_day = day
-                if preopen:
-                    should_try = _morning_buy_925_day != day
+                    should_try = bool(pending_docs) and _guards.morning_buy_unresolved_alert_day != day
+                    if not should_try:
+                        _guards.morning_buy_complete_day = day
+                elif preopen:
+                    should_try = _guards.morning_buy_925_day != day
                 elif in_window:
                     should_try = True
                 else:
-                    # check window（9:30~9:35）已被 in_window 覆盖，无需再判一次。
                     should_try = bool(pending_docs)
-                if window_ended and _morning_buy_unresolved_alert_day == day:
-                    should_try = False
                 if should_try:
                     batch_label = "9:25 首批预埋" if preopen else (
                         "9:30 第二批" if in_window and (now.hour, now.minute) == (9, 30) else (
@@ -418,7 +520,7 @@ async def _run_async(*, now: Optional[datetime] = None,
                         # 首拍 partial/error 不收口，9:26~9:29 下一拍继续预埋；
                         # 只有成功/无候选/全部硬失败才收口。离开窗口交 9:30 批次继续。
                         if buy_fill.get("status") in ("ok", "skipped", "unresolved"):
-                            _morning_buy_925_day = day
+                            _guards.morning_buy_925_day = day
                     elif in_window and (
                         buy_fill.get("status") in ("ok", "skipped")
                         or (buy_fill.get("status") == "unresolved"
@@ -426,34 +528,35 @@ async def _run_async(*, now: Optional[datetime] = None,
                     ):
                         # 全部成功/无候选，或候选已全部硬失败达上限（告警一次后退出）
                         # 才收口；partial 留到下一拍。
-                        _morning_buy_complete_day = day
+                        _guards.morning_buy_complete_day = day
                     if window_ended:
-                        _morning_buy_unresolved_alert_day = day
+                        _guards.morning_buy_unresolved_alert_day = day
+                        _guards.morning_buy_complete_day = day
                     # 静默期逐拍重试不发企微；9:30 批次的未完成告警按日只发一次
                     # （窗口内 120 拍每拍都发会刷屏），未了结的由 11:30 终局告警收口。
                     if preopen and buy_fill.get("status") in ("partial", "error"):
                         alert_buy = None
-                    elif in_window and _morning_buy_incomplete_alert_day == day:
+                    elif in_window and _guards.morning_buy_incomplete_alert_day == day:
                         alert_buy = None
                     else:
                         alert_buy = _morning_buy_complete_alert(day, buy_fill, batch_label)
                     if alert_buy:
                         if in_window:
-                            _morning_buy_incomplete_alert_day = day
+                            _guards.morning_buy_incomplete_alert_day = day
                         from zstock.monitor_management.alerts import send_alert_async
 
                         await send_alert_async(alert_buy)
 
         from .noon_resubmit import run_noon_resubmit_async, should_run_noon_resubmit
 
-        if not skip_qmt_orders and should_run_noon_resubmit(now, done_day=_noon_resubmit_day):
+        if not skip_qmt_orders and should_run_noon_resubmit(now, done_day=_guards.noon_resubmit_day):
             logger.info("步骤：14:00 午盘撤挂（并入盘中任务）")
             noon_result = await run_noon_resubmit_async(
                 executor, now=now, poll_reports=False,
             )
             result["noon_resubmit"] = noon_result
             if noon_result.get("status") == "ok":
-                _noon_resubmit_day = day
+                _guards.noon_resubmit_day = day
             elif noon_result.get("status") == "error":
                 logger.error(
                     "午盘撤挂失败（下一拍将重试直至成功或离开 14:00~14:55）：%s",
@@ -522,13 +625,13 @@ async def _run_async(*, now: Optional[datetime] = None,
         # 14:55 最后一拍：原 14:56 独立盘尾任务已并入本任务。放在当拍风控卖出提交之后，
         # 才能把刚提交的未成交卖单一并撤销，再用全部可用现金买国债避险。executor 复用
         # 本拍的（开头已 poll 过回报），不另开 DB 会话、不重复 poll。
-        if not skip_qmt_orders and should_run_tail_hedge(now, done_day=_tail_hedge_day):
+        if not skip_qmt_orders and should_run_tail_hedge(now, done_day=_guards.tail_hedge_day):
             logger.info("步骤：14:55 盘尾避险（并入盘中最后一拍）")
             tail_result = await run_tail_hedge_async(executor, now=now, poll_reports=False)
             result["tail_hedge"] = tail_result
             tstatus = tail_result.get("status")
             if tstatus in ("ok", "no_orders"):
-                _tail_hedge_day = day
+                _guards.tail_hedge_day = day
             elif tstatus == "error":
                 logger.error("盘尾避险失败（当日不再重试）：%s", tail_result.get("error"))
             # 概要提到顶层，让调度状态栏（JobScheduler._summarize）也看得到盘尾结果。
@@ -550,11 +653,11 @@ async def _run_async(*, now: Optional[datetime] = None,
                 "已跳过全部 QMT 报单/撤单步骤（9:15 报单、9:25 补发买单、14:00 撤挂、"
                 "风控卖出、14:55 盘尾避险），不产生真实委托"
             )
-        result["status"] = "ok"
         result["sells"] = len(applied)
         result["orders_submitted"] = len(applied)
         result["actions"] = applied
         result["orders"] = orders_detail
+        _finalize_intraday_status(result)
         log_payload("盘中 tick 执行汇总", result)
     except Exception as e:
         result["status"] = "error"

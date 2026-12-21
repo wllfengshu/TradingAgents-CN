@@ -125,3 +125,37 @@ async def test_existing_shadow_snapshot_is_recomputed_and_overwritten(
     assert shadow_store.load_snapshot(day, db=_isolated_shadow_db) == out
     assert "强制重算并覆盖" in caplog.text
     assert "已覆盖写入" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_write_shadow_snapshot_requests_inclusive_signal_day_data(
+    _isolated_shadow_db, monkeypatch
+):
+    """夜跑写影子账必须让 book inputs 含 signal_day 收盘，与检测脚本口径一致。"""
+    seen = {}
+
+    async def _load(trade_date, **kwargs):
+        seen["trade_date"] = trade_date
+        seen.update(kwargs)
+        return SimpleNamespace(index_bars=[], index_closes=[], asset_closes={})
+
+    monkeypatch.setattr(
+        "zstock.strategy_management.market_book.load_book_market_inputs", _load
+    )
+
+    async def _fake_run(trade_date, **kwargs):
+        return {
+            "market_grade": "red",
+            "book_state": "defense",
+            "volatility_regime": "high",
+            "results": {"final_holdings": pd.DataFrame([{"code": "511090", "weight": 1.0}])},
+        }
+
+    monkeypatch.setattr(live_target, "run_daily_target", _fake_run)
+    payload = await live_target.write_shadow_snapshot(
+        "2026-12-18", snapshot_trade_date="2026-12-21"
+    )
+    assert seen == {"trade_date": "2026-12-18", "include_trade_date": True}
+    assert payload["volatility_regime"] == "high"
+    assert payload["trade_date"] == "2026-12-21"
+    assert payload["signal_trade_date"] == "2026-12-18"

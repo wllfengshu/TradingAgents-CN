@@ -36,16 +36,39 @@ def in_check_window(now) -> bool:
     return _CHECK_START_MIN <= minutes < _CHECK_END_MIN
 
 
+def should_check_morning_orders(now, *, done_day: str = "") -> bool:
+    """当天是否还需要做 9:15 委托进柜台核对（补跑语义）。
+
+    2026-12-21 修复：旧逻辑只在 9:30~9:36 窗口内跑，进程重启/任务停摆错过
+    这 6 分钟就整天不再查，卖单未进柜台无人发现。改为：9:30 起当天任何一拍
+    只要还没成功核对过（done_day 非当天）就补做一次，完成后由调用方收口。
+    """
+    day = now.strftime("%Y-%m-%d")
+    if done_day == day:
+        return False
+    return now.hour * 60 + now.minute >= _CHECK_START_MIN
+
+
 def _morning_order_ids(docs: Optional[List[Dict]], day: str) -> List[str]:
-    """当天早盘订单号：YYYYMMDD-<code>-<方向>[_B<n>]（保序去重）。"""
+    """当天 9:15 应进柜台的早盘订单号：YYYYMMDD-<code>-<方向>[_B<n>]（保序去重）。
+
+    2026-12-21 修复：现金不足被推迟的买单会以 status=created、无 claimed_at /
+    xt_order_id 落库，它本来就没在 9:15 报出，不属于「应进柜台」的委托；
+    旧逻辑把它一起算进去，导致 9:30 核对必然误报「委托未进柜台」。
+    """
     prefix = str(day).replace("-", "") + "-"
     out: List[str] = []
     for doc in docs or []:
         if not isinstance(doc, dict):
             continue
         oid = str(doc.get("order_id") or "")
-        if oid.startswith(prefix) and oid not in out:
-            out.append(oid)
+        if not oid.startswith(prefix) or oid in out:
+            continue
+        if (str(doc.get("status") or "").lower() == "created"
+                and not doc.get("claimed_at")
+                and doc.get("xt_order_id") in (None, "", 0)):
+            continue  # 9:15 未提交、留给 9:25 起补发的推迟买单
+        out.append(oid)
     return out
 
 

@@ -149,14 +149,22 @@ async def run_manual_task(action: str, day: str) -> Dict[str, Any]:
 
     if not isinstance(detail, dict):
         detail = {"value": detail}
+    status = detail.get("status")
+    from web.backend.job_result import manual_task_ok
+
+    ok = manual_task_ok(detail)
     out = {
-        "ok": True,
+        "ok": ok,
         "action": action,
         "trade_date": trade_date,
         "ran_at": now.isoformat(sep=" "),
-        "status": detail.get("status"),
+        "status": status,
         "message": str(detail.get("message") or "")[:240],
     }
+    if not ok:
+        out["error"] = str(
+            detail.get("error") or detail.get("message") or f"任务执行失败 status={status}"
+        )[:240]
     # 夜跑的起止区间对排查很有用，其它任务不需要额外字段。
     if action == "task_nightly":
         out["start"] = detail.get("start")

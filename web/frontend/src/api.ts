@@ -181,25 +181,8 @@ export type ReconciliationAnalysis = {
   recommendation?: string | null
 }
 
-/** daily_reconciliation 集合一天一条；订单级结论在 zstock_orders.reconcile_status。 */
-/** 日结对账里的逐笔委托明细（与影子账逐代码偏离对称，最多 50 笔）。 */
-export type ReconciliationOrderItem = {
-  order_id?: string
-  stock_code?: string
-  direction?: string
-  volume?: number
-  price_type?: string
-  price?: number | null
-  status?: string
-  filled_volume?: number
-  filled_price?: number | null
-  xt_order_id?: string | null
-  reject_reason?: string | null
-  submitted_at?: string | null
-  created_at?: string | null
-  trade_date?: string
-}
-
+/** daily_reconciliation 集合一天一条；订单级结论在 zstock_orders.reconcile_status。
+ *  逐笔委托明细不在本表，日结页按 trade_date 实时查 /api/orders。 */
 export type ReconciliationDoc = {
   id?: string
   trade_date: string
@@ -210,7 +193,7 @@ export type ReconciliationDoc = {
   push_skip_reason?: string | null
   analysis?: ReconciliationAnalysis
   tasks?: Record<string, unknown>
-  orders?: { items?: ReconciliationOrderItem[]; [key: string]: unknown }
+  orders?: Record<string, unknown>
   shadow?: Record<string, unknown>
   shadow_tracking?: Record<string, unknown>
   limit_blocks?: { count?: number; by_reason?: Record<string, number> }

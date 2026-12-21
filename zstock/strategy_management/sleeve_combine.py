@@ -285,9 +285,10 @@ def macro_risk_cap(
     gate: str,
     table: Mapping[str, Mapping[str, float]] | None = None,
 ) -> float:
-    """灯闸：红灯风险预算为 0，其余为 1（满额，仅供 cap_stock_budget/fit 的上界）。
+    """灯闸在「闸门开启」时的股票/ETF 预算上界：红灯 0，黄/绿 1（不在此层缩放）。
 
-    连续缩仓只由 pipeline 里的波动率刹车负责；`table` 参数保留仅为旧调用兼容，忽略其中任何 cap。
+    风险腿装多少由 pipeline 的波动率三档（默认 1 / 0.8 / 0.5）在合成后统一乘上去。
+    `table`（旧 equity_scale）仅兼容旧调用，忽略。
     """
     _ = table
     if str(gate or "").lower() == RISK_GATE_CLOSED:

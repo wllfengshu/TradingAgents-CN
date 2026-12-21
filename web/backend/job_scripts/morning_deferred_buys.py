@@ -153,13 +153,30 @@ def sort_pending_by_weight(
 
 
 def exhausted_hard_failures(doc: Dict[str, Any]) -> bool:
-    """硬失败次数是否达上限（只统计无 xt_order_id 的真实失败）。"""
-    if str(doc.get("status") or "").lower() not in ("cancel_failed", "failed", "error"):
-        return False
+    """硬失败次数是否达上限（只统计无 xt_order_id 的真实硬失败）。
+
+    2026-12-21 修复：补发链路里失败买单状态始终保持 created（没提交成功就
+    不会推进到 failed），旧逻辑只认 cancel_failed/failed/error，导致上限永不
+    触发、9:30~11:30 每拍无限重试。现在：
+    - 只按 last_hard_failure（真硬失败次数）计数，不再把等回款的 deferred 次数
+      当硬失败；旧文档没有该字段时，终态失败沿用 deferred_attempts 兼容。
+    - created 且已有硬失败累计的订单同样受上限约束。
+    """
     if doc.get("xt_order_id") not in (None, "", 0):
         return False
+    st = str(doc.get("status") or "").lower()
+    if st == "created":
+        try:
+            return int(doc.get("last_hard_failure") or 0) >= _MAX_HARD_FAILURES
+        except (TypeError, ValueError):
+            return False
+    if st not in ("cancel_failed", "failed", "error"):
+        return False
+    raw = doc.get("last_hard_failure")
+    if raw is None:
+        raw = doc.get("deferred_attempts")
     try:
-        return int(doc.get("deferred_attempts") or 0) >= _MAX_HARD_FAILURES
+        return int(raw or 0) >= _MAX_HARD_FAILURES
     except (TypeError, ValueError):
         return False
 
@@ -215,7 +232,13 @@ async def reset_deferred_buy_for_resubmit(executor: Any, order_id: str) -> bool:
 
 
 async def _bump_deferred_attempt(executor: Any, order_id: str, *, failed: bool = False) -> None:
-    """给未成功补发的买单累计推迟次数（failed 为硬失败，计入上限）。落库失败只记日志。"""
+    """给未成功补发的买单累计次数。落库失败只记日志。
+
+    2026-12-21 修复（3）：deferred_attempts（等回款/推迟次数）与 last_hard_failure
+    （真实硬失败次数）必须各自独立 +1。旧逻辑把 deferred_attempts 的新值直接赋给
+    last_hard_failure，等回款推迟过 2 次的买单第一次真硬失败就变成"3 次"触发上限，
+    与「只按真实硬失败次数」矛盾。
+    """
     oid = str(order_id or "").strip()
     if not oid:
         return
@@ -232,10 +255,28 @@ async def _bump_deferred_attempt(executor: Any, order_id: str, *, failed: bool =
             n = 1
         update: Dict[str, Any] = {"$set": {"deferred_attempts": n}}
         if failed:
-            update["$set"]["last_hard_failure"] = n
+            try:
+                hard = int(doc.get("last_hard_failure") or 0) + 1
+            except (TypeError, ValueError):
+                hard = 1
+            update["$set"]["last_hard_failure"] = hard
         await db.update_one(ORDER_COLLECTION_NAME, {"order_id": oid}, update)
     except Exception as e:
         logger.warning("累计买单补发次数失败 %s: %s", oid, e)
+
+
+def _is_hard_failure_text(detail: str) -> bool:
+    """失败详情是否为硬失败（拒单/废单/无行情）；等回款推迟返回 False。"""
+    text = str(detail or "")
+    if not text:
+        return False
+    if "推迟" in text or "回款" in text or "等待" in text:
+        return False
+    # 旧口径把现金不足写成"买单未提交：…账户可用现金仅…"——这是资金不足等待，
+    # 不是柜台拒单，不能计入硬失败上限。
+    if "可用现金" in text and "未提交" in text:
+        return False
+    return any(k in text for k in ("未提交", "拒绝", "失败", "不足"))
 
 
 async def _alert_resubmit_issue(content: str) -> None:
@@ -344,7 +385,9 @@ async def submit_deferred_morning_buys(
 
         # 补发不追高：买单限价封顶为 min(开盘价, 现价)，实时重算。
         strategy = execution_strategy_for_shadow_live(
-            open_auction_mode=False, buy_cap_at_open=True
+            open_auction_mode=False,
+            buy_cap_at_open=True,
+            cash_shortage_deferred=True,
         )
         report = await strategy.execute_with_strategy(
             orders, executor, strategy="twap_buy"
@@ -369,13 +412,15 @@ async def submit_deferred_morning_buys(
     pending_by_code: Dict[str, Dict[str, Any]] = {}
     for d in pending:
         pending_by_code.setdefault(str(d.get("stock_code") or ""), d)
-    detail_text = " ".join(str(x) for x in result["failure_details"])
+    failures = [str(x) for x in (result.get("failure_details") or [])]
     for code, doc in pending_by_code.items():
-        if code and code in detail_text:
-            # failure_details 文本含该 code：可能是推迟也可能是硬失败，保守按推迟累计；
-            # 明显的失败措辞（未提交/拒绝/失败）按硬失败处理。
-            is_hard = any(k in detail_text for k in ("未提交", "拒绝", "失败", "不足"))
-            await _bump_deferred_attempt(executor, str(doc.get("order_id") or ""), failed=is_hard)
+        code_details = [p for p in failures if code and code in p]
+        if not code_details:
+            continue
+        # 只有真硬失败（拒单/废单/参数无效等）才记 last_hard_failure；
+        # "买单推迟/等待卖单回款/可用现金暂不够"是正常等待，只累计 deferred_attempts。
+        is_hard = any(_is_hard_failure_text(p) for p in code_details)
+        await _bump_deferred_attempt(executor, str(doc.get("order_id") or ""), failed=is_hard)
 
     if failed > 0:
         result["status"] = "partial" if (submitted or reused) else "error"

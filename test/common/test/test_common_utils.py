@@ -183,3 +183,40 @@ def test_quote_limit_blocks_for_buy_and_sell():
     assert quote_at_limit_up_for_sell("601398", quote_up2) is True
     quote_ok_sell = {"lastClose": 8.9, "open": 9.0, "lastPrice": 9.5, "lowLimit": 8.01, "highLimit": 9.79}
     assert quote_at_limit_up_for_sell("601398", quote_ok_sell) is False
+
+
+def test_limit_price_uses_etf_three_decimal_tick():
+    """2026-12-21 修复：ETF 0.001 价位不再被两位小数抹掉。
+    511090 前收 123.96 的 10% 跌停价应为 111.564，旧逻辑算成 111.56。"""
+    from zstock.common.utils.common_utils import limit_price, price_tick
+
+    assert price_tick("511090") == 0.001
+    assert price_tick("600000") == 0.01
+    assert limit_price(123.96, 0.10, up=False, code="511090") == 111.564
+    assert limit_price(123.96, 0.10, up=True, code="511090") == 136.356
+    # 不传 code 保持旧口径兼容
+    assert limit_price(123.96, 0.10, up=False) == 111.56
+
+
+def test_limit_price_invalid_inputs_and_decimal_fallback(monkeypatch):
+    """2026-12-21 补强：非法输入返回 nan；Decimal 不可用时回退按 tick 四舍五入。"""
+    import math
+    from zstock.common.utils.common_utils import limit_price, price_tick
+
+    assert price_tick("159915") == 0.001
+    assert price_tick("113001") == 0.001
+    assert price_tick("601398") == 0.01
+    assert math.isnan(limit_price(None, 0.1, up=True))
+    assert math.isnan(limit_price("bad", 0.1, up=False))
+    assert math.isnan(limit_price(0, 0.1, up=False))
+    assert math.isnan(limit_price(10.0, float("inf"), up=True))
+
+    import decimal
+
+    class _BoomDecimal:
+        def __init__(self, *a, **k):
+            raise RuntimeError("decimal unavailable")
+
+    monkeypatch.setattr(decimal, "Decimal", _BoomDecimal)
+    assert limit_price(123.96, 0.10, up=False, code="511090") == 111.564
+    assert limit_price(10.0, 0.10, up=True, code="600000") == 11.0

@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import logging
+from bisect import bisect_right
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter
 
@@ -18,7 +20,11 @@ from zstock.common.config.strategy_config import load_strategy_params
 from zstock.strategy_management.market_book import (
     VOLATILITY_REGIME_LABELS,
     normalize_volatility_regime,
+    resolve_volatility_brake,
 )
+from zstock.strategy_management.sentiment import score_market_from_closes
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/trade/shadow", tags=["shadow"])
 
@@ -31,9 +37,102 @@ def _label(value: Any, table: Dict[str, str]) -> str:
     return table.get(key, key or "—")
 
 
+_INDEX_CODE = "399300"
+_STATE_BY_GRADE = {"green": "attack", "yellow": "neutral", "red": "defense"}
+
+
 def _volatility_brake_cfg() -> Dict[str, Any]:
     params = load_strategy_params()
     return (params.get("book_regime") or {}).get("volatility_brake") or {}
+
+
+def _load_index_closes() -> Tuple[List[str], List[float]]:
+    """读取沪深300日线收盘序列，供影子账按检测同口径重算灯色/波动档位。
+
+    2026-12-21 修复：影子账快照里的 market_grade / volatility_regime 是夜跑当时
+    写入的，历史快照（尤其迁库前生成的）可能缺 volatility_regime 或仍是旧口径；
+    页面直接展示会与「任务与夜跑」手动检测结果不一致。这里按检测脚本同一数据
+    源（zstock_ohlcv 399300 日线）和同一生产函数重算，检测结果与快照值一致时
+    自然一致，字段缺失/过期时也不会退回「常态」。
+    """
+    from zstock.data_management.shadow_store import get_sync_database
+
+    try:
+        db = get_sync_database()
+        coll = db["zstock_ohlcv"]
+        query = {"code": _INDEX_CODE, "period": "D"}
+        try:
+            cursor = coll.find(query, {"_id": 0, "trade_date": 1, "close": 1})
+        except TypeError:
+            cursor = coll.find(query)
+        rows = [
+            r for r in cursor
+            if isinstance(r, dict)
+            and str(r.get("trade_date") or "")
+            and r.get("close") not in (None, "")
+        ]
+    except Exception as exc:
+        logger.warning("影子账重算市场状态：读取沪深300日线失败（回退快照字段）: %s", exc)
+        return [], []
+    rows.sort(key=lambda r: str(r.get("trade_date"))[:10])
+    dates: List[str] = []
+    closes: List[float] = []
+    for r in rows:
+        try:
+            close = float(r.get("close"))
+        except (TypeError, ValueError):
+            continue
+        if close <= 0:
+            continue
+        dates.append(str(r.get("trade_date"))[:10])
+        closes.append(close)
+    return dates, closes
+
+
+def _compute_market_status(
+    signal_day: str,
+    dates: List[str],
+    closes: List[float],
+    brake: Dict[str, Any],
+) -> Optional[Dict[str, str]]:
+    """按与两个检测脚本完全相同的口径，算出某信号日的灯色与波动档位。
+
+    - 灯色：score_market_from_closes(closes[:idx+1], params=None)
+      （与 run_light_detector._run_detection 一致）
+    - 波动：resolve_volatility_brake(closes[:idx+1], {**brake, enabled: True})
+      （与 run_volatility_detector._run_detection 一致）
+    数据不足/计算异常返回 None，调用方回退使用快照存储字段。
+    """
+    day = str(signal_day or "")[:10]
+    if not day or not dates or not closes:
+        return None
+    idx = bisect_right(dates, day) - 1
+    if idx < 0:
+        return None
+    closes_upto = closes[: idx + 1]
+    try:
+        res = score_market_from_closes(closes_upto, params=None)
+        detail = res.get("detail") if isinstance(res, dict) else None
+        if isinstance(detail, dict) and detail.get("reason") in (
+            "data_insufficient", "trend_gap_nan"
+        ):
+            return None
+        grade = str((res or {}).get("market_risk_level") or "").lower()
+        if grade not in ("red", "yellow", "green"):
+            return None
+        enabled = {**brake, "enabled": True}
+        vol_window = int(brake.get("vol_window", 20) or 20)
+        confirm = max(1, int(brake.get("confirm_days", 5) or 5))
+        if len(closes_upto) < vol_window + confirm + 2:
+            return None
+        _, regime = resolve_volatility_brake(closes_upto, enabled)
+        regime = str(regime or "").lower()
+        if regime not in VOLATILITY_REGIME_LABELS:
+            return None
+    except Exception:
+        logger.warning("影子账重算市场状态失败 %s（回退快照字段）", day, exc_info=True)
+        return None
+    return {"market_grade": grade, "volatility_regime": regime}
 
 
 def _load_receipt(trade_date: str) -> Optional[Dict[str, Any]]:
@@ -44,7 +143,12 @@ def _load_receipt(trade_date: str) -> Optional[Dict[str, Any]]:
     return payload if isinstance(payload, dict) and payload else None
 
 
-def _load_snapshot(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _load_snapshot(
+    payload: Dict[str, Any],
+    *,
+    index_dates: Optional[List[str]] = None,
+    index_closes: Optional[List[float]] = None,
+) -> Dict[str, Any]:
     """把一份影子账快照 payload 转成前端展示结构（配回执、标注调仓状态）。"""
     trade_date = str(payload.get("trade_date") or "")
     receipt = _load_receipt(trade_date)
@@ -72,13 +176,27 @@ def _load_snapshot(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     executed = receipt is not None
     brake = _volatility_brake_cfg()
+    grade = str(payload.get("market_grade") or "").lower() or None
+    book_state = payload.get("book_state")
     vol_regime = normalize_volatility_regime(payload, brake)
+    # 2026-12-21：市场灯色 / 市场波动按检测脚本同一口径重算，优先于快照存储值，
+    # 保证影子账页与「任务与夜跑」手动检测结果一致（含历史快照字段缺失的场景）。
+    computed = _compute_market_status(
+        str(payload.get("signal_trade_date") or trade_date),
+        index_dates or [],
+        index_closes or [],
+        brake,
+    )
+    if computed:
+        grade = computed["market_grade"]
+        vol_regime = computed["volatility_regime"]
+        book_state = _STATE_BY_GRADE.get(grade, book_state)
     return {
         "trade_date": trade_date,
-        "market_grade": payload.get("market_grade"),
-        "market_grade_label": _label(payload.get("market_grade"), _GRADE_LABEL),
-        "book_state": payload.get("book_state"),
-        "book_state_label": _label(payload.get("book_state"), _STATE_LABEL),
+        "market_grade": grade,
+        "market_grade_label": _label(grade, _GRADE_LABEL),
+        "book_state": book_state,
+        "book_state_label": _label(book_state, _STATE_LABEL),
         "volatility_regime": vol_regime,
         "volatility_regime_label": VOLATILITY_REGIME_LABELS.get(vol_regime, vol_regime),
         "rebalance": {
@@ -100,11 +218,18 @@ def load_shadow_snapshots() -> Dict[str, Any]:
     if not docs:
         result["error"] = "影子账（MongoDB）里没有快照"
         return result
+    try:
+        index_dates, index_closes = _load_index_closes()
+    except Exception:
+        logger.warning("影子账读取指数数据失败，回退快照状态字段", exc_info=True)
+        index_dates, index_closes = [], []
     history: List[Dict[str, Any]] = []
     errors: List[str] = []
     for payload in reversed(docs):
         try:
-            history.append(_load_snapshot(payload))
+            history.append(_load_snapshot(
+                payload, index_dates=index_dates, index_closes=index_closes
+            ))
         except Exception as e:
             errors.append(f"{payload.get('trade_date')}: {e}")
     if not history:

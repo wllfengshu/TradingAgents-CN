@@ -135,3 +135,42 @@ async def test_external_broker_orders_are_ignored():
 def test_in_check_window(hh, mm, expected):
     now = datetime(2026, 12, 17, hh, mm, 5)
     assert mbc.in_check_window(now) is expected
+
+
+# ---------- 2026-12-21 补强：补跑语义与新过滤分支 ----------
+@pytest.mark.parametrize("when,done,expected", [
+    (datetime(2026, 12, 17, 9, 29, 59), "", False),
+    (datetime(2026, 12, 17, 9, 30, 0), "", True),
+    (datetime(2026, 12, 17, 10, 3, 0), "", True),
+    (datetime(2026, 12, 17, 10, 3, 0), "2026-12-17", False),
+    (datetime(2026, 12, 18, 10, 3, 0), "2026-12-17", True),
+])
+def test_should_check_morning_orders_catchup(when, done, expected):
+    """9:30 后当天首次未核对就补做；已核对过当天不再重复。"""
+    assert mbc.should_check_morning_orders(when, done_day=done) is expected
+
+
+def test_morning_order_ids_skips_non_dict_and_deferred_buy():
+    docs = [None, "bad", _doc("20261217-601939-S")]
+    assert mbc._morning_order_ids(docs, DAY) == ["20261217-601939-S"]
+    assert mbc._morning_order_ids(None, DAY) == []
+
+
+def test_broker_order_refs_skips_non_dict():
+    rows = [None, "bad", {"order_remark": "手工单"}, _broker_row("20261217-601939-S")]
+    assert mbc._broker_order_refs(rows) == {"20261217-601939-S"}
+    assert mbc._broker_order_refs(None) == set()
+
+
+@pytest.mark.asyncio
+async def test_query_all_orders_error_returns_error_status():
+    class BrokenExecutor(FakeExecutor):
+        async def query_all_orders(self):
+            raise RuntimeError("mongo down")
+
+    out = await mbc.check_morning_orders_reached_broker(
+        BrokenExecutor([]), DAY, interval_seconds=0
+    )
+    assert out["status"] == "error"
+    assert "读取本地订单失败" in out["error"]
+    assert out["attempts"] == 0

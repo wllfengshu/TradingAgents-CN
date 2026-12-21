@@ -5,11 +5,13 @@
 这里把「一天一条」的组合级结论按 trade_date upsert 进 Mongo，作为权威源：
 
 - shadow_tracking：影子权重 vs 实盘权重、L1 跟踪误差、逐代码偏离
-- tasks / orders / shadow：任务状态、委托汇总+逐笔委托明细、影子账快照信息
+- tasks / orders / shadow：任务状态、委托汇总、影子账快照信息
 - limit_blocks 汇总、orders_unfilled_or_failed、order_reconciliation 回写统计
 - analysis：AI 复盘结论（risk_level / summary / issues / recommendation）
 
-订单级结论（reconcile_status 等）不在这里，见 order_reconciliation.py。
+逐笔委托明细不在本表（orders.items 已移除）：订单表 zstock_orders 是权威源，
+日结页按 trade_date 实时查 /api/orders。订单级结论（reconcile_status 等）
+见 order_reconciliation.py。
 """
 from __future__ import annotations
 
@@ -32,14 +34,20 @@ def build_reconciliation_doc(
 ) -> Dict[str, Any]:
     """把日结摘要 + AI 结论 + 复盘结果 + 订单回写统计合成一条对账文档。
 
-    ``orders.items``（逐笔委托明细，采集端已限量 50 笔）保留，和影子账逐代码
-    偏离对称，供日结对账页逐笔核对。刻意不塞的是 ``limit_blocks.items`` / 完整
-    prompt：那些属于 jsonl / 本地报告，塞进 Mongo 一天一条的文档只会把集合撑大。
+    刻意不塞逐笔明细：``orders.items``（订单表是更活的源，日结页按 trade_date
+    实时查订单接口）、``limit_blocks.items``（属于 jsonl / 本地报告）、完整
+    prompt——这些塞进 Mongo 一天一条的文档只会造出一份会过期的重复快照。
+
+    ``orders`` 只保留汇总（total / by_status / by_direction / bond_bought），
+    用于回答「18:00 那一刻看到多少笔委托」；逐笔明细请以订单表为准。
     """
     summary = summary or {}
     analysis = analysis or {}
     result = result or {}
     limits = summary.get("limit_blocks") or {}
+    raw_orders = summary.get("orders") or {}
+    # orders 汇总保留，逐笔 items 去掉：订单表才是委托明细的权威源。
+    orders_summary = {k: v for k, v in raw_orders.items() if k != "items"}
     return {
         "trade_date": (trade_date or "")[:10],
         "generated_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
@@ -54,7 +62,7 @@ def build_reconciliation_doc(
             "recommendation": analysis.get("recommendation"),
         },
         "tasks": summary.get("tasks") or {},
-        "orders": summary.get("orders") or {},
+        "orders": orders_summary,
         "shadow": summary.get("shadow") or {},
         "shadow_tracking": summary.get("shadow_tracking") or {},
         "limit_blocks": {

@@ -9,6 +9,7 @@ import pytest
 
 from zstock.strategy_management import market_book as mb
 from zstock.strategy_management.market_book import (
+    build_asset_closes,
     BOND,
     GOLD,
     INDUSTRY_ETFS,
@@ -103,3 +104,40 @@ def test_compose_book_inputs_missing_index():
     inputs = compose_book_inputs("2024-01-03", {})
     assert inputs.index_closes == []
     assert inputs.index_bars == []
+
+
+@pytest.mark.asyncio
+async def test_load_book_market_inputs_can_include_trade_date_close(monkeypatch):
+    """夜跑影子账按 signal_day 收盘算次日目标：include_trade_date=True 含当日收盘。"""
+    dates = ["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21"]
+    idx = pd.DataFrame({
+        "trade_date": dates,
+        "close": [10.0, 11.0, 12.0, 13.0],
+        "high": [10.0, 11.0, 12.0, 13.0],
+        "low": [10.0, 11.0, 12.0, 13.0],
+        "volume": [1.0] * 4,
+    })
+
+    class _QS:
+        async def get_ohlcv_batch(self, codes, start, end, **kwargs):
+            return {INDEX_CODE: idx, BOND: idx.copy()}
+
+    monkeypatch.setattr(
+        "zstock.data_management.query_service.get_data_query_service",
+        lambda: _QS(),
+    )
+    default_in = await load_book_market_inputs("2026-12-18", lookback_calendar_days=60)
+    assert default_in.index_closes == [10.0, 11.0]  # 默认不含当日
+    inclusive_in = await load_book_market_inputs(
+        "2026-12-18", lookback_calendar_days=60, include_trade_date=True
+    )
+    assert inclusive_in.index_closes == [10.0, 11.0, 12.0]
+
+    composed = compose_book_inputs("2026-12-18", {INDEX_CODE: idx, BOND: idx.copy()}, include_trade_date=True)
+    assert composed.index_closes == [10.0, 11.0, 12.0]
+    asset_default = build_asset_closes({INDEX_CODE: idx, BOND: idx.copy()}, "2026-12-18")
+    asset_inc = build_asset_closes(
+        {INDEX_CODE: idx, BOND: idx.copy()}, "2026-12-18", include_trade_date=True
+    )
+    assert asset_default[BOND] == [10.0, 11.0]
+    assert asset_inc[BOND] == [10.0, 11.0, 12.0]

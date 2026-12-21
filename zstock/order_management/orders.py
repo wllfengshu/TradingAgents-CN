@@ -278,7 +278,7 @@ class OrderGenerator:
                     stock_code, vol, vol, can_use_map.get(stock_code, vol)
                 )
                 if qty > 0:
-                    orders.append(self._create_order(stock_code, "sell", qty, "limit"))
+                    orders.append(self._create_order(stock_code, "sell", qty, "limit", price_map.get(normalize_code(stock_code))))
 
             skipped: List[str] = []
 
@@ -301,7 +301,7 @@ class OrderGenerator:
                         can_use_map.get(stock_code, cur_vol),
                     )
                     if qty > 0:
-                        orders.append(self._create_order(stock_code, "sell", qty, "limit"))
+                        orders.append(self._create_order(stock_code, "sell", qty, "limit", price_map.get(normalize_code(stock_code))))
 
             for stock_code in buy_codes:
                 target_row = target_positions[target_positions["stock_code"] == stock_code]
@@ -314,7 +314,7 @@ class OrderGenerator:
                     skipped.append(stock_code)
                     continue
                 if target_vol > 0:
-                    orders.append(self._create_order(stock_code, "buy", target_vol, "limit"))
+                    orders.append(self._create_order(stock_code, "buy", target_vol, "limit", price_map.get(normalize_code(stock_code))))
 
             for stock_code in adjust_codes:
                 if stock_code in skipped:
@@ -332,7 +332,7 @@ class OrderGenerator:
                 if target_vol > cur_vol:
                     qty = buy_shares(stock_code, target_vol - cur_vol)
                     if qty > 0:
-                        orders.append(self._create_order(stock_code, "buy", qty, "limit"))
+                        orders.append(self._create_order(stock_code, "buy", qty, "limit", price_map.get(normalize_code(stock_code))))
 
             if skipped:
                 logger.error(

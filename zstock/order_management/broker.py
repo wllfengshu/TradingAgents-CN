@@ -8,7 +8,7 @@ import math
 import re
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from zstock.common.entity.order_entity import Order
 from zstock.common.utils.common_utils import (
@@ -30,6 +30,12 @@ _REMARK_ORDER_RE = re.compile(r"Order:(\S+)")
 # 真值判断会把它当成一次成功提交，重复触发任务就出现"提交 12 笔"的虚报。
 # ContextVar 而非实例属性：多个协程/任务共用同一个 executor 时不会串状态。
 _submit_reused: ContextVar[bool] = ContextVar("zstock_submit_reused", default=False)
+
+# 桥返回的负数是入队序号（不是柜台委托号），正常应很快出现在
+# query_stock_orders 的 order_remark 里并被换成柜台正号；超过该秒数仍查无此单
+# 视为柜台未受理/废单，落 rejected 终态，避免 pending 永久悬挂（模拟盘不接单、
+# 实盘被柜台/交易所拒单都走这条）。
+_QUEUED_ORDER_TIMEOUT_SECONDS = 60.0
 
 
 def last_submit_was_reused() -> bool:
@@ -1094,6 +1100,86 @@ class XtQuantExecutor:
                     continue
         return managed
 
+    async def _reconcile_queued_pending(self, raw_orders: List[Dict[str, Any]]) -> int:
+        """把超时仍停在负队列号 pending 的委托落为 rejected 终态。
+
+        2026-12-21 修复：submit_order 收到桥的 order_id=-seq 只代表桥入队，
+        不代表柜台受理。若桥/柜台拒绝（或模拟盘不接单），query_stock_orders
+        永远查不到该 remark，旧逻辑让订单永久 pending、无告警。这里在柜台
+        委托列表里按 order_remark 找不到、且入队超过 _QUEUED_ORDER_TIMEOUT_SECONDS
+        的负号 pending 单标记 rejected，让状态机有终态。
+        """
+        try:
+            docs = await self._db().query(_ORDERS_COLLECTION, {"status": "pending"}) or []
+        except Exception:
+            logger.debug("查询 pending 委托失败，跳过队列号超时核对", exc_info=True)
+            return 0
+        if not docs:
+            return 0
+        seen_refs = set()
+        for row in raw_orders or []:
+            if not isinstance(row, dict):
+                continue
+            ref = _extract_order_ref(_first(row, "order_remark", "remark"))
+            if ref:
+                seen_refs.add(ref)
+        now = datetime.now(timezone.utc)
+        changed = 0
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            oid = str(doc.get("order_id") or "")
+            if not oid or oid in seen_refs:
+                continue
+            try:
+                queued = int(doc.get("xt_order_id"))
+            except (TypeError, ValueError):
+                continue
+            if queued >= 0:
+                continue
+            ts = doc.get("submitted_at") or doc.get("updated_at") or doc.get("created_at")
+            age = None
+            if isinstance(ts, str) and ts:
+                try:
+                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+                    age = (now - dt.astimezone(timezone.utc)).total_seconds()
+                except ValueError:
+                    age = None
+            elif isinstance(ts, datetime):
+                dt = ts if ts.tzinfo else ts.replace(tzinfo=timezone(timedelta(hours=8)))
+                age = (now - dt.astimezone(timezone.utc)).total_seconds()
+            if age is None or age < _QUEUED_ORDER_TIMEOUT_SECONDS:
+                continue
+            reason = (
+                f"桥队列序号 {queued} 超过 {int(_QUEUED_ORDER_TIMEOUT_SECONDS)} 秒"
+                "未出现在券商委托列表（柜台未受理/废单，模拟盘不接单也会触发）"
+            )
+            commissions = [dict(c) for c in (doc.get("commissions") or [])]
+            idx, _comm = _commission_index(doc, queued)
+            if idx is not None:
+                commissions[idx]["status"] = "rejected"
+                commissions[idx]["rejection_reason"] = reason
+            await self._db().update_one(
+                _ORDERS_COLLECTION,
+                {"order_id": oid},
+                {"$set": {
+                    "status": "rejected",
+                    "rejection_reason": reason,
+                    "updated_at": shanghai_now_iso(),
+                    "commissions": commissions,
+                }},
+            )
+            changed += 1
+            logger.warning(
+                "订单 %s 队列号 %s 超时未进券商委托列表，标记 rejected（%s）",
+                oid, queued, reason,
+            )
+        if changed:
+            logger.warning("轮询回报：%d 笔负队列号 pending 委托超时未进柜台，已标记 rejected", changed)
+        return changed
+
     async def poll_broker_reports(self) -> Dict[str, int]:
         """轮询 query_stock_orders / query_stock_trades，推进本地订单状态机。
 
@@ -1104,11 +1190,13 @@ class XtQuantExecutor:
         单次轮询失败（网络、字段解析）只记日志，不抛异常——调用方（web 侧
         定时 tick）不能因为这次轮询失败就整个中断。
         """
+        orders_query_ok = True
         try:
             raw_orders = await asyncio.to_thread(self._qmt_util.query_orders)
         except Exception as e:
             logger.error("❌ 轮询订单状态失败: %s", e)
             raw_orders = []
+            orders_query_ok = False
         try:
             raw_trades = await asyncio.to_thread(self._qmt_util.query_trades)
         except Exception as e:
@@ -1209,6 +1297,13 @@ class XtQuantExecutor:
                 continue
             if ok:
                 trade_updates += 1
+
+        queued_timeouts = 0
+        if orders_query_ok:
+            try:
+                queued_timeouts = await self._reconcile_queued_pending(raw_orders or [])
+            except Exception:
+                logger.exception("核对桥队列号超时订单失败（不影响本轮回报处理）")
 
         if unresolved:
             logger.warning(
