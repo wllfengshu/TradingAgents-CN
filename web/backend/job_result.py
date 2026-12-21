@@ -38,6 +38,16 @@ def interpret_job_result(result: Any) -> Tuple[str, str]:
     return "ok", str(result.get("message") or "完成")[:240]
 
 
+def scheduler_execution_ok(result: Any) -> bool:
+    """调度器收口：除显式失败外都算成功（含 partial=等下一拍）。"""
+    if not isinstance(result, dict):
+        return True
+    if result.get("ok") is False:
+        return False
+    st = str(result.get("status") or "").strip().lower()
+    return st not in FAIL_STATUSES
+
+
 def manual_task_ok(detail: dict) -> bool:
     """手动任务是否记为成功（与 interpret_job_result 语义对齐）。"""
     if detail.get("ok") is False:

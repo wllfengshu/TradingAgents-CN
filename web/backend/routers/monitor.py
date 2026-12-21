@@ -151,19 +151,16 @@ async def run_script(body: ScriptRun) -> Dict[str, Any]:
             return {**scheduler.status(), "accepted": False, "message": "盘前调度已在执行中"}
 
         async def _sched(job):
-            try:
-                job_store.log(job.id, "premarket_scheduler 开始")
-                await scheduler._execute(claimed=True)
-                job_store.log(job.id, f"结束 {scheduler.last_status} {scheduler.last_message}")
-                if scheduler.last_status != "ok":
-                    raise RuntimeError(scheduler.last_message or "盘前调度失败")
-                return {
-                    "last_status": scheduler.last_status,
-                    "last_message": scheduler.last_message,
-                    "log_file": scheduler.last_log_file,
-                }
-            finally:
-                scheduler.release_claim()
+            job_store.log(job.id, "premarket_scheduler 开始")
+            await scheduler._execute(claimed=True)
+            job_store.log(job.id, f"结束 {scheduler.last_status} {scheduler.last_message}")
+            if scheduler.last_status != "ok":
+                raise RuntimeError(scheduler.last_message or "盘前调度失败")
+            return {
+                "last_status": scheduler.last_status,
+                "last_message": scheduler.last_message,
+                "log_file": scheduler.last_log_file,
+            }
 
         try:
             job = await job_store.run(
@@ -172,6 +169,7 @@ async def run_script(body: ScriptRun) -> Dict[str, Any]:
                 message="试跑 premarket_scheduler",
                 isolated=True,
                 params={"script": script, "action": action},
+                on_finally=lambda _job: scheduler.release_claim(),
             )
         except Exception:
             scheduler.release_claim()

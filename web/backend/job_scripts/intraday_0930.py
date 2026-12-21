@@ -252,6 +252,15 @@ def _load_guard_state(day: str) -> None:
     import json
 
     global _guards
+    day = str(day or "").strip()[:10]
+    if not day:
+        return
+    stale = any(
+        (v := str(getattr(_guards, field, "") or "").strip()[:10]) and v != day
+        for field in _GUARD_FIELDS
+    )
+    if stale:
+        _guards = _IntradayDayGuards()
     try:
         data = json.loads(_guard_state_path(day).read_text(encoding="utf-8"))
     except Exception:

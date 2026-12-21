@@ -378,7 +378,7 @@ async def test_morning_submits_shadow_targets(monkeypatch, tmp_path):
         return FakePipeline(**kwargs)
 
     monkeypatch.setattr(morning, "pipeline_for_shadow_live_submit", _fake_pipe_factory)
-    live_pipe = base.pipeline_for_shadow_live_submit()
+    live_pipe = base.pipeline_for_shadow_live_submit(xtquant_executor=FakeExecutor())
     captured["reconcile_after_execution"] = live_pipe._reconcile_after_execution
     captured["suppress_failure_alerts"] = getattr(live_pipe, "_suppress_failure_alerts", None)
     captured["twap_interval_seconds"] = live_pipe._execution_strategy.twap_interval_seconds
@@ -403,6 +403,7 @@ async def test_morning_submits_shadow_targets(monkeypatch, tmp_path):
         "web.backend.job_scripts.morning_wecom.push_morning_wecom",
         lambda *a, **k: (True, None),
     )
+    monkeypatch.setattr(morning, "_new_executor", lambda: FakeExecutor())
 
     result = await morning._run_async("2026-12-16")
     assert result["status"] == "ok"
@@ -2648,6 +2649,7 @@ async def test_morning_writes_own_report(monkeypatch, tmp_path):
         return "2026-12-16"
 
     monkeypatch.setattr(morning, "_latest_market_day", _market_day)
+    monkeypatch.setattr(morning, "_new_executor", lambda: FakeExecutor())
 
     result = await morning._run_async("2026-12-17")
     # 实时定时跑口径不变量：新鲜度校验仍按"全库最大行情日"（before 传空串），
@@ -4122,6 +4124,15 @@ def test_intraday_guard_state_roundtrip(tmp_path, monkeypatch):
     intraday._load_guard_state(day)
     assert intraday._guards.tail_hedge_day == day
     assert intraday._guards.noon_resubmit_day == ""
+
+
+def test_intraday_guard_state_clears_stale_day_on_new_calendar_day(monkeypatch, tmp_path):
+    intraday = _load("intraday_0930")
+    intraday._guards.morning_auction_day = "2026-12-20"
+    missing = tmp_path / "nope.json"
+    monkeypatch.setattr(intraday, "_guard_state_path", lambda d: missing)
+    intraday._load_guard_state("2026-12-21")
+    assert intraday._guards.morning_auction_day == ""
 
 
 def test_intraday_guard_state_ignores_bad_files_and_save_failure(

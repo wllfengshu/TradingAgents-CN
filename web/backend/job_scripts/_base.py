@@ -813,8 +813,9 @@ class JobScheduler:
                 self._exec_future = fut
                 result = await asyncio.shield(fut)
                 self._exec_future = None
-                status = str(result.get("status") or "")
-                self.last_status = "ok" if status in {"ok", "no_orders"} else "error"
+                from web.backend.job_result import scheduler_execution_ok
+
+                self.last_status = "ok" if scheduler_execution_ok(result) else "error"
                 self.last_message = self._summarize(result)
             except asyncio.CancelledError:
                 self.last_status = "error"

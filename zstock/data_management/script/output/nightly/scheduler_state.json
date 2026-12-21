@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "task_name": "ZStockNightlyPipeline",
   "hour": 20,
   "minute": 0,
   "last_run": "2026-12-21 20:00:09",
