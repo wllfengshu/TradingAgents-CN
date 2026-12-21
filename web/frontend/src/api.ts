@@ -555,14 +555,17 @@ export type MongoQueryResult = {
   fields: string[]
 }
 
-/** 单只标的的调仓状态：pending 未执行 / submitted 已提交 / failed 失败 / unchanged 目标已对齐无需动。 */
-export type RebalanceStatus = 'pending' | 'submitted' | 'failed' | 'unchanged'
+/** 单只标的的调仓最终结论（18:00 盘后按订单终态收敛；详情去订单页看）。 */
+export type RebalanceStatus = 'completed' | 'partial' | 'pending' | 'unchanged'
 
 export type ShadowHolding = {
   code: string
   name: string
   weight: number
   rebalance_status: RebalanceStatus
+  rebalance_result_label: string
+  /** 早盘报单状态 / 盘后终态，仅排查用，不在主表展示。 */
+  rebalance_detail?: { early: string; postmarket: string | null }
 }
 
 export type ShadowRebalance = {

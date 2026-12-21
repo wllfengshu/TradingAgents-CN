@@ -87,12 +87,54 @@ def test_rebalance_status_from_receipt(monkeypatch):
     done = by_date["2026-12-15"]
     assert done["rebalance"]["executed"] is True
     assert done["rebalance"]["execution_date"] == "2026-12-16"
+    # 只展示最终结论：无盘后终态时早盘 submitted/failed 都收敛成“待执行”
     assert {h["code"]: h["rebalance_status"] for h in done["holdings"]} == {
+        "511090": "pending", "511260": "pending",
+    }
+    assert {h["code"]: h["rebalance_detail"]["early"] for h in done["holdings"]} == {
         "511090": "submitted", "511260": "failed",
     }
     pending = by_date["2026-12-14"]
     assert pending["rebalance"]["executed"] is False
     assert pending["holdings"][0]["rebalance_status"] == "pending"
+
+
+def test_rebalance_conclusion_prefers_postmarket_over_early(monkeypatch):
+    """“是否完成调仓”只展示四类结论：盘后终态优先，早盘兜底，细节留 rebalance_detail。"""
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        {"trade_date": "2026-12-21",
+         "holdings": [{"code": "511090", "weight": 0.5}, {"code": "511260", "weight": 0.5}]},
+    ], receipts=[{
+        "snapshot_date": "2026-12-21", "status": "failed",
+        "by_code": {"511090": "submitted", "511260": "deferred"},
+        "postmarket_by_code": {"511090": "filled", "511260": "cancel_failed"},
+    }])
+
+    snap = shadow_mod.load_shadow_snapshots()["latest"]
+    by_code = {h["code"]: h for h in snap["holdings"]}
+    assert by_code["511090"]["rebalance_status"] == "completed"
+    assert by_code["511090"]["rebalance_result_label"] == "完成调仓"
+    assert by_code["511260"]["rebalance_status"] == "pending"
+    assert by_code["511260"]["rebalance_result_label"] == "待执行"
+    # 细节仍在，供排查 tooltip；主表不展示
+    assert by_code["511260"]["rebalance_detail"] == {"early": "deferred", "postmarket": "cancel_failed"}
+
+
+def test_rebalance_conclusion_falls_back_to_early_status(monkeypatch):
+    """历史快照没有 postmarket_by_code：early=unchanged 显示无需调仓，其余待执行。"""
+    db = _use_db(monkeypatch)
+    _seed(db, snapshots=[
+        {"trade_date": "2026-12-18", "holdings": [
+            {"code": "511090", "weight": 0.5}, {"code": "511260", "weight": 0.5},
+        ]},
+    ], receipts=[{
+        "snapshot_date": "2026-12-18", "status": "success",
+        "by_code": {"511090": "unchanged", "511260": "submitted"},
+    }])
+    snap = shadow_mod.load_shadow_snapshots()["latest"]
+    by_code = {h["code"]: h["rebalance_status"] for h in snap["holdings"]}
+    assert by_code == {"511090": "unchanged", "511260": "pending"}
 
 
 def test_load_snapshots_no_snapshots(monkeypatch):

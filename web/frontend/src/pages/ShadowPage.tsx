@@ -19,7 +19,7 @@ import {
 import { QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { useSearchParams } from 'react-router-dom'
-import { api, type RebalanceStatus, type ShadowHolding, type ShadowSnapshot, type ShadowSnapshotResult } from '../api'
+import { api, type ShadowHolding, type ShadowSnapshot, type ShadowSnapshotResult } from '../api'
 import PerformanceCard from './PerformanceCard'
 
 const { Title, Paragraph, Text } = Typography
@@ -53,16 +53,24 @@ const GRADE_HINT =
   '由沪深300收盘价相对 120 日均线的偏离度判定：红灯=防守、黄灯=中性、绿灯=进攻。偏离越过阈值后需连续 5 个交易日确认才切换，避免频繁抖动。'
 const VOLATILITY_HINT =
   '沪深300近 20 日年化波动率在 252 日历史中的分位：划分为低波、常态、高波三档；高波档缩减股票+行业 ETF 风险仓，差额转入低波防御；分位越高、风险仓系数越低。'
-const REBALANCE_BADGE: Record<RebalanceStatus, { color: string; text: string }> = {
-  submitted: { color: 'success', text: '已完成调仓' },
-  failed: { color: 'error', text: '调仓失败' },
-  unchanged: { color: 'default', text: '无需调仓' },
+const REBALANCE_BADGE: Record<string, { color: string; text: string }> = {
+  completed: { color: 'success', text: '完成调仓' },
+  partial: { color: 'warning', text: '部分完成' },
   pending: { color: 'processing', text: '待执行' },
+  unchanged: { color: 'default', text: '无需调仓' },
 }
 
-function rebalanceTag(status: RebalanceStatus) {
-  const badge = REBALANCE_BADGE[status] ?? REBALANCE_BADGE.pending
-  return <Tag color={badge.color}>{badge.text}</Tag>
+function rebalanceTag(h: ShadowHolding) {
+  const badge = REBALANCE_BADGE[h.rebalance_status] ?? REBALANCE_BADGE.pending
+  const detail = h.rebalance_detail
+  const tip = detail
+    ? `早盘报单：${detail.early}；盘后终态：${detail.postmarket ?? '未生成'}。成交/拒单明细请在「订单」页查看。`
+    : '成交/拒单明细请在「订单」页查看。'
+  return (
+    <Tooltip title={tip}>
+      <Tag color={badge.color}>{h.rebalance_result_label || badge.text}</Tag>
+    </Tooltip>
+  )
 }
 
 export default function ShadowPage() {
@@ -143,7 +151,7 @@ export default function ShadowPage() {
       dataIndex: 'rebalance_status',
       key: 'rebalance_status',
       width: 140,
-      render: (status: RebalanceStatus) => rebalanceTag(status),
+      render: (_: unknown, h: ShadowHolding) => rebalanceTag(h),
     },
   ]
 

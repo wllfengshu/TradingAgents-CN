@@ -32,6 +32,28 @@ router = APIRouter(prefix="/api/trade/shadow", tags=["shadow"])
 _GRADE_LABEL = {"red": "红灯（防守）", "yellow": "黄灯（中性）", "green": "绿灯（进攻）"}
 _STATE_LABEL = {"defense": "防守", "attack": "进攻", "neutral": "中性", "balance": "均衡"}
 
+# 影子账「是否完成调仓」只展示最终结论，细节（拒单/涨跌停/撤单失败等）去订单页看。
+# 盘后按订单终态收敛；没有盘后数据时（历史快照/未跑盘后）用早盘状态兜底。
+_REBALANCE_RESULT_LABELS = {
+    "completed": "完成调仓", "partial": "部分完成",
+    "pending": "待执行", "unchanged": "无需调仓",
+}
+_POSTMARKET_TO_RESULT = {
+    "filled": "completed", "partial": "partial", "unchanged": "unchanged",
+    # unfilled / cancelled / cancel_failed / rejected / limit_blocked / no_order 都是没调到目标
+}
+_EARLY_TO_RESULT = {
+    "submitted": "pending", "pending": "pending", "deferred": "pending",
+    "cancel_pending": "pending", "failed": "pending", "unchanged": "unchanged",
+}
+
+
+def _conclude_rebalance(postmarket: Optional[str], early: Optional[str]) -> str:
+    """盘后终态优先，回退早盘状态，收敛成粗粒度结论。"""
+    if postmarket:
+        return _POSTMARKET_TO_RESULT.get(postmarket, "pending")
+    return _EARLY_TO_RESULT.get(early or "", "pending")
+
 
 def _label(value: Any, table: Dict[str, str]) -> str:
     key = str(value or "").strip()
@@ -187,6 +209,12 @@ def _load_snapshot(
         str(k).split(".")[0]: str(v)
         for k, v in ((receipt or {}).get("by_code") or {}).items()
     }
+    # 18:00 盘后按订单终态生成的真实调仓结果（替代早盘 submitted 的误导展示）；
+    # 只在回执写过该字段时才有，历史快照/未跑盘后则为 None。
+    postmarket_by_code = {
+        str(k).split(".")[0]: str(v)
+        for k, v in ((receipt or {}).get("postmarket_by_code") or {}).items()
+    }
 
     holdings: List[Dict[str, Any]] = []
     for h in payload.get("holdings") or []:
@@ -197,11 +225,20 @@ def _load_snapshot(
             weight = float(h.get("weight") or 0.0)
         except (TypeError, ValueError):
             weight = 0.0
+        code_key = code.split(".")[0]
+        early_status = by_code.get(code_key, "pending")
+        postmarket_status = postmarket_by_code.get(code_key)
+        conclusion = _conclude_rebalance(postmarket_status, early_status)
         holdings.append({
             "code": code,
             "name": _CODE_NAMES.get(code, code),
             "weight": weight,
-            "rebalance_status": by_code.get(code.split(".")[0], "pending"),
+            "rebalance_status": conclusion,
+            "rebalance_result_label": _REBALANCE_RESULT_LABELS.get(conclusion, "待执行"),
+            "rebalance_detail": {
+                "early": early_status,
+                "postmarket": postmarket_status,
+            },
         })
     holdings.sort(key=lambda x: x["weight"], reverse=True)
 

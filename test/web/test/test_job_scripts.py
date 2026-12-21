@@ -140,6 +140,11 @@ def _isolate_task_report_dir(tmp_path, monkeypatch):
                         mock.Mock(return_value={"available": True, "trade_date": "ut"}))
     monkeypatch.setattr(order_recon, "reconcile_today_orders",
                         mock.Mock(return_value={"available": True, "total": 0, "by_status": {}}))
+    # 18:00 影子账调仓结果回写走独立 DB 会话（FakeDB 注入不到），必须顶掉，
+    # 否则跑一次 UT 会往生产 zstock_shadow_receipts 写一条空 postmarket_by_code。
+    shadow_rebal = importlib.import_module("web.backend.shadow_rebalance")
+    monkeypatch.setattr(shadow_rebal, "reconcile_shadow_rebalance",
+                        mock.Mock(return_value={"available": True, "by_code": {}, "by_result": {}}))
     # 2026-12-19 影子账迁库：早盘回执写 MongoDB，注入内存 FakeDB 避免 UT 污染生产库。
     from test.shadow_store_fake import FakeShadowDB
     from zstock.data_management import shadow_store

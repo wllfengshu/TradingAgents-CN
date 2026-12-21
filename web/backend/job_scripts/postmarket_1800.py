@@ -520,6 +520,18 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
         except Exception as e:
             logger.warning("订单级对账回写失败: %s", e)
 
+        # 影子账调仓结果：按订单终态给每只目标标的生成盘后结果，写回回执的
+        # postmarket_by_code。必须在订单对账之后（要读 reconcile_status），
+        # 供影子账页展示“有没有真的调到目标”，替代早盘 submitted 的误导展示。
+        try:
+            from web.backend.shadow_rebalance import reconcile_shadow_rebalance
+
+            shadow_recon = reconcile_shadow_rebalance(day)
+            result["shadow_rebalance"] = shadow_recon
+            log_payload("影子账调仓结果回写", shadow_recon)
+        except Exception as e:
+            logger.warning("影子账调仓结果回写失败: %s", e)
+
         # 组合级结论按 trade_date upsert 进 daily_reconciliation，历史可查、不再只靠
         # 会被同日覆盖的 logs/daily_summary/<day>.json。
         try:
