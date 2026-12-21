@@ -20,6 +20,7 @@ from zstock.common.config.strategy_config import load_strategy_params
 from zstock.strategy_management.market_book import (
     VOLATILITY_REGIME_LABELS,
     normalize_volatility_regime,
+    replay_volatility_brake,
     resolve_volatility_brake,
 )
 from zstock.strategy_management.sentiment import score_market_from_closes
@@ -89,17 +90,40 @@ def _load_index_closes() -> Tuple[List[str], List[float]]:
     return dates, closes
 
 
+def _build_vol_path(
+    dates: List[str],
+    closes: List[float],
+    brake: Dict[str, Any],
+) -> Optional[List[Any]]:
+    """一次重放整条指数波动序列，供所有快照按 signal 日索引取档位。
+
+    波动重放是前缀计算：完整序列在索引 idx 处的确认档位，与把序列截断到 idx
+    再重放一次取最后一天完全一致。此前每份快照都截断后调用
+    resolve_volatility_brake，6 份快照 = 6 次 O(n) 重放（6055 天 × 6 ≈ 0.8s），
+    把影子账接口拖到 ~1s。这里只算一次，计算失败返回 None 让调用方回退。
+    """
+    if not dates or not closes:
+        return None
+    try:
+        return replay_volatility_brake(closes, {**brake, "enabled": True})
+    except Exception:
+        logger.warning("影子账波动档位预计算失败（回退逐份重算）", exc_info=True)
+        return None
+
+
 def _compute_market_status(
     signal_day: str,
     dates: List[str],
     closes: List[float],
     brake: Dict[str, Any],
+    vol_path: Optional[List[Any]] = None,
 ) -> Optional[Dict[str, str]]:
     """按与两个检测脚本完全相同的口径，算出某信号日的灯色与波动档位。
 
     - 灯色：score_market_from_closes(closes[:idx+1], params=None)
       （与 run_light_detector._run_detection 一致）
-    - 波动：resolve_volatility_brake(closes[:idx+1], {**brake, enabled: True})
+    - 波动：优先取 vol_path[idx]（一次重放后按日期索引，与逐份重放等价）；
+      没有预计算结果时回退 resolve_volatility_brake(closes[:idx+1], enabled)
       （与 run_volatility_detector._run_detection 一致）
     数据不足/计算异常返回 None，调用方回退使用快照存储字段。
     """
@@ -125,8 +149,14 @@ def _compute_market_status(
         confirm = max(1, int(brake.get("confirm_days", 5) or 5))
         if len(closes_upto) < vol_window + confirm + 2:
             return None
-        _, regime = resolve_volatility_brake(closes_upto, enabled)
-        regime = str(regime or "").lower()
+        if vol_path is not None and idx < len(vol_path):
+            snap = vol_path[idx]
+            if snap is None:
+                return None
+            regime = str(snap.confirmed_regime or "").lower()
+        else:
+            _, regime = resolve_volatility_brake(closes_upto, enabled)
+            regime = str(regime or "").lower()
         if regime not in VOLATILITY_REGIME_LABELS:
             return None
     except Exception:
@@ -148,6 +178,7 @@ def _load_snapshot(
     *,
     index_dates: Optional[List[str]] = None,
     index_closes: Optional[List[float]] = None,
+    vol_path: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """把一份影子账快照 payload 转成前端展示结构（配回执、标注调仓状态）。"""
     trade_date = str(payload.get("trade_date") or "")
@@ -186,6 +217,7 @@ def _load_snapshot(
         index_dates or [],
         index_closes or [],
         brake,
+        vol_path=vol_path,
     )
     if computed:
         grade = computed["market_grade"]
@@ -223,12 +255,14 @@ def load_shadow_snapshots() -> Dict[str, Any]:
     except Exception:
         logger.warning("影子账读取指数数据失败，回退快照状态字段", exc_info=True)
         index_dates, index_closes = [], []
+    vol_path = _build_vol_path(index_dates, index_closes, _volatility_brake_cfg())
     history: List[Dict[str, Any]] = []
     errors: List[str] = []
     for payload in reversed(docs):
         try:
             history.append(_load_snapshot(
-                payload, index_dates=index_dates, index_closes=index_closes
+                payload, index_dates=index_dates, index_closes=index_closes,
+                vol_path=vol_path,
             ))
         except Exception as e:
             errors.append(f"{payload.get('trade_date')}: {e}")

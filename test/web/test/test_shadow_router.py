@@ -9,6 +9,11 @@ from test.shadow_store_fake import FakeShadowDB
 
 from web.backend.routers import shadow as shadow_mod
 from zstock.data_management import shadow_store
+from zstock.strategy_management.market_book import (
+    VolatilityDaySnapshot,
+    replay_volatility_brake,
+    resolve_volatility_brake,
+)
 
 
 def _seed(db, snapshots=None, receipts=None):
@@ -145,7 +150,7 @@ def test_load_snapshots_recomputes_status_from_index_like_detector(monkeypatch):
         lambda: {"vol_window": 1, "confirm_days": 1},
     )
 
-    grade_calls, vol_calls = [], []
+    grade_calls, replay_calls, vol_calls = [], [], []
 
     def _fake_score(series, *, params=None):
         grade_calls.append(list(series))
@@ -154,11 +159,24 @@ def test_load_snapshots_recomputes_status_from_index_like_detector(monkeypatch):
             "detail": {},
         }
 
+    def _fake_replay(series, brake):
+        replay_calls.append((list(series), dict(brake)))
+        return [
+            VolatilityDaySnapshot(
+                percentile=0.5,
+                raw_regime="normal",
+                confirmed_regime="high" if v >= 10.0 else "normal",
+                scale=0.5,
+            )
+            for v in series
+        ]
+
     def _fake_vol(series, brake):
         vol_calls.append((list(series), brake))
         return 0.5, "high" if series[-1] >= 10.0 else "normal"
 
     monkeypatch.setattr(shadow_mod, "score_market_from_closes", _fake_score)
+    monkeypatch.setattr(shadow_mod, "replay_volatility_brake", _fake_replay)
     monkeypatch.setattr(shadow_mod, "resolve_volatility_brake", _fake_vol)
 
     result = shadow_mod.load_shadow_snapshots()
@@ -176,8 +194,25 @@ def test_load_snapshots_recomputes_status_from_index_like_detector(monkeypatch):
     assert new["volatility_regime_label"] == "高波"
     # history 最新在前：先算 12-21(signal 12-18)，再算 12-18(signal 12-17)
     assert grade_calls == [[1.0, 2.0, 3.0, 9.0, 10.0], [1.0, 2.0, 3.0, 9.0]]
-    assert [c[0] for c in vol_calls] == [[1.0, 2.0, 3.0, 9.0, 10.0], [1.0, 2.0, 3.0, 9.0]]
-    assert all(c[1].get("enabled") is True for c in vol_calls)
+    # 整条序列只重放一次，不再按快照逐份重算（性能回归）
+    assert replay_calls == [(closes, {"vol_window": 1, "confirm_days": 1, "enabled": True})]
+    assert vol_calls == []
+
+
+def test_vol_path_reuse_matches_per_snapshot_recompute():
+    """一次重放按索引取档位，必须与逐份截断重放完全一致（复用正确的前提）。"""
+    import math
+
+    closes = [100.0 + 5.0 * math.sin(i / 7.0) + 0.3 * i for i in range(120)]
+    brake = {
+        "enabled": True, "vol_window": 5, "lookback_days": 20,
+        "confirm_days": 3, "regime_low_max": 0.5, "regime_high_min": 0.7,
+    }
+    path = replay_volatility_brake(closes, brake)
+    for idx in (30, 45, 60, 80, 119):
+        snap = path[idx]
+        assert snap is not None
+        assert snap.confirmed_regime == resolve_volatility_brake(closes[: idx + 1], brake)[1]
 
 
 def test_load_snapshots_falls_back_to_stored_status_when_index_unavailable(monkeypatch):
