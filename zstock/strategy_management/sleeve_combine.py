@@ -91,7 +91,7 @@ def etf_sector_map(params: Optional[Mapping] = None) -> Dict[str, set]:
     2026-12-15：映射以前只以模块常量 `_ETF_SW2` 的形式存在，数据源调整申万
     二级命名后这里对不上，屏蔽同行业暴露会**静默失效**（不报错，只是不再屏蔽）。
     现在支持用 `book_regime.industry_etf_sectors` 覆盖/补充，并且对"池内有
-    ETF 但映射缺失"的情况打 warning，让失效可见。
+    ETF 但映射缺失"的情况打 error，让失效可见。
     """
     mapping = {code: set(names) for code, names in _ETF_SW2.items()}
     if isinstance(params, Mapping):
@@ -163,7 +163,7 @@ def fit_industry_beside_stocks(
     unmapped = [c for c in raw if c not in mapping and c not in _warned_unmapped]
     if unmapped:
         _warned_unmapped.update(unmapped)
-        logger.warning(
+        logger.error(
             "行业 ETF 缺少申万二级映射，无法屏蔽同行业暴露：%s（可在 "
             "book_regime.industry_etf_sectors 补充）",
             sorted(unmapped),
@@ -281,6 +281,41 @@ def combine_grade_for_gate(gate: str) -> str:
     return "green"
 
 
+_DEFAULT_LIGHT_SCALE = {"green": 1.0, "yellow": 0.5, "red": 0.0}
+_DEFAULT_STYLE_SCALE = {"momentum": 1.0, "neutral": 0.7, "reversal": 0.4}
+
+
+def _equity_scale_room(
+    grade: str,
+    regime: str | None,
+    table: Mapping[str, Mapping[str, float]] | None,
+) -> float:
+    """灯×风格风险预算；仅当 table 含 light/style 时生效。cap 可选，未配置则不封顶。"""
+    lights = dict(_DEFAULT_LIGHT_SCALE)
+    styles = dict(_DEFAULT_STYLE_SCALE)
+    cap = None
+    if table:
+        lights.update(
+            {str(k).lower(): float(v) for k, v in (table.get("light") or {}).items()}
+        )
+        styles.update(
+            {str(k).lower(): float(v) for k, v in (table.get("style") or {}).items()}
+        )
+        if "cap" in table and table.get("cap") is not None:
+            cap = float(table["cap"])
+    light = str(grade or "yellow").lower()
+    style = str(regime or "neutral").lower()
+    if light not in lights:
+        light = "yellow"
+    if style not in styles:
+        style = "neutral"
+    room = float(lights[light]) * float(styles[style])
+    room = max(0.0, min(1.0, room))
+    if cap is not None:
+        room = min(room, max(0.0, cap))
+    return room
+
+
 def macro_risk_cap(
     gate: str,
     table: Mapping[str, Mapping[str, float]] | None = None,
@@ -288,7 +323,7 @@ def macro_risk_cap(
     """灯闸在「闸门开启」时的股票/ETF 预算上界：红灯 0，黄/绿 1（不在此层缩放）。
 
     风险腿装多少由 pipeline 的波动率三档（默认 1 / 0.8 / 0.5）在合成后统一乘上去。
-    `table`（旧 equity_scale）仅兼容旧调用，忽略。
+    `table`（旧 equity_scale）在 macro_risk_cap 路径下仍忽略；见 equity_budget。
     """
     _ = table
     if str(gate or "").lower() == RISK_GATE_CLOSED:
@@ -301,8 +336,9 @@ def equity_budget(
     regime: str | None = None,
     table: Mapping[str, Mapping[str, float]] | None = None,
 ) -> float:
-    """趋势灯 → 闸门 → 风险预算（红灯 0，否则 1）。regime/table 已废弃，保留仅为旧调用兼容。"""
-    _ = regime
+    """风险腿预算：有 equity_scale（light/style）→ 灯×风格（可选 cap）；否则闸门 0/1。"""
+    if table and (table.get("light") or table.get("style")):
+        return _equity_scale_room(grade, regime, table)
     return macro_risk_cap(resolve_risk_gate(grade), table)
 
 

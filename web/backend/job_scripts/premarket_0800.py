@@ -147,14 +147,14 @@ class PremarketScheduler(JobScheduler):
                 )
             # premarket_review.run() 会把 AI 不可用（额度耗尽/超时/未配 key/
             # 返回空对象）catch 住，走降级告警后"正常返回"。若仍一律记 ok，
-            # 就会出现日志里是 WARNING/降级、页面却显示 ok 的误导。
+            # 就会出现日志里是 ERROR/降级、页面却显示 ok 的误导。
             # 显式 --no-llm（skip_reason == "--no-llm"）是主动跳过，不算失败；
             # 其余"AI 没给出结论"的情况都记为 error，并带上原因。
             elif not analysis and skip_reason != "--no-llm":
                 reason = skip_reason or "AI 未返回分析结论"
                 self.last_status = "error"
                 self.last_message = f"AI分析不可用（降级）: {reason[:150]} pushed={pushed}"
-                logger.warning("盘前体检 AI 分析不可用，状态记 error: %s", reason)
+                logger.error("盘前体检 AI 分析不可用，状态记 error: %s", reason)
             else:
                 self.last_status = "ok"
                 self.last_message = f"完成 risk_level={risk} pushed={pushed}"

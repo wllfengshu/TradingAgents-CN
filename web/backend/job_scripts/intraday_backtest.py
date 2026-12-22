@@ -157,10 +157,10 @@ async def _target_for(
             book_decision=decision,
         )
     except Exception as exc:
-        logger.warning("%s 进攻目标失败，沿用当前仓位: %s", signal_day, exc)
+        logger.error("%s 进攻目标失败，沿用当前仓位: %s", signal_day, exc)
         return current, decision.state
     if summary.get("status") != "success":
-        logger.warning("%s 进攻目标状态 %s，沿用当前仓位", signal_day, summary.get("status"))
+        logger.error("%s 进攻目标状态 %s，沿用当前仓位", signal_day, summary.get("status"))
         return current, decision.state
     frame = (summary.get("results") or {}).get("final_holdings")
     if frame is None or frame.empty:
@@ -312,7 +312,7 @@ async def replay(
                 nav=curve[-1] if curve else ctx.initial,
             )
         except Exception as exc:
-            logger.warning("%s 账户状态失败: %s", day, exc)
+            logger.error("%s 账户状态失败: %s", day, exc)
             continue
         prices = {
             code: ctx.close_of.get(code, {}).get(day) or (positions[code].cost if code in positions else None)

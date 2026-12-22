@@ -100,11 +100,11 @@ def score_sectors_from_raw(
         when_gates_none=_default_f23,
     )
     if not candidate_sectors:
-        logger.warning("板块门禁：无符合条件板块")
+        logger.error("板块门禁：无符合条件板块")
         return {}
 
     if not active_factors:
-        logger.warning("板块打分未收到 active_factors 配置，返回空")
+        logger.error("板块打分未收到 active_factors 配置，返回空")
         return {}
     factor_configs = layer_factor_list(active_factors, "sector")
     if not factor_configs:
@@ -134,7 +134,7 @@ def score_sectors_from_raw(
 
     scores = weighted_minmax_combine(values_by_field, factor_configs)
     if not scores:
-        logger.warning("板块合成：无法生成评分")
+        logger.error("板块合成：无法生成评分")
         return {}
 
     allowed: Optional[Set[str]] = None
@@ -174,7 +174,7 @@ def score_dragons_from_raw(
         return {}
 
     if not active_factors:
-        logger.warning("龙头打分未收到 active_factors 配置，返回空")
+        logger.error("龙头打分未收到 active_factors 配置，返回空")
         return {}
 
     factor_configs = layer_factor_list(active_factors, "dragon")
@@ -301,7 +301,7 @@ def _force_factor_entries(active_factors: dict = None) -> List[Dict]:
             }
             for fc in config_list
         ]
-    logger.warning(
+    logger.error(
         "合力评分未收到 active_factors.force 配置，返回空（合力分退化为中性 50）"
     )
     return []
@@ -424,7 +424,7 @@ def score_and_compose_final(
         else:
             failed.append(row)
     if missing_force:
-        logger.warning(
+        logger.error(
             "M4 预计算缺文档 %d/%d 只候选（已保留并跳过门禁；请补齐 force 预计算）",
             missing_force,
             len(candidates),

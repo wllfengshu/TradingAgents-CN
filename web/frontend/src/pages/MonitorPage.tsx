@@ -328,7 +328,7 @@ export default function MonitorPage() {
             <Text strong>premarket_review.py</Text>
             <Paragraph type="secondary" style={{ margin: '4px 0 8px' }}>
               读取当天影子账与策略摘要；规则引擎 + 系统健康（web/QMT、交易定时任务）；前一天夜跑日志仅取最后一次「每晚流水线结束
-              ok=True」之后的 ERROR/WARNING；财经快讯。完整试跑会调 AI，分析成功即推送企微（--no-push 可关）。
+              ok=True」之后的 ERROR；财经快讯。完整试跑会调 AI，分析成功即推送企微（--no-push 可关）。
             </Paragraph>
             <Space wrap>
               <Button

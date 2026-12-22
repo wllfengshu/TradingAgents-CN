@@ -337,7 +337,7 @@ async def _run_variant(bt: Backtester, provider, name: str, yellow: str) -> dict
 
 async def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    logging.getLogger("zstock").setLevel(logging.WARNING)
+    logging.getLogger("zstock").setLevel(logging.ERROR)
     _install_patches()
     from zstock.common.utils.db_utils import close_zstock_database, init_zstock_database
 

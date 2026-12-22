@@ -97,7 +97,7 @@ def _load_index_closes() -> Tuple[List[str], List[float]]:
             and r.get("close") not in (None, "")
         ]
     except Exception as exc:
-        logger.warning("影子账重算市场状态：读取沪深300日线失败（回退快照字段）: %s", exc)
+        logger.error("影子账重算市场状态：读取沪深300日线失败（回退快照字段）: %s", exc)
         return [], []
     rows.sort(key=lambda r: str(r.get("trade_date"))[:10])
     dates: List[str] = []
@@ -131,7 +131,7 @@ def _build_vol_path(
     try:
         return replay_volatility_brake(closes, {**brake, "enabled": True})
     except Exception:
-        logger.warning("影子账波动档位预计算失败（回退逐份重算）", exc_info=True)
+        logger.error("影子账波动档位预计算失败（回退逐份重算）", exc_info=True)
         return None
 
 
@@ -184,7 +184,7 @@ def _compute_market_status(
         if regime not in VOLATILITY_REGIME_LABELS:
             return None
     except Exception:
-        logger.warning("影子账重算市场状态失败 %s（回退快照字段）", day, exc_info=True)
+        logger.error("影子账重算市场状态失败 %s（回退快照字段）", day, exc_info=True)
         return None
     return {"market_grade": grade, "volatility_regime": regime}
 
@@ -292,7 +292,7 @@ def load_shadow_snapshots() -> Dict[str, Any]:
     try:
         index_dates, index_closes = _load_index_closes()
     except Exception:
-        logger.warning("影子账读取指数数据失败，回退快照状态字段", exc_info=True)
+        logger.error("影子账读取指数数据失败，回退快照状态字段", exc_info=True)
         index_dates, index_closes = [], []
     vol_path = _build_vol_path(index_dates, index_closes, _volatility_brake_cfg())
     history: List[Dict[str, Any]] = []

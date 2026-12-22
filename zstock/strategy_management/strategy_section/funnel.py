@@ -207,7 +207,7 @@ class SignalFunnelMixin:
         logger.info(f"✅ M3 候选: {len(all_candidates)}")
 
         if not all_candidates:
-            logger.warning(f"{td} 无 M3 候选")
+            logger.error(f"{td} 无 M3 候选")
             return {
                 "early_exit": True,
                 "exit_reason": "no_candidates",
@@ -249,7 +249,7 @@ class SignalFunnelMixin:
         logger.info(f"✅ M4+M5 合力后: {len(ranked)}")
 
         if not ranked:
-            logger.warning(f"{td} M4 合力过滤后无候选")
+            logger.error(f"{td} M4 合力过滤后无候选")
             return {
                 "early_exit": True,
                 "exit_reason": "m4_empty",
@@ -369,7 +369,7 @@ class SignalFunnelMixin:
             data = await qs.get_fundamental_asof(trade_date)
             return data or None
         except Exception as e:
-            logger.warning("基本面查询失败，f39/f40 将为空: %s", e)
+            logger.error("基本面查询失败，f39/f40 将为空: %s", e)
             return None
 
     async def _load_force_docs_map(
@@ -394,7 +394,7 @@ class SignalFunnelMixin:
                 codes, trade_date, days=10
             )
         except Exception as e:
-            logger.warning("龙虎榜加载失败（longhu_board_bonus 将为 0）: %s", e)
+            logger.error("龙虎榜加载失败（longhu_board_bonus 将为 0）: %s", e)
             stock_lhb_recent = {}
         raw_list = ForceFactors.apply_cooperative_force_raw(
             candidates,

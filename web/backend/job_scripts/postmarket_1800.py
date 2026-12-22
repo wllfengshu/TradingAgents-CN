@@ -1,5 +1,6 @@
 """18:00 盘后复盘任务：收集今天各定时任务的执行情况 + 今日委托结果 + 系统日志，
-交给 LLM 判断有没有问题，达到阈值才发企微。不管 AI/企微能不能用，本地报告每次都写。
+交给 LLM 判断有没有问题，达到阈值才发企微，最后复用夜跑逻辑同步 stockdb 本地行情、当日日线与资金流。
+不管 AI/企微能不能用，本地报告每次都写。
 
 和盘前体检是同一套模式（收集 → AI → 阈值推送 → 本地报告），只是体检对象换成
 「今天一天的任务执行情况」。复盘读的 state 文件仍是各任务脚本写入的原路径。
@@ -167,7 +168,7 @@ def collect_today_orders(day: Optional[str] = None) -> Dict[str, Any]:
         })
     except Exception as e:
         out["error"] = str(e)[:300]
-        logger.warning("读取今日委托失败: %s", e)
+        logger.error("读取今日委托失败: %s", e)
     return out
 
 
@@ -355,6 +356,43 @@ def _format_degraded_message(tasks: Dict[str, Any], orders: Dict[str, Any], reas
     return "\n".join(lines)
 
 
+def sync_stockdb_data(day: Optional[str] = None) -> Dict[str, Any]:
+    """盘后复盘最后一步：更新 stockdb 本地行情 + 同步日线/资金流到 MongoDB。
+
+    三步都复用 20:00 夜跑的实现（run_stockdb_update_sync / run_ohlcv_sync_sync /
+    run_capital_flow_sync_sync），不写第二份同步逻辑。只更新本地库不够——影子账
+    收益曲线/最大回撤读的是 MongoDB 的 zstock_ohlcv，必须再跑 [1/6] sync_ohlcv；
+    [2/6] sync_capital_flow 同步当日资金流。
+    失败只记 ERROR 与状态栏，不覆盖复盘报告与对账结论
+    （20:00 夜跑还会再跑一次并做硬失败判定）。
+    """
+    from zstock.data_management.script.nightly_pipeline import (
+        run_capital_flow_sync_sync,
+        run_ohlcv_sync_sync,
+        run_stockdb_update_sync,
+    )
+
+    target_day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    logger.info("盘后复盘开始同步 stockdb 数据（目标交易日 %s）", target_day)
+    try:
+        update_out = run_stockdb_update_sync(target_day)
+        logger.info("盘后复盘 stockdb 本地库更新完成: %s", update_out)
+        ohlcv_out = run_ohlcv_sync_sync(target_day, target_day)
+        logger.info("盘后复盘当日日线入库 MongoDB 完成: %s", ohlcv_out)
+        flow_out = run_capital_flow_sync_sync(target_day, target_day)
+        logger.info("盘后复盘当日资金流入库 MongoDB 完成: %s 条", flow_out)
+        return {
+            "available": True,
+            "ok": True,
+            **(update_out or {}),
+            "ohlcv": ohlcv_out,
+            "capital_flow": flow_out,
+        }
+    except Exception as e:
+        logger.error("盘后复盘 stockdb 数据同步失败: %s", e)
+        return {"available": True, "ok": False, "error": str(e)[:300]}
+
+
 def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
     """盘后复盘执行入口（同步，供调度器线程池调用）。"""
     from zstock.common.utils.db_utils import _load_project_env
@@ -386,7 +424,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
     orders = collect_today_orders(day)
     shadow = collect_shadow_snapshot(day)
     # 补跑历史交易日时，lookback 窗口的起点是 datetime.now()-N 小时，会把
-    # 运行当天（而非目标日）的 ERROR/WARNING 混进复盘、并漏掉目标日全天日志。
+    # 运行当天（而非目标日）的 ERROR 混进复盘、并漏掉目标日全天日志。
     # collect_system_health 的 log_date 按自然日过滤 web/桥日志、按
     # nightly_pipeline/{log_date}.log 读夜跑日志，正好是补跑要的口径。
     # 只有显式传 day 的补跑路径启用；定时/立即跑（day=None）仍用原 lookback
@@ -428,7 +466,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             result["llm_skip_reason"] = str(e)
             log_payload("步骤3 AI返回的数据 analysis（AI 不可用）",
                         {"skipped": True, "reason": str(e)})
-            logger.warning("盘后复盘 AI 分析跳过: %s", e)
+            logger.error("盘后复盘 AI 分析跳过: %s", e)
     else:
         result["llm_skipped"] = True
         result["llm_skip_reason"] = "--no-llm"
@@ -450,7 +488,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
                 logger.info("盘后复盘已推送企微 risk_level=%s", level)
             except WeComUnavailable as e:
                 result["push_skip_reason"] = str(e)
-                logger.warning("盘后复盘推送跳过: %s", e)
+                logger.error("盘后复盘推送跳过: %s", e)
         else:
             result["push_skip_reason"] = f"risk_level={level} 低于阈值 {threshold}，不推送"
             record_event("wecom", "skipped", result["push_skip_reason"], detail={"content": message})
@@ -463,10 +501,10 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             try:
                 send_markdown(message)
                 result["pushed"] = True
-                logger.warning("盘后复盘 AI 不可用，已推送降级复盘告警")
+                logger.error("盘后复盘 AI 不可用，已推送降级复盘告警")
             except WeComUnavailable as e:
                 result["push_skip_reason"] = str(e)
-                logger.warning("盘后复盘降级告警推送跳过: %s", e)
+                logger.error("盘后复盘降级告警推送跳过: %s", e)
 
     # 状态栏要能看出复盘结论与降级情况，不要只剩「完成 status=ok」。
     # AI 不可用、企微未达阈值、今日委托读取失败都是降级，不冒充任务失败。
@@ -503,7 +541,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
         result["daily_summary_path"] = str(summary_path)
         log_payload("日结摘要 daily_summary", summary)
     except Exception as e:
-        logger.warning("日结摘要写入失败: %s", e)
+        logger.error("日结摘要写入失败: %s", e)
 
     # 复盘失败（如影子账缺失）时**不生成对账数据**：影子侧为空，L1 跟踪误差、
     # 权重偏离都是伪值，写进 daily_reconciliation 只会污染权威源、让页面出现
@@ -515,7 +553,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             "跳过订单级回写与日结对账落库"
         )
         result["reconciliation_skipped"] = reason
-        logger.warning("%s", reason)
+        logger.error("%s", reason)
         log_payload("日结对账落库 reconciliation", {"available": False, "skipped": reason})
     else:
         # 订单级结论回写 zstock_orders：reconcile_status / limit_block_reason。
@@ -527,7 +565,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             result["order_reconciliation"] = order_recon
             log_payload("订单级对账回写", order_recon)
         except Exception as e:
-            logger.warning("订单级对账回写失败: %s", e)
+            logger.error("订单级对账回写失败: %s", e)
 
         # 影子账调仓结果：按订单终态给每只目标标的生成盘后结果，写回回执的
         # postmarket_by_code。必须在订单对账之后（要读 reconcile_status），
@@ -539,7 +577,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             result["shadow_rebalance"] = shadow_recon
             log_payload("影子账调仓结果回写", shadow_recon)
         except Exception as e:
-            logger.warning("影子账调仓结果回写失败: %s", e)
+            logger.error("影子账调仓结果回写失败: %s", e)
 
         # 组合级结论按 trade_date upsert 进 daily_reconciliation，历史可查、不再只靠
         # 会被同日覆盖的 logs/daily_summary/<day>.json。
@@ -559,7 +597,18 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             result["reconciliation"] = save_daily_reconciliation(recon_doc)
             log_payload("日结对账落库 reconciliation", recon_doc)
         except Exception as e:
-            logger.warning("日结对账落库失败: %s", e)
+            logger.error("日结对账落库失败: %s", e)
+
+    # 最后一步：更新 stockdb 本地行情 + 同步当日日线与资金流到 MongoDB（复用 20:00 夜跑）。
+    # 放在所有复盘/对账产出之后，同步失败只记 ERROR 与状态栏，不把已完成的
+    # 复盘报告和对账结论伪装成失败。
+    stockdb_update = sync_stockdb_data(day)
+    result["stockdb_update"] = stockdb_update
+    log_payload("步骤5 stockdb 数据同步", stockdb_update)
+    if not stockdb_update.get("ok"):
+        result["message"] += (
+            f"，stockdb 同步失败: {str(stockdb_update.get('error'))[:80]}"
+        )
 
     _write_report(now, prompt, result)
     return result

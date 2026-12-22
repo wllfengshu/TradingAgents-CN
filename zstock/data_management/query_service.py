@@ -575,15 +575,15 @@ class DataQueryService:
         db = self.db
 
         async def _safe_drop_index(collection_name: str, index_name: str) -> None:
-            """删除旧索引，索引不存在时静默跳过，其他错误记录 warning。"""
+            """删除旧索引，索引不存在时静默跳过，其他错误记录 error。"""
             try:
                 await db[collection_name].drop_index(index_name)
             except OperationFailure as e:
                 # code 27 = IndexNotFound，属预期情况
                 if e.code != 27:
-                    logger.warning("drop_index %s.%s 失败: %s", collection_name, index_name, e)
+                    logger.error("drop_index %s.%s 失败: %s", collection_name, index_name, e)
             except Exception as e:
-                logger.warning("drop_index %s.%s 异常: %s", collection_name, index_name, e)
+                logger.error("drop_index %s.%s 异常: %s", collection_name, index_name, e)
         # zstock_ohlcv
         await db[COL_OHLCV].create_indexes(
             [
@@ -921,7 +921,7 @@ class DataQueryService:
             )
             return [normalize_code(c) for c in (codes or []) if c]
         except Exception as e:
-            logger.warning("get_traded_codes_on(%s) 失败: %s", td, e)
+            logger.error("get_traded_codes_on(%s) 失败: %s", td, e)
             return []
 
     async def get_traded_codes_between(
@@ -944,7 +944,7 @@ class DataQueryService:
             )
             return [normalize_code(c) for c in (codes or []) if c]
         except Exception as e:
-            logger.warning(
+            logger.error(
                 "get_traded_codes_between(%s~%s) 失败: %s", start, end, e
             )
             return []
@@ -1476,7 +1476,7 @@ class DataQueryService:
                 if not retryable or attempt >= attempts:
                     raise
                 wait = min(45, 2 ** (attempt - 1))
-                logger.warning(
+                logger.error(
                     "  %s 窗口 %s~%s 失败，%ds 后重试 (%d/%d): %s",
                     collection,
                     win_start,

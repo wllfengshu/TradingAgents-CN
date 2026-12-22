@@ -77,7 +77,7 @@ def _quiet_loggers() -> None:
         "zstock.data_management",
         "app",
     ):
-        logging.getLogger(name).setLevel(logging.WARNING)
+        logging.getLogger(name).setLevel(logging.ERROR)
 
 
 def _clear_strategy_caches() -> None:
@@ -460,7 +460,7 @@ class RealGridSearchOptimizer:
             try:
                 self.results = self._run_parallel(jobs, ohlcv_data, workers)
             except Exception as e:
-                logger.warning(
+                logger.error(
                     "进程池失败 (%s: %s)，回退单进程顺序执行",
                     type(e).__name__,
                     e,
@@ -494,7 +494,7 @@ class RealGridSearchOptimizer:
                 float(row.get("calmar") or 0.0),
             )
         else:
-            logger.warning("   %s", row.get("status"))
+            logger.error("   %s", row.get("status"))
 
     def _run_parallel(
         self,
@@ -816,7 +816,7 @@ async def load_ohlcv(start: str, end: str) -> dict:
         if extra:
             ohlcv_data.update(extra)
     except Exception as e:
-        logger.warning("指数/ETF/债券行情加载失败: %s", e)
+        logger.error("指数/ETF/债券行情加载失败: %s", e)
     for code, df in ohlcv_data.items():
         if "trade_date" in df.columns:
             df["trade_date"] = df["trade_date"].apply(normalize_date)

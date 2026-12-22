@@ -1,0 +1,10 @@
+{
+  "experiment": "exp3_etf_exit_confirm_2",
+  "note": "book_regime.industry_exit_confirm_days: 1 -> 2",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_exit_confirm_days": 2
+    }
+  }
+}

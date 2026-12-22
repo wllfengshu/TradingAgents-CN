@@ -1,0 +1,10 @@
+{
+  "experiment": "exp2_etf_ma20_exit",
+  "note": "book_regime.industry_exit_below_ma20: false -> true",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_exit_below_ma20": true
+    }
+  }
+}

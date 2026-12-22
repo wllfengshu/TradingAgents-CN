@@ -583,7 +583,7 @@ class MarketBook:
         if td == last:
             return
         if td < last:
-            logger.warning(
+            logger.error(
                 "MarketBook 日期回退 %s → %s，重置跨日状态", last, td
             )
             self.reset()
@@ -788,7 +788,7 @@ async def load_book_market_inputs(
     for code, df in (batch or {}).items():
         normalized[normalize_code(code)] = df
     if not normalized:
-        logger.warning("Book 行情为空: trade_date=%s", td)
+        logger.error("Book 行情为空: trade_date=%s", td)
     return compose_book_inputs(
         td, normalized, include_trade_date=include_trade_date
     )

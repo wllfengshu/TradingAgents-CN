@@ -220,7 +220,7 @@ class OrderGenerator:
 
         target_positions = self._normalize_positions_df(target_positions)
         if target_positions.empty:
-            logger.warning("⚠️ 目标持仓为空")
+            logger.error("⚠️ 目标持仓为空")
             return orders
 
         current_positions = self._normalize_positions_df(current_positions)
@@ -415,7 +415,7 @@ class OrderGenerator:
         if need <= budget + 1e-6 or need <= 0:
             return sells + [order for order, _px in priced]
         scale = budget / need
-        logger.warning(
+        logger.error(
             "买单金额 %.0f 超过可用 %.0f（含卖出回款），按 %.2f 缩小",
             need, budget, scale,
         )
@@ -574,7 +574,7 @@ class OrderGenerator:
     ) -> bool:
         order = self.orders.get(order_id)
         if not order:
-            logger.warning(f"❌ 订单不存在: {order_id}")
+            logger.error(f"❌ 订单不存在: {order_id}")
             return False
         order.status = status
         order.filled_volume = filled_volume
@@ -592,7 +592,7 @@ class OrderGenerator:
             return [o.to_dict() for o in orders]
         if format == "dict":
             return {o.order_id: o.to_dict() for o in orders}
-        logger.warning(f"❌ 未知的导出格式: {format}")
+        logger.error(f"❌ 未知的导出格式: {format}")
         return None
 
     @staticmethod
@@ -1005,7 +1005,7 @@ class TradeSettlement:
             return list(self.trades.values())
 
         else:
-            logger.warning(f"❌ 未知的导出格式: {format}")
+            logger.error(f"❌ 未知的导出格式: {format}")
             return None
 
     def _get_current_positions(self) -> Dict[str, int]:
@@ -1036,5 +1036,5 @@ class TradeSettlement:
             return self.current_positions.copy()
 
         else:
-            logger.warning(f"❌ 未知的导出格式: {format}")
+            logger.error(f"❌ 未知的导出格式: {format}")
             return None

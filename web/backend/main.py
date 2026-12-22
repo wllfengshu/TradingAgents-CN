@@ -66,10 +66,10 @@ async def lifespan(app: FastAPI):
         await job_persist.ensure_job_indexes()
         reaped = await job_persist.reap_orphan_jobs()
         if reaped.get("updated"):
-            logger.warning("启动清理幽灵任务 %s", reaped)
+            logger.error("启动清理幽灵任务 %s", reaped)
     except Exception as e:
         # 允许 API 启动；具体接口在缺库时返回 503
-        logger.warning("Mongo 初始化跳过/失败: %s", e)
+        logger.error("Mongo 初始化跳过/失败: %s", e)
     # 4 个定时调度 + 3 个调试 CLI（web.backend.job_scripts）：
     # 08:00 盘前 / 09:15~14:55 盘中（含 9:15 集合竞价报单 + 14:00 撤挂 + 14:55 盘尾避险）/
     # 18:00 复盘 / 20:00 夜跑；早盘集合竞价/午盘撤挂/盘尾避险保留 CLI，生产并入盘中任务。
@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI):
             _sched.start()
             logger.info("Python 定时任务调度已启动 [%s] %s", _key, _sched.status())
     except Exception as e:
-        logger.warning("定时任务调度启动失败: %s", e)
+        logger.error("定时任务调度启动失败: %s", e)
     yield
     try:
         from web.backend.job_scripts import ALL_SCHEDULERS

@@ -26,9 +26,9 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-logging.basicConfig(level=logging.WARNING)
+logging.basicConfig(level=logging.ERROR)
 for _name in ("zstock", "zstock.strategy_management", "zstock.data_management"):
-    logging.getLogger(_name).setLevel(logging.WARNING)
+    logging.getLogger(_name).setLevel(logging.ERROR)
 
 from zstock.common.book_codes import INDEX_CODE
 from zstock.common.utils.common_utils import normalize_date

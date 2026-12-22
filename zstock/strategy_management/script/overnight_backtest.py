@@ -134,8 +134,8 @@ class _StepCounter:
 
 def _quiet_loggers() -> None:
     for name in ("zstock", "zstock.strategy_management", "zstock.data_management", "app"):
-        logging.getLogger(name).setLevel(logging.WARNING)
-    logging.getLogger("zstock.factor_management").setLevel(logging.WARNING)
+        logging.getLogger(name).setLevel(logging.ERROR)
+    logging.getLogger("zstock.factor_management").setLevel(logging.ERROR)
     logging.getLogger("zstock.factor_management.script.precompute_factors").setLevel(logging.INFO)
 
 
@@ -256,7 +256,7 @@ def _load_checkpoint(output_dir: Path) -> Dict[str, Any]:
         try:
             return json.loads(p.read_text(encoding="utf-8"))
         except Exception as e:
-            logger.warning("读取 checkpoint 失败，将重新跑: %s", e)
+            logger.error("读取 checkpoint 失败，将重新跑: %s", e)
     return {"completed_steps": [], "results": {}}
 
 
@@ -460,7 +460,7 @@ async def preflight_checks() -> Dict[str, Any]:
 
     if info["issues"]:
         for msg in info["issues"]:
-            logger.warning("预检: %s", msg)
+            logger.error("预检: %s", msg)
     else:
         logger.info("预检通过: MongoDB + stock_info + strategy_params")
     return info
@@ -486,7 +486,7 @@ async def check_factor_coverage(start: str, end: str) -> Dict[str, Any]:
     info = {"start": start, "end": end, "market_days": mkt, "sector_docs": sec, "dragon_docs": drg, "force_docs": frc}
     logger.info("因子覆盖 %s~%s: M1=%d M2=%d M3=%d M4=%d", start, end, mkt, sec, drg, frc)
     if mkt == 0:
-        logger.warning("无 M1 预计算数据，建议先运行 precompute 或加 --skip-precompute 仅测已有区间")
+        logger.error("无 M1 预计算数据，建议先运行 precompute 或加 --skip-precompute 仅测已有区间")
     return info
 
 
@@ -615,7 +615,7 @@ async def run_backtest_grid(optimizer, params: Dict[str, Any], provider, start: 
                     row.get("total_return", 0) * 100, row.get("sharpe", 0),
                     row.get("max_drawdown", 0) * 100, row.get("objective", 0))
     else:
-        logger.warning("  失败: %s", row.get("status"))
+        logger.error("  失败: %s", row.get("status"))
     return row
 
 
@@ -897,7 +897,7 @@ async def async_main(args: argparse.Namespace) -> int:
     try:
         await init_zstock_database()
     except Exception as e:
-        logger.warning("init_zstock_database 失败: %s", e)
+        logger.error("init_zstock_database 失败: %s", e)
         from zstock.common.utils.db_utils import db_manager
         await db_manager.init_mongodb()
 

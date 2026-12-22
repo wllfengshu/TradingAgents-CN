@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2020-01-02",
+  "end": "2026-11-13",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.10911759618483652,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.14936736459744793,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 1663.0,
+    "total_return": 0.9806896555492275,
+    "total_return_gross": 1.3670194810343506,
+    "annualized_return": 0.10911759618483652,
+    "annualized_vol": 0.11447650724560111,
+    "sharpe": 0.9619890816701687,
+    "sortino": 1.2918342580567441,
+    "calmar": 0.7305317093791778,
+    "max_drawdown": -0.14936736459744793,
+    "max_drawdown_duration": 771.0,
+    "downside_vol": 0.08524712004747513,
+    "win_rate": 0.539386650631389,
+    "profit_loss_ratio": 1.0304271352422054,
+    "best_day": 0.04651904492846026,
+    "worst_day": -0.04260469320925531,
+    "avg_turnover": 0.06783160417421051,
+    "max_turnover": 0.8000000000000002,
+    "total_cost": 0.1781578694626874
+  },
+  "generated_at": "2026-12-21T23:26:07",
+  "experiment": "exp4_style_scale_no_cap",
+  "experiment_note": "灯×风格 equity_scale（无 cap 0.4），其余同生产 1.38.3",
+  "baseline_version": "1.38.3"
+}

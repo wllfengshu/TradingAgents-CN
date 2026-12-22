@@ -230,7 +230,7 @@ def _sync_live_bundle() -> Dict[str, Any]:
         indexes = _fetch_index_spot()
     except Exception as e:
         index_err = str(e)[:160]
-        logger.warning("工作台指数现货失败: %s", e)
+        logger.error("工作台指数现货失败: %s", e)
         indexes = [
             _quote(code=c, name=n, price=None, message=index_err)
             for c, n, _ in _INDEX_SPECS
@@ -240,7 +240,7 @@ def _sync_live_bundle() -> Dict[str, Any]:
     try:
         gold_intl = _fetch_comex_gold()
     except Exception as e:
-        logger.warning("工作台 COMEX 金价失败: %s", e)
+        logger.error("工作台 COMEX 金价失败: %s", e)
         gold_intl = _quote(
             code="GC",
             name="COMEX黄金",
@@ -253,7 +253,7 @@ def _sync_live_bundle() -> Dict[str, Any]:
     try:
         gold_sge = _fetch_sge_gold()
     except Exception as e:
-        logger.warning("工作台 SGE 金价失败: %s", e)
+        logger.error("工作台 SGE 金价失败: %s", e)
         gold_sge = _quote(
             code="SGE",
             name="上海金基准价",
@@ -291,7 +291,7 @@ async def get_market_bundle(*, force: bool = False) -> Dict[str, Any]:
             timeout=12.0,
         )
     except Exception as e:
-        logger.warning("工作台行情超时/失败: %s", e)
+        logger.error("工作台行情超时/失败: %s", e)
         bundle = {
             "quotes": [
                 _quote(code=c, name=n, price=None, message=str(e)[:120])

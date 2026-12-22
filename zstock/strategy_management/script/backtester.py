@@ -404,7 +404,7 @@ class Backtester:
         logging.getLogger("zstock.data_management").setLevel(logging.INFO)
         logging.getLogger("zstock.factor_management").setLevel(logging.INFO)
         logging.getLogger("zstock.strategy_management").setLevel(logging.INFO)
-        logging.getLogger("app").setLevel(logging.WARNING)
+        logging.getLogger("app").setLevel(logging.ERROR)
 
     @classmethod
     def build_arg_parser(cls) -> argparse.ArgumentParser:
@@ -578,7 +578,7 @@ class Backtester:
                             df["trade_date"] = df["trade_date"].map(normalize_date)
                         ohlcv_data[code_s] = _slim_ohlcv_frame(df)
             except Exception as e:
-                logger.warning(f"   ⚠️ 批次 {ci} 加载失败（跳过）: {e}")
+                logger.error(f"   ⚠️ 批次 {ci} 加载失败（跳过）: {e}")
                 failed_chunks += 1
 
         if verbose:
@@ -984,7 +984,7 @@ class Backtester:
                     try:
                         precomputed_signals = await self.signal_pipeline.score_signals(td)
                     except ValueError as e:
-                        logger.warning(f"⚠️ {td} 无预计算因子，跳过再平衡: {e}")
+                        logger.error(f"⚠️ {td} 无预计算因子，跳过再平衡: {e}")
                         summary = {
                             "status": "skip_no_factors",
                             "error": str(e),
@@ -1990,7 +1990,7 @@ class Backtester:
                     union.add(td)
         if union:
             return sorted(union)
-        logger.warning(
+        logger.error(
             "未找到指数/OHLCV 交易日历，回退周一~周五（含节假日偏差）"
         )
         return self._gen_trade_dates(start, end)

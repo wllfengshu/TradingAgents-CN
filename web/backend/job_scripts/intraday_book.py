@@ -291,7 +291,7 @@ class IntradayBook:
                     slot=slot_s,
                     in_day_target=normalize_code(code) in self.day_target,
                 )
-                logger.warning("%s %s volume=0 can_use=%s", _INTRADAY_PROFIT_LOG_TAG, plog, lot.can_use)
+                logger.error("%s %s volume=0 can_use=%s", _INTRADAY_PROFIT_LOG_TAG, plog, lot.can_use)
                 continue
             peak_pnl = _pct_from_cost(lot.profit_peak, lot.cost)
             scenario = classify_profit_sell_scenario(

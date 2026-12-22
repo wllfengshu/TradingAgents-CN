@@ -157,7 +157,7 @@ async def _send(content: str) -> bool:
             await asyncio.to_thread(send_markdown, content)
         return True
     except WeComUnavailable as e:
-        logger.warning("告警推送跳过: %s", e)
+        logger.error("告警推送跳过: %s", e)
         return False
     except Exception:
         logger.exception("告警推送异常（不影响主流程）")

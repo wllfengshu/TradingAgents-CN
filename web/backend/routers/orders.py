@@ -58,7 +58,7 @@ def _shadow_weights(trade_date: str) -> Dict[str, float]:
             if h.get("code")
         }
     except Exception as e:
-        logger.warning("解析影子账 %s 失败：%s", text, e)
+        logger.error("解析影子账 %s 失败：%s", text, e)
         return {}
 
 

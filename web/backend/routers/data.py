@@ -450,10 +450,18 @@ async def trigger_sync(body: TriggerBody):
     factor_start = start_raw or (
         datetime.now() - timedelta(days=body.factor_days)
     ).strftime("%Y-%m-%d")
-    # 灯色检测至少回看 30 天
-    light_start, light_end = (
-        (start_raw, end) if start_raw else _default_range(max(int(body.sync_days), 30))
-    )
+    # 灯色检测至少回看 30 天（未传 start 时以用户选的 end 为终点回推）
+    if start_raw:
+        light_start, light_end = start_raw, end
+    else:
+        try:
+            end_dt = datetime.strptime(end, "%Y-%m-%d")
+        except ValueError:
+            end_dt = datetime.now()
+        light_end = end_dt.strftime("%Y-%m-%d")
+        light_start = (
+            end_dt - timedelta(days=max(int(body.sync_days), 30))
+        ).strftime("%Y-%m-%d")
 
     async def _dispatch(job: Job):
         # 隔离任务由 job_store 注入 ContextVar Mongo；主循环任务用已有全局连接。

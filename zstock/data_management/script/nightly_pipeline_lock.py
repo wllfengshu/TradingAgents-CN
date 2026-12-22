@@ -91,7 +91,7 @@ class NightlyPipelineLock:
     def acquire(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.is_file() and _lock_is_stale(self.path):
-            logger.warning("清除过期夜跑锁 %s", self.path)
+            logger.error("清除过期夜跑锁 %s", self.path)
             try:
                 self.path.unlink(missing_ok=True)  # py3.8+ on 3.14 ok
             except TypeError:
@@ -129,7 +129,7 @@ class NightlyPipelineLock:
         try:
             self.path.unlink()
         except OSError as e:
-            logger.warning("释放夜跑锁失败: %s", e)
+            logger.error("释放夜跑锁失败: %s", e)
         else:
             logger.info("夜跑锁已释放 path=%s", self.path)
 

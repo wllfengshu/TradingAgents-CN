@@ -170,7 +170,7 @@ def write_rebalance_receipt(
 ) -> Optional[str]:
     """按快照交易日写调仓回执；失败只记日志，不影响早盘任务结果。"""
     if not snapshot_date:
-        logger.warning("早盘回执未写：快照无 trade_date")
+        logger.error("早盘回执未写：快照无 trade_date")
         return None
     payload = {
         "snapshot_date": snapshot_date,
@@ -185,10 +185,10 @@ def write_rebalance_receipt(
     try:
         if shadow_store.save_receipt(payload):
             return f"mongodb://{shadow_store.COL_RECEIPTS}/{snapshot_date}"
-        logger.warning("写调仓回执失败: 存储层返回 False")
+        logger.error("写调仓回执失败: 存储层返回 False")
         return None
     except Exception as e:
-        logger.warning("写调仓回执失败: %s", e)
+        logger.error("写调仓回执失败: %s", e)
         return None
 
 

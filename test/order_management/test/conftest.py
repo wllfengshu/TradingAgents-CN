@@ -155,6 +155,17 @@ class FakeDB:
         set_patch = update.get("$set") if isinstance(update, dict) and "$set" in update else None
         setoninsert = update.get("$setOnInsert") if isinstance(update, dict) else None
         push_patch = update.get("$push") if isinstance(update, dict) else None
+        if set_patch and setoninsert:
+            # 真实 Mongo 对同一路径同时出现在 $set 与 $setOnInsert 会报 code=40
+            # ("Updating the path ... would create a conflict")；FakeDB 也照此拦截，
+            # 避免测试放过实际一写就失败的更新语句（2026-12-22 的 created_at 事故）。
+            conflict = sorted(set(set_patch) & set(setoninsert))
+            if conflict:
+                from pymongo.errors import OperationFailure
+
+                raise OperationFailure(
+                    f"Updating the path '{conflict[0]}' would create a conflict at '{conflict[0]}'"
+                )
         if set_patch is None and setoninsert is None and push_patch is None:
             set_patch = update if isinstance(update, dict) else None
 

@@ -144,7 +144,7 @@ class StrategySignalService:
                     raise RuntimeError(
                         f"无法获取 QMT 持仓/资金，拒绝在没有真实持仓上下文时生成下单目标: {exc}"
                     ) from exc
-                logger.warning("QMT 持仓/资金不可用，使用默认资金且无当前持仓: %s", exc)
+                logger.error("QMT 持仓/资金不可用，使用默认资金且无当前持仓: %s", exc)
         return {
             "total_capital": capital,
             "current_positions": current_positions,

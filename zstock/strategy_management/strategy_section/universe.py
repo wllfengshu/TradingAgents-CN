@@ -56,7 +56,7 @@ async def build_universe_by_date(
 
     dates = await list_trade_dates(start, end)
     if not dates:
-        logger.warning("宇宙构建: %s~%s 无交易日", start, end)
+        logger.error("宇宙构建: %s~%s 无交易日", start, end)
         return {}
 
     if mode == "prefilter":
@@ -85,7 +85,7 @@ async def _build_prefilter_universe(dates: list[str]) -> Dict[str, Set[str]]:
         if not codes:
             # 当日无行情：空宇宙（不再回落全市场，避免测评掺入停牌伪码）
             out[td] = set()
-            logger.warning("prefilter 宇宙 %s: 当日无 OHLCV，置空", td)
+            logger.error("prefilter 宇宙 %s: 当日无 OHLCV，置空", td)
             continue
         res = pf.filter_universe(
             codes,
@@ -117,7 +117,7 @@ async def _build_funnel_universe(
         try:
             codes = await pipe.m3_universe_codes(td)
         except Exception as e:
-            logger.warning("funnel 宇宙 %s 失败: %s", td, e)
+            logger.error("funnel 宇宙 %s 失败: %s", td, e)
             codes = set()
         out[td] = set(codes)
         logger.info("funnel 宇宙 %s: %d", td, len(out[td]))

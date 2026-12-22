@@ -135,7 +135,7 @@ def _fetch_index_daily_sina(ak, c: str, start_date: str, end_date: str) -> pd.Da
     """新浪指数日线：全历史 → 算 preClose → 按窗口过滤。volume 单位为股。"""
     func = _resolve_sina_index_daily_func(ak)
     if func is None:
-        logger.warning(
+        logger.error(
             f"fetch_index_daily(指数 {c}) 新浪源不可用: 当前 akshare 缺少 "
             f"{'/'.join(_SINA_INDEX_DAILY_FUNCS)}"
         )
@@ -144,7 +144,7 @@ def _fetch_index_daily_sina(ak, c: str, start_date: str, end_date: str) -> pd.Da
     try:
         df = func(symbol=f"{market}{c}")
     except Exception as e:
-        logger.warning(f"fetch_index_daily(指数 {c}) 新浪源失败: {e}")
+        logger.error(f"fetch_index_daily(指数 {c}) 新浪源失败: {e}")
         return pd.DataFrame()
     if df is None or df.empty:
         return pd.DataFrame()
@@ -178,10 +178,10 @@ def _fetch_index_daily_tx(ak, c: str, start_date: str, end_date: str) -> pd.Data
         try:
             df = func(symbol=symbol)
         except Exception as e:
-            logger.warning(f"fetch_index_daily(指数 {c}) 腾讯源失败: {e}")
+            logger.error(f"fetch_index_daily(指数 {c}) 腾讯源失败: {e}")
             return pd.DataFrame()
     except Exception as e:
-        logger.warning(f"fetch_index_daily(指数 {c}) 腾讯源失败: {e}")
+        logger.error(f"fetch_index_daily(指数 {c}) 腾讯源失败: {e}")
         return pd.DataFrame()
     if df is None or df.empty:
         return pd.DataFrame()
@@ -335,7 +335,7 @@ def fetch_ohlcv(
         # volume/amount（没有 preClose，下面 shift(1) 兜底）。
         df = _call_stock_daily(ak, full_code, st, et, adjust)
     except Exception as e:
-        logger.warning(f"fetch_ohlcv({code}) 失败: {e}")
+        logger.error(f"fetch_ohlcv({code}) 失败: {e}")
         return pd.DataFrame()
 
     if df is None or df.empty:
@@ -507,7 +507,7 @@ def fetch_sector_list(sector_type: str = 'all') -> List[Dict[str, str]]:
                 _add_ths_industry(df)
                 logger.info(f"行业板块(THS): {len(result) - before2} 个")
             except Exception as e:
-                logger.warning(f"行业板块(THS)也失败: {e}")
+                logger.error(f"行业板块(THS)也失败: {e}")
 
     return result
 
@@ -542,7 +542,7 @@ def _lookup_sector_code(sector_name: str, sector_type: Optional[str]) -> Optiona
                     if nm:
                         cache[nm] = cd
     except Exception as e:
-        logger.warning(f"fetch_sector_stocks: 板块名称反查 BK 代码失败 ({sector_name}): {e}")
+        logger.error(f"fetch_sector_stocks: 板块名称反查 BK 代码失败 ({sector_name}): {e}")
     return cache.get(sector_name) or None
 
 
@@ -590,7 +590,7 @@ def fetch_sector_stocks(
     if _is_em_code(sector_code):
         query_name = sector_name or sector_code
         if not sector_name:
-            logger.warning(f"fetch_sector_stocks({sector_code}): BK代码需要配合sector_name使用")
+            logger.error(f"fetch_sector_stocks({sector_code}): BK代码需要配合sector_name使用")
         for em_func in _em_funcs():
             try:
                 df = _em_call(em_func, symbol=query_name, retries=2, delay=5.0)
@@ -599,7 +599,7 @@ def fetch_sector_stocks(
                     return codes
             except Exception:
                 pass
-        logger.warning(f"fetch_sector_stocks({sector_code}, name={sector_name}) EM接口失败")
+        logger.error(f"fetch_sector_stocks({sector_code}, name={sector_name}) EM接口失败")
         return []
 
     # 中文名称：成分股只能走 EM 接口，但 EM 要求 BK 代码/板块标识。
@@ -618,7 +618,7 @@ def fetch_sector_stocks(
             if codes:
                 return codes
         except Exception as e:
-            logger.warning(f"fetch_sector_stocks({sector_code}) 经 BK 代码({bk_code})查询失败: {e}")
+            logger.error(f"fetch_sector_stocks({sector_code}) 经 BK 代码({bk_code})查询失败: {e}")
     else:
         # BK 反查失败（常见于 EM 限流）：中文名称直接传给 EM 成分股接口，
         # akshare 会先按名称在 push2 检索板块标识，多试几个函数提高成功率。
@@ -648,7 +648,7 @@ def fetch_sector_stocks(
         except Exception:
             pass
 
-    logger.warning(f"fetch_sector_stocks({sector_code}) 未获取到成分股")
+    logger.error(f"fetch_sector_stocks({sector_code}) 未获取到成分股")
     return []
 
 
@@ -778,7 +778,7 @@ def fetch_trade_status_batch(
     try:
         spot = _get_spot_snapshot(ak)
     except Exception as e:
-        logger.warning(f"fetch_trade_status_batch 获取全市场快照失败: {e}")
+        logger.error(f"fetch_trade_status_batch 获取全市场快照失败: {e}")
         return result
 
     if spot is None or spot.empty:

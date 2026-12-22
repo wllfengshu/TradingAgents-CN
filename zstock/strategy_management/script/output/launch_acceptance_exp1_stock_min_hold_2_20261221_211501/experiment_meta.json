@@ -1,0 +1,10 @@
+{
+  "experiment": "exp1_stock_min_hold_2",
+  "note": "turnover_control.min_hold_days: 0 -> 2",
+  "baseline_version": "1.38.3",
+  "override": {
+    "turnover_control": {
+      "min_hold_days": 2
+    }
+  }
+}

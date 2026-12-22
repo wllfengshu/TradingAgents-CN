@@ -83,7 +83,7 @@ def default_hhmm(key: str, default: Tuple[int, int]) -> Tuple[int, int]:
             # intraday 配的是 "09:30-14:55" 区间，取起点作为展示用 hour/minute
             return _parse_hhmm(value.split("-")[0].strip(), default)
     except Exception as e:
-        logger.warning("读取 trading_schedule.%s 失败，用默认 %s: %s", key, default, e)
+        logger.error("读取 trading_schedule.%s 失败，用默认 %s: %s", key, default, e)
     return default
 
 
@@ -144,7 +144,7 @@ def write_task_report(key: str, day: str, text: str) -> Optional[Path]:
         path.write_text(text, encoding="utf-8")
         return path
     except Exception as e:  # pragma: no cover - 磁盘异常不该拖垮任务
-        logger.warning("任务报告写入失败 %s: %s", path, e)
+        logger.error("任务报告写入失败 %s: %s", path, e)
         return None
 
 
@@ -382,14 +382,14 @@ async def confirm_order_cancels(
             try:
                 await poll()
             except Exception:
-                logger.warning(
+                logger.error(
                     "撤单确认：轮询券商回报失败（用已有订单状态继续核对）",
                     exc_info=True,
                 )
         try:
             docs = await executor.query_all_orders()
         except Exception:
-            logger.warning("撤单确认：重新查询订单失败", exc_info=True)
+            logger.error("撤单确认：重新查询订单失败", exc_info=True)
             docs = []
         for doc in docs or []:
             if not isinstance(doc, dict):
@@ -622,7 +622,7 @@ class JobScheduler:
                 self.last_status = "error"
                 self.last_message = "进程重启，上次任务已中断"
         except Exception as e:
-            logger.warning("读取 %s 调度状态失败，使用默认: %s", self.cn_name, e)
+            logger.error("读取 %s 调度状态失败，使用默认: %s", self.cn_name, e)
         self._recompute_next()
         self._save()
 
@@ -930,7 +930,7 @@ class JobScheduler:
                         and self.last_status == "running"
                         and self.last_message == f"{self.cn_name}已提交，等待并发名额"
                         and time.monotonic() - self._claim_at > _CLAIM_TIMEOUT_SECONDS):
-                    logger.warning("%s 立即跑占位超时未启动，自动释放", self.cn_name)
+                    logger.error("%s 立即跑占位超时未启动，自动释放", self.cn_name)
                     self.release_claim()
                 if self.enabled and not self.running and not self._stopping and self.next_run:
                     due = datetime.strptime(self.next_run, "%Y-%m-%d %H:%M:%S")
@@ -963,7 +963,7 @@ class JobScheduler:
             logger.info("%s 等待执行体收口（最多 %ss）", self.cn_name, _STOP_WAIT_SECONDS)
             await asyncio.wait([fut], timeout=_STOP_WAIT_SECONDS)
             if not fut.done():
-                logger.warning(
+                logger.error(
                     "%s 执行体仍在线程池中且无法中断，进程退出时会被强制结束",
                     self.cn_name,
                 )

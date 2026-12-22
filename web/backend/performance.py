@@ -24,7 +24,7 @@ import logging
 import math
 import re
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ COL_OHLCV = "zstock_ohlcv"
 COL_RECON = "daily_reconciliation"
 COL_ORDERS = "zstock_orders"
 COL_SHADOW = "zstock_shadow_snapshots"
+COL_FACTOR_MARKET = "zstock_factor_market"
 
 # 快捷区间：按自然日回溯，最终仍会被「最早影子账快照日」截断。
 RANGE_PRESETS: Dict[str, Optional[int]] = {
@@ -146,7 +147,7 @@ async def load_filled_orders(
                 if rec["day"] and rec["day"] <= day_limit:
                     out.append(rec)
     except Exception as e:
-        logger.warning("成交订单读取失败: %s", e)
+        logger.error("成交订单读取失败: %s", e)
         return []
     out.sort(key=lambda r: (r["day"], r["code"], r["direction"]))
     return out
@@ -263,7 +264,7 @@ async def load_shadow_snapshots(db: Any, end: str) -> List[Dict[str, Any]]:
                     weights[code] = weight
             out.append({"trade_date": day, "weights": weights})
     except Exception as e:
-        logger.warning("影子账快照读取失败: %s", e)
+        logger.error("影子账快照读取失败: %s", e)
         return []
     out.sort(key=lambda s: s["trade_date"])
     return out
@@ -451,42 +452,94 @@ def filter_actual_points(
 _MAX_CALENDAR_DAYS = 1500
 
 
+async def load_trade_calendar(db: Any, start: str, end: str) -> List[str]:
+    """读真实交易日历（zstock_factor_market.trade_date），用于区分休市日与交易日缺行情。
+
+    日历只覆盖已同步到的交易日；更晚的日期由 continuous_chart_series 按工作日推断。
+    读取失败返回空列表，不打断曲线。
+    """
+    try:
+        cursor = db[COL_FACTOR_MARKET].find(
+            {"trade_date": {"$gte": start, "$lte": end}},
+            {"trade_date": 1, "_id": 0},
+        )
+        out: set[str] = set()
+        async for doc in cursor:
+            day = str(doc.get("trade_date") or "")[:10]
+            if _DAY_RE.match(day):
+                out.add(day)
+        return sorted(out)
+    except Exception as e:
+        logger.error("交易日历读取失败: %s", e)
+        return []
+
+
 def continuous_chart_series(
     series: List[Dict[str, Any]],
     actual_points: List[Dict[str, Any]],
     start: str,
     end: str,
+    trade_calendar: Optional[Iterable[str]] = None,
 ) -> List[Dict[str, Any]]:
     """图表数据：把 X 轴按自然日连续展开（含周末/节假日），并按日期挂实盘点。
 
-    - 交易日行用净值序列原值，标 ``is_trading=True``；
-    - 休市日行沿用**前一交易日**的 nav/return_pct/drawdown（组合无行情、净值不变），
-      因此曲线在休市日呈水平段而非断开，时间轴与视觉都连续；daily_return 记 0；
-    - 实盘资产记录一条都不丢，逐日挂 ``actual_nav``，保证橙点数 == 指标计数；
-    - ``metrics`` 仍在交易日序列上算，不受自然日展开影响。
+    每个自然日按三类标注，避免把「交易日但当日行情未入库」误标成休市：
+    - ``day_type='trading'``：有净值行情的交易日（``is_trading=True``, ``data_ready=True``）；
+    - ``day_type='pending'``：交易日但当日行情尚未就绪/尚未收盘（``is_trading=True``,
+      ``data_ready=False``），例如盘中或 20:00 夜跑同步前的当天；
+    - ``day_type='closed'``：周末/法定节假日休市（``is_trading=False``, ``data_ready=False``）。
+
+    后两类行沿用**前一交易日**的 nav/return_pct/drawdown（组合无当日行情、净值不变），
+    因此曲线呈水平段而非断开，时间轴与视觉都连续；daily_return 记 0。
+    交易日判定优先用真实交易日历（factor_market 日历 + 行情日），日历覆盖截止日之后
+    的日期按周一~周五推断（与系统调度口径一致）；日历覆盖窗口内不在日历上的日期
+    （含法定节假日）视为休市。实盘资产记录一条都不丢，逐日挂 ``actual_nav``，
+    保证橙点数 == 指标计数；``metrics`` 仍在有行情的交易日序列上算，不受展开影响。
     跨度过大时（如快照积累多年后的 all）退回稀疏轴，避免生成上千个图表行。
     """
     by_date = {p["date"]: dict(p) for p in series}
     actual_by_date = {p["date"]: p for p in (actual_points or [])}
+    known = set(by_date)
+    for d in (trade_calendar or []):
+        day = str(d)[:10]
+        if _DAY_RE.match(day):
+            known.add(day)
+    calendar_end = max(known) if known else ""
     d0, d1 = date.fromisoformat(start), date.fromisoformat(end)
+
+    def _day_type(day: str, cur: date) -> str:
+        if day in by_date:
+            return "trading"
+        if day in known or day > calendar_end:
+            # 日历已覆盖窗口内的交易日（即使本组合当日缺行情）与日历截止日之后的
+            # 工作日都算交易日，只是行情未就绪，不是休市。
+            if day in known or cur.weekday() < 5:
+                return "pending"
+        return "closed"
+
     if (d1 - d0).days > _MAX_CALENDAR_DAYS:
         # 退化：只保留交易日 + 非交易日的实盘点补行
         extra = [
             {"date": p["date"], "nav": None, "daily_return": None,
              "return_pct": None, "drawdown": None, "actual_nav": p["nav"],
-             "is_trading": False}
+             "day_type": "closed", "is_trading": False, "data_ready": False}
             for p in (actual_points or []) if p.get("date") not in by_date
         ]
-        return sorted(list(by_date.values()) + extra, key=lambda x: x["date"])
+        rows = sorted(list(by_date.values()) + extra, key=lambda x: x["date"])
+        for row in rows:
+            row.setdefault("day_type", "trading")
+            row.setdefault("is_trading", True)
+            row.setdefault("data_ready", True)
+        return rows
 
     rows: List[Dict[str, Any]] = []
     last: Optional[Dict[str, Any]] = None
     cur = d0
     while cur <= d1:
         day = cur.isoformat()
+        dtype = _day_type(day, cur)
         if day in by_date:
             row = by_date[day]
-            row["is_trading"] = True
             last = row
         else:
             row = {
@@ -495,8 +548,10 @@ def continuous_chart_series(
                 "daily_return": 0.0 if last else None,
                 "return_pct": last["return_pct"] if last else None,
                 "drawdown": last["drawdown"] if last else None,
-                "is_trading": False,
             }
+        row["day_type"] = dtype
+        row["is_trading"] = dtype != "closed"
+        row["data_ready"] = dtype == "trading"
         if day in actual_by_date:
             row["actual_nav"] = actual_by_date[day]["nav"]
         rows.append(row)
@@ -535,8 +590,9 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
     try:
         close_map = await load_daily_close(db, start, end, codes)
         actual_points = await load_actual_points(db, start, end)
+        trade_calendar = await load_trade_calendar(db, start, end)
     except Exception as e:
-        logger.warning("收益曲线读取行情/实盘点失败: %s", e)
+        logger.error("收益曲线读取行情/实盘点失败: %s", e)
         return {
             "available": False, "range": key, "start": start, "end": end,
             "error": str(e)[:300], "series": [], "actual_points": [],
@@ -571,8 +627,11 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
         "source": "实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）",
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
         "series": window["series"],
-        # 专供图表：自然日连续轴（休市日水平延续），橙点数 == 指标计数
-        "chart_series": continuous_chart_series(window["series"], actual_points, start, end),
+        # 专供图表：自然日连续轴（休市/交易但未就绪日均水平延续），橙点数 == 指标计数
+        "chart_series": continuous_chart_series(
+            window["series"], actual_points, start, end,
+            trade_calendar=set(dates) | set(trade_calendar),
+        ),
         "actual_points": actual_points,
         "metrics": metrics,
         "error": None if window["series"] else "所选区间暂无行情数据",
@@ -610,8 +669,9 @@ async def build_shadow_performance(db: Any, range_key: str = DEFAULT_RANGE) -> D
     try:
         returns = await load_daily_returns(db, start, end, codes)
         actual_points = await load_actual_points(db, start, end)
+        trade_calendar = await load_trade_calendar(db, start, end)
     except Exception as e:
-        logger.warning("影子账收益曲线读取行情/实盘点失败: %s", e)
+        logger.error("影子账收益曲线读取行情/实盘点失败: %s", e)
         return {
             "available": False, "range": key, "start": start, "end": end,
             "error": str(e)[:300], "series": [], "chart_series": [],
@@ -643,7 +703,10 @@ async def build_shadow_performance(db: Any, range_key: str = DEFAULT_RANGE) -> D
         "source": "影子账目标组合：按每日目标权重 × 个股当日涨跌幅累乘（权重不足 1 视为现金）",
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
         "series": window["series"],
-        "chart_series": continuous_chart_series(window["series"], actual_points, start, end),
+        "chart_series": continuous_chart_series(
+            window["series"], actual_points, start, end,
+            trade_calendar=set(dates) | set(trade_calendar),
+        ),
         "actual_points": actual_points,
         "metrics": metrics,
         "error": None if window["series"] else "所选区间暂无行情数据",

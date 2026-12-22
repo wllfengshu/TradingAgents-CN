@@ -119,7 +119,7 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
     yoy_long = yoy_long[(yoy_long["ann_date"] >= start) & (yoy_long["ann_date"] <= end)]
     logger.info("%s 年内落地 %d 条 ΔROE 记录，覆盖 %d 只股票", year, len(yoy_long), yoy_long["code"].nunique())
     if yoy_long.empty:
-        logger.warning("%s 年无 ΔROE 数据，跳过", year)
+        logger.error("%s 年无 ΔROE 数据，跳过", year)
         return pd.Series(dtype=float)
 
     stock_info = await db.query(
@@ -136,7 +136,7 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
     codes = sorted(yoy_long["code"].unique())
     logger.info("过滤 ST/非主板后剩 %d 只股票", len(codes))
     if len(codes) < 30:
-        logger.warning("%s 年可用股票数过少（%d），跳过", year, len(codes))
+        logger.error("%s 年可用股票数过少（%d），跳过", year, len(codes))
         return pd.Series(dtype=float)
 
     ohlcv_docs = await db.query(
@@ -151,7 +151,7 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
     trade_dates = sorted({d["trade_date"] for d in ohlcv_docs})
     logger.info("%s 年共 %d 个交易日", year, len(trade_dates))
     if len(trade_dates) < 30:
-        logger.warning("%s 年交易日过少，跳过", year)
+        logger.error("%s 年交易日过少，跳过", year)
         return pd.Series(dtype=float)
 
     factor_panel = _build_daily_panel(yoy_long, trade_dates)
@@ -163,7 +163,7 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
     await fe._init_services()
     price_panels = await fe.load_price_panel(codes)
     if not price_panels:
-        logger.warning("%s 年价格面板为空，跳过", year)
+        logger.error("%s 年价格面板为空，跳过", year)
         return pd.Series(dtype=float)
     common = factor_panel.columns.intersection(price_panels["close"].columns)
     factor_panel = factor_panel[common]

@@ -66,7 +66,7 @@ async def upsert_job(job: Any) -> None:
     try:
         db = get_database()
     except Exception as e:
-        logger.warning("upsert_job 跳过（无库）: %s", e)
+        logger.error("upsert_job 跳过（无库）: %s", e)
         return
     doc = {
         "_id": job.id,
@@ -83,7 +83,7 @@ async def upsert_job(job: Any) -> None:
     try:
         await db[COL_JOBS].replace_one({"_id": job.id}, doc, upsert=True)
     except Exception as e:
-        logger.warning("upsert_job 失败 %s: %s", job.id, e)
+        logger.error("upsert_job 失败 %s: %s", job.id, e)
 
 
 async def prune_scheduled_jobs(kind: str, keep: int, *, scan_limit: int = 500) -> List[str]:
@@ -192,7 +192,7 @@ async def reap_orphan_jobs(
         )
         return {"ok": True, "updated": int(result.modified_count or 0)}
     except Exception as e:
-        logger.warning("reap_orphan_jobs 失败: %s", e)
+        logger.error("reap_orphan_jobs 失败: %s", e)
         return {"ok": False, "updated": 0, "error": str(e)}
 
 

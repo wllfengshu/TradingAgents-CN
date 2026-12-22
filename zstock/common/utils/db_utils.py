@@ -99,7 +99,7 @@ class MongoConnection:
                 await self.mongo_client.admin.command("ping")
                 return
             except Exception:
-                logger.warning("已有 Mongo 客户端 ping 失败，将重建连接")
+                logger.error("已有 Mongo 客户端 ping 失败，将重建连接")
         cfg = _mongo_settings()
         pool_max = int(max_pool) if max_pool is not None else int(cfg["max_pool"])
         pool_min = int(min_pool) if min_pool is not None else int(cfg["min_pool"])

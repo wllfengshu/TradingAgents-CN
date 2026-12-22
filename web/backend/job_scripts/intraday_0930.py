@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
@@ -53,6 +54,10 @@ logger = logging.getLogger(__name__)
 # 进程内持久的 IntradayBook（浮盈峰值要跨分钟保留），按自然日重置。
 _intraday_book = None
 _intraday_book_day: str = ""
+# 串行化两次 run()（定时 tick 与手动补跑在同一 Web 进程的不同线程里），
+# 避免共享的 _guards / _intraday_book 被并发读写互相覆盖。
+_RUN_LOCK = threading.Lock()
+_RUN_LOCK_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass
@@ -288,11 +293,17 @@ def _save_guard_state(day: str) -> None:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
     except Exception:
-        logger.warning("盘中任务守卫状态保存失败（不影响执行）", exc_info=True)
+        logger.error("盘中任务守卫状态保存失败（不影响执行）", exc_info=True)
 
 
-def _finalize_intraday_status(result: Dict[str, Any]) -> None:
-    """各子步骤失败汇总到顶层；午盘 partial 抬升为 status=partial（job_result 会带 message）。"""
+def _finalize_intraday_status(
+    result: Dict[str, Any], *, now: Optional[datetime] = None
+) -> None:
+    """各子步骤失败汇总到顶层；午盘 partial 抬升为 status=partial（job_result 会带 message）。
+
+    14:55 是盘中最后一拍：此后没有下一拍可重试，午盘撤挂仍是 partial 时按
+    error 收口，避免调度器把「已无机会重试的未完成」记成 ok 且不发告警。
+    """
     sub_errors: List[str] = []
     auction_r = result.get("morning_auction")
     if isinstance(auction_r, dict) and auction_r.get("status") == "error":
@@ -317,11 +328,20 @@ def _finalize_intraday_status(result: Dict[str, Any]) -> None:
     tail_r = result.get("tail_hedge")
     if isinstance(tail_r, dict) and tail_r.get("status") == "error":
         sub_errors.append(f"14:55 盘尾避险失败：{tail_r.get('error') or '未知原因'}")
+    noon_partial = isinstance(noon_r, dict) and noon_r.get("status") == "partial"
+    at_last_tick = (
+        now is not None and (now.hour * 60 + now.minute) >= 14 * 60 + 55
+    )
+    if noon_partial and at_last_tick:
+        sub_errors.append(
+            "14:00 午盘撤挂未完全落地且已无后续拍次："
+            + str(noon_r.get("error") or "未知原因")
+        )
     if sub_errors:
         result["status"] = "error"
         result["error"] = "；".join(sub_errors)[:400]
         return
-    if isinstance(noon_r, dict) and noon_r.get("status") == "partial":
+    if noon_partial:
         result["status"] = "partial"
         result["error"] = str(noon_r.get("error") or "14:00 午盘撤挂未完全落地")[:400]
         return
@@ -335,19 +355,51 @@ def run(*, now: Optional[datetime] = None,
 
     定时调度器（scheduler.executor）与定时任务模块的「立即跑」都无参调用本函数，
     因此默认 False 时行为与改动前完全一致。
+
+    并发与状态隔离：
+    - 模块级 ``_RUN_LOCK`` 串行化所有 run()（定时 tick 与手动补跑可能在不同线程）；
+    - 补跑（skip_qmt_orders=True）使用独立的守卫与账本，结束后恢复原对象，
+      绝不把实盘正在使用的 ``_guards`` / ``_intraday_book`` 覆盖成历史日状态。
     """
     from zstock.monitor_management.event_log import event_source
 
+    global _guards, _intraday_book, _intraday_book_day
+
     day = (now or datetime.now()).strftime("%Y-%m-%d")
-    _load_guard_state(day)
-    _load_env()
+    if not _RUN_LOCK.acquire(timeout=_RUN_LOCK_TIMEOUT_SECONDS):
+        logger.error(
+            "盘中任务已有实例在执行，本次%s跳过", "补跑" if skip_qmt_orders else "tick"
+        )
+        return {
+            "task": "intraday",
+            "trade_date": day,
+            "status": "skipped",
+            "error": "盘中任务已有实例在执行，本次跳过",
+            "qmt_orders_skipped": bool(skip_qmt_orders),
+        }
+    saved_state = None
     try:
-        with event_source("trading_intraday"):
-            result = run_async_with_isolated_db(
-                lambda: _run_async(now=now, skip_qmt_orders=skip_qmt_orders)
-            )
+        if skip_qmt_orders:
+            # 补跑用全新的守卫/账本，不读也不写当天的守卫文件，结束后原样恢复。
+            saved_state = (_guards, _intraday_book, _intraday_book_day)
+            _guards = _IntradayDayGuards()
+            _intraday_book = None
+            _intraday_book_day = ""
+        else:
+            _load_guard_state(day)
+        _load_env()
+        try:
+            with event_source("trading_intraday"):
+                result = run_async_with_isolated_db(
+                    lambda: _run_async(now=now, skip_qmt_orders=skip_qmt_orders)
+                )
+        finally:
+            if not skip_qmt_orders:
+                _save_guard_state(day)
     finally:
-        _save_guard_state(day)
+        if saved_state is not None:
+            _guards, _intraday_book, _intraday_book_day = saved_state
+        _RUN_LOCK.release()
     return result
 
 
@@ -489,7 +541,7 @@ async def _run_async(*, now: Optional[datetime] = None,
                     "status": "error",
                     "error": f"读取本地订单失败: {e}"[:200],
                 }
-                logger.warning("盘中任务读取订单失败，跳过补发: %s", e)
+                logger.error("盘中任务读取订单失败，跳过补发: %s", e)
             else:
                 pending_docs = list_pending_morning_buy_orders(all_docs, day)
                 # 补发两批：9:25~9:30 静默期首批预埋（回款当日已可用，但成交回报推送
@@ -666,7 +718,7 @@ async def _run_async(*, now: Optional[datetime] = None,
         result["orders_submitted"] = len(applied)
         result["actions"] = applied
         result["orders"] = orders_detail
-        _finalize_intraday_status(result)
+        _finalize_intraday_status(result, now=now)
         log_payload("盘中 tick 执行汇总", result)
     except Exception as e:
         result["status"] = "error"

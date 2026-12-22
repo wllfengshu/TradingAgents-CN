@@ -44,7 +44,7 @@ class MarketFactors:
         """指数 OHLCV → trend_gap。数据不足时仅含 reason。"""
         window = _TREND_MA if ma_window is None else int(ma_window)
         if index_ohlcv is None or len(index_ohlcv) < window:
-            logger.warning(
+            logger.error(
                 f"⚠️ [{index_name}] 数据不足（{len(index_ohlcv) if index_ohlcv is not None else 0} 根 "
                 f"< {window}）"
             )
@@ -54,13 +54,13 @@ class MarketFactors:
         if trade_date:
             asof = ohlcv_asof(df, trade_date, require_exact=True)
             if asof is None or len(asof) < window:
-                logger.warning(
+                logger.error(
                     f"⚠️ [{index_name}] trade_date={trade_date} 无当日指数 bar 或数据不足"
                 )
                 return {"reason": "asof_mismatch_or_insufficient"}
             df = asof.reset_index(drop=True)
         if "close" not in df.columns:
-            logger.warning(f"⚠️ [{index_name}] 缺少列 'close'")
+            logger.error(f"⚠️ [{index_name}] 缺少列 'close'")
             return {"reason": "missing_col_close"}
         df["close"] = pd.to_numeric(df["close"], errors="coerce")
         df = df.dropna(subset=["close"])

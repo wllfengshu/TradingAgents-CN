@@ -268,7 +268,7 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
                 timeout=60,
             )
         except Exception as e:
-            logger.warning("taskkill pid=%s 失败: %s", proc.pid, e)
+            logger.error("taskkill pid=%s 失败: %s", proc.pid, e)
             try:
                 proc.kill()
             except Exception:
@@ -351,7 +351,7 @@ def _wait_updater_process(
 
         now = time.time()
         if deadline is not None and now >= deadline:
-            logger.warning("数据更新超时 pid=%s（仍在运行=%s）", proc.pid, kill_on_timeout)
+            logger.error("数据更新超时 pid=%s（仍在运行=%s）", proc.pid, kill_on_timeout)
             if kill_on_timeout:
                 _kill_process_tree(proc)
                 return {
@@ -488,13 +488,13 @@ def update_data(
     except subprocess.TimeoutExpired as exc:
         result["stdout"] = _decode_output(exc.stdout)
         result["stderr"] = _decode_output(exc.stderr)
-        logger.warning("数据更新超时 pid=%s（仍在运行=%s）", proc.pid, not kill_on_timeout)
+        logger.error("数据更新超时 pid=%s（仍在运行=%s）", proc.pid, not kill_on_timeout)
         if kill_on_timeout:
             try:
                 proc.kill()
                 proc.wait(timeout=30)
             except Exception as e:
-                logger.warning("终止数据更新进程失败 pid=%s: %s", proc.pid, e)
+                logger.error("终止数据更新进程失败 pid=%s: %s", proc.pid, e)
             else:
                 logger.info("已终止超时未退出的数据更新 pid=%s", proc.pid)
             result["running"] = False
@@ -530,7 +530,7 @@ def terminate_stockdb_updater_orphans(stockdb_dir: Optional[str] = None) -> int:
                 timeout=60,
             )
         except Exception as e:
-            logger.warning("终止残留 %s 失败: %s", image, e)
+            logger.error("终止残留 %s 失败: %s", image, e)
             continue
         if r.returncode == 0:
             logger.info("已终止残留的 %s", image)
@@ -729,7 +729,7 @@ def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> p
     2026-12-16：新版 stock_sdk（本地版）已移除 normalize_code / get_price，
     这两个接口原本也走远端 12328。SDK 不具备能力时直接返回空表，走调用方
     sync_ohlcv.py 里现成的 akshare 降级，而不是在这里对 AttributeError
-    重试三次刷 WARNING（降级本来就会成功，日志里只是徒增噪音）。
+    重试三次刷 ERROR（降级本来就会成功，日志里只是徒增噪音）。
     """
     empty = pd.DataFrame(
         columns=["code", "trade_date", "open", "high", "low", "close", "volume", "amount"]
@@ -753,7 +753,7 @@ def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> p
             )
         except Exception as e:
             last_err = e
-            logger.warning(
+            logger.error(
                 "指数 %s get_price 第 %s 次失败: %s", code, attempt + 1, e
             )
             time.sleep(0.4 * (attempt + 1))
@@ -778,10 +778,10 @@ def _index_bars_frame(sdk, code: str, start: str, end: str, frequency: str) -> p
                 )
             return pd.DataFrame(records)
         last_err = None
-        logger.warning("指数 %s get_price 第 %s 次返回空", code, attempt + 1)
+        logger.error("指数 %s get_price 第 %s 次返回空", code, attempt + 1)
         time.sleep(0.4 * (attempt + 1))
     if last_err is not None:
-        logger.warning("指数 %s get_price 重试后仍失败: %s", code, last_err)
+        logger.error("指数 %s get_price 重试后仍失败: %s", code, last_err)
     return empty
 
 
@@ -826,7 +826,7 @@ def _trade_days(sdk, start: str, end: str) -> List[str]:
                 if len(digits) >= 8:
                     days.append(digits[:8])
         except Exception as e:
-            logger.warning("本地交易日抽取失败，改用自然日: %s", e)
+            logger.error("本地交易日抽取失败，改用自然日: %s", e)
     if days:
         return sorted(set(days))
     start_dt = datetime.strptime(start_n, "%Y-%m-%d")

@@ -497,7 +497,7 @@ class ExecutionStrategy:
                             new_sell_submits > 0 or report["reused"] > 0
                         )
                         if sell_not_settled or skip_sell_wait or self.cash_shortage_deferred:
-                            logger.warning(
+                            logger.error(
                                 "%s 第 %s 批金额 %.0f 超过实时可用现金 %.0f，"
                                 "等待卖单回款或静默期/补发不追单，推迟该标的买单",
                                 order.stock_code, batch_idx, cost, real_cash,

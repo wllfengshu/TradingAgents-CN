@@ -190,7 +190,7 @@ async def async_main() -> int:
                     continue
                 panel_y = panel[(panel["date"] >= y_start) & (panel["date"] <= y_end)]
                 if panel_y.empty:
-                    logger.warning("%s 年（fwd=%d）无样本，跳过", year, fwd)
+                    logger.error("%s 年（fwd=%d）无样本，跳过", year, fwd)
                     continue
                 for factor_col in (
                     "etf_mom",

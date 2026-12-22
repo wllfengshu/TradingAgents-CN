@@ -421,11 +421,11 @@ class XtQuantExecutor:
             order.price = None
             return
         if high > 0 and px > high + 1e-6:
-            logger.warning(
+            logger.error(
                 "⚠️ %s 买单价 %.3f 超涨停 %.3f，已裁剪", broker_code, px, high
             )
         if low > 0 and px < low - 1e-6:
-            logger.warning(
+            logger.error(
                 "⚠️ %s 卖单价 %.3f 低于跌停 %.3f，已裁剪", broker_code, px, low
             )
         order.price = clamped
@@ -486,7 +486,7 @@ class XtQuantExecutor:
                     order.order_id,
                 )
             else:
-                logger.warning(
+                logger.error(
                     "⚠️ 抢占订单 %s 失败，按已被占用处理: %s", order.order_id, e
                 )
             claimed = 0
@@ -506,14 +506,24 @@ class XtQuantExecutor:
                     )
                     _submit_reused.set(False)
                     return None
+                if existing_status in ("rejected", "cancelled"):
+                    # 2026-12-22 修复：终态 rejected/cancelled 的旧记录（尤其桥队列号
+                    # 超时被判 rejected 的 -1）不能当成「复用成功」返回 xt_order_id，
+                    # 否则上层会把失败当成功、置当天守卫不再重试，还可能误报复盘。
+                    logger.error(
+                        "⚠️ 订单 %s 已是终态 %s（桥序号 %s），不再重发也不视为成功复用",
+                        order.order_id, existing_status, xt_id,
+                    )
+                    _submit_reused.set(False)
+                    return None
                 if xt_id not in (None, "", 0):
-                    logger.warning(
+                    logger.error(
                         "⚠️ 订单 %s 已有桥序号 %s (status=%s)，跳过重发",
                         order.order_id, xt_id, existing_status,
                     )
                     _submit_reused.set(True)
                     return int(xt_id)
-                logger.warning(
+                logger.error(
                     "⚠️ 订单 %s 正被另一次调用处理或已终态 (status=%s)，跳过重发",
                     order.order_id, existing_status,
                 )
@@ -650,9 +660,12 @@ class XtQuantExecutor:
                             "created_at": prev.get("created_at") or submit_iso,
                             "filled_volume": prev.get("filled_volume") or 0,
                         },
+                        # created_at 只能由 $set 写入一次（重提保留原值、首次为
+                        # submit_iso）。2026-12-22 修复：此前这里同时放进 $setOnInsert，
+                        # MongoDB 会报 "Updating the path 'created_at' would create a
+                        # conflict"，导致桥已受理的委托提交被判失败。
                         "$setOnInsert": {
                             "order_id": order.order_id,
-                            "created_at": submit_iso,
                             # 成交台账只在新建时初始化，绝不能用 $set 覆盖：
                             # 补发重提与回报轮询可能交错，覆盖会丢真实成交。
                             "fills": [],
@@ -832,7 +845,7 @@ class XtQuantExecutor:
 
         # 已终态订单不再重复撤单
         if doc.get("status") in self._TERMINAL_STATUSES:
-            logger.warning(
+            logger.error(
                 "订单 %s 已终态 (%s)，忽略撤单请求", order_id, doc.get("status")
             )
             return False
@@ -954,7 +967,7 @@ class XtQuantExecutor:
         }
         new_status = mapping.get(s)
         if not new_status:
-            logger.warning("未识别的 broker_status: %s (xt=%s)", broker_status, xt_order_id)
+            logger.error("未识别的 broker_status: %s (xt=%s)", broker_status, xt_order_id)
             return False
 
         doc = await self._find_doc_by_xt(xt_order_id)
@@ -1310,12 +1323,12 @@ class XtQuantExecutor:
                 }},
             )
             changed += 1
-            logger.warning(
+            logger.error(
                 "订单 %s 队列号 %s 超时未进券商委托列表，标记 rejected（%s）",
                 oid, queued, reason,
             )
         if changed:
-            logger.warning("轮询回报：%d 笔负队列号 pending 委托超时未进柜台，已标记 rejected", changed)
+            logger.error("轮询回报：%d 笔负队列号 pending 委托超时未进柜台，已标记 rejected", changed)
         return changed
 
     async def poll_broker_reports(self) -> Dict[str, int]:
@@ -1403,7 +1416,7 @@ class XtQuantExecutor:
             status_raw = _first(row, "order_status", "status", "order_status_name")
             mapped = _map_order_status(status_raw)
             if mapped is None:
-                logger.warning(
+                logger.error(
                     "轮询到未识别的订单状态 %r（xt_order_id=%s），跳过，不猜测终态",
                     status_raw, xt_id,
                 )
@@ -1444,7 +1457,7 @@ class XtQuantExecutor:
                 logger.exception("核对桥队列号超时订单失败（不影响本轮回报处理）")
 
         if unresolved:
-            logger.warning(
+            logger.error(
                 "轮询回报中有 %d 条字段缺失/格式不对无法处理——核对 QMT 桥 "
                 "query_stock_orders/query_stock_trades 真实返回的字段名是否和这里"
                 "假设的一致（_first 里列的候选名）",

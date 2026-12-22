@@ -190,7 +190,7 @@ class FactorEvaluation:
             projection={"_id": 0, "trade_date": 1, code_key: 1, field: 1, "sector_code": 1},
         )
         if not docs:
-            logger.warning(f"{collection}.{field} 无数据")
+            logger.error(f"{collection}.{field} 无数据")
             return pd.DataFrame()
 
         df = pd.DataFrame(docs)
@@ -781,7 +781,7 @@ class FactorEvaluation:
                 factor, price_panels = await self.load_eval_bundle_stock(layer, field)
 
             if factor.empty or not price_panels:
-                logger.warning(f"跳过 {layer}.{field}: 无因子或价格数据")
+                logger.error(f"跳过 {layer}.{field}: 无因子或价格数据")
                 return {
                     "layer": layer,
                     "field": field,
@@ -933,7 +933,7 @@ class FactorEvaluation:
                             row=row, done=done, total=total, rows=snapshot
                         )
                     except Exception as e:
-                        logger.warning("on_progress 回调失败: %s", e)
+                        logger.error("on_progress 回调失败: %s", e)
                 return row
 
         rows = list(await asyncio.gather(*[_run_job(layer, field) for layer, field in jobs]))

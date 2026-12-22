@@ -286,9 +286,9 @@ class ForceFactors:
                     # （中国 A 股正常个股当日成交额至少在千万级），说明上游数据源
                     # 单位不一致——此时**不做任何自动换算**（错误换算 3 个数量级
                     # 会直接污染 fcoop1 与 M4 门槛，比 total_volume=0 危害更大），
-                    # 而是丢弃该值让下游走"无成交额"分支，并打 warning 定位上游。
+                    # 而是丢弃该值让下游走"无成交额"分支，并打 error 定位上游。
                     if 0.0 < total_volume < 1_000_000.0:
-                        logger.warning(
+                        logger.error(
                             f"  M4单位异常 {code}: 成交额 {total_volume:.0f} 明显偏小，"
                             f"疑似上游 OHLCV.amount 单位不是元；已丢弃该值。"
                             f"请上游修复单位契约，禁止在此层做启发式换算。"

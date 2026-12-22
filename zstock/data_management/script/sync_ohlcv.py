@@ -415,7 +415,7 @@ async def _sync_one_freq(
                     timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
                 )
             except Exception as e:
-                logger.warning("  指数 %s(%s) stockdb 拉取失败: %s", idx_name, idx_code, e)
+                logger.error("  指数 %s(%s) stockdb 拉取失败: %s", idx_name, idx_code, e)
             # 降级：stockdb 拿不到（异常或空）时改用 akshare(新浪) 指数日线。
             # 2026-12-15 stockdb 远端 get_price 服务对所有代码返回 500，指数
             # 同步整体断供；新浪指数接口只有日线，分钟线不降级。
@@ -429,13 +429,13 @@ async def _sync_one_freq(
                         timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
                     )
                 except Exception as e:
-                    logger.warning("  指数 %s(%s) akshare 降级失败: %s", idx_name, idx_code, e)
+                    logger.error("  指数 %s(%s) akshare 降级失败: %s", idx_name, idx_code, e)
                     df_ak = None
                 if df_ak is not None and not df_ak.empty:
                     logger.info("  ✓ 指数 %s(%s) 降级 akshare: %s 行", idx_name, idx_code, len(df_ak))
                     df_idx = df_ak
             if df_idx is None or df_idx.empty:
-                logger.warning("  指数 %s(%s) 无数据，不用 ETF 外推收盘", idx_name, idx_code)
+                logger.error("  指数 %s(%s) 无数据，不用 ETF 外推收盘", idx_name, idx_code)
                 failed_index.append(idx_code)
                 continue
             n = len(df_idx)
@@ -448,7 +448,7 @@ async def _sync_one_freq(
 
     # 399300（沪深300）是影子账/市场灯判定唯一依赖的指数，缺它就该算作真失败，
     # 顺着 failed_batches 往上传播阻断当晚影子账；399001/399006/899050 只是
-    # 补充展示用，缺失已经在日志里 warning 过，不额外计入失败让整夜被拦下来。
+    # 补充展示用，缺失已经在日志里 error 过，不额外计入失败让整夜被拦下来。
     if "399300" in failed_index:
         failed_batches += 1
 

@@ -260,7 +260,7 @@ def collect_system_health(
     """夜跑调度状态 + 错误日志。
 
     log_date 指定时（盘前：自然日前一天）web/桥日志只保留该自然日的
-    ERROR/WARNING 行；夜跑日志另按 nightly_log_date 读
+    ERROR 行；夜跑日志另按 nightly_log_date 读
     logs/nightly_pipeline/{nightly_log_date}.log——文件名是夜跑**执行当晚**的日期，
     与影子账落盘的下一工作日无关。周一盘前应传上一交易日（周五），否则按自然日
     读周日必然报「文件不存在」。nightly_log_date 不传时沿用 log_date（兼容旧调用）。
@@ -317,7 +317,7 @@ def _tail_errors_in_latest(
 ) -> Dict[str, Any]:
     """按文件名排序取最新一个日志文件（子文件夹里 <YYYY-MM-DD>.log 这种
     一天一个文件的命名，文件名本身按日期排序刚好是时间顺序），抓里面的
-    ERROR/WARNING 行。"""
+    ERROR 行。"""
     if not log_dir.is_dir():
         return {"available": False, "error": f"日志目录不存在: {log_dir}", "lines": []}
     files = sorted(log_dir.glob(pattern), key=lambda p: p.name)
@@ -391,7 +391,7 @@ def _grep_error_lines(
     day = str(date_prefix or "").strip()[:10]
     hits: List[str] = []
     for line in text.splitlines():
-        if " ERROR " not in line and " WARNING " not in line and "Traceback" not in line:
+        if " ERROR " not in line and "Traceback" not in line:
             continue
         if day and len(line) >= 10 and not line.startswith(day):
             continue
@@ -486,7 +486,7 @@ def collect_news(limit: int = 20, *, backfill: bool = False) -> Dict[str, Any]:
     try:
         df = ak.stock_info_global_em()
     except Exception as e:
-        logger.warning("抓取财经快讯失败: %s", e)
+        logger.error("抓取财经快讯失败: %s", e)
         return {"available": False, "error": f"抓取失败: {e}", "items": []}
 
     if df is None or df.empty:

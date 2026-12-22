@@ -225,7 +225,7 @@ def _save_pending_state(day: str, items: List[Dict[str, Any]]) -> None:
         tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
     except Exception:
-        logger.warning("午盘撤挂待重挂状态保存失败（不影响本轮执行）", exc_info=True)
+        logger.error("午盘撤挂待重挂状态保存失败（不影响本轮执行）", exc_info=True)
 
 
 async def run_noon_resubmit_async(
@@ -303,7 +303,7 @@ async def run_noon_resubmit_async(
             oid = item["order_id"]
             doc = docs_by_id.get(oid)
             if doc is None:
-                logger.warning("午盘撤挂：待确认订单 %s 已不在订单表，放弃重挂", oid)
+                logger.error("午盘撤挂：待确认订单 %s 已不在订单表，放弃重挂", oid)
                 _drop_pending(oid)
                 continue
             st = str(doc.get("status") or "").strip().lower()
@@ -456,7 +456,7 @@ async def run_noon_resubmit_async(
                         "volume": task["volume"], "status": st or "unknown",
                         "reason": "撤单回执未确认落地，保留待下一拍确认后再重挂",
                     })
-                    logger.warning(
+                    logger.error(
                         "午盘撤单未确认 %s（status=%s），本拍不重挂，下一拍继续确认",
                         oid, st or "unknown",
                     )

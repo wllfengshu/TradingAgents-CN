@@ -53,6 +53,26 @@ const TOOLTIP_STYLE = {
 
 type Props = { variant?: 'actual' | 'shadow' }
 
+/** 把连续自然日轴上同类型的日期合并成背景带（休市日 / 交易日行情未就绪）。 */
+function collectBands(
+  series: PerformanceChartPoint[],
+  type: 'closed' | 'pending',
+): { from: string; to: string }[] {
+  const bands: { from: string; to: string }[] = []
+  let cur: { from: string; to: string } | null = null
+  for (const p of series) {
+    if (p.day_type === type) {
+      if (cur) cur.to = p.date
+      else cur = { from: p.date, to: p.date }
+    } else if (cur) {
+      bands.push(cur)
+      cur = null
+    }
+  }
+  if (cur) bands.push(cur)
+  return bands
+}
+
 /** 收益曲线 + 最大回撤。actual 按实际成交订单，shadow 按影子账目标持仓；共用图表与指标。 */
 export default function PerformanceCard({ variant = 'actual' }: Props) {
   const isShadow = variant === 'shadow'
@@ -92,30 +112,22 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
     const rows: PerformanceChartPoint[] = doc?.chart_series ?? doc?.series ?? []
     return rows.map((p) => ({
       ...p,
-      // 旧后端无 chart_series 时全是交易日，不画休市带
-      is_trading: p.is_trading ?? true,
-      // 橙点以 chart_series 为准：休市日补点也有 actual_nav，指标计数与图上橙点严格一致
+      // 兼容旧后端：无 day_type 时按 is_trading 回退，旧后端无 chart_series 时全是交易日
+      day_type: p.day_type ?? (p.is_trading === false ? 'closed' : 'trading'),
+      // 橙点以 chart_series 为准：休市/待就绪日补点也有 actual_nav，指标计数与图上橙点严格一致
       actual_return_pct: p.actual_nav == null ? null : (p.actual_nav - 1) * 100,
     }))
   }, [doc])
-  // 休市日（周末/节假日）连续段：灰色背景带标出来，X 轴因此是连续自然日轴
-  const offBands = useMemo(() => {
-    const bands: { from: string; to: string }[] = []
-    let cur: { from: string; to: string } | null = null
-    for (const p of series) {
-      if (p.is_trading === false) {
-        if (cur) cur.to = p.date
-        else cur = { from: p.date, to: p.date }
-      } else if (cur) {
-        bands.push(cur)
-        cur = null
-      }
-    }
-    if (cur) bands.push(cur)
-    return bands
-  }, [series])
-  const offDaySet = useMemo(
-    () => new Set(series.filter((p) => p.is_trading === false).map((p) => p.date)),
+  // 连续段背景带：灰色=休市日（周末/节假日），浅黄=交易日但当日行情尚未入库（如盘中/夜跑前）。
+  // 两者都不能仅凭「有没有净值行」判断，否则今日等未同步日线的工作日会被误标成休市。
+  const offBands = useMemo(() => collectBands(series, 'closed'), [series])
+  const pendingBands = useMemo(() => collectBands(series, 'pending'), [series])
+  const closedDaySet = useMemo(
+    () => new Set(series.filter((p) => p.day_type === 'closed').map((p) => p.date)),
+    [series],
+  )
+  const pendingDaySet = useMemo(
+    () => new Set(series.filter((p) => p.day_type === 'pending').map((p) => p.date)),
     [series],
   )
   // 显式给出 X 轴刻度：短区间（≤10 天）全部显示，保证周末/休市日（如 12-20）
@@ -130,7 +142,12 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
     if (out[out.length - 1] !== dates[dates.length - 1]) out.push(dates[dates.length - 1])
     return out
   }, [series])
-  const holidayLabel = (v: unknown) => `${String(v)}${offDaySet.has(String(v)) ? '（休市）' : ''}`
+  const dayLabel = (v: unknown) => {
+    const s = String(v)
+    if (closedDaySet.has(s)) return `${s}（休市）`
+    if (pendingDaySet.has(s)) return `${s}（交易日·行情未就绪）`
+    return s
+  }
   const totalColor = Number(m.total_return_pct ?? 0) >= 0 ? UP : DOWN
   const hasActual = (doc?.actual_points || []).length > 0
 
@@ -244,6 +261,9 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={series} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
                   <CartesianGrid stroke="#e2e8f0" strokeDasharray="3 3" vertical={false} />
+                  {pendingBands.map((b) => (
+                    <ReferenceArea key={`pending-${b.from}`} x1={b.from} x2={b.to} fill="#fef3c7" fillOpacity={0.75} strokeOpacity={0} />
+                  ))}
                   {offBands.map((b) => (
                     <ReferenceArea key={b.from} x1={b.from} x2={b.to} fill="#f1f5f9" fillOpacity={0.7} strokeOpacity={0} />
                   ))}
@@ -266,7 +286,7 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                   />
                   <ChartTooltip
                     contentStyle={TOOLTIP_STYLE}
-                    labelFormatter={holidayLabel}
+                    labelFormatter={dayLabel}
                     formatter={(value, name) => [
                       pctText(value),
                       // recharts 的 name 是 Line 的 name 属性（不是 dataKey），
@@ -292,7 +312,7 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                       name="实盘资产（归一化）"
                       stroke={ACTUAL}
                       strokeWidth={1.5}
-                      // 连续自然日轴上休市日/无对账记录日为 null；连起来避免橙线被周末切断，
+                      // 连续自然日轴上休市/行情待就绪/无对账记录日为 null；连起来避免橙线被周末切断，
                       // 空值处不画点，橙点数量仍与指标计数一致。
                       connectNulls
                       dot={{ r: 4, fill: ACTUAL, strokeWidth: 0 }}
@@ -309,6 +329,9 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={series} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
                   <CartesianGrid stroke="#e2e8f0" strokeDasharray="3 3" vertical={false} />
+                  {pendingBands.map((b) => (
+                    <ReferenceArea key={`pending-${b.from}`} x1={b.from} x2={b.to} fill="#fef3c7" fillOpacity={0.75} strokeOpacity={0} />
+                  ))}
                   {offBands.map((b) => (
                     <ReferenceArea key={b.from} x1={b.from} x2={b.to} fill="#f1f5f9" fillOpacity={0.7} strokeOpacity={0} />
                   ))}
@@ -331,7 +354,7 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                   />
                   <ChartTooltip
                     contentStyle={TOOLTIP_STYLE}
-                    labelFormatter={holidayLabel}
+                    labelFormatter={dayLabel}
                     formatter={(value) => [pctText(value), '回撤']}
                   />
                   <ReferenceLine y={0} stroke="#94a3b8" />
@@ -359,7 +382,7 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
             : '实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）')}
           ；生效区间 {m.start || '—'} ~ {m.end || '—'}，{isShadow ? '快照' : '成交'} {doc?.snapshot_count ?? 0} {isShadow ? '份' : '笔'}。
           {doc?.actual_note ? ` ${doc.actual_note}。` : ''}
-          {' '}X 轴按自然日连续展开，灰色带为休市日，净值在该日沿用前一交易日（水平段）；实盘对照点与图上橙色点一一对应。
+          {' '}X 轴按自然日连续展开，灰色带为休市日、浅黄带为交易日但当日行情尚未入库（如盘中或夜跑前），净值在该日沿用前一交易日（水平段）；实盘对照点与图上橙色点一一对应。
           {m.actual_points ? ` 实盘区间变动 ${pctText(m.actual_total_return_pct)}。` : ' 实盘资产点由 18:00 盘后对账逐日积累。'}
         </Text>
       </div>

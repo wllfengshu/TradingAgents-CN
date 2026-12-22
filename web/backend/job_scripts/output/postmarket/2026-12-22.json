@@ -1,0 +1,55 @@
+{
+  "generated_at": "2026-12-22 18:44:01.826857",
+  "status": "ok",
+  "message": "报告已生成，AI结论=medium，企微已推送，stockdb 同步失败: Task <Task pending name='Task-254' coro=<_run_ohlcv_sync() running at E:\\Trading",
+  "llm_skipped": false,
+  "llm_skip_reason": null,
+  "analysis": {
+    "risk_level": "medium",
+    "summary": "昨日集合竞价报单失败，今日需人工处理资金及订单问题，系统运行基本正常。",
+    "issues": [
+      "昨日集合竞价时，511090 卖出委托因桥队列问题被拒单，导致 511260 买入委托因可用现金不足且卖单失败而失败。",
+      "Web 后端在更新 zstock_orders 及提交订单时出现 created_at 字段冲突的错误。"
+    ],
+    "recommendation": "请人工检查并处理昨日失败的委托，确保今日交易资金充足，同时排查 Web 后端数据库字段冲突问题。",
+    "strategy_readout": "",
+    "premarket_actions": []
+  },
+  "pushed": true,
+  "push_skip_reason": null,
+  "daily_summary_path": "E:\\TradingAgents-CN\\logs\\daily_summary\\2026-12-22.json",
+  "order_reconciliation": {
+    "available": true,
+    "trade_date": "2026-12-22",
+    "total": 2,
+    "by_status": {
+      "rejected": 2
+    },
+    "blocks_matched": 0,
+    "blocks_exact_by_order_id": 0,
+    "reconciled_at": "2026-12-22T18:44:05.705447+08:00"
+  },
+  "shadow_rebalance": {
+    "available": true,
+    "trade_date": "2026-12-22",
+    "by_code": {
+      "511090": "rejected",
+      "511260": "rejected"
+    },
+    "by_result": {
+      "rejected": 2
+    },
+    "postmarket_at": "2026-12-22T18:44:05.749446+08:00",
+    "order_count": 2
+  },
+  "reconciliation": {
+    "available": true,
+    "trade_date": "2026-12-22"
+  },
+  "stockdb_update": {
+    "available": true,
+    "ok": false,
+    "error": "Task <Task pending name='Task-254' coro=<_run_ohlcv_sync() running at E:\\TradingAgents-CN\\zstock\\data_management\\script\\nightly_pipeline.py:213> cb=[_run_until_complete_cb() at D:\\Python314\\Lib\\asyncio\\base_events.py:181]> got Future <Future pending cb=[_chain_future.<locals>._call_check_cancel() at"
+  },
+  "prompt": "# 盘后复盘 2026-12-22 18:44\n\n## 1. 今天各定时任务执行情况\n判定口径：只有「今日已跑」且 last_status 为失败时，才算今天的新故障；「今天没有运行记录」或 last_status 失败但 last_run 是往日，均为历史遗留状态，不要当成今日新发生的问题写入 issues。\n- 8:00盘前体检: 【今日已跑】last_run=2026-12-22 08:00:12 last_status=ok last_message=完成 risk_level=none pushed=True\n- 9:15~14:55盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险): 【今日已跑】last_run=2026-12-22 14:55:00 last_status=ok last_message=可用现金 8066.33 元，不足买入 1 手 511090（现价 124.582 元/份 × 100 份 = 12,458.20 元），跳过买入\n- 18:00盘后复盘: 【今日已跑】last_run=2026-12-22 18:44:01 last_status=running last_message=18:00盘后复盘执行中\n- 20:00夜间计算: 【今日未运行｜历史状态，非今日故障】上次 2026-12-21 20:00:09 status=ok enabled=True\n\n## 2. 今日委托结果\n- 委托总数: 2\n- 按状态: {\"rejected\": 1, \"failed\": 1}\n- 按方向: {\"sell\": 1, \"buy\": 1}\n- 30 年国债(511090)买入笔数: 0\n- 委托逐笔明细（2 笔，最多列 50 笔）:\n  - {\"order_id\": \"20261222-511090-S\", \"stock_code\": \"511090\", \"direction\": \"sell\", \"volume\": 2900, \"price_type\": \"limit\", \"price\": 111.407, \"status\": \"rejected\", \"filled_volume\": 0, \"filled_price\": null, \"xt_order_id\": -1, \"reject_reason\": \"桥队列序号 -1 超过 60 秒未出现在券商委托列表（柜台未受理/废单，模拟盘不接单也会触发）\", \"submitted_at\": \"2026-12-22T09:15:01.900494+08:00\", \"created_at\": \"2026-12-22T09:15:01.835032+08:00\", \"trade_date\": null}\n  - {\"order_id\": \"20261222-511260-B\", \"stock_code\": \"511260\", \"direction\": \"buy\", \"volume\": 2700, \"price_type\": \"limit\", \"price\": 134.746, \"status\": \"failed\", \"filled_volume\": 0, \"filled_price\": null, \"xt_order_id\": null, \"reject_reason\": \"可用现金不足且当日卖单已拒单/失败（无在途卖单回款），无法补发，已停止重试；需人工处理\", \"submitted_at\": null, \"created_at\": \"2026-12-22T09:15:01.836164+08:00\", \"trade_date\": null}\n\n## 3. 影子账目标（本交易日标签，早盘下单依据）\n- 快照交易日: 2026-12-22\n- 市场灯色/状态: red / defense\n- 市场波动: 高波\n- 目标持仓 2 只:\n  - 511090: 0.5\n  - 511260: 0.5\n\n## 4. 系统运行状况（今日日志错误/警告）\n- Web 后端日志报错/警告：\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - Traceback (most recent call last):\n  - 3. 夜跑调度 last_status=ok 且存在当天影子文件，比日志堆里的历史 Traceback 更关键。\n  - 2026-12-22 09:15:01  ERROR    zstock.data_management.query_service: 更新失败 zstock_orders: Updating the path 'created_at' would create a conflict at 'created_at', full error: {'index': 0, 'code': 40, 'errmsg': \"Updating the path 'created_at' would create a conflict at 'created_at'\"}\n  - 2026-12-22 09:15:01  ERROR    zstock.order_management.broker: ❌ 提交订单异常: Updating the path 'created_at' would create a conflict at 'created_at', full error: {'index': 0, 'code': 40, 'errmsg': \"Updating the path 'created_at' would create a conflict at 'created_at'\"}\n  - 2026-12-22 09:15:02  ERROR    web.backend.job_scripts.intraday_0930: 9:15 集合竞价报单失败（窗口内下一拍重试）：有 1 只标的未完整提交委托（执行方式：连续竞价 TWAP（先卖后买、买单拆多批））\n  - 2026-12-22 09:25:01  ERROR    web.backend.job_scripts.morning_deferred_buys: 早盘买单无回款来源，停止补发并标记失败：['20261222-511260-B']\n- QMT 下单桥没有异常事件\n\n## 5. 国内外财经快讯\n- [2026-12-22 18:38:00] 豆包工作最新接入Kimi K3.2 Flash大模型：【豆包工作最新接入Kimi K3.2 Flash大模型】12月22日，记者从公司获悉，豆包工作宣布接入Kimi最新推出的Kimi K3.2 Flash大模型。据介绍，Kimi K3.2 Flash面向高频任务场景，在性能、速度和成本之间提供了均衡的选择。此前，豆包工作已支持DeepSeek V4.1 Flash、GLM-5.4、MiniMax M4、Seed 2.2 Turbo等多个模型。\n- [2026-12-22 18:37:10] 日媒：日本防卫预算将连续第15年创新高：【日媒：日本防卫预算将连续第15年创新高】据新华社，日本《每日新闻》22日披露的下一财年日本防卫省预算案概要显示，2027财年日本防卫预算预计将首次超过10万亿日元（100日元约合4.15元人民币），连续第15年创下新高。\n- [2026-12-22 18:36:46] Anthropic放缓前沿AI研发的承诺被指流于形式 实际进度未受影响：【Anthropic放缓前沿AI研发的承诺被指流于形式 实际进度未受影响】据十几位接近Anthropic的知情人士透露，尽管Anthropic承诺放缓前沿AI技术的研发步伐，但该公司的实际研发进度并未因此放慢。知情人士称，Anthropic此前高调承诺通过推迟模型训练来控制前沿AI的发展节奏，但这一承诺在很大程度上流于形式。该公司仍在推进先进AI技术研究，而这些研究将大幅提升其下一代模型的能力。\n- [2026-12-22 18:35:48] 九州通：拟使用不超过50亿元临时闲置资金进行委托理财：【九州通：拟使用不超过50亿元临时闲置资金进行委托理财】12月22日，九州通(600998.SH)公告称，公司董事会审议通过议案，拟使用不超过50亿元（单日最高余额）的临时闲置自有资金购买安全性高、流动性好的保本型理财产品。\n- [2026-12-22 18:35:39] 源杰科技：签订约24.6亿元大功率激光器芯片订单：【源杰科技：签订约24.6亿元大功率激光器芯片订单】源杰科技(688498.SH)公告称，公司近日收到C客户关于大功率激光器芯片产品的采购订单，订单金额约为24.6亿元(不含税)。本次交易属于公司签订日常经营销售订单行为，若订单顺利实施，预计将会对公司经营业绩有积极影响。\n- [2026-12-22 18:32:31] 追觅供应商：京东注资后继续合作没问题 供货条件仍会收紧：【追觅供应商：京东注资后继续合作没问题 供货条件仍会收紧】12月22日，京东集团宣布决定向追觅科技注资，希望能帮追觅走出困境。有追觅的供应商向第一财经记者表示，向追觅供货的条件仍会收紧。\n- [2026-12-22 18:27:24] 英伟达美股盘前跌超5%：英伟达（NVDA）美股盘前跌超5%，现报134.33美元。\n- [2026-12-22 18:24:05] 机构：eMMC现货价格继续全面下调 贸易低价库存加速出清跌势有望放缓：【机构：eMMC现货价格继续全面下调 贸易低价库存加速出清跌势有望放缓】闪存市场指出，上周现货贸易端低价128GB eMMC出现零星扫货的身影，但此类低价多由急于脱手、加速变现的投机性小型贸易商所抛售，市场底部被抄底资金介入后出现抬头迹象。随着供应链各环节eMMC库存加速出清、低价货源逐步消化，eMMC现货价格虽仍尚未止跌，但未来eMMC价格下行斜率有望收窄。\n- [2026-12-22 18:23:44] OpenAI计划在多伦多设立办公室并招聘员工：OpenAI计划在多伦多设立办公室并招聘员工。\n- [2026-12-22 18:20:00] 鹏鼎控股：3.2T及下一代光模块用板目前处于研发推进阶段：【鹏鼎控股：3.2T及下一代光模块用板目前处于研发推进阶段】鹏鼎控股(002938)12月22日在互动平台回复称，公司3.2T及下一代光模块用板目前处于研发推进阶段。\n- [2026-12-22 18:19:00] 中科宇航：力巡一号上面级动力系统20kN发动机完成第二次可靠性试车考核：【中科宇航：力巡一号上面级动力系统20kN发动机完成第二次可靠性试车考核】据中科宇航消息，近日，中科宇航自主研制的力巡一号上面级动力系统20kN发动机完成第二次可靠性试车考核。截至目前，力巡一号上面级动力系统20kN发动机累计试车超过8122秒，可靠性指标达到0.99157（置信度0.7），为力巡一号上面级后续首飞提供了坚实的数据支撑。\n- [2026-12-22 18:18:30] 美光科技美股盘前跌超4%：美光科技美股盘前跌超4%，现报768.0美元。\n- [2026-12-22 18:16:24] AI需求降温？英伟达基板核心供应商：2035年的产能都快订满了：【AI需求降温？英伟达基板核心供应商：2035年的产能都快订满了】尽管近期资本市场对人工智能投资热潮能否持续的担忧日益加剧，但在身处供应链关键环节的揖斐电（Ibiden）社长河岛浩二看来，眼下更令人头疼的问题依然是如何满足极度旺盛的需求。“我们2035年还有少量剩余产能，这也是我们最早能够接纳新客户的时间。”河岛浩二表示，“但鉴于英伟达、英特尔、AMD、思科等现有客户的强劲需求，这些产能很可能很快就会被抢购一空。”\n- [2026-12-22 18:15:10] 龙建股份：中标7.65亿元矿山生态修复项目：【龙建股份：中标7.65亿元矿山生态修复项目】龙建股份(600853.SH)公告称，公司收到中标通知书，被确定为大冶市矿山生态修复及配套产业基础设施项目中标人，中标价7.65亿元，工期730日历天。项目针对历史遗留露天采坑、破损山体等开展系统性生态修复治理，并配套建设绿色产业设施。本项目公司施工份额约占2025年度经审计营收的4.34%。\n- [2026-12-22 18:13:43] 亚虹医药：收到Theramex独家授权许可协议首付款1500万美元：【亚虹医药：收到Theramex独家授权许可协议首付款1500万美元】亚虹医药(688176.SH)公告称，公司已收到Theramex支付的1500万美元首付款。根据协议，Theramex将获得公司产品APL-1702在欧洲国家及澳大利亚、新西兰和土耳其的独家商业化权益，交易总金额超过2.5亿美元，包括首付款、近期注册里程碑付款及商业化里程碑等付款和分级销售提成。\n- [2026-12-22 18:13:18] 花园生物：拟3000万元-6000万元回购公司股份 回购价不超17.65元/股：【花园生物：拟3000万元-6000万元回购公司股份 回购价不超17.65元/股】花园生物12月22日公告，拟以集中竞价交易方式回购公司股份，回购总金额不低于3000万元且不超过6000万元。回购价格不超过17.65元/股。回购股份将用于股权激励或员工持股计划。\n- [2026-12-22 18:13:01] 华电辽能：拟公开挂牌转让大连太平湾供热项目资产：【华电辽能：拟公开挂牌转让大连太平湾供热项目资产】华电辽能(600396.SH)公告称，公司全资子公司大连公司拟通过产权交易机构公开挂牌转让大连太平湾合作创新区供热项目先期建设形成的实物资产及土地使用权，评估值为1.98亿元(含税)。\n- [2026-12-22 18:12:52] 意大利据悉寻求向Spotify、谷歌等公司追缴增值税：意大利据悉寻求向Spotify、谷歌等公司追缴增值税。\n- [2026-12-22 18:11:37] ST交昂：控股股东一致行动人拟增持0.5%-1%股份：【ST交昂：控股股东一致行动人拟增持0.5%-1%股份】ST交昂(600530.SH)公告称，公司控股股东一致行动人丽水农帮拟自公告披露之日起5个月内，通过集中竞价方式增持公司股份，累计增持数量不低于386.93万股(占总股本0.5%)，不超过773.86万股(占总股本1%)。\n- [2026-12-22 18:10:53] 豫园股份：拟2.81亿元转让上海豫瑾100%股权 退出Tom Tailor项目投资：【豫园股份：拟2.81亿元转让上海豫瑾100%股权 退出Tom Tailor项目投资】豫园股份(600655.SH)公告称，公司拟与上海富叻签署协议，转让所持上海豫瑾100%股权，转让对价2.81亿元。同时，全资子公司裕海实业拟将持有的德国豫瑾债权转让给FFHoldings，债权转让对价102.77万欧元。交易完成后，公司将退出TomTailor项目投资，预计产生税后收益约2.5亿元。"
+}

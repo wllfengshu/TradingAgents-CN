@@ -244,7 +244,7 @@ class JobStore:
 
             await upsert_job(job)
         except Exception as e:
-            logger.warning("job 状态写库失败（进程内任务仍有效）: %s", e)
+            logger.error("job 状态写库失败（进程内任务仍有效）: %s", e)
 
     @staticmethod
     def _acquire_isolated_slot(job: Job) -> None:

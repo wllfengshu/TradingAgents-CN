@@ -1,0 +1,32 @@
+{
+  "experiment": "exp4_style_scale_no_cap",
+  "note": "灯×风格 equity_scale（无 cap 0.4），其余同生产 1.38.3",
+  "baseline_version": "1.38.3",
+  "override": {
+    "style_switching": true,
+    "book_regime": {
+      "equity_scale": {
+        "light": {
+          "green": 1.0,
+          "yellow": 0.5,
+          "red": 0.0
+        },
+        "style": {
+          "momentum": 1.0,
+          "neutral": 0.5,
+          "reversal": 0.2
+        }
+      }
+    },
+    "style_detector": {
+      "momentum_threshold": 0.1,
+      "reversal_threshold": -0.1,
+      "release": 0.0,
+      "short_window": 20,
+      "base_window": 120,
+      "price_window": 20,
+      "price_band": 0.02,
+      "confirm_days": 5
+    }
+  }
+}

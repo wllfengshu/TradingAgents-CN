@@ -82,7 +82,7 @@ def save_snapshot(payload: Dict[str, Any], db: Any = None) -> bool:
     """按 trade_date upsert 一份影子账快照；返回是否成功。"""
     day = str(payload.get("trade_date") or "").strip()[:10]
     if not day:
-        logger.warning("影子账快照缺 trade_date，拒写")
+        logger.error("影子账快照缺 trade_date，拒写")
         return False
     doc = dict(payload)
     doc["_id"] = day
@@ -102,7 +102,7 @@ def load_snapshot(day: str, db: Any = None) -> Dict[str, Any]:
     try:
         return _strip_id((db or _get_db())[COL_SNAPSHOTS].find_one({"_id": key}))
     except Exception as e:
-        logger.warning("影子账快照读库失败 %s: %s", key, e)
+        logger.error("影子账快照读库失败 %s: %s", key, e)
         return {}
 
 
@@ -112,7 +112,7 @@ def list_snapshots(db: Any = None) -> List[Dict[str, Any]]:
         cursor = (db or _get_db())[COL_SNAPSHOTS].find({}).sort("_id", 1)
         return [_strip_id(d) for d in cursor]
     except Exception as e:
-        logger.warning("影子账快照列表读库失败: %s", e)
+        logger.error("影子账快照列表读库失败: %s", e)
         return []
 
 
@@ -125,7 +125,7 @@ def latest_snapshot(before: Optional[str] = None, db: Any = None) -> Dict[str, A
         doc = (db or _get_db())[COL_SNAPSHOTS].find_one(query, sort=[("_id", -1)])
         return _strip_id(doc)
     except Exception as e:
-        logger.warning("影子账最新快照读库失败: %s", e)
+        logger.error("影子账最新快照读库失败: %s", e)
         return {}
 
 
@@ -159,7 +159,7 @@ def load_receipt(day: str, db: Any = None) -> Dict[str, Any]:
     try:
         return _strip_id((db or _get_db())[COL_RECEIPTS].find_one({"_id": key}))
     except Exception as e:
-        logger.warning("调仓回执读库失败 %s: %s", key, e)
+        logger.error("调仓回执读库失败 %s: %s", key, e)
         return {}
 
 
@@ -169,5 +169,5 @@ def list_receipts(db: Any = None) -> List[Dict[str, Any]]:
         cursor = (db or _get_db())[COL_RECEIPTS].find({}).sort("_id", 1)
         return [_strip_id(d) for d in cursor]
     except Exception as e:
-        logger.warning("调仓回执列表读库失败: %s", e)
+        logger.error("调仓回执列表读库失败: %s", e)
         return []

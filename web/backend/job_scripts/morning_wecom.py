@@ -206,7 +206,7 @@ def push_morning_wecom(
     except WeComUnavailable as e:
         reason = str(e)
         record_event("wecom", "skipped", reason, detail={"content": message[:500]})
-        logger.warning("早盘企微未推送: %s", reason)
+        logger.error("早盘企微未推送: %s", reason)
         return False, reason
     except Exception as e:
         reason = str(e)[:300]

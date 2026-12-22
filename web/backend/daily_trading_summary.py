@@ -93,7 +93,7 @@ def _actual_portfolio_weights(trade_date: str) -> Dict[str, Any]:
         out.update(data or {})
     except Exception as e:
         out["error"] = str(e)[:300]
-        logger.warning("日结摘要：读取实盘持仓失败 trade_date=%s: %s", trade_date, e)
+        logger.error("日结摘要：读取实盘持仓失败 trade_date=%s: %s", trade_date, e)
     return out
 
 

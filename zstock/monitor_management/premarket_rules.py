@@ -61,7 +61,7 @@ async def latest_market_trade_date(before: Optional[str] = None) -> str:
     try:
         return await asyncio.to_thread(_query)
     except Exception as e:
-        logger.warning("查询全市场最新行情日失败: %s", e)
+        logger.error("查询全市场最新行情日失败: %s", e)
         return ""
 
 
@@ -337,7 +337,7 @@ def format_rules_for_prompt(rules: Dict[str, Any]) -> List[str]:
     nightly = rules.get("nightly_log_filter")  # optional attach from health
     if isinstance(nightly, dict) and nightly.get("filtered_after"):
         lines.append(
-            f"- 夜跑日志仅展示 {nightly.get('filtered_after')} 之后的 ERROR/WARNING（见 §2）"
+            f"- 夜跑日志仅展示 {nightly.get('filtered_after')} 之后的 ERROR（见 §2）"
         )
     lines.append("")
     return lines

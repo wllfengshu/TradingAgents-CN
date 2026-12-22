@@ -220,7 +220,7 @@ def industry_targets(
     if index_ret is None:
         # 指数数据缺失/历史不够：没法验证"不输大盘"这条核心准入条件，不能悄悄放行。
         # 整个门槛当天不通过，当天不选任何行业ETF（调用方把空出来的仓位交给低波）。
-        logger.warning(
+        logger.error(
             "行业ETF轮动：指数 %s 数据缺失或历史不足（mom_window=%s），"
             "无法验证相对强度门槛，当天不选任何行业ETF",
             index_code,

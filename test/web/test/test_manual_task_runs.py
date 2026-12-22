@@ -89,9 +89,11 @@ async def test_run_manual_task_dispatches_each_action_with_target_date(monkeypat
 
 @pytest.mark.asyncio
 async def test_run_manual_task_tolerates_non_dict_detail(monkeypatch):
+    """非 dict 返回不崩，但无法确认成功 → 按失败收口（白名单口径）。"""
     monkeypatch.setattr(m, "_run_premarket", lambda now: "done")
     out = await m.run_manual_task("task_premarket", "2026-12-18")
-    assert out["ok"] is True and out["trade_date"] == "2026-12-18"
+    assert out["ok"] is False and out["trade_date"] == "2026-12-18"
+    assert out["error"]
 
 
 def test_run_premarket_uses_explicit_now_and_event_source(monkeypatch):

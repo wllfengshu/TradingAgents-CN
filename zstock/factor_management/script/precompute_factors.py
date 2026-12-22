@@ -83,7 +83,7 @@ def _resolve_worker_count(
         try:
             return max(1, int(raw))
         except ValueError:
-            logger.warning("忽略无效环境变量 %s=%r，使用默认 %s=%d", env_key, raw, name, default_value)
+            logger.error("忽略无效环境变量 %s=%r，使用默认 %s=%d", env_key, raw, name, default_value)
     return max(1, default_value)
 
 
@@ -327,7 +327,7 @@ def _error_handler(context: str, critical: bool = False):
             logger.error(f"[CRITICAL] {context}: {type(e).__name__}: {e}", exc_info=True)
             raise
         else:
-            logger.warning(f"[WARNING] {context}: {type(e).__name__}: {e}", exc_info=True)
+            logger.error(f"[ERROR] {context}: {type(e).__name__}: {e}", exc_info=True)
 
 
 def _primary_sector_by_code(
@@ -557,7 +557,7 @@ class FactorPrecomputeService:
             data = await self.query_service.get_fundamental_asof(trade_date)
             return data or None
         except Exception as e:
-            logger.warning("基本面查询失败，f39/f40 将为空: %s", e)
+            logger.error("基本面查询失败，f39/f40 将为空: %s", e)
             return None
 
     async def _build_fundamental_cache(
@@ -596,7 +596,7 @@ class FactorPrecomputeService:
                 ),
             )
         except Exception as e:
-            logger.warning("基本面区间预载失败，回退逐日查询: %s", e)
+            logger.error("基本面区间预载失败，回退逐日查询: %s", e)
             return {}
         pershare = pershare or []
         holder = holder or []
@@ -737,7 +737,7 @@ class FactorPrecomputeService:
                     last_err = e
                     async with exec_lock:
                         broken_count += 1
-                        logger.warning(
+                        logger.error(
                             "ProcessPool 崩溃 (attempt=%d broken=%d)，重建或降级",
                             attempt + 1,
                             broken_count,
@@ -748,14 +748,14 @@ class FactorPrecomputeService:
                             pool_workers = min(4, max(2, want_workers))
                             executor = ThreadPoolExecutor(max_workers=pool_workers)
                             sem = asyncio.Semaphore(pool_workers)
-                            logger.warning(
+                            logger.error(
                                 "降级 ThreadPoolExecutor(workers=%d)", pool_workers
                             )
                         else:
                             pool_workers = 1
                             executor = _new_process_pool(1)
                             sem = asyncio.Semaphore(1)
-                            logger.warning("重建 ProcessPoolExecutor(workers=1)")
+                            logger.error("重建 ProcessPoolExecutor(workers=1)")
                 except Exception:
                     raise
             assert last_err is not None
@@ -784,8 +784,8 @@ class FactorPrecomputeService:
                     )
                     return td, counts, None
                 except Exception as e:
-                    logger.warning(
-                        f"[WARNING] precompute {td}: {type(e).__name__}: {e}",
+                    logger.error(
+                        f"[ERROR] precompute {td}: {type(e).__name__}: {e}",
                         exc_info=True,
                     )
                     return td, None, e
@@ -834,7 +834,7 @@ class FactorPrecomputeService:
 
         # 失败日用线程池串行补算，避免 overnight 带着空洞因子继续跑。
         if failed_dates:
-            logger.warning(
+            logger.error(
                 "预计算首轮失败 %d 日，线程池补算: %s",
                 len(failed_dates),
                 ",".join(failed_dates[:12]) + ("..." if len(failed_dates) > 12 else ""),
@@ -921,7 +921,7 @@ class FactorPrecomputeService:
                 },
             )
         except Exception as e:
-            logger.warning("OHLCV distinct codes 失败，回退 stock_info: %s", e)
+            logger.error("OHLCV distinct codes 失败，回退 stock_info: %s", e)
 
         seen: Set[str] = set()
         all_stocks: List[str] = []
@@ -1129,7 +1129,7 @@ class FactorPrecomputeService:
                 f"{len(stock_lhb_full)} 只股票"
             )
         except Exception as e:
-            logger.warning(
+            logger.error(
                 "龙虎榜预加载失败（longhu_board_bonus 将为 0）: %s", e
             )
 
@@ -1353,7 +1353,7 @@ class FactorPrecomputeService:
 
         market_raw = raw_result.get("market_raw", {})
         if not market_raw:
-            logger.warning(f"{trade_date} 无 M1 原始值，跳过")
+            logger.error(f"{trade_date} 无 M1 原始值，跳过")
             return 0
 
         doc = {
@@ -1373,7 +1373,7 @@ class FactorPrecomputeService:
 
         sector_raw = raw_result.get("sector_raw", {})
         if not sector_raw:
-            logger.warning(f"{trade_date} 无 M2 原始值，跳过")
+            logger.error(f"{trade_date} 无 M2 原始值，跳过")
             return 0
 
         sector_names = sector_raw.get("sector_names", {})
@@ -1484,7 +1484,7 @@ class FactorPrecomputeService:
 
         dragon_raw_by_sector = raw_result.get("dragon_raw_by_sector", {})
         if not dragon_raw_by_sector:
-            logger.warning(f"{trade_date} 无 M3 原始值，跳过")
+            logger.error(f"{trade_date} 无 M3 原始值，跳过")
             return 0
 
         # 基本面因子 f39/f40 已在 DragonFactors 组装时写入 dragon_raw
@@ -1600,7 +1600,7 @@ class FactorPrecomputeService:
 
         force_raw = raw_result.get("force_raw", [])
         if not force_raw:
-            logger.warning(f"{trade_date} 无 M4 原始值，跳过")
+            logger.error(f"{trade_date} 无 M4 原始值，跳过")
             return 0
 
         docs = []
@@ -1760,7 +1760,7 @@ async def main() -> int:
 
         await get_data_query_service().ensure_indexes()
     except Exception as e:
-        logging.warning(f"索引创建失败（非致命）: {e}")
+        logging.error(f"索引创建失败（非致命）: {e}")
 
     service = FactorPrecomputeService(
         compute_workers=args.workers,

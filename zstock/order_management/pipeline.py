@@ -363,7 +363,7 @@ class OrderManagementPipeline:
                             "orders_submitted": 0,
                         },
                     }
-                logger.warning("⚠️ 未生成任何订单（可能已对齐目标）")
+                logger.error("⚠️ 未生成任何订单（可能已对齐目标）")
                 if self._reconcile_after_execution:
                     reconcile = self._trade_settlement.reconcile_target_vs_broker(
                         target_lots,
@@ -494,7 +494,7 @@ class OrderManagementPipeline:
                 logger.info(f"   现金: {account_info['cash']:.0f}")
                 logger.info(f"   总资产: {account_info['total_value']:.0f}")
             else:
-                logger.warning("   ⚠️ 账户信息不可用（QMT 未连接）")
+                logger.error("   ⚠️ 账户信息不可用（QMT 未连接）")
 
             results["account_info"] = account_info
 

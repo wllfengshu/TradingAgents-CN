@@ -1,0 +1,255 @@
+{
+  "generated_at": "2026-12-22 08:00:12.224485",
+  "targets": {
+    "available": true,
+    "trade_date": "2026-12-22",
+    "signal_trade_date": "2026-12-21",
+    "market_grade": "red",
+    "book_state": "defense",
+    "volatility_regime": "high",
+    "holdings": [
+      {
+        "code": "511090",
+        "weight": 0.5
+      },
+      {
+        "code": "511260",
+        "weight": 0.5
+      }
+    ],
+    "stale_days": 1,
+    "error": null,
+    "required_trade_date": "2026-12-22"
+  },
+  "health": {
+    "nightly_scheduler": {
+      "enabled": true,
+      "task_name": "ZStockNightlyPipeline",
+      "hour": 20,
+      "minute": 0,
+      "last_run": "2026-12-21 20:00:09",
+      "last_status": "ok",
+      "last_message": "完成",
+      "next_run": "2026-12-22 20:00:00",
+      "available": true
+    },
+    "nightly_log_errors": {
+      "available": true,
+      "file": "2026-12-21.log",
+      "mtime": "2026-12-21 20:08:25.963602",
+      "lines": [
+        "2026-12-21 20:08:25  WARNING  zstock.strategy_management.pipeline: 板块成分没有历史时点，2026-12-21 使用的是当前申万名单"
+      ],
+      "filtered_after": "2026-12-21 20:08:25"
+    },
+    "web_backend_errors": {
+      "available": true,
+      "file": "web_backend.log",
+      "mtime": "2026-12-22 08:00:12.226181",
+      "lines": [
+        "2026-12-21 13:00:06  WARNING  web.backend.job_scripts.morning_broker_check: 9:15 委托进柜台核对：早盘 1 笔，0 笔已进柜台，1 笔未在券商委托列表中找到（券商当日委托 0 笔，查了 3 次）",
+        "2026-12-21 13:00:06  ERROR    web.backend.job_scripts.morning_deferred_buys: 早盘买单补发终局告警：补发窗口已结束仍有 1 笔买单未成交，需人工处理 ['20261221-511260-B']",
+        "2026-12-21 13:00:06  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:01:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:02:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:03:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:04:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:05:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:06:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:07:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:08:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:09:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:10:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:11:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:12:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:15:10  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:16:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:17:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:18:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:19:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:20:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:21:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:22:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:23:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:24:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:25:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:26:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:27:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:28:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:29:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:30:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:31:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:32:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:33:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:34:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:35:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:36:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:37:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:38:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:39:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:40:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:41:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:42:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:43:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:44:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:45:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:46:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:47:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:48:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:49:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:50:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:51:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:52:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:53:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:54:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:55:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:57:40  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:58:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 13:59:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:00:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:01:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:02:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:03:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:04:05  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:05:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:06:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:07:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:08:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:09:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:10:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:11:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:12:00  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:13:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:14:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败",
+        "2026-12-21 14:15:10  WARNING  web.backend.job_scripts.morning_broker_check: 9:15 委托进柜台核对：早盘 1 笔，0 笔已进柜台，1 笔未在券商委托列表中找到（券商当日委托 0 笔，查了 3 次）",
+        "2026-12-21 14:15:10  ERROR    web.backend.job_scripts.morning_deferred_buys: 早盘买单补发终局告警：补发窗口已结束仍有 1 笔买单未成交，需人工处理 ['20261221-511260-B']",
+        "2026-12-21 14:15:12  ERROR    web.backend.job_scripts.noon_resubmit: 午盘撤单失败 20261221-511260-B，跳过其重挂避免新旧并存",
+        "2026-12-21 14:15:13  ERROR    web.backend.job_scripts.intraday_0930: 午盘撤挂失败（下一拍将重试直至成功或离开 14:00~14:55）：撤单失败 1 笔，旧委托仍可能有效，对应委托未重挂",
+        "2026-12-21 14:24:09  WARNING  web.backend.main: 启动清理幽灵任务 {'ok': True, 'updated': 1}",
+        "2026-12-21 20:08:25  WARNING  zstock.strategy_management.pipeline: 板块成分没有历史时点，2026-12-21 使用的是当前申万名单"
+      ]
+    },
+    "qmt_bridge": {
+      "available": true,
+      "mtime": "2026-12-21 22:19:50.888953",
+      "events": []
+    },
+    "trading_tasks": {
+      "available": true,
+      "tasks": {
+        "morning": {
+          "available": true,
+          "enabled": true,
+          "schedule": null,
+          "last_run": null,
+          "last_status": null,
+          "last_message": "",
+          "next_run": "2026-12-22 09:15:00"
+        },
+        "intraday": {
+          "available": true,
+          "enabled": true,
+          "schedule": null,
+          "last_run": "2026-12-21 15:18:16",
+          "last_status": "ok",
+          "last_message": "完成 status=ok",
+          "next_run": "2026-12-22 09:15:00"
+        },
+        "noon": {
+          "available": false,
+          "error": "无调度状态: scheduler_state.json"
+        },
+        "tail": {
+          "available": false,
+          "error": "无调度状态: scheduler_state.json"
+        },
+        "postmarket": {
+          "available": true,
+          "enabled": true,
+          "schedule": null,
+          "last_run": "2026-12-21 18:00:00",
+          "last_status": "ok",
+          "last_message": "报告已生成，AI结论=high，企微已推送",
+          "next_run": "2026-12-22 18:00:00"
+        }
+      }
+    },
+    "log_date": "2026-12-21",
+    "nightly_log_date": "2026-12-21"
+  },
+  "rules": {
+    "checks": [
+      {
+        "id": "shadow_file",
+        "name": "当天影子账文件",
+        "status": "pass",
+        "detail": "MongoDB 中影子账快照 2026-12-22 可读"
+      },
+      {
+        "id": "signal_fresh",
+        "name": "signal_trade_date 新鲜度",
+        "status": "pass",
+        "detail": "signal_trade_date=2026-12-21，全市场最新行情日=2026-12-21"
+      },
+      {
+        "id": "nightly_scheduler",
+        "name": "夜跑调度状态",
+        "status": "pass",
+        "detail": "last_run=2026-12-21 20:00:09 last_status=ok msg=完成"
+      },
+      {
+        "id": "posture",
+        "name": "灯色/持仓策略一致性",
+        "status": "pass",
+        "detail": "红灯防守：目标以国债/黄金等低波为主，与策略一致。"
+      },
+      {
+        "id": "qmt_ping",
+        "name": "QMT HTTP 桥 ping",
+        "status": "pass",
+        "detail": "ping 成功"
+      },
+      {
+        "id": "morning_sched",
+        "name": "9:25 早盘任务启用",
+        "status": "pass",
+        "detail": "enabled=True"
+      }
+    ],
+    "pass_count": 6,
+    "warn_count": 0,
+    "fail_count": 0,
+    "risk_floor": "none",
+    "market_day": "2026-12-21",
+    "market_day_before": null,
+    "qmt_ok": true,
+    "nightly_log_filter": {
+      "available": true,
+      "file": "2026-12-21.log",
+      "mtime": "2026-12-21 20:08:25.963602",
+      "lines": [
+        "2026-12-21 20:08:25  WARNING  zstock.strategy_management.pipeline: 板块成分没有历史时点，2026-12-21 使用的是当前申万名单"
+      ],
+      "filtered_after": "2026-12-21 20:08:25"
+    }
+  },
+  "news_count": 20,
+  "llm_skipped": false,
+  "llm_skip_reason": null,
+  "analysis": {
+    "risk_level": "none",
+    "summary": "红灯防守策略，影子账与策略一致，系统可正常交易。",
+    "issues": [],
+    "recommendation": "系统状态正常，可按影子账目标进行调仓。",
+    "strategy_readout": "今日市场灯为红灯，策略要求清仓股票与行业ETF，目标仓以低波为主。影子账目标持仓为30年国债ETF和10年国债ETF各50%，符合红灯防守策略，自洽。",
+    "premarket_actions": [
+      "确认QMT HTTP桥在09:25前保持可用",
+      "检查券商账户资金是否充足，确保能完成调仓",
+      "核对影子账目标持仓与实际券商持仓的差异",
+      "查看是否有其他未提及的系统异常或警告"
+    ]
+  },
+  "pushed": true,
+  "push_skip_reason": null,
+  "prompt": "# 盘前体检 2026-12-22 08:00\n\n## 策略核心（智股 ZStock，与夜跑/影子账同源）\n\n### 市场灯（M1）\n- 基准：指数 399300 收盘价相对 120 日均线距离；连续 5 个交易日确认后才换灯。\n- **绿灯 attack**：允许股票截面 + 行业 ETF 按预算进攻。\n- **黄灯**：股票禁止新开，ETF/低波按闸门与风险硬顶填充。\n- **红灯 defense**：**清仓股票与行业 ETF**，目标仓以低波为主：\n  30年国债 35% + 10年国债 35% + 剩余 30% 优先黄金，否则在银行/两只国债间分配。\n\n### 影子账含义\n- `trade_date`：今天实盘要执行的标签日（09:25 早盘从 MongoDB 读当天影子账快照）。\n- `signal_trade_date`：昨晚选股用的**行情截止日**；应不落后全市场最新行情日，否则 09:25 会拒绝下单。\n- 持仓是 **code + weight**，09:25 按影子目标对券商持仓调仓；盘中浮盈保护、14:00 撤挂、14:56 避险为独立任务。\n\n### 今日盘前你必须对照检查\n1. 灯色 + book_state + regime 与目标持仓是否一致（红灯却重仓个股 = 异常；红灯全债基 = 符合防守）。\n2. signal_trade_date 是否等于或仅慢 1 个交易日于昨晚成功夜跑；日志里更早的 ERROR 可能是白天手动重跑残留。\n3. 夜跑调度 last_status=ok 且存在当天影子文件，比日志堆里的历史 Traceback 更关键。\n4. 09:25 前 QMT HTTP 桥可用；09:30 首拍会核对 9:25 委托是否进柜台。\n5. 快讯仅作背景，勿用盘中重复快讯替代系统/影子账事实。\n\n\n## 0.5 规则引擎结论（代码判定，优先于日志噪音）\n- 汇总：通过 6 / 警告 0 / 失败 0；**risk_floor=none**（AI 的 risk_level 不得低于此值）\n- 全市场最新行情日（Mongo）: 2026-12-21\n- [✓] 当天影子账文件: MongoDB 中影子账快照 2026-12-22 可读\n- [✓] signal_trade_date 新鲜度: signal_trade_date=2026-12-21，全市场最新行情日=2026-12-21\n- [✓] 夜跑调度状态: last_run=2026-12-21 20:00:09 last_status=ok msg=完成\n- [✓] 灯色/持仓策略一致性: 红灯防守：目标以国债/黄金等低波为主，与策略一致。\n- [✓] QMT HTTP 桥 ping: ping 成功\n- [✓] 9:25 早盘任务启用: enabled=True\n- 夜跑日志仅展示 2026-12-21 20:08:25 之后的 ERROR/WARNING（见 §2）\n\n## 1. 当天影子账调仓目标（前一晚 20:00 夜跑写入）\n- 执行标签 trade_date: 2026-12-22 \n- signal_trade_date（行情截止日）: 2026-12-21\n- 市场灯色: red  仓位状态: defense  市场状态: None\n- 策略一致性提示: 红灯防守：目标以国债/黄金等低波为主，与策略一致。\n- 目标持仓明细:\n- 511090 (30年国债ETF(511090)) 目标权重 50.0%\n- 511260 (10年国债ETF(511260)) 目标权重 50.0%\n\n（系统日志仅统计自然日 2026-12-21）\n\n## 2. 系统运行状况\n- 夜跑调度: enabled=True last_run=2026-12-21 20:00:09 last_status=ok last_message=完成\n- 夜跑日志 2026-12-21.log（仅 2026-12-21 20:08:25 之后，忽略更早的手动重跑噪音）报错/警告：\n  - 2026-12-21 20:08:25  WARNING  zstock.strategy_management.pipeline: 板块成分没有历史时点，2026-12-21 使用的是当前申万名单\n- Web 后端日志里的报错/警告：\n  - 2026-12-21 14:06:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:07:02  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:08:03  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:09:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:10:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:11:04  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:12:00  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:13:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:14:01  ERROR    web.backend.job_scripts.intraday_0930: 盘中任务执行失败\n  - 2026-12-21 14:15:10  WARNING  web.backend.job_scripts.morning_broker_check: 9:15 委托进柜台核对：早盘 1 笔，0 笔已进柜台，1 笔未在券商委托列表中找到（券商当日委托 0 笔，查了 3 次）\n  - 2026-12-21 14:15:10  ERROR    web.backend.job_scripts.morning_deferred_buys: 早盘买单补发终局告警：补发窗口已结束仍有 1 笔买单未成交，需人工处理 ['20261221-511260-B']\n  - 2026-12-21 14:15:12  ERROR    web.backend.job_scripts.noon_resubmit: 午盘撤单失败 20261221-511260-B，跳过其重挂避免新旧并存\n  - 2026-12-21 14:15:13  ERROR    web.backend.job_scripts.intraday_0930: 午盘撤挂失败（下一拍将重试直至成功或离开 14:00~14:55）：撤单失败 1 笔，旧委托仍可能有效，对应委托未重挂\n  - 2026-12-21 14:24:09  WARNING  web.backend.main: 启动清理幽灵任务 {'ok': True, 'updated': 1}\n  - 2026-12-21 20:08:25  WARNING  zstock.strategy_management.pipeline: 板块成分没有历史时点，2026-12-21 使用的是当前申万名单\n- QMT 下单桥日志没有异常事件（未做实时 ping 时以此为准）\n\n## 2.5 今日定时任务（09:25 早盘等）\n- morning: enabled=True last_run=None last_status=None\n- intraday: enabled=True last_run=2026-12-21 15:18:16 last_status=ok\n- noon: ⚠️ 无调度状态: scheduler_state.json\n- tail: ⚠️ 无调度状态: scheduler_state.json\n- postmarket: enabled=True last_run=2026-12-21 18:00:00 last_status=ok\n\n## 3. 国内外财经快讯（背景，勿替代系统/影子账事实）\n- [2026-12-22 07:57:56] 涨养老金 稳房地产 明年经济的确定性！：【涨养老金 稳房地产 明年经济的确定性！】养老、住房，跟我们每个人的生活直接相关。明年国家将适当提高养老金，向待遇较低群体倾斜；多措并举扩需求，打通住房卖旧买新通道。\n- [2026-12-22 07:55:31] 上海清退几万辆网约车？官方回应：【上海清退几万辆网约车？官方回应】伴随网约车平台加快清退不合规车辆，社交媒体上关于打车难的讨论有所增加，甚至传出“一夜之间清退8万辆网约车”的不实消息。针对近日网传打车难的问题，上海市交通委客运处处长王建军回应，交通主管部门已引起关注，要求平台和企业落实主体责任，加强运力调度，尤其是平台要优化派单机制，激励驾驶员在高峰时期出车。\n- [2026-12-22 07:54:59] 机器聪明了，人的价值仍在：【机器聪明了，人的价值仍在】走访调研广东工厂过程中，记者常有一种感受：机器越来越聪明了，但制造业许多关键节点依然离不开人的判断。一路走下来，看到的不是机器简单替代人，而是一种带有共性的转换：经验正从手感变成数据，判断正从个体让渡给系统，人则从重复劳动中解放，转向复核、处置与优化。\n- [2026-12-22 07:54:01] 应付账款不是“免费资金池”：【应付账款不是“免费资金池”】近年来，中小企业应收账款规模持续增长、账期有所拉长。回款难的原因，需要一分为二看：一方面是经济周期、产业结构调整等因素带来的真实困难，生意不好做，现金流趋紧，账款周转自然慢；另一方面则是有些大企业并不缺钱，只是钱留在自己账上更“划算”。前者要随着经济结构调整逐步化解；后者是规则问题、诚信问题，一天都不该拖。\n- [2026-12-22 07:53:02] 制造“甲醛焦虑”要不得：【制造“甲醛焦虑”要不得】新家装修时，室内空气质量备受消费者关注。近日，中国消费者协会等3部门联合发布消费提醒称，当前室内甲醛检测和治理市场乱象丛生，一些企业通过制造“甲醛焦虑”，设置“假需求、假检测、假治理”陷阱，严重侵害消费者权益。从极端渲染“甲醛致病”，到低价引流、伪造检测数据、定制“超标报告”，再到夸大治理效果、诱导消费者高价购买治理服务，一条围绕“甲醛焦虑”展开的灰色产业链已然形成。\n- [2026-12-22 07:52:36] 港珠澳大桥珠海公路口岸今年以来进出境客车突破600万辆次：【港珠澳大桥珠海公路口岸今年以来进出境客车突破600万辆次】据拱北海关统计，今年以来，经港珠澳大桥珠海公路口岸进出境客车达600万辆次，创历史同期新高。其中，“港车北上”车辆突破248.2万辆次，同比增长22.9%，已超2025年全年总量。大桥口岸客车通行量呈稳步攀升态势，日均通行量超1.7万辆次，稳居全国口岸第一。跨境通勤、旅游、消费热度持续攀升，粤港澳大湾区融合发展持续加速。\n- [2026-12-22 07:52:24] 信达生物：信必乐新增适应症上市许可申请获国家药监局受理：【信达生物：信必乐新增适应症上市许可申请获国家药监局受理】信达生物12月22日在港交所公告，信必乐（托莱西单抗注射液，研发编号：IBI306）的新增适应症上市许可申请已获中国国家药品监督管理局药品审评中心受理，单药用于治疗非家族性高胆固醇血症或混合型血脂异常。托莱西单抗注射液是国产首个获批上市的PCSK9（前蛋白转化酶枯草杆菌蛋白酶╱kexin9型）抗体药物，并纳入国家医保目录。\n- [2026-12-22 07:52:02] 法国面临整顿财政巨大挑战：【法国面临整顿财政巨大挑战】历经两个多月的议会辩论和党派博弈，法国政府2027年财政预算案18日最终获得议会通过，有望避免此前两年未能在新年到来前完成预算立法的情况。分析人士认为，预算案的通过并不意味着法国的财政经济困境能很快缓解。在政府债务高企、经济增长乏力的背景下，政治分化和社会矛盾进一步加大了法国财政整顿和结构性改革的难度。如何破解深层治理困局、整顿公共财政，仍是法国未来的重大挑战。\n- [2026-12-22 07:51:02] 经济日报：把安全要求贯穿经济工作全过程：【经济日报：把安全要求贯穿经济工作全过程】从过去几年中央经济工作会议部署来看，防风险的内容一般排在重点任务相对靠后的位置，例如2025年放在第8位。本次会议提出做好明年经济工作要把握好6个重大问题，其中“统筹发展和安全”居第3位，表明安全问题不再是兜底性事项，而是谋划推动经济发展时必须同步研究、同步部署、同步落实的重大问题。\n- [2026-12-22 07:50:03] 大模型付费能解决盈利难题吗：【大模型付费能解决盈利难题吗】从聊天问答到PPT生成、数据分析、影视制作，越来越多AI应用在保留基础免费服务的同时，把高阶任务列入了付费会员的权益清单。中国互联网络信息中心《生成式人工智能应用发展报告（2026）》显示，截至2026年上半年，我国生成式人工智能用户规模突破7亿人，普及率超过50%。在此基础上，商业化或成AI发展下一站。\n- [2026-12-22 07:50:00] 中信建投：持续看好国产算力、高速光模块及光器件：【中信建投：持续看好国产算力、高速光模块及光器件】中信建投指出，Agent加速落地及AI商业化提速有望推动算力需求持续增长，叠加国产芯片训练突破及海外光互连升级，持续看好国产算力、高速光模块及光器件。\n- [2026-12-22 07:49:03] 储能行业发展迈向市场驱动：【储能行业发展迈向市场驱动】随着电池、储能行业上市企业三季报公布，行业增收不增利的情况广受关注。一方面，企业出货量、营收齐齐走高；另一方面，企业利润表现却普遍下滑。这反映出实施了11年的电池消费税减免政策调整带来的影响。\n- [2026-12-22 07:47:04] 多业态融合重构传统商圈：【多业态融合重构传统商圈】近期，国家发展改革委等部门出台《关于加强消费基础设施建设促进消费投资良性互动的指导意见》，提出推动商业街区等多业态融合发展。这一要求直指传统商圈业态单一、体验匮乏、活力不足等痛点，为街区转型升级提供了政策指引。\n- [2026-12-22 07:46:03] 央行换帅易 提振欧洲经济难：【央行换帅易 提振欧洲经济难】上周，欧洲理事会宣布了对新一任欧洲央行行长的任命。看似平静的人事更迭背后，欧元区低增长、黏性通胀、财政分化与外部冲击交织叠加的问题依旧突出。欧洲央行换帅易，欧洲经济提振难。\n- [2026-12-22 07:45:56] 开发者写了份“禁Claude协议” Claude看完拒绝干活：【开发者写了份“禁Claude协议” Claude看完拒绝干活】据科技媒体GIGAZINE报道，为抗议Anthropic限制外部开发者使用Claude开展大语言模型预训练研究，开发者组织the-shop近日推出了一款名为“MIT+NO CLAUDE”（简称MITNC-1.0）的软件许可证，专门将Anthropic排除在授权范围之外。有意思的是，当开发者尝试让Claude处理采用这一许可证的代码时，Claude竟然主动拒绝了。\n- [2026-12-22 07:44:12] 特朗普感谢马斯克捐赠SpaceX股票：了不起的人：【特朗普感谢马斯克捐赠SpaceX股票：了不起的人】北京时间12月22日，据路透社报道，美国总统特朗普周一感谢了亿万富翁埃隆·马斯克(Elon Musk)等多位企业高管对其同名儿童投资账户的贡献，并将该计划与近期的立法胜利一同宣传。\n- [2026-12-22 07:42:00] 中金：看好头部银行基本面稳定、资金持续流入：【中金：看好头部银行基本面稳定、资金持续流入】中金认为，全球宏观经济不确定性延续的背景下，判断基本面与资金面双稳的“安全资产”存在配置价值，看好头部银行基本面稳定、资金持续流入。\n- [2026-12-22 07:41:28] 2026年已有58家港股公司退市：【2026年已有58家港股公司退市】今年以来，港股市场优胜劣汰机制持续显效。数据显示，截至12月18日，年内58家港股公司退市，其中主板45家、GEM（香港创业板）13家。44家被强制除牌，超过2025年全年的31家。此外，据港交所11月30日发布的《有关首次公开招股申请、除牌和停牌公司之报告》，停牌三个月及以上公司有87家，12家已获上市委员会批准除牌。\n- [2026-12-22 07:41:14] 黄仁勋内部年终信：I’m all in（附全文）：【黄仁勋内部年终信：I’m all in（附全文）】12月22日CNBC报道，当地时间12月21日，英伟达CEO黄仁勋在岁末之际向全体员工发出内部备忘录。根据CNBC获取的节日邮件，黄仁勋就过去数周的风波向全体员工致歉，并承诺自己将“全力以赴”（I’m all in）。\n- [2026-12-22 07:40:03] Anthropic发布Claude Opus 5.6和Sonnet 5.6，强化编程与视觉能力：【Anthropic发布Claude Opus 5.6和Sonnet 5.6，强化编程与视觉能力】当地时间12月21日，Anthropic发布新一代模型Claude Opus 5.6和Sonnet 5.6，重点提升编程、分析、视觉理解和设计能力，API定价与前代相同。其中，Opus 5.6的价格为每百万输入Token 4美元、输出Token 20美元；Sonnet 5.6分别为2美元和10美元。"
+}

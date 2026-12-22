@@ -1,0 +1,45 @@
+{
+  "pass": false,
+  "strategy_version": "1.38.3",
+  "start": "2020-01-02",
+  "end": "2026-11-13",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.0980311007258321,
+      "pass": false
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.16600254016981142,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 1663.0,
+    "total_return": 0.8536357575526119,
+    "total_return_gross": 1.3242348365089,
+    "annualized_return": 0.0980311007258321,
+    "annualized_vol": 0.13181361838581465,
+    "sharpe": 0.7754634862962824,
+    "sortino": 0.9970012914207974,
+    "calmar": 0.5905397629792394,
+    "max_drawdown": -0.16600254016981142,
+    "max_drawdown_duration": 1124.0,
+    "downside_vol": 0.10252408791680262,
+    "win_rate": 0.5375826819001804,
+    "profit_loss_ratio": 1.0030647252737952,
+    "best_day": 0.05962032574045795,
+    "worst_day": -0.06192358501975148,
+    "avg_turnover": 0.09219539194491473,
+    "max_turnover": 0.9,
+    "total_cost": 0.2261987382013989
+  },
+  "generated_at": "2026-12-21T22:53:18",
+  "experiment": "exp2_etf_ma20_exit",
+  "experiment_note": "book_regime.industry_exit_below_ma20: false -> true",
+  "baseline_version": "1.38.3"
+}

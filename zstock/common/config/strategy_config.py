@@ -30,6 +30,7 @@ _params_cache: Optional[Dict[str, Any]] = None
 # 避免长时间运行的 Web 后端一直用启动时的旧配置算影子账/信号。
 _params_cache_sig: Optional[Tuple[int, int]] = None
 _market_factors_cfg_cache: Optional[Dict[str, Any]] = None
+_style_detector_cfg_cache: Optional[Dict[str, Any]] = None
 
 
 def _file_sig(path: Path) -> Optional[Tuple[int, int]]:
@@ -42,10 +43,11 @@ def _file_sig(path: Path) -> Optional[Tuple[int, int]]:
 
 def _clear_cache() -> None:
     """测试夹具用：清空缓存，强制下次重新读盘。"""
-    global _params_cache, _params_cache_sig, _market_factors_cfg_cache
+    global _params_cache, _params_cache_sig, _market_factors_cfg_cache, _style_detector_cfg_cache
     _params_cache = None
     _params_cache_sig = None
     _market_factors_cfg_cache = None
+    _style_detector_cfg_cache = None
 
 
 def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
@@ -80,7 +82,49 @@ def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
     _params_cache_sig = sig if sig is not None else _file_sig(_STRATEGY_PARAMS_PATH)
     # 派生缓存基于旧配置，必须随原始配置一起失效。
     _market_factors_cfg_cache = None
+    _style_detector_cfg_cache = None
     return _params_cache
+
+
+def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """派生 M1 风格检测阈值（进程内缓存）。"""
+    global _style_detector_cfg_cache
+    if params is None and _style_detector_cfg_cache is not None:
+        return _style_detector_cfg_cache
+
+    src = params if params is not None else load_strategy_params()
+    cfg = (src or {}).get("style_detector") or {}
+    out = {
+        "momentum_threshold": float(cfg.get("momentum_threshold", 0.10)),
+        "reversal_threshold": float(cfg.get("reversal_threshold", -0.10)),
+        "release": float(cfg.get("release", 0.0)),
+        "min_observations": int(cfg.get("min_observations", 15)),
+        "short_window": int(cfg.get("short_window", 20)),
+        "base_window": int(cfg.get("base_window", 120)),
+        "price_window": int(cfg.get("price_window", 20)),
+        "price_band": float(cfg.get("price_band", 0.02)),
+        "confirm_days": int(cfg.get("confirm_days", 5)),
+    }
+    if params is None:
+        _style_detector_cfg_cache = out
+    return out
+
+
+def get_neutral_style(
+    *,
+    volume_gap: float = float("nan"),
+    strength: float = 0.0,
+    price_return: float = float("nan"),
+) -> Dict[str, object]:
+    """中性风格：动量/反转权重对半。"""
+    return {
+        "regime": "neutral",
+        "volume_gap": volume_gap,
+        "strength": strength,
+        "price_return": price_return,
+        "momentum_weight": 0.5,
+        "reversal_weight": 0.5,
+    }
 
 
 def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

@@ -55,6 +55,9 @@ def _morning_order_ids(docs: Optional[List[Dict]], day: str) -> List[str]:
     2026-12-21 修复：现金不足被推迟的买单会以 status=created、无 claimed_at /
     xt_order_id 落库，它本来就没在 9:15 报出，不属于「应进柜台」的委托；
     旧逻辑把它一起算进去，导致 9:30 核对必然误报「委托未进柜台」。
+    2026-12-22 修复：推迟买单在 9:25 被标为 failed 后旧判断（只排除 created）
+    又会把它算进来。改为按「是否真的提交过桥」判断：从未有 claimed_at 且无
+    xt_order_id 的记录一律不算早盘应进柜台委托。
     """
     prefix = str(day).replace("-", "") + "-"
     out: List[str] = []
@@ -64,10 +67,8 @@ def _morning_order_ids(docs: Optional[List[Dict]], day: str) -> List[str]:
         oid = str(doc.get("order_id") or "")
         if not oid.startswith(prefix) or oid in out:
             continue
-        if (str(doc.get("status") or "").lower() == "created"
-                and not doc.get("claimed_at")
-                and doc.get("xt_order_id") in (None, "", 0)):
-            continue  # 9:15 未提交、留给 9:25 起补发的推迟买单
+        if not doc.get("claimed_at") and doc.get("xt_order_id") in (None, "", 0):
+            continue  # 从未提交到桥（9:15 现金不足推迟 / 补发前失败）的买单
         out.append(oid)
     return out
 
@@ -122,7 +123,7 @@ async def check_morning_orders_reached_broker(
         docs = await executor.query_all_orders()
     except Exception as e:
         result["error"] = f"读取本地订单失败: {e}"[:240]
-        logger.warning("9:15 委托进柜台核对：%s", result["error"])
+        logger.error("9:15 委托进柜台核对：%s", result["error"])
         log_payload("9:15 委托进柜台核对", result)
         return result
 
@@ -143,7 +144,7 @@ async def check_morning_orders_reached_broker(
             rows = await _query_broker_orders(executor)
         except Exception as e:
             result["error"] = f"查询券商委托失败: {e}"[:240]
-            logger.warning("9:15 委托进柜台核对：%s", result["error"])
+            logger.error("9:15 委托进柜台核对：%s", result["error"])
             log_payload("9:15 委托进柜台核对", result)
             return result
         seen = _broker_order_refs(rows)
@@ -157,7 +158,7 @@ async def check_morning_orders_reached_broker(
     result["landed"] = [oid for oid in morning if oid in seen]
     result["missing"] = [oid for oid in morning if oid not in seen]
     if result["missing"]:
-        logger.warning(
+        logger.error(
             "9:15 委托进柜台核对：早盘 %d 笔，%d 笔已进柜台，%d 笔未在券商委托列表中找到（券商当日委托 %d 笔，查了 %d 次）",
             len(morning), len(result["landed"]), len(result["missing"]),
             result["broker_orders"], result["attempts"],

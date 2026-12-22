@@ -173,7 +173,7 @@ def test_index_bars_retries_then_returns_rows(monkeypatch):
 
 
 def test_index_bars_missing_sdk_api_returns_empty(monkeypatch):
-    # 新版 stock_sdk 无 normalize_code / get_price：不重试、不打 WARNING，
+    # 新版 stock_sdk 无 normalize_code / get_price：不重试、不打 ERROR，
     # 直接返回空表，交给上层 sync_ohlcv 的 akshare 降级。
     from zstock.common.utils import stockdb_utils as su
 

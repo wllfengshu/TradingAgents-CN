@@ -183,7 +183,7 @@ async def _go() -> None:
             return out
 
         ctx.strategy.score_signals = _cached
-        logging.getLogger("zstock").setLevel(logging.WARNING)
+        logging.getLogger("zstock").setLevel(logging.ERROR)
         cases = list(_cases())
         rows = []
         with csv_path.open("w", newline="", encoding="utf-8") as handle:

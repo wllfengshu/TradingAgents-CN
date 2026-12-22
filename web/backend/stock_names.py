@@ -90,7 +90,7 @@ async def resolve_stock_names(db: Any, codes: Iterable[Any]) -> Dict[str, str]:
                 if code and name:
                     out[code] = name
         except Exception as e:
-            logger.warning("resolve_stock_names Mongo stock_info 查询失败: %s", e)
+            logger.error("resolve_stock_names Mongo stock_info 查询失败: %s", e)
 
         still = [c for c in uniq if not out.get(c) or out.get(c) == c]
         if still:

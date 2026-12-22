@@ -101,7 +101,7 @@ def industry_etfs(params: Optional[Dict[str, Any]] = None) -> tuple[str, ...]:
                     cfg = {normalize_code(c) for c in resolved}
                     const = {normalize_code(c) for c in INDUSTRY_ETFS}
                     if cfg != const:
-                        _logger.warning(
+                        _logger.error(
                             "行业 ETF 池配置与模块常量不一致（配置优先）："
                             "仅配置有 %s，仅常量有 %s；如属长期变更请同步 "
                             "book_codes.INDUSTRY_ETFS",

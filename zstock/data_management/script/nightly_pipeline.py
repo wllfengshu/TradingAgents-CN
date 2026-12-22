@@ -108,7 +108,7 @@ async def _stockdb_has_daily_bar(day: str) -> bool:
     try:
         latest = await asyncio.to_thread(_probe_stockdb_latest_daily, day)
     except Exception as e:
-        logger.warning("校验 stockdb 本地库最新日线失败: %s", e)
+        logger.error("校验 stockdb 本地库最新日线失败: %s", e)
         return False
     if latest:
         logger.info("stockdb 本地库最新日线=%s（目标日 %s）", latest, day)
@@ -161,7 +161,7 @@ async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
     # 已经有目标日数据：有就按「无需更新」成功处理；没有/核对失败才判真失败。
     if returncode not in (0, None) and not closed_after_idle and not manifest_updated:
         if await _stockdb_has_daily_bar(target_day):
-            logger.warning(
+            logger.error(
                 "数据更新.exe 退出码 %s 且 manifest 未更新，但 stockdb 本地库"
                 "已有 %s 日线，按「无需更新」处理",
                 returncode, target_day,
@@ -197,6 +197,16 @@ async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def run_stockdb_update_sync(day: Optional[str] = None) -> Dict[str, Any]:
+    """同步入口：供 18:00 盘后复盘等同步任务复用夜跑的 stockdb 数据更新步骤。
+
+    _run_stockdb_update 内部用 asyncio.to_thread 跑阻塞的 update_data() 并复制
+    ContextVar（保留当前任务的日志归属），这里只负责给它开一个事件循环，
+    GUI 判定 / manifest 空闲 / no-op 校验等全部沿用夜跑同一份实现。
+    """
+    return asyncio.run(_run_stockdb_update(day))
+
+
 async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
     from zstock.data_management.script import sync_ohlcv
 
@@ -208,10 +218,24 @@ async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
     ])
 
 
+def run_ohlcv_sync_sync(start: str, end: str) -> Dict[str, Any]:
+    """同步入口：供 18:00 盘后复盘复用夜跑的 [1/6] sync_ohlcv 日线入库步骤。
+
+    只开事件循环调用夜跑同一份 _run_ohlcv_sync；本地 D:\\stockdb 更新后还
+    必须把日线导入 MongoDB，影子账收益曲线/最大回撤读的才是当日新数据。
+    """
+    return asyncio.run(_run_ohlcv_sync(start, end))
+
+
 async def _run_capital_flow_sync(start: str, end: str) -> int:
     from zstock.data_management.script.sync_capital_flow import sync_capital_flow_range
 
     return await sync_capital_flow_range(start, end)
+
+
+def run_capital_flow_sync_sync(start: str, end: str) -> int:
+    """同步入口：供 18:00 盘后复盘复用夜跑的 [2/6] sync_capital_flow。"""
+    return asyncio.run(_run_capital_flow_sync(start, end))
 
 
 async def _run_lhb_sync(start: str, end: str) -> Dict[str, Any]:
@@ -257,7 +281,7 @@ async def _run_precompute(start: str, end: str, lookback: int) -> Dict[str, Any]
     try:
         await get_data_query_service().ensure_indexes()
     except Exception as e:
-        logger.warning("索引创建失败（非致命）: %s", e)
+        logger.error("索引创建失败（非致命）: %s", e)
 
     service = _nightly_precompute_service()
     return await service.precompute_date_range(start, end, lookback_days=lookback)
@@ -325,7 +349,7 @@ async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
     stock_day = str(stock_doc["trade_date"])[:10] if stock_doc else ""
     stale = bool(stock_day and day < stock_day)
     if stale:
-        logger.warning(
+        logger.error(
             "影子账交易日 %s 落后于全市场最新交易日 %s：多半是沪深300指数当天"
             "尚未入库；本次按 %s 重算覆盖旧快照，但这一步会记为失败，待指数"
             "补齐后重跑夜跑才会生成新日期",
@@ -507,7 +531,7 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
         aborted = True
         errors.append(f"completeness: {e}")
         summary["steps"]["completeness"] = "skipped: 已手动终止"
-        logger.warning("完整性抽查跳过：%s", e)
+        logger.error("完整性抽查跳过：%s", e)
 
     if not aborted:
         logger.info("[6/6] 完整性抽查（最近 10 天全市场日线覆盖率）")

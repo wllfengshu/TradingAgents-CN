@@ -213,7 +213,9 @@ export type PerformancePoint = {
   actual_nav?: number
 }
 
-/** 图表行：自然日连续轴；休市日净值沿用前一交易日，is_trading=false。 */
+/** 图表行：自然日连续轴；休市日/行情未就绪日净值沿用前一交易日。
+ *  day_type: trading=交易日且有行情；pending=交易日但当日行情未就绪；closed=周末/节假日休市。
+ */
 export type PerformanceChartPoint = {
   date: string
   nav?: number | null
@@ -222,6 +224,8 @@ export type PerformanceChartPoint = {
   drawdown?: number | null
   actual_nav?: number | null
   is_trading?: boolean
+  day_type?: 'trading' | 'pending' | 'closed'
+  data_ready?: boolean
 }
 
 export type PerformanceMetrics = {

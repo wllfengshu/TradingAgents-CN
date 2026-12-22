@@ -195,3 +195,19 @@ def test_active_log_day_names_file_by_trade_date(_isolate_logs_dir):
     finally:
         reset_active_log_day(token)
     assert default_log_path("trading_intraday") == today_path
+
+
+def test_no_warning_level_only_info_and_error(_isolate_logs_dir):
+    """系统不要 WARNING 级别：第三方库或遗留代码的 warning 一律升级为 ERROR。"""
+    path = attach_file_log("no_warning_policy")
+    log = logging.getLogger("third_party_demo")
+    log.info("NORMAL_LINE")
+    log.warning("UPGRADED_LINE")
+    log.log(logging.WARN, "UPGRADED_LOG_LINE")
+    for h in logging.getLogger().handlers:
+        h.flush()
+    text = path.read_text(encoding="utf-8")
+    assert "INFO     third_party_demo: NORMAL_LINE" in text
+    assert "ERROR    third_party_demo: UPGRADED_LINE" in text
+    assert "ERROR    third_party_demo: UPGRADED_LOG_LINE" in text
+    assert "WARNING" not in text

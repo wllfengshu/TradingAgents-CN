@@ -103,7 +103,7 @@ class PremarketScheduler:
             self.last_message = str(data.get("last_message") or "")
             self.next_run = data.get("next_run")
         except Exception as e:
-            logger.warning("读取调度状态失败，使用默认: %s", e)
+            logger.error("读取调度状态失败，使用默认: %s", e)
         self._recompute_next()
         self._save()
 

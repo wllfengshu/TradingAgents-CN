@@ -45,11 +45,25 @@ _hard_failure_alert_day: str = ""
 _unfunded_alert_day: str = ""
 
 # 当日卖单状态分类：在途仍可能回款 / 已成交但现金可能还没刷新 / 确定不会回款。
+# submitting/submit_unknown：已发往/可能已发往 QMT，即使没有 xt_order_id 也可能成交；
+# cancel_failed：撤单请求失败，原卖单可能仍在场内继续成交回款；
+# 这些都不能算「确定不会回款」，否则会把补发买单错误地永久标 failed。
 _SELL_LIVE_STATUSES = frozenset(
-    {"pending", "submitted", "partial", "partial_filled", "pending_cancel"}
+    {
+        "pending",
+        "submitted",
+        "partial",
+        "partial_filled",
+        "pending_cancel",
+        "submitting",
+        "submit_unknown",
+        "cancel_failed",
+    }
 )
 _SELL_FILLED_STATUSES = frozenset({"filled"})
-_SELL_DEAD_STATUSES = frozenset({"rejected", "cancelled", "cancel_failed", "failed", "error"})
+_SELL_DEAD_STATUSES = frozenset({"rejected", "cancelled", "failed", "error"})
+# 未提交/空状态不参与回款判定（既不算在途也不算已死）。
+_SELL_NEUTRAL_STATUSES = frozenset({"", "created"})
 
 
 def _doc_belongs_to_day(doc: Dict[str, Any], day: str) -> bool:
@@ -64,14 +78,39 @@ def _doc_belongs_to_day(doc: Dict[str, Any], day: str) -> bool:
     return bool(compact) and compact in str(doc.get("order_id") or "")
 
 
+def _sell_doc_statuses(doc: Dict[str, Any]) -> List[str]:
+    """顶层订单状态 + commissions 台账里每条委托状态（去空）。"""
+    statuses: List[str] = []
+    raw = [doc] + [c for c in (doc.get("commissions") or []) if isinstance(c, dict)]
+    for entry in raw:
+        st = str(entry.get("status") or "").strip().lower()
+        if st:
+            statuses.append(st)
+    return statuses
+
+
+def _sell_doc_filled_volume(doc: Dict[str, Any]) -> int:
+    """顶层与各委托台账里的最大已成交数量（部分成交也可能是回款来源）。"""
+    filled = 0
+    raw = [doc] + [c for c in (doc.get("commissions") or []) if isinstance(c, dict)]
+    for entry in raw:
+        try:
+            filled = max(filled, int(entry.get("filled_volume") or 0))
+        except (TypeError, ValueError):
+            continue
+    return filled
+
+
 def funding_source_state(docs: Optional[List[Dict[str, Any]]], day: str) -> str:
     """判定当日卖单是否还可能给推迟买单回款。
 
     返回 live / filled / dead / none：
-    - live：有在途卖单（含部分成交、撤单在途），可能回款，继续等现金；
-    - filled：已有成交卖单但实时现金没刷新（回报/清算延迟），再等等；
-    - dead：当日卖单全部拒单/撤单/失败 → 回款不会再来，继续补发是空转；
-    - none：当日没有卖单记录，无法判断，保持原有等待逻辑。
+    - live：有在途/不确定卖单（含部分成交、撤单在途/撤单失败、提交中/提交结果未知），
+      可能回款，继续等现金；
+    - filled：已有成交卖单（含部分成交后撤单/拒单）但实时现金没刷新（回报/清算延迟），
+      再等等；
+    - dead：当日卖单全部拒单/撤单/失败且无任何成交 → 回款不会再来，继续补发是空转；
+    - none：当日没有卖单记录（或状态无法判断），保持原有等待逻辑。
     """
     live = filled = dead = False
     for doc in docs or []:
@@ -82,12 +121,18 @@ def funding_source_state(docs: Optional[List[Dict[str, Any]]], day: str) -> str:
             continue
         if not _doc_belongs_to_day(doc, day):
             continue
-        st = str(doc.get("status") or "").strip().lower()
-        if st in _SELL_LIVE_STATUSES and doc.get("xt_order_id") not in (None, "", 0):
+        statuses = _sell_doc_statuses(doc)
+        active = [st for st in statuses if st not in _SELL_NEUTRAL_STATUSES]
+        if not active:
+            continue
+        if any(st in _SELL_LIVE_STATUSES for st in active):
             live = True
-        elif st in _SELL_FILLED_STATUSES:
+            continue
+        if _sell_doc_filled_volume(doc) > 0 or any(
+            st in _SELL_FILLED_STATUSES for st in active
+        ):
             filled = True
-        elif st in _SELL_DEAD_STATUSES:
+        elif all(st in _SELL_DEAD_STATUSES for st in active):
             dead = True
     if live:
         return "live"
@@ -170,7 +215,7 @@ def load_shadow_weights(day: str) -> Dict[str, float]:
 
         snapshot, err = load_shadow_for_calendar_day(day)
         if err or not snapshot:
-            logger.warning("补发买单读影子账权重失败：%s", err)
+            logger.error("补发买单读影子账权重失败：%s", err)
             return {}
         weights: Dict[str, float] = {}
         for h in snapshot.get("holdings") or []:
@@ -181,7 +226,7 @@ def load_shadow_weights(day: str) -> Dict[str, float]:
                 continue
         return weights
     except Exception as e:
-        logger.warning("补发买单读影子账权重异常：%s", e)
+        logger.error("补发买单读影子账权重异常：%s", e)
         return {}
 
 
@@ -326,7 +371,7 @@ async def _mark_funding_failed(executor: Any, order_id: str, reason: str) -> boo
         )
         return True
     except Exception as e:
-        logger.warning("标记买单资金腿失败状态异常 %s: %s", oid, e)
+        logger.error("标记买单资金腿失败状态异常 %s: %s", oid, e)
         return False
 
 
@@ -361,7 +406,7 @@ async def _bump_deferred_attempt(executor: Any, order_id: str, *, failed: bool =
             update["$set"]["last_hard_failure"] = hard
         await db.update_one(ORDER_COLLECTION_NAME, {"order_id": oid}, update)
     except Exception as e:
-        logger.warning("累计买单补发次数失败 %s: %s", oid, e)
+        logger.error("累计买单补发次数失败 %s: %s", oid, e)
 
 
 def _is_hard_failure_text(detail: str) -> bool:
@@ -385,7 +430,7 @@ async def _alert_resubmit_issue(content: str) -> None:
 
         await send_alert_async(content)
     except Exception as e:
-        logger.warning("补发告警发送失败: %s", e)
+        logger.error("补发告警发送失败: %s", e)
 
 
 async def submit_deferred_morning_buys(
@@ -416,7 +461,7 @@ async def submit_deferred_morning_buys(
         docs = await executor.query_all_orders()
     except Exception as e:
         result["error"] = f"读取本地订单失败: {e}"[:240]
-        logger.warning("早盘推迟买单补发：%s", result["error"])
+        logger.error("早盘推迟买单补发：%s", result["error"])
         log_payload("早盘推迟买单补发", result)
         return result
 
@@ -476,7 +521,7 @@ async def submit_deferred_morning_buys(
         if str(d.get("status") or "").lower() != "created":
             ok = await reset_deferred_buy_for_resubmit(executor, oid)
             if not ok:
-                logger.warning("早盘推迟买单补发：无法重置 %s 为 created", oid)
+                logger.error("早盘推迟买单补发：无法重置 %s 为 created", oid)
 
     try:
         orders = [order_from_mongo_doc(d) for d in pending]

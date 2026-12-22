@@ -226,7 +226,7 @@ class TurnoverController:
                 else:
                     additions = additions[additions['score'] >= threshold_score]
             else:
-                logger.warning("⚠️ 新增候选全部无评分(score=NaN)，拒绝换入，仅保留已有持仓")
+                logger.error("⚠️ 新增候选全部无评分(score=NaN)，拒绝换入，仅保留已有持仓")
                 additions = additions.iloc[0:0]
 
         # 合并：kept 的权重用 new_holdings 里的最新权重
@@ -242,7 +242,7 @@ class TurnoverController:
         if not parts:
             # 旧仓已清、Buffer 又拒绝全部新候选 → 不应误空仓，回退为新目标
             if not new_df.empty:
-                logger.warning(
+                logger.error(
                     "⚠️ Buffer 过滤后无持仓，回退为新目标持仓 "
                     f"({len(new_df)} 只)"
                 )

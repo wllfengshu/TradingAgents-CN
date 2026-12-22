@@ -107,6 +107,40 @@ class _ScriptLogFilter(logging.Filter):
             return _active_script_total == 0
 
 
+class _NoWarningFilter(logging.Filter):
+    """兜底把 WARNING 记录升级为 ERROR（handler 层）。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.WARNING:
+            record.levelno = logging.ERROR
+            record.levelname = "ERROR"
+        return True
+
+
+# 系统日志只保留「正常(INFO)」和「错误(ERROR)」两级，不产生 WARNING 级别。
+# 项目源码已全部改用 logger.error；这里在 Logger.handle 分发前统一把任何
+# WARNING 升级为 ERROR，兜底第三方库（uvicorn / akshare / motor 等）以及
+# 后续新增代码，保证落盘日志和控制台都不会再出现 WARNING。
+_NO_WARNING_POLICY_INSTALLED = False
+_ORIGINAL_LOGGER_HANDLE = logging.Logger.handle
+
+
+def _handle_without_warnings(self, record: logging.LogRecord) -> None:
+    if record.levelno == logging.WARNING:
+        record.levelno = logging.ERROR
+        record.levelname = "ERROR"
+    return _ORIGINAL_LOGGER_HANDLE(self, record)
+
+
+def install_no_warning_policy() -> None:
+    """幂等安装全局「无 WARNING 级别」策略（导入本模块时自动执行）。"""
+    global _NO_WARNING_POLICY_INSTALLED
+    if _NO_WARNING_POLICY_INSTALLED:
+        return
+    logging.Logger.handle = _handle_without_warnings
+    _NO_WARNING_POLICY_INSTALLED = True
+
+
 def project_root() -> Path:
     # zstock/common/logging_setup.py → 项目根
     return Path(__file__).resolve().parents[2]
@@ -215,10 +249,12 @@ def setup_logging(
     if console:
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(c_fmt)
+        sh.addFilter(_NoWarningFilter())
         root.addHandler(sh)
 
     fh = logging.FileHandler(path, encoding="utf-8")
     fh.setFormatter(f_fmt)
+    fh.addFilter(_NoWarningFilter())
     root.addHandler(fh)
     _write_run_banner(path, script_name)
     return path
@@ -262,7 +298,11 @@ def attach_file_log(
     fh = logging.FileHandler(path, encoding="utf-8")
     fh.setFormatter(fmt)
     fh.setLevel(level)
+    fh.addFilter(_NoWarningFilter())
     fh.addFilter(_ScriptLogFilter(script_name))
     root.addHandler(fh)
     _write_run_banner(path, script_name)
     return path
+
+
+install_no_warning_policy()

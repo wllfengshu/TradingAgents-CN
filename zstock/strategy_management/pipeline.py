@@ -48,7 +48,9 @@ from zstock.strategy_management.market_book import (
 from zstock.strategy_management.strategy_section.funnel import SignalFunnelMixin
 from zstock.strategy_management.strategy_section import schema as signal_schema
 from .strategy_section.turnover_controller import TurnoverController
+from zstock.common.config.strategy_config import get_neutral_style
 from zstock.strategy_management.sentiment import (
+    detect_style,
     score_market_from_doc,
     score_market_from_doc_series,
     score_market_sentiment,
@@ -217,6 +219,7 @@ class StrategyPipeline(SignalFunnelMixin):
         self._sectors_cache: Optional[List[Dict[str, Any]]] = None
         self._sectors_cache_asof: Optional[str] = None
         self._sentiment_cache: Dict[str, Dict[str, Any]] = {}
+        self._style_cache: Dict[str, Dict[str, object]] = {}
         if turnover_controller is None:
             tov = self.runtime.get("turnover_control", {})
             turnover_controller = TurnoverController(
@@ -285,6 +288,18 @@ class StrategyPipeline(SignalFunnelMixin):
                     str(c).zfill(6) if str(c).isdigit() else str(c)
                     for c in (tov.get("fee_free_codes") or [])
                 }
+            if "min_hold_days" in tov:
+                try:
+                    tc.min_hold_days = max(0, int(tov["min_hold_days"] or 0))
+                except (TypeError, ValueError):
+                    pass
+            if "buffer_threshold" in tov:
+                try:
+                    tc.buffer_threshold = float(tov["buffer_threshold"])
+                except (TypeError, ValueError):
+                    pass
+            if "fill_open_slots" in tov:
+                tc.fill_open_slots = bool(tov["fill_open_slots"])
 
     def _cfg_from_layered_config(self, layer_key: str, config_key: str, default: Any) -> Any:
         """统一的分层配置查询（先查分层，再查全局）。使用 None 检查避免 falsy 值被忽略。"""
@@ -325,7 +340,7 @@ class StrategyPipeline(SignalFunnelMixin):
         """full=全市场；prefilter=准入过滤；funnel=策略漏斗（默认）。"""
         mode = str(self.config.get("universe_mode") or "funnel").strip().lower()
         if mode not in ("full", "prefilter", "funnel"):
-            logger.warning("未知 universe_mode=%r，回退 funnel", mode)
+            logger.error("未知 universe_mode=%r，回退 funnel", mode)
             return "funnel"
         return mode
 
@@ -402,7 +417,7 @@ class StrategyPipeline(SignalFunnelMixin):
         if self._sectors_cache is None or self._sectors_cache_asof != key:
             # 库里的板块成分是当前快照，没有历史时点。as_of 只做缓存键，不能当成当日成分。
             if as_of and not getattr(self, "_sector_pit_warned", False):
-                logger.warning(
+                logger.error(
                     "板块成分没有历史时点，%s 使用的是当前申万名单", as_of
                 )
                 self._sector_pit_warned = True
@@ -458,7 +473,7 @@ class StrategyPipeline(SignalFunnelMixin):
                     "get_factor_market_range", start, end_date=td
                 )
             except Exception as exc:
-                logger.warning("M1 文档区间读取失败 %s: %s", td, exc)
+                logger.error("M1 文档区间读取失败 %s: %s", td, exc)
             market_docs = [
                 doc for doc in (market_docs or []) if str(doc.get("trade_date") or "") <= td
             ]
@@ -584,7 +599,7 @@ class StrategyPipeline(SignalFunnelMixin):
         try:
             self.load_runtime_state(json.loads(file.read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
-            logger.warning("运行状态读取失败 %s: %s", path, exc)
+            logger.error("运行状态读取失败 %s: %s", path, exc)
 
     def _save_runtime_file(self) -> None:
         path = self._runtime_state_path
@@ -601,7 +616,7 @@ class StrategyPipeline(SignalFunnelMixin):
                 encoding="utf-8",
             )
         except OSError as exc:
-            logger.warning("运行状态写入失败 %s: %s", path, exc)
+            logger.error("运行状态写入失败 %s: %s", path, exc)
 
     @staticmethod
     def _etf_min_hold_protected(
@@ -776,7 +791,7 @@ class StrategyPipeline(SignalFunnelMixin):
             try:
                 batch = await self._query_service.get_ohlcv_batch(codes, start, today)
             except Exception as exc:
-                logger.warning("回填 entry_price 批量查询失败: %s", exc)
+                logger.error("回填 entry_price 批量查询失败: %s", exc)
                 batch = {}
             for code, entry_date in missing.items():
                 # code 已经是 normalize_code 过的（missing 的 key 来自上面
@@ -928,7 +943,7 @@ class StrategyPipeline(SignalFunnelMixin):
             try:
                 batch = await self._query_service.get_ohlcv_batch(missing, start, trade_date[:10])
             except Exception as exc:
-                logger.warning("止损行情读取失败: %s", exc)
+                logger.error("止损行情读取失败: %s", exc)
                 batch = {}
             for code, frame in (batch or {}).items():
                 frames[normalize_code(str(code))] = frame
@@ -1098,7 +1113,7 @@ class StrategyPipeline(SignalFunnelMixin):
                     missing, start, trade_date[:10]
                 )
             except Exception as exc:
-                logger.warning("移动止盈行情读取失败: %s", exc)
+                logger.error("移动止盈行情读取失败: %s", exc)
                 batch = {}
             for code, frame in (batch or {}).items():
                 frames[normalize_code(str(code))] = frame
@@ -1187,7 +1202,7 @@ class StrategyPipeline(SignalFunnelMixin):
         try:
             batch = await self._query_service.get_ohlcv_batch(codes, start, trade_date[:10])
         except Exception as exc:
-            logger.warning("报价检查失败，保留原信号: %s", exc)
+            logger.error("报价检查失败，保留原信号: %s", exc)
             return signals
         bad = set()
         illiquid = set()
@@ -1237,6 +1252,32 @@ class StrategyPipeline(SignalFunnelMixin):
     async def _load_factor_docs(self, method: str, trade_date: str, **kwargs):
         """按日从 query_service 读取已落库因子（生产在 factor_management 预计算脚本）。"""
         return await getattr(self._query_service, method)(trade_date, **kwargs)
+
+    async def _detect_style(
+        self,
+        trade_date: str,
+        index_ohlcv: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, object]:
+        """编排：取指数行情 → sentiment.detect_style。"""
+        if not self.config.get("style_switching"):
+            return get_neutral_style()
+        td = normalize_date(trade_date)
+        if td in self._style_cache:
+            return self._style_cache[td]
+        try:
+            df = index_ohlcv
+            if df is None and self._query_service is not None:
+                end_dt = datetime.strptime(td, "%Y-%m-%d")
+                start_date = (end_dt - timedelta(days=400)).strftime("%Y-%m-%d")
+                df, _ = await self._query_service.get_ohlcv(
+                    "399300", start_date, td, period="daily"
+                )
+            result = detect_style(df, td, params=self.config)
+        except Exception as e:
+            logger.error(f"风格检测失败，使用中性默认: {e}")
+            result = get_neutral_style()
+        self._style_cache[td] = result
+        return result
 
     def _remember_dragon_fields(
         self, trade_date: str, by_code: Dict[str, Dict[str, float]]
@@ -1633,6 +1674,15 @@ class StrategyPipeline(SignalFunnelMixin):
                 prebuilt_data=prebuilt_data,
             )
         results['signals'] = signals_df
+        style_regime = "neutral"
+        if cfg.get("style_switching"):
+            idx_df = pd.DataFrame(index_bars) if index_bars else None
+            style = await self._detect_style(td, idx_df)
+            style_regime = str(style.get("regime") or "neutral")
+            results["style_detail"] = style
+        results["style_regime"] = style_regime
+        if hasattr(signals_df, "attrs"):
+            signals_df.attrs["regime"] = style_regime
         if book_decision is not None:
             decision = book_decision
         else:
@@ -1730,7 +1780,7 @@ class StrategyPipeline(SignalFunnelMixin):
             cap_stock_budget,
             combine_grade_for_gate,
             cross_sleeve_blocked,
-            macro_risk_cap,
+            equity_budget,
             combine_by_light,
             etf_sector_map,
             lock_same_day_buys,
@@ -1764,7 +1814,15 @@ class StrategyPipeline(SignalFunnelMixin):
         ):
             risk_gate = resolve_risk_gate(str(results.get("trend_grade") or grade))
             results["risk_gate"] = risk_gate
-        stock_room = macro_risk_cap(risk_gate)
+        light_now = str(grade).lower()
+        equity_scale = (cfg.get("book_regime") or {}).get("equity_scale")
+        stock_room = equity_budget(
+            light_now,
+            str(results.get("style_regime") or "neutral"),
+            equity_scale,
+        )
+        if risk_gate == RISK_GATE_CLOSED:
+            stock_room = 0.0
         stock_no_new = risk_gate in (RISK_GATE_STOCK_NO_NEW, RISK_GATE_REDUCE_ONLY)
         # 2026-12-12 修复：原来先读 cfg["portfolio_optimization"]["max_weight_
         # per_stock"]，读不到才回退到 cfg["portfolio"]——但 build_runtime_
@@ -1931,7 +1989,7 @@ class StrategyPipeline(SignalFunnelMixin):
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
-        # 非红灯：stock_room/industry_room=1，不在灯层缩放；波动率三档在合成后统一缩风险腿。
+        # stock_room = equity_budget(灯[,风格])；波动率三档在合成后统一缩风险腿。
         stock_budget = stock_room
         industry_room = stock_room
         industry = fit_industry_beside_stocks(

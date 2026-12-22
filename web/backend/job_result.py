@@ -5,8 +5,20 @@ from typing import Any, Optional, Tuple
 
 # 业务层显式失败
 FAIL_STATUSES = frozenset({"error", "failed", "unresolved"})
-# 未完成但可重试：Job 记 ok，message 带原因，便于调度/UI 看见黄标文案
+# 未完成但可重试（message 带原因，调度/UI 可见黄标文案）
 PARTIAL_STATUSES = frozenset({"partial"})
+# 执行体「可接受」的 status 白名单：拼错或新增未知状态一律按异常失败处理，
+# 不能再像黑名单那样把结构异常的结果静默记成成功。
+OK_STATUSES = frozenset({"ok", "no_orders", "partial", "skipped", "success"})
+
+
+def _status_of(result: dict) -> str:
+    return str(result.get("status") or "").strip().lower()
+
+
+def is_ok_status(status: Any) -> bool:
+    """status 是否属于白名单里的成功/可接受状态（空/未知均 False）。"""
+    return str(status or "").strip().lower() in OK_STATUSES
 
 
 def interpret_job_result(result: Any) -> Tuple[str, str]:
@@ -14,8 +26,8 @@ def interpret_job_result(result: Any) -> Tuple[str, str]:
 
     - dict 且 ok is False → error
     - dict 且 status 在 FAIL_STATUSES → error
-    - dict 且 status 在 PARTIAL_STATUSES → ok（message 取 error/message，表示未完全落地）
-    - 其它 → ok
+    - dict 且 status in PARTIAL_STATUSES → ok（message 取 error/message，表示未完全落地）
+    - 其它通用任务结果（无 status，或非任务脚本的任意 payload）→ ok
     """
     if not isinstance(result, dict):
         return "ok", "完成"
@@ -24,7 +36,7 @@ def interpret_job_result(result: Any) -> Tuple[str, str]:
             result.get("error") or result.get("message") or "任务执行失败"
         )
         return "error", msg[:240]
-    st = str(result.get("status") or "").strip().lower()
+    st = _status_of(result)
     if st in FAIL_STATUSES:
         msg = str(
             result.get("error") or result.get("message") or f"任务执行失败 status={st}"
@@ -39,21 +51,28 @@ def interpret_job_result(result: Any) -> Tuple[str, str]:
 
 
 def scheduler_execution_ok(result: Any) -> bool:
-    """调度器收口：除显式失败外都算成功（含 partial=等下一拍）。"""
+    """调度器收口（白名单）：只有在 OK_STATUSES 里的执行体结果才算成功。
+
+    partial 仍算成功（盘中任务下一拍继续），但 14:55 最后一拍的 partial 由
+    intraday_0930 在汇总阶段先抬成 error，不会走到这里被当成成功。
+    """
     if not isinstance(result, dict):
-        return True
+        return False
     if result.get("ok") is False:
         return False
-    st = str(result.get("status") or "").strip().lower()
-    return st not in FAIL_STATUSES
+    st = _status_of(result)
+    return bool(st) and st in OK_STATUSES
 
 
 def manual_task_ok(detail: dict) -> bool:
-    """手动任务是否记为成功（与 interpret_job_result 语义对齐）。"""
+    """手动任务是否记为成功（与 scheduler_execution_ok 白名单口径对齐）。"""
+    if not isinstance(detail, dict):
+        return False
     if detail.get("ok") is False:
         return False
-    st = str(detail.get("status") or "").strip().lower()
-    if st in FAIL_STATUSES:
-        return False
-    return True
+    st = _status_of(detail)
+    if st:
+        return st in OK_STATUSES
+    # 夜跑等执行体用 {"ok": True, "start": ...} 收口，没有 status 字段。
+    return detail.get("ok") is True
 

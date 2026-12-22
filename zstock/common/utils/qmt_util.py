@@ -156,7 +156,7 @@ class QMTUtil:
         self._require_connection()
         asset = self.rpc("query_stock_asset", {"account_id": self.account_id})
         if not isinstance(asset, dict):
-            logger.warning("query_stock_asset 无数据，使用默认值")
+            logger.error("query_stock_asset 无数据，使用默认值")
             return AccountInfo(cash=0.0, total_value=0.0)
         return AccountInfo(
             cash=float(asset.get("cash") or 0.0),
@@ -325,7 +325,7 @@ class QMTUtil:
         else:
             volume = buy_shares(code, int(amount / current_price))
         if volume <= 0:
-            logger.warning("买入金额 %s 不足以购买 1 手 %s（价格=%s），跳过", amount, code, current_price)
+            logger.error("买入金额 %s 不足以购买 1 手 %s（价格=%s），跳过", amount, code, current_price)
             return None
         price_type = _FIX_PRICE if price is not None else _LATEST_PRICE
         order_price = price if price is not None else current_price
@@ -343,7 +343,7 @@ class QMTUtil:
         if volume is None:
             pos = next((p for p in self.get_positions() if p.code in (code, qmt_code)), None)
             if pos is None or pos.volume <= 0:
-                logger.warning("未持有 %s，跳过卖出", code)
+                logger.error("未持有 %s，跳过卖出", code)
                 return None
             volume = pos.volume
         sell_price = price

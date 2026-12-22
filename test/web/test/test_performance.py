@@ -316,15 +316,47 @@ def test_continuous_chart_series_fills_calendar_days():
     assert [p["date"] for p in out] == [
         "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07",
     ]
-    assert [p["is_trading"] for p in out] == [True, True, False, False, False]
+    # 12-05/06 是周末休市；12-07 是周一交易日，只是行情未就绪，不能标成休市
+    assert [p["day_type"] for p in out] == [
+        "trading", "trading", "closed", "closed", "pending",
+    ]
+    assert [p["is_trading"] for p in out] == [True, True, False, False, True]
+    assert [p["data_ready"] for p in out] == [True, True, False, False, False]
     tail = [p for p in out if p["date"] >= "2026-12-04"]
     assert all(p["return_pct"] == 1.0 and p["nav"] == 1.01 for p in tail)
-    assert all(p["daily_return"] == 0.0 for p in out if p["is_trading"] is False)
+    assert all(p["daily_return"] == 0.0 for p in out if not p["data_ready"])
     assert [p["date"] for p in out if p.get("actual_nav") is not None] == ["2026-12-04", "2026-12-06"]
     pre = perf.continuous_chart_series(series, [], "2026-12-01", "2026-12-03")
     assert pre[0]["nav"] is None and pre[-1]["is_trading"] is True
     wide = perf.continuous_chart_series(series, actual, "2020-01-01", "2026-12-07")
     assert [p["date"] for p in wide] == ["2026-12-03", "2026-12-04", "2026-12-06"]
+    assert [p["day_type"] for p in wide] == ["trading", "trading", "closed"]
+
+
+def test_continuous_chart_series_uses_trade_calendar_for_holidays():
+    """真实交易日历覆盖窗口内不在日历的日期（含工作日节假日）才算休市。"""
+    series = [
+        {"date": "2026-12-17", "nav": 1.0, "return_pct": 0.0, "drawdown": 0.0},
+        {"date": "2026-12-18", "nav": 1.01, "return_pct": 1.0, "drawdown": 0.0},
+    ]
+    calendar = ["2026-12-17", "2026-12-18", "2026-12-21"]
+    out = perf.continuous_chart_series(series, [], "2026-12-17", "2026-12-22",
+                                       trade_calendar=calendar)
+    assert [p["day_type"] for p in out] == [
+        "trading", "trading", "closed", "closed", "pending", "pending",
+    ]
+    # 12-22 是周二交易日（夜跑尚未同步日线），不能当成休市
+    last = out[-1]
+    assert last["date"] == "2026-12-22"
+    assert last["is_trading"] is True and last["data_ready"] is False
+    assert last["return_pct"] == 1.0 and last["nav"] == 1.01
+    # 日历覆盖范围内的节假日（12-22/23 休市）按日历判休市，12-24/25 仍算交易日
+    cal2 = ["2026-12-17", "2026-12-18", "2026-12-21", "2026-12-24", "2026-12-25"]
+    out2 = perf.continuous_chart_series(series, [], "2026-12-21", "2026-12-25",
+                                        trade_calendar=cal2)
+    assert [p["day_type"] for p in out2] == [
+        "pending", "closed", "closed", "pending", "pending",
+    ]
 
 
 # ---- API 入口 ----------------------------------------------------------------
@@ -514,3 +546,50 @@ def test_router_shadow_performance_delegates(fixed_today):
     assert d["range"] == "all" and d["available"] is True
     assert d["shadow_start"] == "2026-12-03"
     assert d["range_clipped"] is False
+
+
+def test_build_shadow_performance_today_pending_not_closed(monkeypatch):
+    """今日(2026-12-22 周二)日线未同步时是交易日·数据未就绪，不是休市。"""
+    monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-22")
+    db = _DB(
+        zstock_shadow_snapshots=[_snap("2026-12-17", [{"code": "511090", "weight": 1.0}])],
+        zstock_ohlcv=[
+            _row("2026-12-17", "511090", 10.0, 1.0),
+            _row("2026-12-18", "511090", 10.2, 2.0),
+            _row("2026-12-21", "511090", 10.1, -1.0),
+        ],
+        zstock_factor_market=[
+            {"trade_date": d} for d in ("2026-12-17", "2026-12-18", "2026-12-21")
+        ],
+    )
+    d = asyncio.run(perf.build_shadow_performance(db, "1m"))
+    by_day = {p["date"]: p for p in d["chart_series"]}
+    assert [p["date"] for p in d["series"]] == ["2026-12-17", "2026-12-18", "2026-12-21"]
+    assert d["metrics"]["trading_days"] == 3 and d["metrics"]["end"] == "2026-12-21"
+    assert by_day["2026-12-19"]["day_type"] == "closed"
+    assert by_day["2026-12-20"]["day_type"] == "closed"
+    today = by_day["2026-12-22"]
+    assert today["is_trading"] is True
+    assert today["day_type"] == "pending" and today["data_ready"] is False
+    assert today["return_pct"] == by_day["2026-12-21"]["return_pct"]
+
+
+def test_build_performance_today_pending_not_closed(monkeypatch):
+    """订单页同样不能把今日未同步日线的工作日标成休市。"""
+    monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-22")
+    db = _DB(
+        zstock_orders=[_buy("2026-12-17", "511090", 100, 10.0)],
+        zstock_ohlcv=[
+            _row("2026-12-17", "511090", 10.0, 1.0),
+            _row("2026-12-18", "511090", 10.2, 2.0),
+            _row("2026-12-21", "511090", 10.1, -1.0),
+        ],
+        zstock_factor_market=[
+            {"trade_date": d} for d in ("2026-12-17", "2026-12-18", "2026-12-21")
+        ],
+    )
+    d = asyncio.run(perf.build_performance(db, "1m"))
+    today = d["chart_series"][-1]
+    assert today["date"] == "2026-12-22"
+    assert today["is_trading"] is True and today["day_type"] == "pending"
+    assert today["data_ready"] is False

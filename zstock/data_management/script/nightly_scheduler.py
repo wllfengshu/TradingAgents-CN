@@ -97,7 +97,7 @@ class NightlyScheduler:
                 self.last_status = "error"
                 self.last_message = "进程重启，上次夜跑已中断"
         except Exception as e:
-            logger.warning("读取调度状态失败，使用默认: %s", e)
+            logger.error("读取调度状态失败，使用默认: %s", e)
         if not self._recover_missed_run():
             self._recompute_next()
         self._save()
@@ -134,7 +134,7 @@ class NightlyScheduler:
         )
         if ran_since:
             return False
-        logger.warning(
+        logger.error(
             "检测到夜跑错过定点 %s（last_status=%s），立即补跑而不是顺延到下一个交易日",
             self.next_run, self.last_status,
         )

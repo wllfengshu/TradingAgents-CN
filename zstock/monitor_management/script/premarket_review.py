@@ -464,7 +464,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
         except LLMUnavailable as e:
             result["llm_skipped"] = True
             result["llm_skip_reason"] = str(e)
-            logger.warning("AI 分析跳过: %s", e)
+            logger.error("AI 分析跳过: %s", e)
     else:
         result["llm_skipped"] = True
         result["llm_skip_reason"] = "--no-llm"
@@ -485,7 +485,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
             logger.info("已推送企微 risk_level=%s（全量推送）", level)
         except WeComUnavailable as e:
             result["push_skip_reason"] = str(e)
-            logger.warning("推送跳过: %s", e)
+            logger.error("推送跳过: %s", e)
     elif push:
         # 这里同时覆盖 analysis is None 和 analysis == {}（模型返回空对象/
         # 非 dict 被兜成空）：两种都等于"AI 没有给出结论"，都按降级告警处理。
@@ -510,12 +510,12 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
             try:
                 send_markdown(message)
                 result["pushed"] = True
-                logger.warning(
+                logger.error(
                     "AI 不可用（%s），已推送降级体检告警", result.get("llm_skip_reason")
                 )
             except WeComUnavailable as e:
                 result["push_skip_reason"] = str(e)
-                logger.warning("降级告警推送跳过: %s", e)
+                logger.error("降级告警推送跳过: %s", e)
     elif not push:
         result["push_skip_reason"] = "--no-push"
         record_event(

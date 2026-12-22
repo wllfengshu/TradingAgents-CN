@@ -278,7 +278,7 @@ const TRIGGER_META: Record<
   task_postmarket: {
     title: '18:00盘后复盘任务（结束时间）',
     blurb:
-      '把「结束」日期当作执行日，按 18:00 定点跑一次盘后复盘：该日委托、影子账、任务状态与新闻 → AI 判定 → 报告/日结摘要/订单回写/日结对账都按该日落库。',
+      '把「结束」日期当作执行日，按 18:00 定点跑一次盘后复盘：该日委托、影子账、任务状态与新闻 → AI 判定 → 报告/日结摘要/订单回写/日结对账都按该日落库；末尾更新 stockdb 本地行情并同步当日日线与资金流。',
     endDateOnly: true,
     realRunWarning: '会按所选日期写日结摘要、回写订单对账状态并 upsert 当天的日结对账文档；影子账缺失时记为失败且不落对账数据。',
   },
@@ -646,7 +646,7 @@ export default function JobsPage() {
     postmarket: {
       title: '立即跑18:00盘后复盘？',
       intro:
-        '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；本地报告始终写一份。',
+        '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；写本地复盘报告，最后复用夜跑逻辑更新 stockdb 本地行情并同步当日日线与资金流。',
       params: [
         { label: '影子账', value: '当天 shadow/{今天}.json（与 9:15 早盘同一文件）' },
         { label: 'AI 判定', value: 'risk_level ≥ medium 才推企微' },
@@ -657,9 +657,12 @@ export default function JobsPage() {
         '读取当天影子账目标持仓（对照今日委托）',
         '统计今日委托（状态/方向/国债买入笔数）',
         '收集系统报错与财经快讯',
-        '交给 AI 分析，达到阈值推企微；写本地复盘报告',
+        '交给 AI 分析，达到阈值推企微；写本地复盘报告与日结对账',
+        '更新 stockdb 本地行情（数据更新.exe）',
+        '同步日线 OHLCV（stockdb → Mongo）',
+        '同步资金流（stockdb → Mongo）',
       ],
-      footer: '提交后会出现在下方「执行结果」；完整日志 logs/postmarket_review/<日期>.log。',
+      footer: '提交后会出现在下方「执行结果」；完整日志 logs/postmarket_review/<日期>.log。同步步骤复用 20:00 夜跑实现，20:00 夜跑会再全量跑一次并做硬校验。',
     },
   }
 
@@ -1066,7 +1069,7 @@ export default function JobsPage() {
           到点读取<strong>当天</strong>影子账（<Text code>{'shadow/{当天}.json'}</Text>，由前一自然日 20:00
           夜跑写入，文件名 trade_date 为当天），并附带策略摘要与 <Text code>signal_trade_date</Text> 上下文。
           系统健康采集含 web/QMT 桥当日报错、交易定时任务状态；夜跑日志读<strong>前一天</strong>
-          <Text code>{'logs/nightly_pipeline/{前一天}.log'}</Text>（按<strong>执行当晚</strong>日期命名），其中 ERROR/WARNING
+          <Text code>{'logs/nightly_pipeline/{前一天}.log'}</Text>（按<strong>执行当晚</strong>日期命名），其中 ERROR
           仅展示<strong>最后一次「每晚流水线结束 ok=True」之后</strong>的段落，避免陈旧噪音。
           先做<strong>规则引擎</strong>（pass/warn/fail，并给出 <Text code>risk_floor</Text> 下限），再结合财经快讯交给 AI；
           AI 判定的风险等级不得低于 <Text code>risk_floor</Text>。分析成功后会<strong>一律推送企微</strong>（可用
@@ -1143,7 +1146,7 @@ export default function JobsPage() {
                               读取当天影子账、策略摘要与 signal 交易日；缺影子文件则失败
                             </li>
                             <li>
-                              采集系统健康（web/QMT 桥、交易定时任务状态）及夜跑日志 ERROR/WARNING
+                              采集系统健康（web/QMT 桥、交易定时任务状态）及夜跑日志 ERROR
                               （锚定在最后一次「每晚流水线结束 ok=True」之后）
                             </li>
                             <li>规则引擎评估（pass/warn/fail，产出 risk_floor）</li>
@@ -1229,7 +1232,7 @@ export default function JobsPage() {
           key: 'postmarket' as const,
           title: '18:00盘后复盘任务',
           blurb:
-            '每个交易日 18:00 触发：收集今天各任务执行情况 + 当天影子账目标 + 今日委托 + 系统日志 + 财经快讯，交给 AI 分析，达到阈值发企微。',
+            '每个交易日 18:00 触发：收集今天各任务执行情况 + 当天影子账目标 + 今日委托 + 系统日志 + 财经快讯，交给 AI 分析，达到阈值发企微；最后更新 stockdb 本地行情、同步当日日线 OHLCV 与资金流到 Mongo。',
         },
       ]).map((t) => (
         <TradingTaskCard

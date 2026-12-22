@@ -34,7 +34,8 @@ class FakeExecutor:
 
 
 def _doc(oid):
-    return {"order_id": oid, "status": "pending"}
+    return {"order_id": oid, "status": "pending",
+            "claimed_at": "2026-12-17T09:15:01+08:00", "xt_order_id": -1}
 
 
 def _broker_row(oid, **extra):
@@ -151,7 +152,14 @@ def test_should_check_morning_orders_catchup(when, done, expected):
 
 
 def test_morning_order_ids_skips_non_dict_and_deferred_buy():
-    docs = [None, "bad", _doc("20261217-601939-S")]
+    docs = [
+        None, "bad", _doc("20261217-601939-S"),
+        # 9:15 现金不够推迟、从未提交过桥的买单（created / 9:25 后被标 failed）都不算
+        {"order_id": "20261217-511260-B", "status": "created",
+         "claimed_at": None, "xt_order_id": None},
+        {"order_id": "20261217-511090-B", "status": "failed",
+         "claimed_at": None, "xt_order_id": None},
+    ]
     assert mbc._morning_order_ids(docs, DAY) == ["20261217-601939-S"]
     assert mbc._morning_order_ids(None, DAY) == []
 
