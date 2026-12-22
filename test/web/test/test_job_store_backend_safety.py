@@ -197,3 +197,19 @@ def test_noon_pending_state_io_guards(tmp_path, monkeypatch):
     nr._save_pending_state(day, [])
     assert not bad.exists()
 
+
+@pytest.mark.asyncio
+async def test_job_store_records_started_at(monkeypatch):
+    from web.backend.job_store import JobStore
+
+    store = JobStore()
+    monkeypatch.setattr(store, "_persist", lambda job: asyncio.sleep(0))
+    monkeypatch.setattr(store, "_prune_scheduled", lambda *a, **k: None)
+
+    async def _coro(job):
+        assert job.started_at
+        return {"ok": True}
+
+    job = await store.run("t", _coro, wait=True)
+    assert job.created_at <= job.started_at <= job.finished_at
+

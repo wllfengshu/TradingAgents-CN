@@ -153,7 +153,8 @@ def test_upsert_job_paths(monkeypatch):
     db = _DB()
     job = SimpleNamespace(
         id="j1", kind="backtest", status="ok", message="done",
-        created_at="2026-12-21T00:00:00", finished_at="2026-12-21T00:01:00",
+        created_at="2026-12-21T00:00:00", started_at="2026-12-21T00:00:01",
+        finished_at="2026-12-21T00:01:00",
         logs=[f"l{i}" for i in range(250)], result={"x": float("nan")}, params={"a": 1},
     )
     monkeypatch.setattr(jp, "get_database", lambda: db)
@@ -162,6 +163,7 @@ def test_upsert_job_paths(monkeypatch):
     assert call[0] == "replace_one" and call[1] == {"_id": "j1"} and call[3] is True
     doc = call[2]
     assert len(doc["logs"]) == 200 and doc["logs"][0] == "l50"
+    assert doc["started_at"] == "2026-12-21T00:00:01"
     assert doc["result"] == {"x": None} and doc["params"] == {"a": 1}
     assert doc["updated_at"]
 
@@ -191,10 +193,12 @@ def test_prune_and_list_jobs(monkeypatch):
     # list_jobs
     col.to_list_docs = [{
         "_id": "j1", "kind": "x", "status": "ok", "created_at": "t",
+        "started_at": "t1", "finished_at": "t2",
         "logs": None, "result": {"a": float("nan")}, "params": None,
     }]
     rows = asyncio.run(jp.list_jobs(limit=5))
     assert rows[0]["id"] == "j1" and rows[0]["logs"] == [] and rows[0]["result"] == {"a": None}
+    assert rows[0]["started_at"] == "t1" and rows[0]["finished_at"] == "t2"
     assert rows[0]["params"] == {} and rows[0]["message"] == ""
     monkeypatch.setattr(jp, "get_database", lambda: (_ for _ in ()).throw(RuntimeError("no db")))
     assert asyncio.run(jp.list_jobs()) == []

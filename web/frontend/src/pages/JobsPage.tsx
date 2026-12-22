@@ -687,11 +687,6 @@ export default function JobsPage() {
         ),
       },
       {
-        title: '说明',
-        ellipsis: true,
-        render: (_, j) => <Text type="secondary">{j.message || '—'}</Text>,
-      },
-      {
         title: '结果',
         width: 260,
         render: (_, j) => {
@@ -787,10 +782,19 @@ export default function JobsPage() {
         },
       },
       {
-        title: '时间',
-        width: 168,
+        title: '开始 / 结束时间',
+        width: 200,
         render: (_, j) => (
-          <Text type="secondary">{formatDateTime(j.finished_at || j.created_at)}</Text>
+          <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+            <div>
+              <Text type="secondary">开始 </Text>
+              <Text type="secondary">{formatDateTime(j.started_at || j.created_at) || '—'}</Text>
+            </div>
+            <div>
+              <Text type="secondary">结束 </Text>
+              <Text type="secondary">{formatDateTime(j.finished_at) || '—'}</Text>
+            </div>
+          </div>
         ),
       },
       {

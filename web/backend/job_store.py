@@ -64,6 +64,7 @@ class Job:
     status: str = "queued"  # queued | running | ok | error
     message: str = ""
     created_at: str = ""
+    started_at: Optional[str] = None
     finished_at: Optional[str] = None
     result: Any = None
     logs: List[str] = field(default_factory=list)
@@ -168,6 +169,7 @@ class JobStore:
                 # 非隔离：立刻 running。隔离：等锁期间保持 queued，获锁后再标 running。
                 if not isolated:
                     job.status = "running"
+                    job.started_at = job.started_at or datetime.now(timezone.utc).isoformat()
                     await self._persist(job)
                 else:
                     job.logs.append(f"排队等待并发名额（最多 {ISOLATED_MAX_CONCURRENCY} 个）…")
@@ -267,6 +269,7 @@ class JobStore:
             # 拿到名额后才进入 running，列表里排队任务不再误显示为执行中
             if job.status == "queued":
                 job.status = "running"
+                job.started_at = datetime.now(timezone.utc).isoformat()
                 job.logs.append("已获并发名额，开始执行")
             return asyncio.run(JobStore._run_isolated_async(job, coro_factory))
         finally:

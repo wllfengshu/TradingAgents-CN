@@ -216,6 +216,7 @@ def test_job_to_dict_and_list_jobs(monkeypatch):
     d = jobs._job_to_dict(job)
     assert d["id"] == "j1" and len(d["logs"]) == 2000 and d["logs"][0] == "100"
     assert d["result"]["x"] is None and d["params"] == {} and d["abort_requested"] is False
+    assert d["started_at"] is None
 
     mem_job = SimpleNamespace(
         id="j1", kind="k", status="ok", message="m", created_at="2026-12-21",

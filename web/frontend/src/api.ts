@@ -394,6 +394,7 @@ export type JobInfo = {
   status: string
   message: string
   created_at: string
+  started_at?: string | null
   finished_at?: string | null
   logs: string[]
   result?: unknown

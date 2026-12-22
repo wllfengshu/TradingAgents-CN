@@ -947,11 +947,15 @@ def test_postmarket_logs_every_step_and_order_details(tmp_path, monkeypatch, cap
         result = pm.run(use_llm=True, push=True)
 
     assert result["pushed"] is True
-    for title in ("步骤1 收集数据·定时任务状态", "步骤1 收集数据·今日委托",
-                  "步骤1 收集数据·影子账户", "步骤1 收集数据·系统运行状况",
-                  "步骤1 收集数据·财经快讯", "步骤2 给AI的数据 prompt",
-                  "步骤3 AI返回的数据 analysis", "步骤4 给企微的数据 message"):
+    for title in ("第一步开始：收集数据·定时任务状态", "第一步开始：收集数据·今日委托",
+                  "第一步开始：收集数据·影子账户", "第一步开始：收集数据·系统运行状况",
+                  "第一步开始：收集数据·财经快讯", "第二步开始：给AI的数据 prompt",
+                  "第三步开始：AI返回的数据 analysis", "第四步开始：给企微的数据 message"):
         assert title in caplog.text, title
+    # 每一步开始/结束都带时间戳（YYYY-MM-DD HH:MM:SS）
+    import re
+    assert len(re.findall(r"----- 第[一二三四五六]步开始：.*  \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} -----", caplog.text)) >= 8
+    assert len(re.findall(r"----- 第[一二三四五六]步结束：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} -----", caplog.text)) >= 8
     assert "511090" in caplog.text
     assert "O-TEST-1" in caplog.text and "124.142" in caplog.text
     assert "委托逐笔明细" in caplog.text
@@ -4823,6 +4827,21 @@ def test_postmarket_sync_stockdb_data_reuses_nightly_update(monkeypatch):
     assert err3["ok"] is False and "资金流同步失败" in err3["error"]
 
 
+def test_nightly_sync_wrappers_use_isolated_mongo_session():
+    """Web「立即跑」已有外层循环的 Mongo override，同步包装必须开隔离会话。"""
+    from zstock.common.utils import db_utils
+    from zstock.data_management.script import nightly_pipeline as np
+
+    sentinel = object()
+    token = db_utils._db_override.set(sentinel)
+    try:
+        seen = np._run_isolated(lambda: asyncio.sleep(0, result=db_utils.get_database()))
+        assert seen is not sentinel
+        assert db_utils._db_override.get() is sentinel
+    finally:
+        db_utils._db_override.reset(token)
+
+
 def test_postmarket_runs_stockdb_sync_as_last_step(tmp_path, monkeypatch, caplog):
     """18:00 盘后复盘最后一个动作是同步 stockdb；失败只记 ERROR 与状态栏。"""
     pm = _load("postmarket_1800")
@@ -4853,5 +4872,5 @@ def test_postmarket_runs_stockdb_sync_as_last_step(tmp_path, monkeypatch, caplog
     assert calls == ["2026-12-22"]
     assert result["status"] == "ok"
     assert "stockdb 同步失败" in result["message"]
-    assert "步骤5 stockdb 数据同步" in caplog.text
-    assert caplog.text.index("日结对账落库 reconciliation") < caplog.text.index("步骤5 stockdb 数据同步")
+    assert "第六步开始：stockdb 数据同步" in caplog.text
+    assert caplog.text.index("第五步开始：日结对账落库 reconciliation") < caplog.text.index("第六步开始：stockdb 数据同步")

@@ -208,6 +208,7 @@ def _job_to_dict(j) -> dict:
             "status": j.status,
             "message": j.message,
             "created_at": j.created_at,
+            "started_at": getattr(j, "started_at", None),
             "finished_at": j.finished_at,
             # 2026-12-10 从 120 提到 2000：120 对跑几十秒的任务够用，但
             # run_order_session 要盯一整个交易日（开盘计算信号本身就能打

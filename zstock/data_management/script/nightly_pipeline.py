@@ -38,7 +38,7 @@ import sys
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
@@ -197,6 +197,29 @@ async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
     }
 
 
+def _run_isolated(coro_factory: Callable[[], Awaitable[Any]]) -> Any:
+    """在独立事件循环 + 隔离 Mongo 会话里跑夜跑的同步协程。
+
+    Web「立即跑」从 FastAPI 主循环/线程池进来时，外层 job_store 已用 ContextVar
+    注入属于主循环的 Mongo client；直接 asyncio.run 会导致内层循环报
+    ``Future attached to a different loop``，且 sync_ohlcv.main 收尾的
+    close_connections() 会误关主循环共享的全局连接。这里与
+    web/backend/job_scripts/_base.py 的 run_async_with_isolated_db 同口径：
+    先清掉外层 override，再开临时会话，跑完只关临时客户端。
+    """
+    from zstock.common.utils.db_utils import _db_override, isolated_mongo_session
+
+    async def _runner() -> Any:
+        outer = _db_override.set(None)
+        try:
+            async with isolated_mongo_session(max_pool=8, min_pool=1):
+                return await coro_factory()
+        finally:
+            _db_override.reset(outer)
+
+    return asyncio.run(_runner())
+
+
 def run_stockdb_update_sync(day: Optional[str] = None) -> Dict[str, Any]:
     """同步入口：供 18:00 盘后复盘等同步任务复用夜跑的 stockdb 数据更新步骤。
 
@@ -204,7 +227,7 @@ def run_stockdb_update_sync(day: Optional[str] = None) -> Dict[str, Any]:
     ContextVar（保留当前任务的日志归属），这里只负责给它开一个事件循环，
     GUI 判定 / manifest 空闲 / no-op 校验等全部沿用夜跑同一份实现。
     """
-    return asyncio.run(_run_stockdb_update(day))
+    return _run_isolated(lambda: _run_stockdb_update(day))
 
 
 async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
@@ -224,7 +247,7 @@ def run_ohlcv_sync_sync(start: str, end: str) -> Dict[str, Any]:
     只开事件循环调用夜跑同一份 _run_ohlcv_sync；本地 D:\\stockdb 更新后还
     必须把日线导入 MongoDB，影子账收益曲线/最大回撤读的才是当日新数据。
     """
-    return asyncio.run(_run_ohlcv_sync(start, end))
+    return _run_isolated(lambda: _run_ohlcv_sync(start, end))
 
 
 async def _run_capital_flow_sync(start: str, end: str) -> int:
@@ -235,7 +258,7 @@ async def _run_capital_flow_sync(start: str, end: str) -> int:
 
 def run_capital_flow_sync_sync(start: str, end: str) -> int:
     """同步入口：供 18:00 盘后复盘复用夜跑的 [2/6] sync_capital_flow。"""
-    return asyncio.run(_run_capital_flow_sync(start, end))
+    return _run_isolated(lambda: _run_capital_flow_sync(start, end))
 
 
 async def _run_lhb_sync(start: str, end: str) -> Dict[str, Any]:

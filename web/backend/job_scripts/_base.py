@@ -162,23 +162,43 @@ def latest_task_report(key: str) -> str:
         return f"读取 {files[-1].name} 失败: {e}"
 
 
+def _payload_body(payload: Any) -> str:
+    """把 payload 序列化成日志正文（dict/list 缩进 JSON，字符串原样）。"""
+    if isinstance(payload, str):
+        return payload
+    try:
+        return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    except Exception as e:  # pragma: no cover - 仅极端不可序列化对象
+        return f"<序列化失败: {e}> {payload!r}"
+
+
 def log_payload(title: str, payload: Any, log: Optional[logging.Logger] = None) -> None:
     """把某一步的完整输入/输出写进任务日志，便于事后还原现场。
 
     定时任务日志里只有"收集完成/共 N 单/已推送"这类概要时，出问题没法判断
     到底读到了哪份影子账、生成了哪些订单、给 AI 喂了什么、企微推了什么。
-    dict/list 用缩进 JSON 打印，字符串原样打印；序列化失败也不能影响主流程，
-    兜底用 repr。和 zstock/monitor_management/script/premarket_review.py 的
-    _log_payload 保持同一格式（----- 标题 ----- 分隔）。
+    和 zstock/monitor_management/script/premarket_review.py 的 _log_payload
+    保持同一格式（----- 标题 ----- 分隔）。
     """
-    if isinstance(payload, str):
-        body = payload
-    else:
-        try:
-            body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-        except Exception as e:  # pragma: no cover - 仅极端不可序列化对象
-            body = f"<序列化失败: {e}> {payload!r}"
-    (log or logger).info("\n----- %s -----\n%s\n----- %s 结束 -----", title, body, title)
+    (log or logger).info("\n----- %s -----\n%s\n----- %s 结束 -----",
+                         title, _payload_body(payload), title)
+
+
+def log_step(step: str, subtitle: str, payload: Any,
+             log: Optional[logging.Logger] = None) -> None:
+    """带时间戳的步骤开始/结束标记，正文复用 log_payload 的序列化。
+
+    输出形如：
+        ----- 第一步开始：收集数据·定时任务状态  2026-12-22 18:50:01 -----
+        {...}
+        ----- 第一步结束：2026-12-22 18:50:01 -----
+    """
+    active = log or logger
+    active.info("----- %s开始：%s  %s -----",
+                step, subtitle, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    active.info("\n%s", _payload_body(payload))
+    active.info("----- %s结束：%s -----",
+                step, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
 def _setup_logging(name: str) -> Path:
