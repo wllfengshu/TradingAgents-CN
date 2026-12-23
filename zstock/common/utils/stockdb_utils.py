@@ -196,6 +196,32 @@ class StockDbClient:
             return list(to_dict(orient="records"))
         raise StockDbError(f"get_billboard_list 返回了未预期的类型: {type(raw)!r}")
 
+    def get_sector_rows(self) -> List[dict]:
+        """板块与成分股全量快照（stockdb 本地表 `板块`）。
+
+        本机 pybao 的 `bk` / BoardIndex 用 `rd.get("板块*")` 取板块索引，
+        而本地库实际表名为 `板块`、键形如 `板块:申万二级_电力:801740.SL`，
+        `get("板块*")` 返回空列表。这里按实际表名 `rd.get("板块", "*")` 读取，
+        把 SDK 版本差异收敛在这一处，供 sync_sector.py 复用。
+
+        返回 list[dict]，每条含 code/name/category/type/group/symbols 及原始
+        key。该表是当前快照，没有 trade_date 历史时点。
+        """
+        sdk = self._require()
+        rd = getattr(sdk, "rd", None)
+        if rd is None:
+            raise StockDbError("stock_sdk 无 rd，无法读取板块表")
+        raw = rd.get("板块", "*").do()
+        if not raw:
+            return []
+        rows: List[dict] = []
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], dict):
+                rows.append({"key": str(item[0]), **item[1]})
+            elif isinstance(item, dict):
+                rows.append(dict(item))
+        return rows
+
     def get_money_flow(
         self,
         codes: Sequence[str],

@@ -1,0 +1,10 @@
+{
+  "morning_auction_day": "2026-12-23",
+  "morning_check_day": "2026-12-23",
+  "morning_buy_925_day": "2026-12-23",
+  "morning_buy_complete_day": "2026-12-23",
+  "morning_buy_incomplete_alert_day": "",
+  "morning_buy_unresolved_alert_day": "",
+  "noon_resubmit_day": "",
+  "tail_hedge_day": ""
+}

@@ -53,6 +53,7 @@ _ACTIONS = {
     "ohlcv_index",
     "capital_flow",
     "lhb",
+    "sector",
     "precompute",
     "nightly",
     "factor_eval",
@@ -104,6 +105,7 @@ _ACTION_LOG_NAME = {
     "ohlcv_index": "sync_ohlcv",
     "capital_flow": "sync_capital_flow",
     "lhb": "sync_lhb",
+    "sector": "sync_sector",
     "precompute": "precompute_factors",
     "nightly": "nightly_pipeline",
     "factor_eval": "factor_evaluation",
@@ -521,6 +523,12 @@ async def trigger_sync(body: TriggerBody):
 
             return await sync_lhb_range(sync_start, end)
 
+        if action == "sector":
+            job_store.log(job.id, "sync_sector (stockdb 板块快照 → Mongo，source=stockdb)")
+            from zstock.data_management.script.sync_sector import sync_sector_from_stockdb
+
+            return await sync_sector_from_stockdb()
+
         if action == "precompute":
             job_store.log(job.id, f"precompute {factor_start}~{end}")
             from zstock.factor_management.script.precompute_factors import FactorPrecomputeService
@@ -802,6 +810,7 @@ async def trigger_sync(body: TriggerBody):
         "ohlcv_1m",
         "capital_flow",
         "lhb",
+        "sector",
     } | set(TASK_ACTIONS)
     # 详情页展示用：同步/预计算看行情区间，测评等同理写入起止
     range_start = sync_start

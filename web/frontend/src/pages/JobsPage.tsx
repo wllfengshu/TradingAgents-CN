@@ -81,6 +81,7 @@ function kindLabel(kind: string) {
     'data:ohlcv_index': '同步指数',
     'data:capital_flow': '同步资金流',
     'data:lhb': '同步龙虎榜',
+    'data:sector': '同步板块成分',
     'data:precompute': '区间预计算因子',
     'data:nightly': '区间夜间计算任务（无预计算）',
     'scheduler:nightly': '20:00夜间计算',
@@ -181,6 +182,7 @@ type TriggerKind =
   | 'ohlcv_index'
   | 'capital_flow'
   | 'lhb'
+  | 'sector'
   | 'precompute'
   | 'nightly'
   | 'factor_eval'
@@ -225,6 +227,11 @@ const TRIGGER_META: Record<
     title: '同步龙虎榜',
     blurb:
       '从 stockdb 拉取区间内全市场上榜记录（按代码+日期合并买入/卖出/净额）写入 Mongo，供「龙虎榜加分」因子使用；不含机构/游资席位明细。',
+  },
+  sector: {
+    title: '同步板块成分',
+    blurb:
+      '从 stockdb 拉取板块与成分股写入 Mongo（source=stockdb，当前快照，与上方区间无关）；不覆盖现有 xtquant 名单，不接入定时调度。',
   },
   precompute: {
     title: '区间预计算因子',
@@ -1520,6 +1527,9 @@ export default function JobsPage() {
                 </Button>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('lhb')}>
                   同步龙虎榜
+                </Button>
+                <Button block disabled={!!busy} onClick={() => confirmTrigger('sector')}>
+                  同步板块成分
                 </Button>
               </Space>
             </Card>
