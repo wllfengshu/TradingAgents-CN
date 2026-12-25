@@ -133,7 +133,7 @@ web.backend              → FastAPI、7 定时任务、控制台
 
 ### 4.3 回测与网格
 
-- `script/backtester.py`、`overnight_backtest.py`、`grid_search_real.py` 等体量大，测试覆盖 **`test/strategy_management`**（55 文件）最重。
+- `script/backtester.py`、`overnight_backtest.py`、`grid_search_real.py` 等体量大，测试覆盖 **`../test/zstock/strategy_management`**（55 文件）最重。
 
 ---
 

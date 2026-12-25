@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 
 # 复用订单层的纸面 QMT / FakeDB / 持仓 helper（纯类，不是 fixture，不会重复注册）。
-from test.order_management.test.conftest import (  # noqa: E402
+from test.zstock.order_management.test.conftest import (  # noqa: E402
     FakeQMT,
     FakeDB,
     make_position,
@@ -27,7 +27,7 @@ from zstock.order_management.pipeline import OrderManagementPipeline  # noqa: E4
 from web.backend.order_session import OrderSessionRunner  # noqa: E402
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_FIXTURES_DIR = _PROJECT_ROOT / "test" / "strategy_management" / "test" / "fixtures"
+_FIXTURES_DIR = _PROJECT_ROOT / "test" / "zstock" / "strategy_management" / "test" / "fixtures"
 _PARAMS_PATH = _PROJECT_ROOT / "zstock" / "common" / "config" / "strategy_params.json"
 
 

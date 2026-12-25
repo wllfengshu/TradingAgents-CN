@@ -158,6 +158,30 @@ async def _stockdb_has_daily_bar(day: str) -> bool:
     return bool(latest and latest >= day)
 
 
+async def _verify_local_daily_bar(target_day: str, reason: str) -> None:
+    """无 manifest 更新证据时，确认本地 stockdb 已含目标交易日日线（仅交易日）。
+
+    2026-12-25 18:00 事故：数据更新.exe 运行 90s 后 manifest 无变化被 idle 强杀，
+    _run_stockdb_update 仍按成功返回，随后 sync_ohlcv 写入 0 行个股日线，页面
+    收益曲线只能沿用前一交易日。这里在 idle 强杀分支补一次本地库实测；先查数据，
+    已有目标日日线（补跑历史日/同日重复执行）直接放行；缺线时仅交易日判失败，
+    休市日与交易日历不可用时保守跳过，避免误报。
+    """
+    from zstock.common.utils.common_utils import trading_day_status
+
+    # 补跑历史日/同日重复执行时本地库通常已有该日日线，先查数据直接放行，
+    # 连交易日历接口都不用碰；只有确实缺线时才需要确认是不是交易日。
+    if await _stockdb_has_daily_bar(target_day):
+        return
+    if trading_day_status(target_day) is not True:
+        return
+    raise RuntimeError(
+        f"{reason}，且本地 stockdb 尚无 {target_day} 日线："
+        "上游 stockdb 数据源可能尚未发布当日数据或同步失败，"
+        "请检查 D:\\stockdb\\sync_url.txt 与数据更新.exe 日志"
+    )
+
+
 async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
     """夜跑准备步骤：先跑 stockdb 数据更新.exe，把当天本地库同步到最新。
 
@@ -221,6 +245,9 @@ async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
             f"{(result.get('stderr') or result.get('stdout') or '')[-500:]}"
         )
     if closed_after_idle:
+        await _verify_local_daily_bar(
+            target_day, "数据更新.exe 已按 manifest 空闲规则结束（未更新 manifest）"
+        )
         logger.info(
             "stockdb 数据更新完成（GUI 未自行退出，已按 manifest 空闲规则结束，code=%s）",
             returncode,
@@ -281,6 +308,7 @@ async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
         "--start", start,
         "--end", end,
         "--newest-first",
+        "--require-end-day-bars",
     ])
 
 
@@ -296,7 +324,10 @@ def run_ohlcv_sync_sync(start: str, end: str) -> Dict[str, Any]:
 async def _run_capital_flow_sync(start: str, end: str) -> int:
     from zstock.data_management.script.sync_capital_flow import sync_capital_flow_range
 
-    return await sync_capital_flow_range(start, end)
+    # 与 _run_ohlcv_sync 的 --require-end-day-bars 同口径：交易日结束日资金流
+    # 写 0 条也不能按成功收口，否则 20:00 夜跑/18:00 盘后复盘会用陈旧资金流
+    # 继续预计算因子；补跑历史日与同日重复执行由「先查数据」保证幂等。
+    return await sync_capital_flow_range(start, end, require_end_day_flow=True)
 
 
 def run_capital_flow_sync_sync(start: str, end: str) -> int:

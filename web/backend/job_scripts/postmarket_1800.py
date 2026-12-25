@@ -19,6 +19,8 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from zstock.common.logging_setup import output_dir
+
 from ._base import (
     OUTPUT_ROOT,
     PROJECT_ROOT,
@@ -44,11 +46,13 @@ _RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "�
 # 复盘要读的各调度器状态文件（相对 PROJECT_ROOT），键是展示名。
 # 7 个任务的 state 全部统一在项目根 output/<key>/scheduler_state.json。
 # 路径与各 job 脚本的 state_path 严格一致，不能改。
-_TRADING_OUT = str(OUTPUT_ROOT.relative_to(PROJECT_ROOT)).replace("\\", "/")
+# 用 output_dir() 而不是 _base.OUTPUT_ROOT：后者会被 UT 的 tmp_path 顶掉，
+# 模块导入时 relative_to(PROJECT_ROOT) 就会抛 ValueError。
+_TRADING_OUT = str(output_dir().relative_to(PROJECT_ROOT)).replace("\\", "/")
 _SCHEDULER_STATES = {
     "8:00盘前体检": f"{_TRADING_OUT}/premarket/scheduler_state.json",
     # 早盘集合竞价（原 9:15）与盘尾避险已并入盘中任务，只留一个盘中 state。
-    "9:15~14:55盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险)": f"{_TRADING_OUT}/intraday/scheduler_state.json",
+    "9:15~15:01盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险/15:01收盘回报核对)": f"{_TRADING_OUT}/intraday/scheduler_state.json",
     "18:00盘后复盘": f"{_TRADING_OUT}/postmarket/scheduler_state.json",
     "20:00夜间计算": f"{_TRADING_OUT}/nightly/scheduler_state.json",
 }

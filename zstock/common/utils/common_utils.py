@@ -667,3 +667,44 @@ def passes_gate_value(val, gate: dict) -> bool:
         ref = to_float_or_none(gate.get("value"))
         return f is not None and ref is not None and f == ref
     return True
+
+
+# 新浪 A 股交易日历（含法定节假日）进程内缓存：(monotonic 时间戳, 交易日集合)
+_TRADE_CALENDAR_CACHE = None
+_TRADE_CALENDAR_TTL_SECONDS = 3600.0
+
+
+def trading_day_status(day: str):
+    """确认 day 是否为 A 股交易日：True=交易日，False=非交易日，None=日历不可用。
+
+    周末直接判 False；工作日查 akshare 交易日历并缓存 1 小时，避免节假日
+    被误判成「数据缺失」。日历接口不可用时返回 None，调用方应保守跳过强校验，
+    防止日历故障反过来把休市日误报成同步失败。
+    """
+    import time as _time
+    from datetime import date as _date
+
+    global _TRADE_CALENDAR_CACHE
+    try:
+        d = _date.fromisoformat(str(day)[:10])
+    except (TypeError, ValueError):
+        return None
+    if d.weekday() >= 5:
+        return False
+    now = _time.monotonic()
+    if _TRADE_CALENDAR_CACHE is None or now - _TRADE_CALENDAR_CACHE[0] > _TRADE_CALENDAR_TTL_SECONDS:
+        try:
+            from zstock.common.utils.akshare_utils import _get_ak
+
+            ak = _get_ak()
+            fn = getattr(ak, "tool_trade_date_hist_sina", None)
+            if fn is None:
+                return None
+            df = fn()
+            if df is None or not hasattr(df, "columns") or "trade_date" not in df.columns:
+                return None
+            days = {str(x)[:10] for x in df["trade_date"].tolist()}
+            _TRADE_CALENDAR_CACHE = (now, days)
+        except Exception:
+            return None
+    return d.isoformat() in _TRADE_CALENDAR_CACHE[1]

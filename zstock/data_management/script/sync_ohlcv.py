@@ -49,6 +49,10 @@ DEFAULT_START = "2025-01-01"
 # OHLCV 落库批量大小（每次 bulk_write 的最大文档数）
 PERSIST_BATCH_SIZE = 5000
 
+# 全市场日线同步要求目标交易日至少落库多少只个股（正常约 5500 只，阈值保守取 1000，
+# 用来拦住「0 行 + 指数降级兜底」的静默成功，同时容忍少量个股缺失）
+MIN_REQUIRED_END_DAY_STOCKS = 1000
+
 # 单个股票批从 stockdb 拉 K 线的超时上限（秒）。stock_sdk 本身不暴露超时参数，
 # 这里只能在 asyncio 这一侧设上限，超时后把该批记为失败继续下一批，不会无限
 # 期挂起整条同步流水线（见 _sync_one_freq 里的说明）。
@@ -294,6 +298,11 @@ def _parse_args(argv: List[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="只同步 INDEX_CODES 指数日线，不拉全市场股票",
     )
+    parser.add_argument(
+        "--require-end-day-bars",
+        action="store_true",
+        help="全市场日线同步后校验结束日已写入足量个股日线（交易日才校验，供夜跑/盘后复盘启用）",
+    )
     args, _ = parser.parse_known_args(argv)
     return args
 
@@ -314,6 +323,37 @@ async def _write_ohlcv_df(
     for batch_start in range(0, n, persist_batch):
         await _persist_ohlcv(df.iloc[batch_start : batch_start + persist_batch], mongo_period)
     return n
+
+
+async def _verify_end_day_bars(end: str) -> None:
+    """交易日 end 必须有足量个股日线入库，防止「0 行 + 指数降级」静默成功。
+
+    2026-12-25 18:00 事故：本地 stockdb 停在 T-1，sync_ohlcv 全市场拉到 0 行，
+    但 4 个指数经 akshare 降级各写 1 行，failed_batches=0 使整步报 ok；影子账
+    收益曲线因缺当日个股涨跌幅只能沿用前一日。先查入库数量，足量（补跑历史日/
+    同日重复执行）直接放行；不足时仅交易日判失败，休市日与日历不可用时保守跳过。
+    """
+    from zstock.common.utils import db_utils as db_module
+    from zstock.common.utils.common_utils import trading_day_status
+    from zstock.data_management.query_service import COL_OHLCV
+
+    db = db_module.get_database()
+    n = await db[COL_OHLCV].count_documents({
+        "trade_date": end,
+        "period": "D",
+        "code": {"$nin": [c for c, _ in INDEX_CODES]},
+    })
+    # 补跑历史日/同日重复执行时 Mongo 已有足量日线，先查数据直接放行，
+    # 不依赖交易日历接口；只有数据不足时才需确认是不是交易日。
+    if n >= MIN_REQUIRED_END_DAY_STOCKS:
+        return
+    if trading_day_status(end) is not True:
+        return
+    raise RuntimeError(
+        f"sync_ohlcv 交易日 {end} 个股日线仅 {n} 条"
+        f"（低于 {MIN_REQUIRED_END_DAY_STOCKS} 条）："
+        "本地 stockdb 或上游数据源未发布当日数据，不能按成功收口"
+    )
 
 
 async def _sync_one_freq(
@@ -564,6 +604,9 @@ async def main(argv: List[str] | None = None):
         grand_ohlcv += o
         grand_index += i
         grand_fail += f
+
+    if args.require_end_day_bars and "1d" in freqs and not args.index_only and not args.book_only and not args.codes:
+        await _verify_end_day_bars(end)
 
     elapsed = (datetime.now() - t0).total_seconds()
     logger.info("=" * 50)

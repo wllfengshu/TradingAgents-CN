@@ -696,7 +696,7 @@ class JobScheduler:
         self.next_run = nxt.isoformat(sep=" ")
 
     def _next_intraday_minute(self, after: Optional[datetime] = None) -> datetime:
-        """盘中任务下一个触发点：交易时段内每分钟；否则下一交易时段起点。
+        """盘中任务下一个触发点：交易时段内每分钟 + 15:01 收盘回报核对拍；否则下一交易时段起点。
 
         起点 9:15：早盘 9:15 集合竞价报单已并入本任务首拍（原独立早盘任务已撤销），
         9:25 补发第一批、9:30 进柜台核对 + 补发第二批；9:30 前只做这几件定时事，
@@ -709,9 +709,13 @@ class JobScheduler:
         morning_open = base.replace(hour=9, minute=15, second=0, microsecond=0)
         morning_close = base.replace(hour=11, minute=30, second=0, microsecond=0)
         afternoon_open = base.replace(hour=13, minute=0, second=0, microsecond=0)
-        # 14:55 是盘中最后一拍：盘尾避险（撤单 + 全现金买 511090）已并入这一拍，
-        # 不再单列 14:56 任务；与 status() 的 "09:15-14:55 每分钟" 一致。
+        # 14:55 是盘中最后一个下单拍：盘尾避险（撤单 + 全现金买 511090）已并入这一拍，
+        # 不再单列 14:56 任务；15:01 另补一拍只扫回报，不下单。
         afternoon_close = base.replace(hour=14, minute=55, second=0, microsecond=0)
+        # 15:01 是收盘回报核对拍：15:00 收盘集合竞价撮合的委托（手动报价、
+        # 盘尾避险买入）在 14:55 之后才成交，留这一拍只扫券商回报、不下单，
+        # 把成交状态收敛进本地账本，避免隔天才看到 filled。
+        closing_reconcile = base.replace(hour=15, minute=1, second=0, microsecond=0)
         if morning_open <= base < morning_close:
             return (base + timedelta(minutes=1)).replace(second=0, microsecond=0)
         if afternoon_open <= base < afternoon_close:
@@ -720,6 +724,8 @@ class JobScheduler:
             return morning_open
         if morning_close <= base < afternoon_open:
             return afternoon_open
+        if afternoon_close <= base < closing_reconcile:
+            return closing_reconcile
         return _next_weekday(9, 15, base)
 
     # ---- 对外接口 ----
@@ -730,7 +736,10 @@ class JobScheduler:
             st = "Disabled"
         else:
             st = "Ready"
-        schedule = "09:15-14:55 每分钟" if self.interval_minutes else f"{self.hour:02d}:{self.minute:02d}"
+        schedule = (
+            "09:15-14:55 每分钟 + 15:01 收盘回报核对"
+            if self.interval_minutes else f"{self.hour:02d}:{self.minute:02d}"
+        )
         return {
             "task_name": self.task_name,
             "cn_name": self.cn_name,

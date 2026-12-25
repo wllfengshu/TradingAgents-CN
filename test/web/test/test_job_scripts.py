@@ -840,7 +840,7 @@ def test_postmarket_collect_states_paths():
     states = pm.collect_task_states()
     assert set(states) == {
         "8:00盘前体检",
-        "9:15~14:55盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险)",
+        "9:15~15:01盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险/15:01收盘回报核对)",
         "18:00盘后复盘", "20:00夜间计算",
     }
 
@@ -3120,9 +3120,9 @@ class _TickCtx:
 _ALL_TICK_GUARDS = ("_intraday_book", "_intraday_book_day")
 
 
-def _tick_stub(monkeypatch, *, ex=None, shadow=None, check=None, auction=None,
-               buy=None, noon=None, tail=None, report_error=None,
-               alert_error=None):
+def _tick_stub(monkeypatch, *, ex=None, shadow=None, shadow_error=None,
+               check=None, auction=None, buy=None, noon=None, tail=None,
+               report_error=None, alert_error=None):
     """盘中任务统一桩，返回 (intraday, ex, ctx)。
 
     noon/tail 的 run_*_async 在 _run_async 内局部导入，桩必须打在源模块上；
@@ -3153,7 +3153,7 @@ def _tick_stub(monkeypatch, *, ex=None, shadow=None, check=None, auction=None,
         lambda day, **kw: (
             shadow if shadow is not None else
             {"trade_date": day, "holdings": [{"code": "600000", "weight": 1.0}]},
-            None,
+            shadow_error,
         ),
     )
 
@@ -3417,8 +3417,8 @@ async def test_tick_poll_error_continues_with_old_state(monkeypatch):
     r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
     assert r["status"] == "ok"
     assert ex.polled == 1
-    # 每拍固定动作顺序：影子账 → 持仓同步 → 行情 → poll 回报 → 后续守卫/下单
-    assert ex.seq[:3] == ["get_positions", "get_price_map", "poll"]
+    # 每拍固定动作顺序：先 poll 回报（影子账/行情异常也要扫回报）→ 持仓同步 → 行情 → 后续守卫/下单
+    assert ex.seq[:3] == ["poll", "get_positions", "get_price_map"]
     assert ex.seq.index("poll") < ex.seq.index("query_all_orders")
 
 
@@ -5088,6 +5088,52 @@ def test_intraday_finalize_collects_all_failed_steps():
     assert partial["status"] == "error"
     assert "已无后续拍次" in partial["error"]
     assert len(partial["failed_steps"]) == 1
+
+
+def test_next_intraday_minute_ends_with_1501_reconcile_tick():
+    """14:55 最后一个下单拍之后补 15:01 收盘回报核对拍，之后才是下一交易日。"""
+    from web.backend.job_scripts._base import JobScheduler
+
+    sched = JobScheduler(
+        key="intraday", task_name="T", cn_name="盘中任务",
+        hour=9, minute=15, log_name="trading_intraday",
+        interval_minutes=True, executor=lambda: {},
+    )
+    assert sched._next_intraday_minute(datetime(2026, 12, 25, 14, 55, 3)) == datetime(2026, 12, 25, 15, 1)
+    assert sched._next_intraday_minute(datetime(2026, 12, 25, 15, 1, 5)) == datetime(2026, 12, 28, 9, 15)
+    assert "15:01" in sched.status()["schedule"]
+
+
+@pytest.mark.asyncio
+async def test_closing_reconcile_tick_only_polls_broker_reports(monkeypatch):
+    """15:01 拍只读回报：不下单/不读行情/不覆盖当天盘中报告。"""
+    intraday, ex, ctx = _tick_stub(monkeypatch)
+    res = await intraday._run_async(now=datetime(2026, 12, 25, 15, 1, 2))
+    assert res["status"] == "ok" and res["closing_reconcile"] is True
+    assert ctx.seq == ["poll"]
+    assert ex.submitted == [] and ctx.reports == []
+    assert ctx.auctions == [] and ctx.noons == [] and ctx.tails == []
+
+
+@pytest.mark.asyncio
+async def test_poll_broker_reports_runs_even_if_shadow_snapshot_missing(monkeypatch):
+    """影子账缺失提前返回前也已扫一次券商回报，避免委托状态静默滞留。"""
+    intraday, ex, ctx = _tick_stub(monkeypatch, shadow={}, shadow_error="影子账缺失")
+    res = await intraday._run_async(now=datetime(2026, 12, 25, 10, 30))
+    assert res["error"] == "影子账缺失"
+    assert ctx.seq[0] == "poll"
+    assert "submit_order" not in ctx.seq
+
+
+@pytest.mark.asyncio
+async def test_closing_reconcile_tick_reports_poll_failure(monkeypatch):
+    """15:01 回报轮询失败要留 error 状态，便于调度栏发现问题。"""
+    intraday, _ex, ctx = _tick_stub(
+        monkeypatch, ex=FakeExecutor(poll_error=RuntimeError("桥超时")),
+    )
+    res = await intraday._run_async(now=datetime(2026, 12, 25, 15, 1, 2))
+    assert res["status"] == "error" and "轮询失败" in res["error"]
+    assert ctx.reports == []
 
 
 @pytest.mark.asyncio

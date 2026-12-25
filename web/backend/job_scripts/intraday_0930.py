@@ -13,7 +13,9 @@
 - 9:30~11:30：窗口内每拍按权重从大到小补发（created 父单、实时重算限价、退避重试、终局告警）。
 - 9:30~14:55：浮盈保护卖出（on_prices → 卖出），IntradayBook 进程内持久、跨分钟保留峰值。
 - 14:00~14:55 首拍：午盘撤挂（未成交单撤销后限价±0.2%重挂，noon_resubmit.py）。
-- 14:55 最后一拍：盘尾避险（撤销全部未成交委托 + 全部可用现金买 511090，tail_hedge.py）。
+- 14:55 最后一个下单拍：盘尾避险（撤销全部未成交委托 + 全部可用现金买 511090，tail_hedge.py）。
+- 15:01 收盘回报核对拍：只轮询 query_stock_orders/query_stock_trades 推进委托与成交状态，
+  不读影子账/行情、不下单/撤单、不覆盖当天盘中报告（覆盖 15:00 收盘集合竞价成交）。
 所有卖出/买入均经 XtQuantExecutor：跌停不买、涨停不卖。
 
 独立运行：
@@ -628,8 +630,36 @@ async def _run_async(*, now: Optional[datetime] = None,
     def _end_step(payload: Any = None) -> None:
         step_end(step_no, log=logger, payload=payload)
 
+    # 15:01 收盘回报核对拍：15:00 收盘集合竞价才撮合的委托（手动报价、14:55
+    # 盘尾避险买入）在 14:55 最后一拍之后才成交。这一拍只推进订单状态机，
+    # 不读影子账/持仓/行情、不下单/撤单，也不覆盖当天盘中报告。
+    if not skip_qmt_orders and now.time() >= time(15, 1):
+        executor = _new_executor()
+        _begin_step("收盘后成交回报核对")
+        try:
+            await executor.poll_broker_reports()
+        except Exception:
+            logger.exception("收盘回报核对：轮询券商回报失败，按旧状态继续")
+            _end_step({"ok": False})
+            result["status"] = "error"
+            result["error"] = "收盘回报核对轮询失败"
+            return result
+        logger.info("收盘回报核对完成，已推进订单状态机")
+        _end_step({"ok": True})
+        result["status"] = "ok"
+        result["message"] = "收盘回报核对完成"
+        result["closing_reconcile"] = True
+        return result
+
     try:
         executor = _new_executor()
+        # 先推进订单状态机，避免影子账缺失/行情异常时整拍跳过回报扫描，
+        # 也避免按过期的委托状态做风控判断。
+        try:
+            await executor.poll_broker_reports()
+        except Exception:
+            logger.exception("盘中 tick 轮询券商回报失败，按旧状态继续")
+
         if _intraday_book is None or _intraday_book_day != day:
             _intraday_book = IntradayBook()
             _intraday_book_day = day
@@ -674,11 +704,6 @@ async def _run_async(*, now: Optional[datetime] = None,
         if not getattr(book, "_day", ""):
             book.on_open(prices, day)
 
-        # 先推进订单状态机，避免按过期的委托状态判断
-        try:
-            await executor.poll_broker_reports()
-        except Exception:
-            logger.exception("盘中 tick 轮询券商回报失败，按旧状态继续")
         _end_step({"ok": True, "targets": targets, "codes": len(codes)})
 
         # 9:15 集合竞价报单（并入盘中首拍，原独立 9:15 早盘任务已撤销）：
@@ -942,7 +967,9 @@ async def _run_async(*, now: Optional[datetime] = None,
         failures.finalize(result)
         logger.exception("盘中任务执行失败")
     finally:
-        _write_intraday_report(now, result, targets)
+        # 15:01 只做回报核对，不覆盖当天 14:55 落下的完整盘中报告。
+        if not result.get("closing_reconcile"):
+            _write_intraday_report(now, result, targets)
     return result
 
 
@@ -951,7 +978,7 @@ _DEFAULT_HHMM = default_hhmm("intraday", (9, 15))
 scheduler = JobScheduler(
     key="intraday",
     task_name="ZStockIntradayRisk",
-    cn_name="9:15~14:55盘中任务",
+    cn_name="9:15~15:01盘中任务(含15:01收盘回报核对)",
     hour=_DEFAULT_HHMM[0], minute=_DEFAULT_HHMM[1],
     log_name="trading_intraday",
     executor=run,
@@ -961,7 +988,7 @@ scheduler = JobScheduler(
 
 
 def main(argv=None) -> int:
-    return run_standalone(scheduler, description="ZStock 09:15~14:55 盘中任务（9:15 早盘集合竞价报单 + 9:25 补发 + 每分钟浮盈保护 + 14:00 撤挂 + 14:55 盘尾避险）", argv=argv)
+    return run_standalone(scheduler, description="ZStock 09:15~15:01 盘中任务（9:15 早盘集合竞价报单 + 9:25 补发 + 每分钟浮盈保护 + 14:00 撤挂 + 14:55 盘尾避险 + 15:01 收盘回报核对）", argv=argv)
 
 
 if __name__ == "__main__":

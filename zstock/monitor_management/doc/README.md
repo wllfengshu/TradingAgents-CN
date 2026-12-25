@@ -52,7 +52,7 @@ Web 端：`GET/POST /api/jobs/scheduler/premarket`（和 `/scheduler/nightly` �
 
 ## 测试
 
-`../../../test/monitor_management/test` 覆盖每个 collector 的正常/缺失路径、LLM 客户端
+`../../../test/zstock/monitor_management` 覆盖每个 collector 的正常/缺失路径、LLM 客户端
 的"没 key/HTTP 失败/JSON 不合法"路径、企微发送的分片切分正确性、以及主流程
 按 `risk_level` 阈值决定是否推送的逻辑。
 

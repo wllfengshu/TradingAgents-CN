@@ -33,6 +33,10 @@ from zstock.data_management.query_service import COL_CAPITAL_FLOW, COL_OHLCV, PE
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOOKBACK_DAYS = 15
+# 全市场资金流同步要求结束日至少落库多少只个股（正常约 5200 只，阈值保守取 1000，
+# 与 sync_ohlcv.MIN_REQUIRED_END_DAY_STOCKS 同口径：拦住「写 0 条 + failed_batches=0」
+# 的静默成功，同时容忍少量个股缺失）
+MIN_REQUIRED_END_DAY_FLOW_ROWS = 1000
 # 与 sync_ohlcv.py 对齐：stock_sdk 本身没有超时参数，这里只能在 asyncio 这
 # 一侧设上限，避免本地 stockdb 服务卡住时这个协程（以及它共享的事件循环）
 # 被无限期挂起。
@@ -179,8 +183,39 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--end", default=today, help=f"结束日期，默认 {today}")
     parser.add_argument("--code-batch", type=int, default=80, help="每批股票数，默认 80")
     parser.add_argument("--sleep", type=float, default=0.2, help="批次间隔秒")
+    parser.add_argument(
+        "--require-end-day-flow",
+        action="store_true",
+        help="全市场资金流同步后校验结束日已写入足量个股记录（交易日才校验，供夜跑/盘后复盘启用）",
+    )
     args, _ = parser.parse_known_args(argv)
     return args
+
+
+async def _verify_end_day_flow(end: str) -> None:
+    """交易日 end 必须有足量个股资金流入库，防止「写 0 条」静默成功。
+
+    与 sync_ohlcv._verify_end_day_bars 同口径：先查 Mongo 已有条数，足量
+    （补跑历史日/同日重复执行）直接放行、不碰交易日历；不足时仅交易日判失败，
+    休市日与日历接口不可用时保守跳过，避免日历故障导致误报。
+    """
+    from zstock.common.utils import db_utils as db_module
+    from zstock.common.utils.common_utils import trading_day_status
+
+    db = db_module.get_database()
+    n = await db[COL_CAPITAL_FLOW].count_documents({
+        "trade_date": end,
+        "period": PERIOD_L2_DAILY,
+    })
+    if n >= MIN_REQUIRED_END_DAY_FLOW_ROWS:
+        return
+    if trading_day_status(end) is not True:
+        return
+    raise RuntimeError(
+        f"sync_capital_flow 交易日 {end} 资金流仅 {n} 条"
+        f"（低于 {MIN_REQUIRED_END_DAY_FLOW_ROWS} 条）："
+        "本地 stockdb 或上游数据源未发布当日资金流，不能按成功收口"
+    )
 
 
 async def sync_capital_flow_range(
@@ -189,6 +224,7 @@ async def sync_capital_flow_range(
     *,
     code_batch: int = 80,
     pause: float = 0.2,
+    require_end_day_flow: bool = False,
 ) -> int:
     """从 stockdb 增量同步资金流，返回写入条数。"""
     from zstock.common.utils import db_utils as db_module
@@ -243,6 +279,8 @@ async def sync_capital_flow_range(
         raise RuntimeError(
             f"sync_capital_flow 存在 {failed}/{n_batches} 个失败批次，数据不完整（已写入 {total} 条）"
         )
+    if require_end_day_flow:
+        await _verify_end_day_flow(end)
     return total
 
 
@@ -263,6 +301,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
             args.end,
             code_batch=max(1, int(args.code_batch)),
             pause=max(0.0, float(args.sleep)),
+            require_end_day_flow=args.require_end_day_flow,
         )
         return 0
     finally:
