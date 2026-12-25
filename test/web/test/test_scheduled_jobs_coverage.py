@@ -603,7 +603,10 @@ def test_postmarket_before_step6_starts_stockdb_service_and_blocks_on_failure(tm
                         lambda **kw: (order.append("start") or {"ok": True, "started": True}))
     monkeypatch.setattr(pm, "sync_stockdb_data",
                         lambda day=None: (order.append("sync") or {"ok": True}))
-    result = pm.run(use_llm=False, push=False)
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        result = pm.run(use_llm=False, push=False)
     assert order == ["start", "sync"]
     assert result["status"] == "ok" and result["stockdb_service"]["started"] is True
 

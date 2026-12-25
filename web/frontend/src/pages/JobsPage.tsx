@@ -495,7 +495,7 @@ export default function JobsPage() {
     }
     return {
       hhmm, tradable: false, window: '休市（非可报单时段）',
-      desc: '交易所不撮合（11:30~13:00 午休 / 15:00 后 / 09:15 前），后端会直接拒绝，不会生成订单',
+      desc: '交易所不撮合（11:30~13:00 午休 / 15:00 后 / 09:15 前），后端会拒绝、不生成订单（该次操作会以 error 记入异步任务）',
     }
   }
 
@@ -540,7 +540,8 @@ export default function JobsPage() {
               </li>
               <li>
                 <Text>
-                  <Text strong>11:30~13:00 午休、15:00 后、09:15 前</Text>：不可报单，后端直接拒绝。
+                  <Text strong>11:30~13:00 午休、15:00 后、09:15 前</Text>：不可报单，后端直接拒绝，
+                  该次操作仍会以 error 记入「异步任务」。
                 </Text>
               </li>
             </ul>
@@ -617,7 +618,9 @@ export default function JobsPage() {
       }
       await refresh()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      setError(msg)
+      message.error(msg)
     } finally {
       setBusy('')
     }

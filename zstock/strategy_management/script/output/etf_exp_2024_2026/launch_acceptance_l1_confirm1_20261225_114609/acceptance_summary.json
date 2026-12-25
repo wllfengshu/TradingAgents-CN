@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.22517806016400632,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1230572018401076,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7864783028396614,
+    "total_return_gross": 0.9865549649381293,
+    "annualized_return": 0.22517806016400632,
+    "annualized_vol": 0.1513346720529897,
+    "sharpe": 1.417772531431203,
+    "sortino": 1.9030452279111172,
+    "calmar": 1.8298649473322806,
+    "max_drawdown": -0.1230572018401076,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.11274463577798857,
+    "win_rate": 0.5611111111111111,
+    "profit_loss_ratio": 1.034924579205566,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.0556951989714104,
+    "avg_turnover": 0.09726187824557424,
+    "max_turnover": 1.002165741850226,
+    "total_cost": 0.10613644615000403
+  },
+  "generated_at": "2026-12-25T12:26:50",
+  "experiment": "l1_confirm1",
+  "experiment_note": "灯色确认天数 5 -> 1",
+  "baseline_version": "1.38.3"
+}

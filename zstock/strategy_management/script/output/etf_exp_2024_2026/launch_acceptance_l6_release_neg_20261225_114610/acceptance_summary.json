@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.20277829791853086,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.15228255271474866,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.6947344855387882,
+    "total_return_gross": 0.8849151308087466,
+    "annualized_return": 0.20277829791853086,
+    "annualized_vol": 0.14524796614086588,
+    "sharpe": 1.344217554762215,
+    "sortino": 1.7448912190437564,
+    "calmar": 1.3315924529999794,
+    "max_drawdown": -0.15228255271474866,
+    "max_drawdown_duration": 331.0,
+    "downside_vol": 0.1118951506828367,
+    "win_rate": 0.5541666666666667,
+    "profit_loss_ratio": 1.0375306571392866,
+    "best_day": 0.043139383729045244,
+    "worst_day": -0.05671586662693717,
+    "avg_turnover": 0.09641541218190675,
+    "max_turnover": 0.8996473412277612,
+    "total_cost": 0.10633718660168358
+  },
+  "generated_at": "2026-12-25T12:26:55",
+  "experiment": "l6_release_neg",
+  "experiment_note": "绿灯灭灯线 0.0 -> -0.02",
+  "baseline_version": "1.38.3"
+}

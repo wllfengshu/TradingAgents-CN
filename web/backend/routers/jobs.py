@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import List
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -645,24 +645,74 @@ def _make_trading_routes(key: str):
 
             from web.backend.job_scripts import intraday_0930
 
-            # 先按当前时段判定报价方式；休市时段直接拒绝（不建后台任务）
+            async def _record_rejected_regenerate(reason: str, extra: Dict[str, Any] | None = None):
+                """把被拒绝的一次「重新生成订单并提交」也记进「异步任务」列表。
+
+                之前直接在路由里 raise 400 / return accepted=false，任务列表里
+                什么都不留：用户点了按钮、弹窗关了、错误横幅又容易被忽略，就像
+                任务丢了。现在先落一条 error 任务（带日志文件与拒绝原因）再报错。
+                """
+                params: Dict[str, Any] = {
+                    "action": "intraday", "op": "regenerate_orders", "rejected": True,
+                }
+                params.update(extra or {})
+
+                async def _reject(job):
+                    from web.backend.action_log import action_log
+
+                    with action_log(
+                        "intraday_regenerate_orders", "盘中任务·重新生成订单并提交"
+                    ) as log_path:
+                        job_store.log(job.id, f"日志文件: {log_path}")
+                        job_store.log(job.id, f"重新生成订单并提交被拒绝：{reason}")
+                        logger.warning("盘中任务·重新生成订单并提交被拒绝：%s", reason)
+                        raise RuntimeError(reason)
+
+                return await job_store.run(
+                    "manual:intraday:regenerate_orders",
+                    _reject,
+                    message="盘中任务·重新生成订单并提交（被拒绝）",
+                    params=params,
+                    wait=True,
+                )
+
+            # 先按当前时段判定报价方式；休市时段直接拒绝，但拒绝本身也留任务记录
             try:
                 pricing_plan = intraday_0930.regenerate_pricing_plan()
             except ValueError as e:
-                raise HTTPException(400, str(e)) from e
+                reason = str(e)
+                await _record_rejected_regenerate(reason)
+                raise HTTPException(
+                    400, f"{reason}（已记入「执行结果 → 异步任务」）"
+                ) from e
             try:
                 existing = await asyncio.to_thread(
                     intraday_0930.count_generated_orders_today
                 )
             except Exception as e:
-                raise HTTPException(400, str(e)) from e
-            if existing:
+                reason = str(e)
+                await _record_rejected_regenerate(reason)
                 raise HTTPException(
-                    400,
-                    f"当天已存在 {existing} 笔订单，请先点击「清空当天已生成的订单」再重新生成",
+                    400, f"{reason}（已记入「执行结果 → 异步任务」）"
+                ) from e
+            if existing:
+                reason = (
+                    f"当天已存在 {existing} 笔订单，请先点击「清空当天已生成的订单」再重新生成"
+                )
+                await _record_rejected_regenerate(
+                    reason, {"existing_orders": int(existing)}
+                )
+                raise HTTPException(
+                    400, f"{reason}（已记入「执行结果 → 异步任务」）"
                 )
             if sched.running:
-                return {**sched.status(), "message": f"{cn}已在执行中", "accepted": False}
+                reason = f"{cn}已在执行中，请稍后再试"
+                await _record_rejected_regenerate(reason)
+                return {
+                    **sched.status(),
+                    "message": f"{reason}（已记入「执行结果 → 异步任务」）",
+                    "accepted": False,
+                }
 
             async def _run_regen(job):
                 from web.backend.action_log import action_log

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2146188107378033,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.16249031952611726,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7428385223178975,
+    "total_return_gross": 0.9311791897245494,
+    "annualized_return": 0.2146188107378033,
+    "annualized_vol": 0.14392046296302102,
+    "sharpe": 1.4235628413853787,
+    "sortino": 1.7315793513897875,
+    "calmar": 1.3208098264789698,
+    "max_drawdown": -0.16249031952611726,
+    "max_drawdown_duration": 336.0,
+    "downside_vol": 0.11831962712231364,
+    "win_rate": 0.5555555555555556,
+    "profit_loss_ratio": 1.0541326412072014,
+    "best_day": 0.03902288333338677,
+    "worst_day": -0.06007854174198746,
+    "avg_turnover": 0.09076976782893051,
+    "max_turnover": 1.0012797621759866,
+    "total_cost": 0.10259596376611609
+  },
+  "generated_at": "2026-12-25T12:26:55",
+  "experiment": "l4_ma60",
+  "experiment_note": "灯色均线窗口 120 -> 60",
+  "baseline_version": "1.38.3"
+}

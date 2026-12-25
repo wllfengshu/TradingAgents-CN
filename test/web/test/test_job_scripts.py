@@ -150,6 +150,11 @@ def _isolate_task_report_dir(tmp_path, monkeypatch):
     """
     base = _load("_base")
     monkeypatch.setattr(base, "OUTPUT_ROOT", tmp_path / "output")
+    # 日报 json 也必须隔离：个别盘后复盘用例忘了单独 patch _SUMMARY_DIR，
+    # 之前曾把真实的 logs/daily_summary/2026-12-18.json 覆盖成 UT 数据。
+    monkeypatch.setattr(
+        "web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary"
+    )
     import importlib
     import unittest.mock as mock
 
