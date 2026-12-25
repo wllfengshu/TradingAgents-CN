@@ -1,0 +1,10 @@
+{
+  "experiment": "c2_combo",
+  "note": "排序分 momentum -> combo",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_rank_score": "combo"
+    }
+  }
+}

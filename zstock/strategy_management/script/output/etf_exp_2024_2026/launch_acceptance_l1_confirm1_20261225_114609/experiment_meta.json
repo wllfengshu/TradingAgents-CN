@@ -1,0 +1,10 @@
+{
+  "experiment": "l1_confirm1",
+  "note": "灯色确认天数 5 -> 1",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "confirm_days": 1
+    }
+  }
+}

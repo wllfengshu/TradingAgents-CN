@@ -12,7 +12,10 @@ import {
   Divider,
   Drawer,
   Form,
+  Input,
+  InputNumber,
   Modal,
+  Radio,
   Row,
   Select,
   Space,
@@ -49,6 +52,21 @@ import TradingTaskCard, { type TradingRunConfig } from '../components/TradingTas
 import { formatDateTime } from '../datetime'
 
 const { Title, Paragraph, Text } = Typography
+
+interface QuoteFormValues {
+  code: string
+  direction: 'buy' | 'sell'
+  price: number
+  volume: number
+}
+
+interface ManualQuoteResult {
+  order_id?: string
+  xt_order_id?: number
+  order_status?: string
+  rejection_reason?: string
+  message?: string
+}
 
 function fmtCell(v: unknown) {
   if (v == null) return '—'
@@ -91,6 +109,9 @@ function kindLabel(kind: string) {
     'data:volatility_detector': '市场波动检测',
     'scheduler:premarket': '8:00盘前体检',
     'scheduler:trading/intraday': '盘中任务',
+    'manual:intraday:regenerate_orders': '盘中任务·重新生成订单并提交',
+    'manual:intraday:clear_orders': '盘中任务·清空当天已生成的订单',
+    'manual:order:quote': '手动报价·QMT下单',
     'scheduler:trading/postmarket': '18:00盘后复盘',
     'data:task_premarket': '8:00盘前体检（结束日）',
     'data:task_intraday': '9:15~14:55盘中（结束日）',
@@ -322,6 +343,10 @@ export default function JobsPage() {
   // （保留全部记录），需要时勾选即可；任务类型按当前列表实际出现的 kind 动态生成。
   const [hideIntraday, setHideIntraday] = useState(false)
   const [jobKindFilter, setJobKindFilter] = useState<string | null>(null)
+  const [quoteOpen, setQuoteOpen] = useState(false)
+  const [quoteSubmitting, setQuoteSubmitting] = useState(false)
+  const [quoteForm] = Form.useForm<QuoteFormValues>()
+  const [lastQuote, setLastQuote] = useState<ManualQuoteResult | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -412,6 +437,163 @@ export default function JobsPage() {
     }
   }
 
+  function confirmClearIntradayOrders() {
+    const today = new Date().toLocaleDateString('sv-SE')
+    Modal.confirm({
+      title: '清空当天已生成的订单？',
+      width: 560,
+      content: (
+        <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+          <Text>
+            将删除 <Text code>{today}</Text> 在 MongoDB <Text code>zstock_orders</Text> 里已生成的订单记录、
+            当天的调仓回执（<Text code>zstock_shadow_receipts</Text>），并重置当日任务守卫
+            （9:15 报单 / 9:30 核对 / 买单补发 / 14:00 撤挂 / 14:55 避险）。
+          </Text>
+          <Text type="warning" strong>
+            只删本地记录，不会向券商/QMT 撤单。若当天已有真实委托在途（未成交/部分成交），
+            请先在券商端撤单，否则重复生成可能导致重复下单。
+          </Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            清空后不会自动下单；需再点击「重新生成订单并提交」。
+          </Text>
+        </Space>
+      ),
+      okText: '确认清空',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => actTrading('intraday', 'clear_orders'),
+    })
+  }
+
+  function currentRegeneratePricing() {
+    const now = new Date()
+    const mins = now.getHours() * 60 + now.getMinutes()
+    const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    if (mins >= 9 * 60 + 15 && mins < 9 * 60 + 25) {
+      return {
+        hhmm, tradable: true, window: '开盘集合竞价（09:15~09:25）',
+        desc: '卖单报跌停价、买单报涨停价，统一按开盘价撮合',
+      }
+    }
+    if (mins >= 9 * 60 + 25 && mins < 9 * 60 + 30) {
+      return {
+        hhmm, tradable: true, window: '竞价后等待开盘（09:25~09:30）',
+        desc: '现价限价、买单封顶 min(开盘价,现价)，9:30 连续竞价生效',
+      }
+    }
+    if ((mins >= 9 * 60 + 30 && mins < 11 * 60 + 30) || (mins >= 13 * 60 && mins < 14 * 60 + 57)) {
+      return {
+        hhmm, tradable: true, window: '连续竞价（09:30~11:30 / 13:00~14:57）',
+        desc: '现价限价（依据实时最新价），按对手盘逐笔成交',
+      }
+    }
+    if (mins >= 14 * 60 + 57 && mins < 15 * 60) {
+      return {
+        hhmm, tradable: true, window: '收盘集合竞价（14:57~15:00）',
+        desc: '卖单报跌停价、买单报涨停价，统一按收盘价撮合',
+      }
+    }
+    return {
+      hhmm, tradable: false, window: '休市（非可报单时段）',
+      desc: '交易所不撮合（11:30~13:00 午休 / 15:00 后 / 09:15 前），后端会直接拒绝，不会生成订单',
+    }
+  }
+
+  function confirmRegenerateIntradayOrders() {
+    const today = new Date().toLocaleDateString('sv-SE')
+    const pricing = currentRegeneratePricing()
+    Modal.confirm({
+      title: '重新生成订单并提交？',
+      width: 600,
+      content: (
+        <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+          <Text>
+            将按今天（<Text code>{today}</Text>）的影子账目标重新生成调仓订单，并通过 QMT 桥
+            <Text strong> 真实提交委托 </Text>
+            （订单号仍为 <Text code>{today.replace(/-/g, '')}-&lt;code&gt;-&lt;B|S&gt;</Text>）。
+          </Text>
+          <div>
+            <Text strong>报价按提交时的时段区分（目的不同，价格不同）：</Text>
+            <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>
+              <li>
+                <Text>
+                  <Text strong>09:15~09:25 开盘集合竞价</Text>：统一按开盘价撮合 →
+                  卖单报<Text strong>跌停价</Text>、买单报<Text strong>涨停价</Text>（保成交）；
+                </Text>
+              </li>
+              <li>
+                <Text>
+                  <Text strong>09:25~09:30 待开盘</Text>：<Text strong>现价限价</Text>，买单封顶 min(开盘价,现价)，9:30 连续竞价生效；
+                </Text>
+              </li>
+              <li>
+                <Text>
+                  <Text strong>09:30~11:30 / 13:00~14:57 连续竞价</Text>：
+                  按对手盘逐笔成交 → <Text strong>现价限价</Text>（依据实时最新价）；
+                </Text>
+              </li>
+              <li>
+                <Text>
+                  <Text strong>14:57~15:00 收盘集合竞价</Text>：统一按收盘价撮合 →
+                  卖单报<Text strong>跌停价</Text>、买单报<Text strong>涨停价</Text>；
+                </Text>
+              </li>
+              <li>
+                <Text>
+                  <Text strong>11:30~13:00 午休、15:00 后、09:15 前</Text>：不可报单，后端直接拒绝。
+                </Text>
+              </li>
+            </ul>
+          </div>
+          <Text type={pricing.tradable ? 'secondary' : 'danger'} strong>
+            当前 {pricing.hhmm} 属于「{pricing.window}」：{pricing.desc}。
+          </Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            实际申报仍受限价风控约束（跌停不买、涨停不卖；行情非当天或无有效涨跌停价时拒单）。
+          </Text>
+          <Text type="warning">
+            这是真实报单，会占用/冻结资金并成交；要求当天订单已清空（否则后端会拒绝）。
+          </Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            先报卖单；买单仅在实时可用现金足够时本拍报出，不足则落 created，由每分钟盘中任务在
+            9:25~11:30 窗口按回款自动补发。不推早盘企微。请确认 QMT 桥已部署 quickTrade=1 版本。
+          </Text>
+        </Space>
+      ),
+      okText: '确认重新生成并提交',
+      cancelText: '取消',
+      onOk: () => actTrading('intraday', 'regenerate_orders'),
+    })
+  }
+
+  async function submitManualQuote() {
+    let values: QuoteFormValues
+    try {
+      values = await quoteForm.validateFields()
+    } catch {
+      return
+    }
+    setQuoteSubmitting(true)
+    try {
+      const res = await api.manualQuote({
+        code: String(values.code).trim(),
+        direction: values.direction,
+        price: Number(values.price),
+        volume: Number(values.volume),
+      })
+      message.success(res.message || `已提交手动报价：${res.order_id || ''}`)
+      setLastQuote(res)
+      setQuoteOpen(false)
+      quoteForm.resetFields()
+      setResultTab('jobs')
+      await refresh()
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e))
+    } finally {
+      setQuoteSubmitting(false)
+    }
+  }
+
   async function actTrading(key: TradingTaskKey, action: string) {
     const jobKey = `${key}-${action}`
     setBusy(jobKey)
@@ -421,13 +603,15 @@ export default function JobsPage() {
         intraday: '盘中任务（含9:15早盘报单/盘尾避险）',
         postmarket: '盘后复盘',
       }
-      if (action === 'run') {
+      if (action === 'run' || action === 'regenerate_orders') {
         if (res.accepted === false) {
           message.warning(res.message || `${cn[key]}已在执行中`)
         } else {
           message.success(res.message || `${cn[key]}已提交后台执行，见下方执行结果`)
           setResultTab('jobs')
         }
+      } else if (action === 'clear_orders') {
+        message.success(res.message || '已清空当天已生成的订单')
       } else {
         message.success(`${cn[key]}已${action === 'enable' ? '启用' : '禁用'}`)
       }
@@ -653,7 +837,7 @@ export default function JobsPage() {
     postmarket: {
       title: '立即跑18:00盘后复盘？',
       intro:
-        '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；写本地复盘报告，最后复用夜跑逻辑更新 stockdb 本地行情并同步当日日线与资金流。',
+        '收集今天各定时任务的执行情况、当天影子账目标、今日委托结果、系统日志与财经快讯，交给 AI 判断有没有问题，风险达到阈值才发企微；写本地复盘报告，然后确保 stockdb 本地服务已启动，最后复用夜跑逻辑更新 stockdb 本地行情并同步当日日线与资金流。',
       params: [
         { label: '影子账', value: '当天 shadow/{今天}.json（与 9:15 早盘同一文件）' },
         { label: 'AI 判定', value: 'risk_level ≥ medium 才推企微' },
@@ -665,6 +849,7 @@ export default function JobsPage() {
         '统计今日委托（状态/方向/国债买入笔数）',
         '收集系统报错与财经快讯',
         '交给 AI 分析，达到阈值推企微；写本地复盘报告与日结对账',
+        '启动 stockdb 本地服务（D:\\stockdb\\stockdb.exe，确保 7899 端口就绪）',
         '更新 stockdb 本地行情（数据更新.exe）',
         '同步日线 OHLCV（stockdb → Mongo）',
         '同步资金流（stockdb → Mongo）',
@@ -1255,6 +1440,28 @@ export default function JobsPage() {
           busy={busy}
           runConfig={tradingRunConfigs[t.key]}
           onAction={(key, action) => void actTrading(key, action)}
+          extraActions={
+            t.key === 'intraday' ? [
+              <Button
+                key="clear-orders"
+                danger
+                loading={busy === 'intraday-clear_orders'}
+                disabled={!!busy && busy !== 'intraday-clear_orders'}
+                onClick={confirmClearIntradayOrders}
+              >
+                清空当天已生成的订单
+              </Button>,
+              <Button
+                key="regenerate-orders"
+                type="primary"
+                loading={busy === 'intraday-regenerate_orders'}
+                disabled={!!busy && busy !== 'intraday-regenerate_orders'}
+                onClick={confirmRegenerateIntradayOrders}
+              >
+                重新生成订单并提交
+              </Button>,
+            ] : undefined
+          }
           showReport={!!reportLabels[t.key]}
           reportLabel={reportLabels[t.key]}
         />
@@ -1347,6 +1554,9 @@ export default function JobsPage() {
                         <div>
                           <Text strong>将依次执行</Text>
                           <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                            <li>
+                              启动 stockdb 本地服务（<Text code>D:\stockdb\stockdb.exe</Text>，确保 7899 端口就绪）
+                            </li>
                             <li>
                               日志写入 logs/nightly_pipeline/{endDay}.log（按执行当晚日期，与影子账文件名无关）
                             </li>
@@ -1591,6 +1801,19 @@ export default function JobsPage() {
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('volatility_detector')}>
                   市场波动检测
                 </Button>
+                <Button block danger disabled={!!busy} onClick={() => setQuoteOpen(true)}>
+                  手动报价
+                </Button>
+                {lastQuote?.order_id && (
+                  <Text
+                    type={lastQuote.order_status === 'rejected' ? 'danger' : 'secondary'}
+                    style={{ fontSize: 12, wordBreak: 'break-all' }}
+                  >
+                    上次手动报价：{lastQuote.order_id} · xt_order_id=
+                    {String(lastQuote.xt_order_id ?? '—')} · 状态 {lastQuote.order_status || '—'}
+                    {lastQuote.rejection_reason ? ` · ${lastQuote.rejection_reason}` : ''}
+                  </Text>
+                )}
               </Space>
             </Card>
           </Col>
@@ -2016,6 +2239,99 @@ export default function JobsPage() {
           </>
         )}
       </Drawer>
+
+      <Modal
+        open={quoteOpen}
+        title="手动报价（直接 QMT 下单）"
+        width={520}
+        okText="确认下单"
+        cancelText="取消"
+        confirmLoading={quoteSubmitting}
+        okButtonProps={{ danger: true }}
+        onCancel={() => {
+          if (!quoteSubmitting) {
+            setQuoteOpen(false)
+            quoteForm.resetFields()
+          }
+        }}
+        onOk={() => void submitManualQuote()}
+      >
+        <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 4 }}>
+          <Text type="danger" strong>
+            直接经 QMT 桥提交真实限价委托（会占用/冻结资金并成交），请核对代码、方向、价格、份数。
+          </Text>
+          <Form
+            form={quoteForm}
+            layout="vertical"
+            initialValues={{ direction: 'buy' }}
+            style={{ width: '100%' }}
+          >
+            <Form.Item
+              name="code"
+              label="标的"
+              rules={[
+                { required: true, message: '请填写标的代码' },
+                {
+                  pattern: /^(SH|SZ|BJ)?\d{6}(\.(SH|SZ|BJ))?$/i,
+                  message: '6 位代码，如 511090 或 511090.SH',
+                },
+              ]}
+            >
+              <Input placeholder="如 511090 或 511090.SH" allowClear />
+            </Form.Item>
+            <Form.Item name="direction" label="方向" rules={[{ required: true }]}>
+              <Radio.Group
+                optionType="button"
+                buttonStyle="solid"
+                options={[
+                  { label: '买入', value: 'buy' },
+                  { label: '卖出', value: 'sell' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item
+              name="price"
+              label="价格（限价）"
+              rules={[{ required: true, message: '请填写价格' }]}
+            >
+              <InputNumber
+                min={0.001}
+                max={100000}
+                step={0.001}
+                precision={3}
+                style={{ width: '100%' }}
+                placeholder="如 124.312"
+              />
+            </Form.Item>
+            <Form.Item
+              name="volume"
+              label="份数（100 的整数倍）"
+              rules={[
+                { required: true, message: '请填写份数' },
+                {
+                  validator: (_rule, value) => {
+                    const n = Number(value)
+                    if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) {
+                      return Promise.reject(new Error('份数须为正整数'))
+                    }
+                    if (n % 100 !== 0) {
+                      return Promise.reject(new Error('份数须为 100 的整数倍（按手委托）'))
+                    }
+                    return Promise.resolve()
+                  },
+                },
+              ]}
+            >
+              <InputNumber min={1} step={100} precision={0} style={{ width: '100%' }} placeholder="如 2900" />
+            </Form.Item>
+          </Form>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            份数须为 100 的整数倍（QMT 按手受理，1 股等非整手委托会被 QMT 直接丢弃、不进柜台）。
+            卖出前请确认该标的可用持仓足够；实际报出前仍走限价风控：价格裁剪到涨跌停区间，跌停不买、涨停不卖；
+            行情非当天或无有效涨跌停价会拒单。订单号以 MANUAL- 开头，可在订单列表查看，同时记入「异步任务」的「手动报价·QMT下单」。
+          </Text>
+        </Space>
+      </Modal>
     </div>
   )
 }

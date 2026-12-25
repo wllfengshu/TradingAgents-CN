@@ -120,8 +120,14 @@ async def _run_nightly(now: datetime) -> Dict[str, Any]:
         args.start = (now - timedelta(days=int(args.sync_days))).strftime("%Y-%m-%d")
     code = await run_nightly(args)
     if code != 0:
-        detail = "；".join(getattr(args, "errors", None) or [])
-        raise RuntimeError(detail or f"nightly_pipeline 失败（退出码 {code}）")
+        from zstock.common.job_context import StepFailures
+
+        # 夜跑已统一 failed_steps（中文步号 + 步骤名 + 原因），优先用它，
+        # 让手动补跑失败时也能在任务列表看到「哪一步」失败，而非只有 key:reason。
+        detail = StepFailures.format_detail(getattr(args, "failed_steps", None))
+        if not detail:
+            detail = "；".join(getattr(args, "errors", None) or [])
+        raise RuntimeError((detail or f"nightly_pipeline 失败（退出码 {code}）")[:400])
     return {"ok": True, "start": args.start, "end": day}
 
 

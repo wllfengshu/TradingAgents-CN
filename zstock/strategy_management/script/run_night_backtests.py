@@ -67,10 +67,12 @@ def _book_experiments() -> List[Dict[str, Any]]:
     attack_skip_neutral_on_green/gold_ma_confirm_days 核实过全代码库零读取，
     详见 strategy_params.json 的删除记录）。这组实验现在跑出来的结果和
     baseline 完全一样，等于在跟自己比，不是真的在测这些旋钮——直接删除，
-    不是降低优先级。保留的 D/F 组用的都是仍然真实生效的配置键
-    （etf_hard_stop_pct/industry_rel_index_gate/industry_min_positive_mom/
-    industry_narrow_max_weight/industry_exit_below_ma20/vol_target/
-    max_weight）。
+    不是降低优先级。
+    2026-12-23 分层收敛：删除 D4/D5（广度收缩）、F1/F2（vol_target 组合
+    波动缩仓）与 year_*_vol20 这组实验——对应配置键已从生产代码移除，
+    留着只会跑出和 baseline 完全一样的结果。保留的 D 组用的仍是真实生效
+    的配置键（etf_hard_stop_pct / industry_rel_index_gate /
+    industry_exit_below_ma20 / max_weight）。
     """
     raw = [
         {"id": "A0_baseline", "book_regime": {}},
@@ -81,20 +83,7 @@ def _book_experiments() -> List[Dict[str, Any]]:
             "etf_hard_stop_pct": -0.06,
             "industry_rel_index_gate": -0.03,
         }},
-        {"id": "D4_neu_dd6_breadth", "book_regime": {
-            "etf_hard_stop_pct": -0.06,
-            "industry_min_positive_mom": 2,
-            "industry_narrow_max_weight": 0.30,
-        }},
-        {"id": "D5_neu_dd6_rel_br", "book_regime": {
-            "etf_hard_stop_pct": -0.06,
-            "industry_rel_index_gate": -0.03,
-            "industry_min_positive_mom": 2,
-            "industry_narrow_max_weight": 0.30,
-        }},
         {"id": "D6_neu_ma20_exit", "book_regime": {"industry_exit_below_ma20": True}},
-        {"id": "F1_neu_vol10", "book_regime": {"vol_target": 0.10, "max_weight": 0.25}},
-        {"id": "F2_neu_vol12", "book_regime": {"vol_target": 0.12, "max_weight": 0.30}},
     ]
     start, end = "2025-01-01", END_DEFAULT
     out = []
@@ -178,18 +167,6 @@ def _night_all_experiments() -> List[Dict[str, Any]]:
             }
             for y in range(2020, 2027)
         ],
-        # —— vol_target 25%→20%（ETF 轮动子组合目标年化波动收紧）：同一轮
-        # 验证的另一个参数，已确认 7 年里全部和 baseline 精确相等（当前池子
-        # 下这个约束从未真正触发过），不建议采纳，保留作为记录。
-        *[
-            {
-                "id": f"year_{y}_vol20",
-                "start": f"{y}-01-01",
-                "end": (f"{y}-12-31" if y < 2026 else END_DEFAULT),
-                "book_regime": {"vol_target": 0.20},
-            }
-            for y in range(2020, 2027)
-        ],
         # 2026-12-12 删除：原来这里还有 year_{y}_dd10（7 条，drawdown_brake
         # 敏感性）、cold25_brake_default/tight/off（同样测 drawdown_brake）、
         # cold25_confirm3/cold25_b5_only（测 confirm_green_days/
@@ -235,8 +212,8 @@ def _night_all_experiments() -> List[Dict[str, Any]]:
 # 参数敏感性/一次性实验组的 id 后缀：night 套件默认不跑它们。
 #   _combo     —— ETF 轮动排序分改 "combo"（样本外 IC 验证用）
 #   _relgate01 —— industry_rel_index_gate 0→0.01（已采纳为默认，保留作复核）
-#   _vol20     —— vol_target 25%→20%（已验证无差异，保留作记录）
-_EXPERIMENT_SUFFIXES = ("_combo", "_relgate01", "_vol20")
+#   _vol20     —— 2026-12-23 已删除（vol_target 整段逻辑移除，见 docs/decisions.md）
+_EXPERIMENT_SUFFIXES = ("_combo", "_relgate01")
 
 
 def _night_experiments() -> List[Dict[str, Any]]:

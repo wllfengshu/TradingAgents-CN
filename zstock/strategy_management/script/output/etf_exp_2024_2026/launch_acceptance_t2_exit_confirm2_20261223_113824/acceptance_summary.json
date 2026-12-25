@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.19912005707894775,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.15189044950698227,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.680048837568674,
+    "total_return_gross": 0.8573566832965596,
+    "annualized_return": 0.19912005707894775,
+    "annualized_vol": 0.14354627709409873,
+    "sharpe": 1.3372477829534075,
+    "sortino": 1.7352835666130098,
+    "calmar": 1.3109452090323452,
+    "max_drawdown": -0.15189044950698227,
+    "max_drawdown_duration": 334.0,
+    "downside_vol": 0.11061992661520308,
+    "win_rate": 0.5555555555555556,
+    "profit_loss_ratio": 1.0284435085566421,
+    "best_day": 0.03914513767593131,
+    "worst_day": -0.061047037342660704,
+    "avg_turnover": 0.08821508142889674,
+    "max_turnover": 0.6768854488272958,
+    "total_cost": 0.10031363536941848
+  },
+  "generated_at": "2026-12-23T12:24:02",
+  "experiment": "t2_exit_confirm2",
+  "experiment_note": "ETF退出确认 1 -> 2 天",
+  "baseline_version": "1.38.3"
+}

@@ -1,0 +1,13 @@
+{
+  "experiment": "m1_no_vol_brake",
+  "note": "关闭波动率刹车三档缩放",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "volatility_brake": {
+        "normal_regime_scale": 1.0,
+        "high_regime_scale": 1.0
+      }
+    }
+  }
+}

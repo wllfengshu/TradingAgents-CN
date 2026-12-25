@@ -391,8 +391,8 @@ async def execute_orders(body: ExecuteOrdersRequest):
         # 任务收口为 error 并带上管道错误文案（partial 等推迟类结果仍算已受理）。
         if exec_status not in ("success", "partial", "no_orders"):
             raise RuntimeError(
-                str(execution.get("error") or f"下单执行失败 status={exec_status or 'unknown'}")
-            )[:400]
+                str(execution.get("error") or f"下单执行失败 status={exec_status or 'unknown'}")[:400]
+            )
         return result
 
     job = await job_store.run(
@@ -402,3 +402,148 @@ async def execute_orders(body: ExecuteOrdersRequest):
         isolated=False,
     )
     return {"job_id": job.id, "status": job.status, "trade_date": trade_date}
+
+
+class ManualQuoteRequest(BaseModel):
+    code: str
+    direction: str = "buy"  # buy / sell（也接受 买入/卖出）
+    price: float
+    volume: int
+
+
+@router.post("/manual-quote")
+async def manual_quote(body: ManualQuoteRequest):
+    """手动报价：填标的/方向/价格/份数，直接经 QMT 桥提交一笔限价委托。
+
+    真实报单：会写入 zstock_orders（order_id 前缀 MANUAL-）并占用/冻结资金；
+    仍走 XtQuantExecutor 的限价风控（价格裁剪到涨跌停区间、跌停不买、涨停不卖、
+    行情非当天拒绝）。同步等待执行完返回 order_id / xt_order_id / 订单状态，
+    同时把本次操作记进「异步任务」（kind=manual:order:quote）。
+    """
+    import math
+    import uuid
+
+    from zstock.common.entity.order_entity import Order
+
+    code = normalize_code(body.code)
+    if not re.fullmatch(r"\d{6}", code or ""):
+        raise HTTPException(400, "标的代码需为 6 位数字（如 511090 或 511090.SH）")
+    direction = str(body.direction or "").strip().lower()
+    if direction in ("b", "买", "买入", "buy"):
+        direction = "buy"
+    elif direction in ("s", "卖", "卖出", "sell"):
+        direction = "sell"
+    if direction not in ("buy", "sell"):
+        raise HTTPException(400, "方向只能是买入(buy) 或卖出(sell)")
+    try:
+        price = float(body.price)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, "价格必须是数字") from e
+    if not math.isfinite(price) or price <= 0:
+        raise HTTPException(400, "价格必须大于 0")
+    price = round(price, 3)
+    try:
+        volume = int(body.volume)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, "份数必须是整数") from e
+    if volume <= 0:
+        raise HTTPException(400, "份数必须大于 0")
+    if volume % 100 != 0:
+        raise HTTPException(
+            400, "份数须为 100 的整数倍（A股/ETF 委托按手；零股卖出须一次性卖完全部零股）"
+        )
+
+    order_id = (
+        "MANUAL-%s-%s-%s-%s"
+        % (
+            datetime.now().strftime("%Y%m%d-%H%M%S"),
+            code,
+            "B" if direction == "buy" else "S",
+            uuid.uuid4().hex[:4].upper(),
+        )
+    )
+
+    async def _run_quote(job):
+        import asyncio
+
+        from web.backend.action_log import action_log
+        from web.backend.job_scripts._base import _load_env, _new_executor
+
+        with action_log("manual_quote", "手动报价·QMT下单") as log_path:
+            job_store.log(job.id, f"日志文件: {log_path}")
+            head = (
+                "手动报价开始：order_id=%s %s %s x%d 限价 %.3f"
+                % (order_id, code, direction, volume, price)
+            )
+            job_store.log(job.id, head)
+            logger.info(head)
+            _load_env()
+            executor = _new_executor()
+            try:
+                await executor.poll_broker_reports()
+            except Exception:
+                logger.exception("手动报价：轮询券商回报失败，按下单路径继续")
+            order = Order(
+                order_id=order_id,
+                stock_code=code,
+                direction=direction,
+                volume=volume,
+                price_type="limit",
+                price=price,
+                source="manual_quote",
+            )
+            xt_order_id = await executor.submit_order(order)
+            if xt_order_id is None:
+                raise RuntimeError(
+                    "QMT 未受理该委托（可能原因：价格无效/跌停不买/涨停不卖/"
+                    "行情非当天/桥未连接），详见任务日志与后端日志"
+                )
+            # 柜台对本地校验类拒单（可用数量不足/价格超限等）通常在几十毫秒内
+            # 就回推，稍等再 poll 一次，让返回状态和拒单原因尽量反映真实结果。
+            await asyncio.sleep(0.4)
+            try:
+                await executor.poll_broker_reports()
+            except Exception:
+                logger.exception("手动报价：提交后轮询回报失败")
+            doc = await executor.query_order(order_id) or {}
+            order_status = str(doc.get("status") or "pending")
+            final_price = doc.get("price", price)
+            reject_reason = str(doc.get("rejection_reason") or "")
+            side_cn = "买入" if direction == "buy" else "卖出"
+            message = (
+                "已提交 QMT 桥：%s %s x%s 限价 %s，xt_order_id=%s，当前状态=%s"
+                % (code, side_cn, volume, final_price, xt_order_id, order_status)
+            )
+            if reject_reason and order_status in ("rejected", "cancelled"):
+                message += "，原因：%s" % reject_reason[:200]
+            logger.info(message + "（order_id=%s）" % order_id)
+            job_store.log(job.id, message + "（order_id=%s）" % order_id)
+            return {
+                "ok": True,
+                "status": "ok",
+                "message": message,
+                "order_id": order_id,
+                "xt_order_id": xt_order_id,
+                "order_status": order_status,
+                "rejection_reason": reject_reason,
+                "code": code,
+                "direction": direction,
+                "price": final_price,
+                "volume": volume,
+                "log_file": str(log_path),
+            }
+
+    job = await job_store.run(
+        "manual:order:quote",
+        _run_quote,
+        message="手动报价·QMT下单 %s %s x%d @ %.3f" % (code, direction, volume, price),
+        params={
+            "action": "manual_quote", "code": code, "direction": direction,
+            "price": price, "volume": volume,
+        },
+        wait=True,
+    )
+    if job.status != "ok":
+        raise HTTPException(400, job.message or "手动报价下单失败")
+    res = job.result if isinstance(job.result, dict) else {}
+    return {**res, "job_id": job.id, "job_status": job.status}

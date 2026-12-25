@@ -1,0 +1,10 @@
+{
+  "experiment": "s4_rankbuf4",
+  "note": "已持有排名缓冲 2 -> 4（延长持仓段）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "rank_buffer": 4
+    }
+  }
+}

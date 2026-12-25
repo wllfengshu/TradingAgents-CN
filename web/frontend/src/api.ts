@@ -121,6 +121,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
+  manualQuote: (body: { code: string; direction: 'buy' | 'sell'; price: number; volume: number }) =>
+    request<{
+      ok?: boolean
+      status?: string
+      message?: string
+      order_id?: string
+      xt_order_id?: number
+      order_status?: string
+      code?: string
+      direction?: string
+      price?: number
+      volume?: number
+      job_id?: string
+    }>('/api/orders/manual-quote', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   monitorOverview: () => request<MonitorOverview>('/api/monitor/overview'),
   monitorEvents: (kind?: 'ai' | 'wecom') =>
     request<{ items: MonitorEvent[]; source_labels: Record<string, string> }>(

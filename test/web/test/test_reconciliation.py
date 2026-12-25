@@ -308,6 +308,23 @@ def test_save_daily_reconciliation_failure_is_contained(isolated_db):
     assert result["available"] is False and "mongo down" in result["error"]
 
 
+def test_save_daily_reconciliation_rejects_unavailable_actual(isolated_db):
+    """QMT 实盘取数失败时 total_value=0/L1=1 都是伪值，不允许写入权威源。"""
+    bind, _ = isolated_db
+    db = bind(_DB())
+    r1 = daily.save_daily_reconciliation({
+        "trade_date": "2026-12-23", "status": "ok",
+        "shadow_tracking": {"actual_available": False, "actual_error": "QMT 桥不可用", "total_value": 0.0},
+    })
+    assert r1["available"] is False and "QMT 桥不可用" in r1["skipped"]
+    r2 = daily.save_daily_reconciliation({
+        "trade_date": "2026-12-23", "status": "ok",
+        "shadow_tracking": {"total_value": 0.0},
+    })
+    assert r2["available"] is False and "total_value<=0" in r2["skipped"]
+    assert db[daily.DAILY_RECON_COLLECTION].updates == []
+
+
 # ---- 历史查询：倒序 + limit + _id→id -----------------------------------------
 def test_list_reconciliations_is_descending_and_limited():
     db = _DB(daily_reconciliation=[

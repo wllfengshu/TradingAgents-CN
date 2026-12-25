@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.1352736362492475,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1929938702224827,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.4369119293733861,
+    "total_return_gross": 0.5502901236727038,
+    "annualized_return": 0.1352736362492475,
+    "annualized_vol": 0.13569649841248116,
+    "sharpe": 1.0030874971980037,
+    "sortino": 1.2659967979824704,
+    "calmar": 0.7009219313199143,
+    "max_drawdown": -0.1929938702224827,
+    "max_drawdown_duration": 347.0,
+    "downside_vol": 0.10751643383934793,
+    "win_rate": 0.5472222222222223,
+    "profit_loss_ratio": 0.999400301763217,
+    "best_day": 0.033903109691654,
+    "worst_day": -0.04927930149411952,
+    "avg_turnover": 0.07149878840146094,
+    "max_turnover": 0.6265350733279629,
+    "total_cost": 0.07592977905004436
+  },
+  "generated_at": "2026-12-23T12:21:38",
+  "experiment": "t4_rebalance_every2",
+  "experiment_note": "全账户调仓间隔 1 -> 2 交易日",
+  "baseline_version": "1.38.3"
+}

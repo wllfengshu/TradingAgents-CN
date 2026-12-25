@@ -1,0 +1,10 @@
+{
+  "experiment": "c1_gate0",
+  "note": "相对沪深300超额门槛 0.01 -> 0",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_rel_index_gate": 0.0
+    }
+  }
+}

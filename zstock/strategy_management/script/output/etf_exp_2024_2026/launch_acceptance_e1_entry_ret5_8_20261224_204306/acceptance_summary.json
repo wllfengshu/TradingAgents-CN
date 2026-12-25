@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2297928100204154,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11913217256405806,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8057711623560191,
+    "total_return_gross": 1.0018274859859275,
+    "annualized_return": 0.2297928100204154,
+    "annualized_vol": 0.14347624966037797,
+    "sharpe": 1.513956016971724,
+    "sortino": 1.9627823543037028,
+    "calmar": 1.928889611216101,
+    "max_drawdown": -0.11913217256405806,
+    "max_drawdown_duration": 326.0,
+    "downside_vol": 0.11066776252068161,
+    "win_rate": 0.5611111111111111,
+    "profit_loss_ratio": 1.0433177569380885,
+    "best_day": 0.04313938372904502,
+    "worst_day": -0.05671586662693695,
+    "avg_turnover": 0.09357183206692173,
+    "max_turnover": 0.8028522791365736,
+    "total_cost": 0.10305373901571327
+  },
+  "generated_at": "2026-12-24T21:08:07",
+  "experiment": "e1_entry_ret5_8",
+  "experiment_note": "新开仓入场过热闸门：近5日涨幅>8%当日不准新买（已持有不受影响）",
+  "baseline_version": "1.38.3"
+}

@@ -11,7 +11,6 @@ from datetime import datetime, time as time_obj
 from typing import Any, Dict, List, Optional
 
 from ._base import (
-    _CANCEL_SETTLED_STATUSES,
     _rows_from_docs,
     classify_submit,
     confirm_order_cancels,
@@ -184,7 +183,8 @@ def _load_pending_state(day: str) -> List[Dict[str, Any]]:
     """读取当天上一拍遗留的「待撤单确认/待重挂」清单；损坏/不存在返回空。"""
     try:
         data = json.loads(_pending_state_path(day).read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as e:
+        logger.debug("读取待重挂清单失败，按空清单继续: %s", e)
         return []
     if not isinstance(data, list):
         return []
@@ -217,8 +217,8 @@ def _save_pending_state(day: str, items: List[Dict[str, Any]]) -> None:
         if not items:
             try:
                 path.unlink()
-            except OSError:
-                pass
+            except OSError as e:
+                logger.debug("待重挂清单文件不存在，无需删除: %s", e)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -292,7 +292,7 @@ async def run_noon_resubmit_async(
                 "午盘撤挂：另有 %d 笔撤单在途/失败待回执，本轮不重复撤挂 %s",
                 result["cancel_flow_skipped"], flow_stats,
             )
-        logger.info("步骤：14:00 午盘撤挂 — %d 笔未成交委托待撤挂", len(rows))
+        logger.info("14:00 午盘撤挂 — %d 笔未成交委托待撤挂", len(rows))
         seq_start = _next_noon_seq(docs, day)
         if seq_start > 1:
             logger.info("午盘重挂单号从 %04d 起续号（当天最大序号 %04d）", seq_start, seq_start - 1)

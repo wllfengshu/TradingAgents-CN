@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from typing import Any, Dict, List, Optional
 
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from web.backend.deps import get_db
 from zstock.common.utils import db_utils as db_module
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/mongo", tags=["mongo"])
 
 
@@ -29,7 +31,8 @@ def _clean_value(v: Any) -> Any:
     if hasattr(v, "isoformat"):
         try:
             return v.isoformat()
-        except Exception:
+        except Exception as e:
+            logger.debug("isoformat 转换失败，按字符串兜底: %s", e)
             return str(v)
     if isinstance(v, float) and not math.isfinite(v):
         return None
@@ -121,6 +124,15 @@ async def collection_meta(name: str, db=Depends(get_db)):
     return {"name": name, "count": count, "latest_trade_date": latest}
 
 
+def _has_where(obj: Any) -> bool:
+    """拒绝 Mongo $where（会在服务端执行任意 JS），包括嵌套条件。"""
+    if isinstance(obj, dict):
+        return any(str(k) == "$where" or _has_where(v) for k, v in obj.items())
+    if isinstance(obj, list):
+        return any(_has_where(x) for x in obj)
+    return False
+
+
 @router.get("/query")
 async def query_collection(
     collection: str = Query(..., min_length=1),
@@ -142,6 +154,8 @@ async def query_collection(
             extra = json.loads(filter)
             if not isinstance(extra, dict):
                 raise ValueError("filter 须为 JSON 对象")
+            if _has_where(extra):
+                raise ValueError("filter 不允许 $where 表达式")
             query.update(extra)
         except Exception as e:
             raise HTTPException(400, f"filter 无效: {e}") from e

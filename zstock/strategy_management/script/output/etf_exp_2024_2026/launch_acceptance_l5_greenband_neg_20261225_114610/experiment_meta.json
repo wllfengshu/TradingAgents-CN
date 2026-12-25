@@ -1,0 +1,10 @@
+{
+  "experiment": "l5_greenband_neg",
+  "note": "绿灯进入线 0.0 -> -0.01",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "trend_band_green": -0.01
+    }
+  }
+}

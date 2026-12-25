@@ -1,0 +1,10 @@
+{
+  "experiment": "s1_topn5",
+  "note": "最多持有ETF只数 4 -> 5（缓解顶格集中）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "top_n": 5
+    }
+  }
+}

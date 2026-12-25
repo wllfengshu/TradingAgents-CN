@@ -1,0 +1,10 @@
+{
+  "experiment": "t4_rebalance_every2",
+  "note": "全账户调仓间隔 1 -> 2 交易日",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "rebalance_every_days": 2
+    }
+  }
+}

@@ -1,5 +1,6 @@
 """边际贡献/灯控基准对比脚本的纯函数部分：不碰数据库，只验证算法本身。"""
 
+import json
 from types import SimpleNamespace
 
 import pandas as pd
@@ -111,3 +112,168 @@ def test_sleeve_avg_weights_and_pack():
 
 def test_sleeve_avg_weights_empty_log():
     assert _sleeve_avg_weights([]) == {"stock": 0.0, "etf": 0.0, "lowvol": 0.0}
+
+
+@pytest.mark.asyncio
+async def test_apply_variant_patched_callables_execute():
+    """各变体打上的补丁函数被真实调用，验证 no_* / constant / simple_ma 语义。"""
+    import zstock.strategy_management.sleeve_combine as sleeve_combine
+    from zstock.strategy_management.pipeline import StrategyPipeline, _state_for_grade
+    from zstock.strategy_management.strategy_etf import IndustryEtfStrategy
+    from zstock.strategy_management.strategy_low import LowVolatilityStrategy
+    from zstock.strategy_management.script import marginal_contribution as mc
+
+    assert mc._state_for_grade_safe("green") == _state_for_grade("green")
+
+    # no_stock
+    p = _Patcher()
+    try:
+        _apply_variant(p, "no_stock")
+        assert sleeve_combine.cap_stock_budget({"600000": 0.5}, 0.5) == {}
+    finally:
+        p.restore()
+
+    # no_etf
+    p = _Patcher()
+    try:
+        _apply_variant(p, "no_etf")
+        assert await IndustryEtfStrategy.select(object(), protected={"x": 1}) == {}
+    finally:
+        p.restore()
+
+    # no_lowvol
+    p = _Patcher()
+    try:
+        _apply_variant(p, "no_lowvol")
+        assert await LowVolatilityStrategy.select(object()) == {}
+    finally:
+        p.restore()
+
+    # constant_70_30：force_green / equity_budget / combine_by_light
+    p = _Patcher()
+    orig_targets = StrategyPipeline._targets_by_light
+    seen = {}
+
+    async def fake_orig(self, trade_date, *, grade, state, results, **kwargs):
+        seen["grade"] = grade
+        seen["state"] = state
+        return "done"
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(StrategyPipeline, "_targets_by_light", staticmethod(fake_orig))
+    try:
+        _apply_variant(p, "constant_70_30")
+        assert sleeve_combine.equity_budget("red", "weak") == 1.0
+        res = {}
+        assert await StrategyPipeline._targets_by_light(
+            object(), "2024-01-02", grade="red", state="weak", results=res
+        ) == "done"
+        assert seen["grade"] == "green" and res["raw_grade"] == "red"
+        assert sleeve_combine.combine_by_light("red", {}, {}, {"511260": 1.0}) == pytest.approx({"511260": 1.0})
+    finally:
+        p.restore()
+        monkeypatch.undo()
+        assert StrategyPipeline._targets_by_light is orig_targets
+
+    # simple_ma_timing：历史不足回落 raw；充足时按均线判定
+    p = _Patcher()
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(StrategyPipeline, "_targets_by_light", staticmethod(fake_orig))
+    try:
+        _apply_variant(p, "simple_ma_timing")
+        res = {}
+        await StrategyPipeline._targets_by_light(
+            object(), "2024-01-02", grade="yellow", state="flat",
+            results=res, index_closes=[1.0] * 10,
+        )
+        assert seen["grade"] == "yellow" and res["raw_grade"] == "yellow"
+        res = {}
+        await StrategyPipeline._targets_by_light(
+            object(), "2024-01-02", grade="red", state="weak",
+            results=res, index_closes=[10.0] * 199 + [11.0],
+        )
+        assert seen["grade"] == "green" and res["raw_grade"] == "red"
+    finally:
+        p.restore()
+        monkeypatch.undo()
+
+
+@pytest.mark.asyncio
+async def test_main_async_runs_variants_and_writes_reports(monkeypatch, tmp_path):
+    """main_async 全链路：init/close DB、loader、逐变体运行、summary.json/md 落盘。"""
+    import zstock.common.utils.db_utils as db_utils
+    from zstock.strategy_management.script import marginal_contribution as mc
+    from zstock.strategy_management.script.backtester import Backtester
+
+    events = []
+
+    class _DB:
+        async def init_mongodb(self):
+            events.append("init")
+
+        async def close_zstock_database(self):
+            events.append("close")
+
+    monkeypatch.setattr(db_utils, "db_manager", _DB())
+    monkeypatch.setattr(db_utils, "close_zstock_database", _DB().close_zstock_database)
+
+    class _FakeBacktester:
+        def __init__(self, fee_rate=None, etf_fee_rate=None, initial_capital=0):
+            self._ohlcv_full = {("2024-01-02", "600000"): {"close": 10.0}}
+
+        async def run_real_data(self, **kwargs):
+            events.append("load")
+
+        async def run(self, **kwargs):
+            events.append(kwargs["strategy_config"])
+            return SimpleNamespace(
+                metrics={
+                    "total_return": 0.1, "annualized_return": 0.05, "annualized_vol": 0.1,
+                    "sharpe": 0.5, "max_drawdown": -0.2, "avg_turnover": 0.05,
+                    "total_cost": 0.01, "win_rate": 0.55,
+                },
+                daily_returns=pd.Series([0.01, -0.01]),
+                holdings_log=[
+                    {"holdings": [{"code": "600000", "weight": 0.3}, {"code": "511260", "weight": 0.7}]}
+                ],
+            )
+
+    monkeypatch.setattr("zstock.strategy_management.script.backtester.Backtester", _FakeBacktester)
+    monkeypatch.setattr(
+        "zstock.strategy_management.script.backtester.make_ohlcv_provider_from_dict",
+        lambda d: ("provider", d),
+    )
+    monkeypatch.setattr(mc, "OUT_ROOT", tmp_path)
+
+    out = await mc.main_async("2024-01-02", "2024-01-05", ["baseline", "no_stock"], 0.001, 0.0005)
+    assert events[0] == "init" and events[-1] == "close" and "load" in events
+    assert (out / "summary.json").is_file()
+    assert (out / "summary.md").is_file()
+    rows = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert [r["variant"] for r in rows] == ["baseline", "no_stock"]
+    assert "+0.000" in (out / "summary.md").read_text(encoding="utf-8")
+
+
+def test_main_parses_args_and_runs(monkeypatch):
+    import zstock.strategy_management.script.marginal_contribution as mc
+
+    seen = {}
+
+    async def fake_main_async(start, end, variants, fee, etf_fee):
+        seen.update(start=start, end=end, variants=variants, fee=fee, etf_fee=etf_fee)
+        return tmp_path_stub()
+
+    def tmp_path_stub():
+        return "OUT"
+
+    monkeypatch.setattr(mc, "main_async", fake_main_async)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["marginal_contribution", "--start", "2024-01-01", "--end", "2024-02-01",
+         "--fee", "0.001", "--etf-fee", "0.0002", "--variants", "baseline, no_stock"],
+    )
+    assert mc.main() == 0
+    assert seen == {
+        "start": "2024-01-01", "end": "2024-02-01",
+        "variants": ["baseline", "no_stock"], "fee": 0.001, "etf_fee": 0.0002,
+    }

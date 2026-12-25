@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import List
@@ -12,6 +13,7 @@ from web.backend.job_persist import _jsonable
 from web.backend.job_store import job_store
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 # 夜跑日志：新路径 logs/；兼容旧 output/nightly/
@@ -228,7 +230,8 @@ def _job_to_dict(j) -> dict:
 async def list_jobs(limit: int = 100):
     # 内存优先，再与 Mongo 合并（重启后仍能看见历史）
     live = {j.id for j in job_store.list(limit=500)}
-    mem = {_job_to_dict(j)["id"]: _job_to_dict(j) for j in job_store.list(limit=limit)}
+    mem_rows = [_job_to_dict(j) for j in job_store.list(limit=limit)]
+    mem = {row["id"]: row for row in mem_rows}
     try:
         await job_persist.ensure_job_indexes()
         for row in await job_persist.list_jobs(limit=limit):
@@ -249,14 +252,14 @@ async def list_jobs(limit: int = 100):
                     await job_persist.mark_job_error(
                         mid, message="服务已重启，原进程中的任务已中断"
                     )
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("幽灵任务 %s 落库失败（页面仍标记中断）: %s", mid, e)
             if mid not in mem or (row.get("finished_at") and not mem[mid].get("finished_at")):
                 mem[mid] = row
             elif mid in mem and row.get("result") and not mem[mid].get("result"):
                 mem[mid]["result"] = row["result"]
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("合并 Mongo 历史任务失败，仅返回内存中的任务: %s", e)
     rows = sorted(mem.values(), key=lambda x: x.get("created_at") or "", reverse=True)
     return {"items": _jsonable(rows[:limit])}
 
@@ -487,7 +490,8 @@ def _tail_trading_logs(log_name: str, n: int = 100) -> List[str]:
             # tail n 行，早先失败运行（如桥未启动的 WinError 10061）会混进
             # 刚跑成功的日志里，误让人以为当前任务也失败。
             out = _last_run_lines(lines)[-n:]
-        except Exception:
+        except Exception as e:
+            logger.warning("读取 %s 日志文件 %s 失败: %s", log_name, candidates[-1].name, e)
             out = []
     return out
 
@@ -589,6 +593,132 @@ def _make_trading_routes(key: str):
                 "message": "已提交立即执行（见下方执行结果）",
                 "accepted": True,
                 "job_id": job.id,
+            }
+        if key == "intraday" and action == "clear_orders":
+            import asyncio
+
+            from web.backend.job_scripts.intraday_0930 import clear_today_generated_orders
+
+            async def _run_clear(job):
+                from web.backend.action_log import action_log
+
+                with action_log(
+                    "intraday_clear_orders", "盘中任务·清空当天已生成的订单"
+                ) as log_path:
+                    job_store.log(job.id, f"日志文件: {log_path}")
+                    job_store.log(job.id, "清空当天已生成的订单开始")
+                    logger.info("清空当天已生成的订单开始")
+                    res = await asyncio.to_thread(clear_today_generated_orders)
+                    summary = (
+                        "清空结束 trade_date=%s 删除订单=%s 笔 删除调仓回执=%s 条 守卫已重置=%s"
+                        % (
+                            res.get("trade_date"), res.get("orders_removed", 0),
+                            res.get("receipts_removed", 0), res.get("guards_reset"),
+                        )
+                    )
+                    logger.info(summary)
+                    job_store.log(job.id, summary)
+                    return {**res, "log_file": str(log_path)}
+
+            # 同步等待执行完再返回结果，同时把这次操作记进「异步任务」列表。
+            job = await job_store.run(
+                "manual:intraday:clear_orders",
+                _run_clear,
+                message="盘中任务·清空当天已生成的订单",
+                params={"action": "intraday", "op": "clear_orders"},
+                wait=True,
+            )
+            if job.status != "ok":
+                raise HTTPException(400, job.message or "清空订单失败")
+            res = job.result if isinstance(job.result, dict) else {}
+            return {
+                **res,
+                "job_id": job.id,
+                "message": (
+                    f"已清空 {res.get('trade_date')} 生成的订单 "
+                    f"{res.get('orders_removed', 0)} 笔、调仓回执 "
+                    f"{res.get('receipts_removed', 0)} 条，并重置当日任务守卫"
+                ),
+            }
+        if key == "intraday" and action == "regenerate_orders":
+            import asyncio
+
+            from web.backend.job_scripts import intraday_0930
+
+            # 先按当前时段判定报价方式；休市时段直接拒绝（不建后台任务）
+            try:
+                pricing_plan = intraday_0930.regenerate_pricing_plan()
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+            try:
+                existing = await asyncio.to_thread(
+                    intraday_0930.count_generated_orders_today
+                )
+            except Exception as e:
+                raise HTTPException(400, str(e)) from e
+            if existing:
+                raise HTTPException(
+                    400,
+                    f"当天已存在 {existing} 笔订单，请先点击「清空当天已生成的订单」再重新生成",
+                )
+            if sched.running:
+                return {**sched.status(), "message": f"{cn}已在执行中", "accepted": False}
+
+            async def _run_regen(job):
+                from web.backend.action_log import action_log
+
+                with action_log(
+                    "intraday_regenerate_orders", "盘中任务·重新生成订单并提交"
+                ) as log_path:
+                    job_store.log(job.id, f"日志文件: {log_path}")
+                    head = (
+                        "盘中任务·重新生成订单并提交开始（时段=%s，%s，%s）"
+                        % (
+                            pricing_plan["session"],
+                            "集合竞价宽价" if pricing_plan["auction_wide_price"] else "现价限价",
+                            pricing_plan["price_note"],
+                        )
+                    )
+                    job_store.log(job.id, head)
+                    logger.info(head)
+                    res = await intraday_0930.regenerate_today_orders_async()
+                    summary = (
+                        "重新生成订单并提交结束 status=%s 生成=%s 提交=%s 推迟=%s error=%s"
+                        % (
+                            res.get("status"), res.get("orders_generated"),
+                            res.get("orders_submitted"), res.get("orders_deferred"),
+                            res.get("error"),
+                        )
+                    )
+                    logger.info(summary)
+                    job_store.log(job.id, summary)
+                    res = dict(res)
+                    res["log_file"] = str(log_path)
+                    if res.get("status") != "ok":
+                        raise RuntimeError(str(res.get("error") or "重新生成订单失败")[:300])
+                    return res
+
+            # 不占用/改动调度器状态（与 manual_task_runs 同一原则）：定时拍与
+            # 重新生成靠 intraday_0930._RUN_LOCK 串行，不能把 last_status 写成
+            # running 再由 release_claim 收口成「异常退出」。
+            job = await job_store.run(
+                "manual:intraday:regenerate_orders",
+                _run_regen,
+                message="盘中任务·重新生成订单并提交",
+                isolated=True,
+                params={
+                    "action": "intraday", "op": "regenerate_orders",
+                    "session": pricing_plan["session"],
+                    "auction_wide_price": pricing_plan["auction_wide_price"],
+                    "buy_cap_at_open": pricing_plan["buy_cap_at_open"],
+                },
+            )
+            return {
+                **sched.status(),
+                "ok": True,
+                "accepted": True,
+                "job_id": job.id,
+                "message": "已提交重新生成订单并提交（见下方执行结果）",
             }
         if action == "enable":
             if body.time:

@@ -134,7 +134,11 @@ def industry_targets(
     exclude: Optional[Iterable[str]] = None,
     protected: Optional[Iterable[str]] = None,
 ) -> Dict[str, float]:
-    """行业 ETF 池子的动量权重。选不出或权重没用满都不额外补仓，原样返回。
+    """行业 ETF 池子的选码结果 + 内部相对权重（合计 1，波动倒数加权）。
+
+    2026-12-23 分层收敛：本函数只负责"选哪些标的、彼此相对权重是多少"；
+    单只上限由外层合成层施加，开仓与整体缩仓由外层"灯 + 波动率刹车"决定。
+    选不出就返回空字典，不额外补仓。
 
     exclude：今天硬性排除的代码（比如刚触发止损），当天完全不参与排序，也不
     会被 held 的排名容忍带carry住——和"已持有但排名下滑"是两种不同的退出，
@@ -150,11 +154,9 @@ def industry_targets(
     protected 判断里。
     """
     from zstock.strategy_management.market_book import (
-        cap_weights,
         end_i,
         is_ready,
         pick_codes,
-        portfolio_vol,
         resolve_book_cfg,
         trailing_chunk,
     )
@@ -169,17 +171,11 @@ def industry_targets(
     vol_window = int(cfg["vol_window"])
     top_n = int(cfg["top_n"])
     rank_buffer = int(cfg["rank_buffer"])
-    max_weight = float(cfg["max_weight"])
-    vol_target = float(cfg["vol_target"])
     rel_gate = float(cfg.get("industry_rel_index_gate", 0.0) or 0.0)
+    # 2026-12-24 实验：新开仓入场过热上限（近 5 日涨幅超过该值→当日不准新买）。
+    # 只拦"新开仓"，已持有（held）不看这个阈值；0 表示关闭。
+    entry_max_ret5 = float(cfg.get("industry_entry_max_ret5", 0) or 0.0)
     exit_confirm_days = int(cfg.get("industry_exit_confirm_days", 0) or 0)
-    min_pos = int(cfg.get("industry_min_positive_mom", 0) or 0)
-    # 2026-12-12 修复：`cfg` 来自 resolve_book_cfg，缺失的键早就被填成默认值
-    # 0.30 了——这里的 `or 0.30` 只会在显式配成 0.0（比如想完全关掉"行业
-    # 动量不足就收窄仓位"这条规则）时把它悄悄改回 0.30，和配置意图相反。
-    # 去掉 `or`。同一行其余几个 `or` 的默认值本身就是 0，不受这个问题影响，
-    # 不用动。
-    narrow_cap = float(cfg.get("industry_narrow_max_weight", 0.30))
     exit_ma20 = bool(cfg.get("industry_exit_below_ma20", False))
     ma20_window = int(cfg.get("gold_ma_short", 20) or 20)
     ma20_confirm = int(cfg.get("industry_exit_below_ma20_confirm_days", 2) or 0)
@@ -229,7 +225,6 @@ def industry_targets(
         return {}
     ranked: List[tuple[float, str]] = []
     exit_grace_set: set[str] = set()
-    positive_n = 0
     for code in industry_etfs:
         series = closes.get(code) or []
         i = end_i(closes, code)
@@ -248,13 +243,17 @@ def industry_targets(
             continue
         etf_ret = EtfFactors.etf_mom(series, i, mom_window)
         mom_positive = etf_ret is not None and etf_ret > 0
-        if mom_positive:
-            positive_n += 1
         rel = EtfFactors.etf_rel_strength(series, index_series, i, index_i, mom_window)
         # gate 本身永远用纯动量判断，不受 rank_score_mode 影响——这条准入
         # 条件（动量>0 且跑赢指数）是现有风控，combo 排名分只决定"通过之后
         # 谁排前面"，不改变"谁能通过"。
         mom_rel_ok = mom_positive and rel is not None and rel >= rel_gate
+        if mom_rel_ok and entry_max_ret5 > 0 and code not in held_set:
+            # 入场过热：近 5 日涨幅超过上限的新候选当日不新买（不是卖出信号，
+            # 只是"今天不追"）；算不出 ret5 时不放行，与门槛口径一致。
+            r5 = EtfFactors.etf_mom(series, i, 5)
+            if r5 is None or r5 > entry_max_ret5:
+                mom_rel_ok = False
         if not mom_rel_ok:
             # 动量转负或跑输指数：新候选当天直接淘汰；已经持有的给
             # exit_confirm_days 天确认期，要连续失败满这个天数才真退出，避免
@@ -316,38 +315,30 @@ def industry_targets(
 
     kept: List[str] = []
     vols: List[float] = []
-    series_ret: List[List[float]] = []
     for code in chosen:
         i = end_i(closes, code)
         prices = trailing_chunk(closes[code], i, vol_window + 1)
         if prices is None:
             continue
-        rets = [prices[k] / prices[k - 1] - 1.0 for k in range(1, len(prices))]
         vol = EtfFactors.etf_vol(closes[code], i, vol_window)
         if vol is None or vol <= 1e-6:
             continue
         kept.append(code)
         vols.append(vol)
-        series_ret.append(rets)
     if not kept:
         return {}
+    # 2026-12-23 分层收敛：子策略只做标的选择与内部相对权重（波动倒数）。
+    # 单只上限由外层 fit_industry_beside_stocks(per_code_cap=max_weight) 唯一施加；
+    # 开仓与整体缩仓由外层"灯 + 波动率刹车"唯一决定。
+    # 已删除的子策略内部仓位逻辑：vol_target（组合波动缩仓）、
+    # industry_min_positive_mom / industry_narrow_max_weight（广度收缩）、
+    # 以及此处重复的 cap_weights 单只封顶。
     inv = [1.0 / vol for vol in vols]
     total = sum(inv)
-    raw = cap_weights(
-        {code: weight / total for code, weight in zip(kept, inv)}, max_weight
-    )
-    port = portfolio_vol(series_ret, [raw[code] for code in kept])
-    scale = vol_target / port if port > vol_target else 1.0
-    targets: Dict[str, float] = {}
-    used = 0.0
-    for code in kept:
-        targets[code] = raw[code] * scale
-        used += targets[code]
-    if min_pos > 0 and positive_n < min_pos and used > narrow_cap:
-        shrink = narrow_cap / used
-        for code in list(targets):
-            targets[code] *= shrink
-    return {code: weight for code, weight in targets.items() if weight > 1e-8}
+    targets = {
+        code: weight / total for code, weight in zip(kept, inv) if weight / total > 1e-8
+    }
+    return targets
 
 
 def resolve_min_hold_days(params=None) -> int:

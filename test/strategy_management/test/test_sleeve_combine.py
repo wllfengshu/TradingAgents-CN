@@ -1,5 +1,7 @@
 """灯色合成：股票、行业 ETF、低波和当前持仓。"""
 
+import pytest
+
 from zstock.strategy_management.sleeve_combine import (
     cap_stock_budget,
     combine_by_light,
@@ -219,4 +221,136 @@ def test_industry_per_code_cap_matches_legacy_post_cap():
     assert set(new) == set(legacy)
     for code in new:
         assert abs(new[code] - legacy[code]) < 1e-8
+
+
+def test_cross_sleeve_blocked_normalizes_and_drops_empty():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    blocked = sc.cross_sleeve_blocked({"512880": 0.4, "": 0.1}, ["600000", ""])
+    assert blocked == {"512880", "600000"}
+
+
+def test_etf_sector_map_and_theme_key():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    params = {"book_regime": {"industry_etf_sectors": {"512999": ["自定义行业"]}}}
+    mapping = sc.etf_sector_map(params)
+    assert mapping["512999"] == {"自定义行业"}
+    assert sc.theme_key("SW2自定义行业", mapping) == "512999"
+    assert sc.theme_key("SW2证券") == "512880"
+    assert sc.theme_key("不存在的行业") == ""
+    # names 为字符串时逐字符展开；为标量无法迭代时 TypeError 跳过
+    assert sc.etf_sector_map({"book_regime": {"industry_etf_sectors": {"512998": "bad"}}})["512998"] == {"b", "a", "d"}
+    assert "512997" not in sc.etf_sector_map({"book_regime": {"industry_etf_sectors": {"512997": 123}}})
+
+
+def test_fit_industry_edge_branches():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    sc._warned_unmapped.clear()
+    assert sc.fit_industry_beside_stocks({"512880": 0.5}, {}, {}, {}, "bad") == {}
+    partial_map = {k: v for k, v in sc._ETF_SW2.items() if k != "512880"}
+    assert sc.fit_industry_beside_stocks({"512880": 0.5}, {}, {}, {}, 0.3, etf_sw2=partial_map) == {"512880": 0.3}
+    assert "512880" in sc._warned_unmapped
+    # 再次调用不再重复告警
+    assert sc.fit_industry_beside_stocks({"512880": 0.5}, {}, {}, {}, 0.3, etf_sw2=partial_map) == {"512880": 0.3}
+    # refill=False 时按未屏蔽比例缩放；比例极小时 allowed<=1e-12 直接放弃
+    assert sc.fit_industry_beside_stocks(
+        {"512480": 0.5, "512880": 0.5},
+        {"600000": 0.5},
+        {"600000": "SW2元件"},
+        {},
+        0.3,
+        refill=False,
+    ) == {"512880": 0.15}
+    assert sc.fit_industry_beside_stocks(
+        {"512480": 1e10, "512880": 1e-6},
+        {"600000": 0.5},
+        {"600000": "SW2元件"},
+        {},
+        0.3,
+        refill=False,
+    ) == {}
+    # per_code_cap 非数值时忽略封顶
+    out = sc.fit_industry_beside_stocks(
+        {"512880": 1.0}, {}, {}, {}, 0.5, per_code_cap="bad"
+    )
+    assert out["512880"] == 0.5
+
+
+def test_inverse_vol_weights_edge_branches():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    assert sc.inverse_vol_weights({}, {}, 0.5) == {}
+    # 负波动率导致 inv<=0 时跳出循环
+    assert sc.inverse_vol_weights({"600000": 0.3}, {"600000": -0.1}, 0.0) == {}
+    # cap 生效：3 只合计 0.9、单只上限 0.25，先各封顶 0.25 再分配剩余
+    out = sc.inverse_vol_weights(
+        {"600000": 0.3, "600001": 0.3, "600002": 0.3},
+        {"600000": 0.01, "600001": 0.01, "600002": 0.01},
+        0.25,
+    )
+    assert sum(out.values()) == pytest.approx(0.75)
+    assert max(out.values()) == pytest.approx(0.25)
+    assert len(out) == 3
+
+
+def test_risk_gate_helpers_and_unknown_values():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    assert sc.resolve_risk_gate("unknown", "old_style_arg", extra=1) == sc.RISK_GATE_STOCK_NO_NEW
+    assert sc.risk_gate_display_grade("closed") == "red"
+    assert sc.risk_gate_display_grade("stock_no_new") == "yellow"
+    assert sc.risk_gate_display_grade("open") == "green"
+    assert sc.combine_grade_for_gate("closed") == "red"
+    assert sc.combine_grade_for_gate("open") == "green"
+    assert sc.macro_risk_cap("closed", {"cap": 0.5}) == 0.0
+    assert sc.macro_risk_cap("open", {"cap": 0.5}) == 1.0
+    table = {"light": {"green": 1.0, "yellow": 0.5, "red": 0.0}, "style": {"momentum": 1.0, "neutral": 0.7}}
+    assert sc.equity_budget("bad_light", "momentum", table) == pytest.approx(0.5)
+    assert sc.equity_budget("green", "bad_style", table) == pytest.approx(0.7)
+
+
+def test_cap_stock_budget_and_risk_scale_edge_branches():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    assert sc.cap_stock_budget({"600000": 0.2}, "bad") == {"600000": 0.2}
+    assert sc.cap_stock_budget({"600000": 0.2}, 0.0) == {}
+    assert sc.risk_scale_for_drawdown("bad", 0.2) == 1.0
+    assert sc.risk_scale_for_drawdown(-0.1, 0.0) == 1.0
+    assert sc.risk_scale_for_drawdown(-0.02, 0.2) == 1.0
+    assert sc.risk_scale_for_drawdown(-0.2, 0.2) == 0.0
+    assert sc.risk_scale_for_drawdown(-0.15, 0.2) == pytest.approx(0.5)
+    assert sc.risk_scale_for_drawdown(-0.1, 0.1, 0.05) == 0.0
+    assert sc.risk_scale_for_drawdown(-0.11, 0.1, 0.1) == 0.0
+
+
+def test_apply_drawdown_brake_and_lock_same_day_buys_edges():
+    from zstock.strategy_management import sleeve_combine as sc
+
+    weights = {"600000": 0.4, "512880": 0.2, "511260": 0.4}
+    low_vol = {"511260": 1.0}
+    assert sc.apply_drawdown_brake(weights, low_vol, "bad") == weights
+    assert sc.apply_drawdown_brake(weights, low_vol, 1.5) == weights
+    out = sc.apply_drawdown_brake(weights, low_vol, 0.5, stocks_only=True)
+    assert out["600000"] == pytest.approx(0.2)
+    assert out["512880"] == pytest.approx(0.2)
+    assert out["511260"] == pytest.approx(0.6)
+    assert sum(out.values()) == pytest.approx(1.0)
+
+    # total <= 1 时原样返回
+    assert sc.lock_same_day_buys({"600000": 0.2}, {"600000": 0.3}) == {"600000": 0.3}
+    # flex_sum <= 1e-8 时按总权重等比缩小
+    locked_out = sc.lock_same_day_buys({"600000": 0.8}, {"600000": 0.8, "600001": 0.5})
+    assert sum(locked_out.values()) == pytest.approx(1.0)
+    assert locked_out["600000"] == pytest.approx(0.8 / 1.3)
+    assert locked_out["600001"] == pytest.approx(0.5 / 1.3)
+
+
+def test_clean_skips_non_numeric_weights():
+    from zstock.strategy_management.sleeve_combine import _clean, _fit, _fill
+
+    assert _clean({"600000": "bad", "": 0.5, "600001": 0.3}) == {"600001": 0.3}
+    assert _fit({"600000": 0.3}, 0.0) == {}
+    assert _fill({"600000": 0.3}, 0.0) == {}
 

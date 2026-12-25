@@ -75,6 +75,8 @@ def infer_batch(order_id: str, now_iso: str = "") -> str:
         return "盘中风控卖出"
     if oid.startswith("TAIL-"):
         return "盘尾避险"
+    if oid.startswith("MANUAL-"):
+        return "手动报价"
     if re.match(r"^\d{8}-", oid):
         try:
             hh, mm = str(now_iso)[11:16].split(":")

@@ -172,13 +172,6 @@ def test_get_book_regime_config_keeps_explicit_zero_low_vol_weights(strategy_par
     assert cfg2["low_vol_bond30_weight"] == pytest.approx(0.35)
 
 
-def test_get_book_regime_config_keeps_explicit_zero_industry_narrow_max_weight(strategy_params):
-    params = json.loads(json.dumps(strategy_params))
-    params["book_regime"]["industry_narrow_max_weight"] = 0.0
-    cfg = sc.get_book_regime_config(params)
-    assert cfg["industry_narrow_max_weight"] == 0.0
-
-
 def test_package_exports():
     import zstock.common as common
 

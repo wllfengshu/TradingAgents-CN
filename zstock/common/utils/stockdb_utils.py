@@ -927,3 +927,104 @@ def _empty_flow() -> pd.DataFrame:
         "code", "trade_date", "main_net", "xl_net", "l_net", "m_net", "s_net",
         "main_net_pct", "xl_net_pct", "main_net_ratio", "xl_net_ratio",
     ])
+
+
+# stockdb 本地服务（D:\stockdb\stockdb.exe）监听 127.0.0.1:7899；
+# 与「数据更新.exe」是两回事：前者提供行情查询服务，后者负责拉取增量数据。
+# 服务被关掉时，即使数据更新成功，日线/资金流同步也会全部连不上 7899。
+_STOCKDB_SERVICE_EXE = os.environ.get(
+    "STOCKDB_SERVICE_EXE", os.path.join(_DEFAULT_STOCKDB_DIR, "stockdb.exe")
+)
+_STOCKDB_SERVICE_PORT = int(os.environ.get("STOCKDB_SERVICE_PORT", "7899"))
+
+
+def stockdb_service_alive(
+    host: str = "127.0.0.1",
+    port: int = _STOCKDB_SERVICE_PORT,
+    timeout: float = 1.0,
+) -> bool:
+    """TCP 探测本地 stockdb 服务端口是否已监听（不依赖 SDK 初始化）。"""
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _stockdb_service_process_running() -> bool:
+    """Windows 下检查是否已有 stockdb.exe 进程，避免重复启动抢 7899。"""
+    if os.name != "nt":
+        return False
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq stockdb.exe"],
+            capture_output=True,
+            timeout=15,
+        )
+    except Exception as e:
+        logger.debug("tasklist 检查 stockdb.exe 失败: %s", e)
+        return False
+    # tasklist 在中文 Windows 输出 OEM/GBK，按字节匹配 ASCII 进程名，避免解码报错
+    return b"stockdb.exe" in ((r.stdout or b"") + (r.stderr or b"")).lower()
+
+
+def ensure_stockdb_service(
+    *,
+    exe_path: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = _STOCKDB_SERVICE_PORT,
+    wait_seconds: float = 30.0,
+    poll_seconds: float = 0.5,
+) -> Dict[str, Any]:
+    """确保 stockdb.exe 本地服务已启动并监听 7899；已在跑则幂等跳过。
+
+    工作目录必须是 D:\\stockdb（否则读不到 stockdb.conf / data）；用
+    DETACHED_PROCESS 后台启动，父进程退出不影响服务。超时或 exe 缺失时
+    抛 StockDbError，由调用方按对应步骤记入 failed_steps。
+    """
+    exe = exe_path or _STOCKDB_SERVICE_EXE
+    if stockdb_service_alive(host, port):
+        return {"ok": True, "started": False, "alive": True, "exe": exe, "port": port}
+    if not os.path.isfile(exe):
+        raise StockDbError(f"stockdb 服务程序不存在: {exe}")
+
+    already = _stockdb_service_process_running()
+    if not already:
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        try:
+            proc = subprocess.Popen(
+                [exe],
+                cwd=os.path.dirname(exe),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=True,
+            )
+        except Exception as e:
+            raise StockDbError(f"启动 stockdb 服务失败: {exe}: {e}") from e
+        logger.info("已启动 stockdb 服务 pid=%s exe=%s", proc.pid, exe)
+    else:
+        logger.info("stockdb.exe 进程已存在，等待 %s:%s 就绪", host, port)
+
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        if stockdb_service_alive(host, port, timeout=0.5):
+            return {
+                "ok": True,
+                "started": not already,
+                "alive": True,
+                "exe": exe,
+                "port": port,
+            }
+        if time.monotonic() >= deadline:
+            raise StockDbError(
+                f"stockdb.exe 启动后在 {wait_seconds:.0f}s 内未监听 {host}:{port}（exe={exe}）"
+            )
+        time.sleep(max(0.05, poll_seconds))

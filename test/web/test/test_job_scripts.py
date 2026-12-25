@@ -21,6 +21,25 @@ SCRIPTS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _no_real_stockdb_service(monkeypatch):
+    """盘后/夜跑不再真的拉起本机 stockdb.exe，也不与真实服务抢 pipeline.lock。"""
+    import contextlib
+    import zstock.common.utils.stockdb_utils as su
+    import zstock.data_management.script.nightly_pipeline_lock as lock_mod
+
+    monkeypatch.setattr(
+        su, "ensure_stockdb_service",
+        lambda **kw: {"ok": True, "started": False, "alive": True, "exe": "stub", "port": 7899},
+    )
+
+    @contextlib.contextmanager
+    def _free_lock():
+        yield True
+
+    monkeypatch.setattr(lock_mod, "nightly_pipeline_locked", _free_lock)
+
+
 class FakeBrokerOrders:
     """券商侧 query_stock_orders 桩（9:30 委托核对用）。"""
 
@@ -251,6 +270,13 @@ def test_intraday_logic_lives_in_web_only():
     import web.backend.job_scripts.intraday_backtest  # noqa: F401
     import web.backend.job_scripts.intraday_grid  # noqa: F401
     # zstock 侧所有日内模块都已删除，order_management 不再 re-export IntradayBook。
+    # find_spec 在父包已删除时会抛 ModuleNotFoundError 而不是返回 None，需一并视作「不存在」。
+    def _module_exists(name: str) -> bool:
+        try:
+            return importlib.util.find_spec(name) is not None
+        except ModuleNotFoundError:
+            return False
+
     for mod in (
         "zstock.common.intraday_book",
         "zstock.order_management.intraday",
@@ -258,7 +284,7 @@ def test_intraday_logic_lives_in_web_only():
         "zstock.strategy_management.script.intraday_backtest",
         "zstock.strategy_management.script.intraday_grid",
     ):
-        assert importlib.util.find_spec(mod) is None, mod
+        assert not _module_exists(mod), mod
     import zstock.order_management as om
 
     assert not hasattr(om, "IntradayBook")
@@ -2839,9 +2865,15 @@ async def test_run_morning_auction_async_delegates_with_flags(monkeypatch):
 
     captured = {}
 
-    async def _fake_run(day, *, executor, poll_reports, submit_to_broker):
-        captured.update(day=day, executor=executor, poll_reports=poll_reports,
-                        submit_to_broker=submit_to_broker)
+    async def _fake_run(
+        day, *, executor, poll_reports, submit_to_broker,
+        push_wecom=True, auction_wide_price=None, buy_cap_at_open=False,
+    ):
+        captured.update(
+            day=day, executor=executor, poll_reports=poll_reports,
+            submit_to_broker=submit_to_broker, push_wecom=push_wecom,
+            auction_wide_price=auction_wide_price, buy_cap_at_open=buy_cap_at_open,
+        )
         return {"status": "ok"}
 
     monkeypatch.setattr(m0927, "_run_async", _fake_run)
@@ -2850,8 +2882,11 @@ async def test_run_morning_auction_async_delegates_with_flags(monkeypatch):
         "2026-12-17", executor=ex, submit_to_broker=False
     )
     assert out == {"status": "ok"}
-    assert captured == {"day": "2026-12-17", "executor": ex,
-                        "poll_reports": False, "submit_to_broker": False}
+    assert captured == {
+        "day": "2026-12-17", "executor": ex,
+        "poll_reports": False, "submit_to_broker": False,
+        "push_wecom": True, "auction_wide_price": None, "buy_cap_at_open": False,
+    }
 
 
 @pytest.mark.asyncio
@@ -3558,7 +3593,11 @@ async def test_tick_tail_error_message_and_no_guard(monkeypatch):
     )
     r = await intraday._run_async(now=datetime(2026, 12, 18, 14, 55))
     assert intraday._guards.tail_hedge_day == ""  # error 不收口（当日已无下拍）
-    assert r["message"] == "盘尾避险失败：买国债失败"
+    assert "盘尾避险失败：买国债失败" in r["message"]
+    assert "失败 1 步" in r["message"]
+    assert len(r["failed_steps"]) == 1
+    assert r["failed_steps"][0]["step"] == "14:55"
+    assert "买国债失败" in r["failed_steps"][0]["reason"]
     assert "14:55 盘尾避险：status=error" in ctx.reports[0][2]
     assert "错误：买国债失败" in ctx.reports[0][2]
 
@@ -4758,7 +4797,8 @@ async def test_nightly_execute_finalizes_state_before_alert_io(tmp_path, monkeyp
     assert sched._exec_done_event.is_set()
     saved = json.loads(state.read_text(encoding="utf-8"))
     assert saved["last_status"] == "error"
-    assert saved["last_message"] == "步骤失败"
+    assert "步骤失败" in saved["last_message"]
+    assert "失败 1 步" in saved["last_message"]
 
 
 def test_postmarket_sync_stockdb_data_reuses_nightly_update(monkeypatch):
@@ -4843,7 +4883,7 @@ def test_nightly_sync_wrappers_use_isolated_mongo_session():
 
 
 def test_postmarket_runs_stockdb_sync_as_last_step(tmp_path, monkeypatch, caplog):
-    """18:00 盘后复盘最后一个动作是同步 stockdb；失败只记 ERROR 与状态栏。"""
+    """18:00 盘后复盘最后一个动作是同步 stockdb；失败要记进 failed_steps 并把最终状态标 error。"""
     pm = _load("postmarket_1800")
     monkeypatch.setattr(pm, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
@@ -4870,7 +4910,268 @@ def test_postmarket_runs_stockdb_sync_as_last_step(tmp_path, monkeypatch, caplog
     with caplog.at_level("INFO"):
         result = pm._run_collected(datetime(2026, 12, 22, 18, 0), use_llm=False, push=False)
     assert calls == ["2026-12-22"]
-    assert result["status"] == "ok"
+    assert result["status"] == "error"
     assert "stockdb 同步失败" in result["message"]
-    assert "第六步开始：stockdb 数据同步" in caplog.text
-    assert caplog.text.index("第五步开始：日结对账落库 reconciliation") < caplog.text.index("第六步开始：stockdb 数据同步")
+    assert len(result["failed_steps"]) == 1
+    assert result["failed_steps"][0]["step"] == "第七步"
+    assert "sync failed" in result["failed_steps"][0]["reason"]
+    assert "失败 1 步" in result["error"]
+    assert "第七步开始：stockdb 数据同步" in caplog.text
+    assert caplog.text.index("第六步开始：启动 stockdb 本地服务") < caplog.text.index("第七步开始：stockdb 数据同步")
+
+
+def test_postmarket_any_step_failure_marks_error_with_step_reason(tmp_path, monkeypatch):
+    """任一步失败最终都记 error，并留下失败步骤与原因；不依赖失败的后续步骤继续。"""
+    pm = _load("postmarket_1800")
+    monkeypatch.setattr("web.backend.job_scripts._base.OUTPUT_ROOT", tmp_path / "output")
+    monkeypatch.setattr(pm, "OUTPUT_DIR", tmp_path / "output/postmarket")
+    monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
+    monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {})
+    monkeypatch.setattr(pm, "collect_today_orders", lambda day=None: {
+        "available": True, "total": 0, "by_status": {}, "by_direction": {}, "bond_bought": 0,
+    })
+    monkeypatch.setattr(pm, "collect_shadow_snapshot", lambda day=None: {
+        "available": True, "trade_date": "2026-12-23", "holdings": [], "error": None,
+    })
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_system_health",
+                        lambda **kw: {"available": True, "web_backend_errors": {"available": True, "lines": []},
+                                      "qmt_bridge": {"available": True, "events": []}})
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_news",
+                        lambda **kw: {"available": True, "items": []})
+    monkeypatch.setattr(pm, "_load_config", lambda: {"risk_alert_threshold": "medium",
+        "news_limit": 20, "log_lookback_hours": 12})
+    monkeypatch.setattr(pm, "sync_stockdb_data", lambda day=None: {"ok": True})
+
+    # 让 _actual_portfolio_weights 返回 QMT 桥不可用，但其余采集正常。
+    monkeypatch.setattr("web.backend.daily_trading_summary._actual_portfolio_weights",
+                        lambda day: {"available": False, "weights": {}, "cash": 0.0,
+                                     "total_value": 0.0,
+                                     "error": "QMT 桥不可用（QMTUtil.connect() 返回 False）"})
+    import unittest.mock as mock
+    import web.backend.daily_reconciliation as daily_mod
+    import web.backend.order_reconciliation as order_mod
+    import web.backend.shadow_rebalance as shadow_mod
+    save_recon = mock.Mock(return_value={"available": True, "trade_date": "2026-12-23"})
+    recon_orders = mock.Mock(return_value={"available": True, "total": 0})
+    monkeypatch.setattr(daily_mod, "save_daily_reconciliation", save_recon)
+    monkeypatch.setattr(order_mod, "reconcile_today_orders", recon_orders)
+    monkeypatch.setattr(shadow_mod, "reconcile_shadow_rebalance",
+                        mock.Mock(return_value={"available": True}))
+
+    result = pm._run_collected(datetime(2026, 12, 23, 18, 0), use_llm=False, push=False)
+    assert result["status"] == "error"
+    assert "失败 1 步" in result["error"]
+    assert len(result["failed_steps"]) == 1
+    assert result["failed_steps"][0]["step"] == "第五步"
+    assert "QMT 桥不可用" in result["failed_steps"][0]["reason"]
+    # 实盘取数失败阻断组合级对账落库，但不依赖实盘账户的订单回写照常执行
+    assert recon_orders.call_count == 1
+    assert save_recon.call_count == 0
+    assert "实盘账户取数失败" in result["reconciliation_skipped"]
+    day = datetime(2026, 12, 23, 18, 0).strftime("%Y-%m-%d")
+    md = (tmp_path / "output/postmarket" / f"{day}.md").read_text(encoding="utf-8")
+    assert "失败步骤（1 步）" in md and "QMT 桥不可用" in md
+
+
+# ---------- 四个定时任务：同一失败原则 / 同一收口做法 ----------
+def test_four_schedulers_all_share_failed_steps_contract():
+    """四个常驻定时任务的 _execute 都走公共 apply_scheduled_result，并以 failed_steps 收口。"""
+    import inspect
+
+    base = _load("_base")
+    for name in ("premarket_0800", "intraday_0930", "postmarket_1800", "nightly_2000"):
+        sched = _load(name).scheduler
+        src = inspect.getsource(type(sched)._execute)
+        assert "apply_scheduled_result" in src, name
+        assert sched.state_path.is_file(), name
+        base.apply_scheduled_result(sched, {
+            "status": "ok",
+            "failed_steps": [{"step": "第一步", "name": "采集", "reason": "桥不可用"}],
+        })
+        assert sched.last_status == "error"
+        assert "失败 1 步：第一步 采集：桥不可用" == sched.last_message
+
+
+@pytest.mark.asyncio
+async def test_premarket_scheduler_status_uses_shared_failed_steps(tmp_path, monkeypatch):
+    """盘前体检执行体输出 failed_steps 时，状态栏直接复用统一文案。"""
+    from web.backend.job_scripts import premarket_0800
+
+    sched = premarket_0800.scheduler
+    monkeypatch.setattr(sched, "state_path", tmp_path / "state.json")
+    monkeypatch.setattr(sched, "state_dir", tmp_path)
+    monkeypatch.setattr("zstock.common.logging_setup.attach_file_log",
+                        lambda name: tmp_path / f"{name}.log")
+    monkeypatch.setattr(sched, "_executor", lambda: {
+        "analysis": {"risk_level": "high"}, "pushed": True,
+        "failed_steps": [
+            {"step": "第三步", "name": "规则验证失败", "reason": "QMT HTTP 桥 ping: connect False"},
+            {"step": "第四步", "name": "AI 分析", "reason": "HTTP 403"},
+        ],
+        "status": "error", "error": "失败 2 步",
+    })
+    await sched._execute()
+    assert sched.last_status == "error"
+    assert "失败 2 步" in sched.last_message
+    assert "QMT HTTP 桥 ping" in sched.last_message and "HTTP 403" in sched.last_message
+
+
+def test_premarket_review_records_failed_steps_in_result_and_report(tmp_path, monkeypatch):
+    """盘前体检的规则/AI/推送失败都写入 failed_steps 与本地报告。"""
+    from zstock.monitor_management.script import premarket_review as pr
+    import zstock.monitor_management.llm_client as llm_client
+    import zstock.monitor_management.wecom_sender as wecom_sender
+
+    monkeypatch.setattr(pr, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(pr, "_load_config", lambda: {"news_limit": 20})
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_target_positions",
+                        lambda **kw: {"available": True, "trade_date": "2026-12-23", "holdings": []})
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_system_health",
+                        lambda **kw: {"available": True, "nightly_log_errors": {}})
+    monkeypatch.setattr("zstock.monitor_management.collectors.collect_news",
+                        lambda **kw: {"available": False, "error": "快讯超时"})
+
+    async def _rules(*a, **kw):
+        return {"checks": [{"status": "fail", "name": "qmt_ping",
+                            "detail": "connect 返回 False"}]}
+
+    monkeypatch.setattr("zstock.monitor_management.premarket_rules.evaluate_premarket_rules", _rules)
+    monkeypatch.setattr(llm_client, "analyze",
+                        lambda *a, **k: (_ for _ in ()).throw(llm_client.LLMUnavailable("无额度")))
+    monkeypatch.setattr(wecom_sender, "send_markdown",
+                        lambda content: (_ for _ in ()).throw(wecom_sender.WeComUnavailable("推送失败")))
+
+    from datetime import datetime
+
+    # 固定执行时刻，避免按当前系统日期生成报告文件导致测试跨天失效
+    result = pr._run_collected(
+        pr._load_config(), datetime(2026, 12, 23, 8, 0), use_llm=True, push=True
+    )
+    assert result["status"] == "error"
+    steps = [(i["step"], i["name"]) for i in result["failed_steps"]]
+    assert ("第四步", "收集数据·财经快讯") in steps
+    assert ("第三步", "规则验证失败") in steps
+    assert ("第四步", "AI 分析") in steps
+    assert any("企微推送" in name for _, name in steps)
+    assert "失败 4 步" in result["error"]
+    md = (tmp_path / "2026-12-23.md").read_text(encoding="utf-8")
+    assert "## 失败步骤（4 步）" in md and "快讯超时" in md and "无额度" in md
+
+
+def test_intraday_finalize_collects_all_failed_steps():
+    """盘中各子步骤失败统一进 failed_steps，含 14:55 无后续拍次的 partial。"""
+    intraday = _load("intraday_0930")
+    result = {
+        "morning_auction": {"status": "error", "error": "竞价报单拒单"},
+        "morning_broker_check": {"status": "error", "error": "查询券商委托失败"},
+        "morning_deferred_buys": {"status": "unresolved", "error": "补发未收口"},
+        "noon_resubmit": {"status": "error", "error": "撤单未确认"},
+        "tail_hedge": {"status": "error", "error": "买国债失败"},
+    }
+    intraday._finalize_intraday_status(result, now=datetime(2026, 12, 23, 14, 55))
+    assert result["status"] == "error"
+    assert [i["step"] for i in result["failed_steps"]] == [
+        "9:15", "9:30", "9:25/9:30", "14:00", "14:55",
+    ]
+    assert "失败 5 步" in result["error"]
+    assert "买国债失败" in result["message"]
+
+    # 14:55 最后一拍仍 partial 也按失败收口，并保留「已无后续拍次」原因
+    partial = {"noon_resubmit": {"status": "partial", "error": "撤单未确认"}}
+    intraday._finalize_intraday_status(partial, now=datetime(2026, 12, 23, 14, 55))
+    assert partial["status"] == "error"
+    assert "已无后续拍次" in partial["error"]
+    assert len(partial["failed_steps"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_key,shadow_should_run", [
+    ("lhb", True),
+    ("ohlcv", False),
+])
+async def test_nightly_pipeline_records_failed_steps_and_dependency_gating(
+    monkeypatch, fail_key, shadow_should_run
+):
+    """夜跑辅助步骤失败继续跑影子账；关键步骤失败阻断影子账；总体都记 error。"""
+    import contextlib
+    import unittest.mock as mock
+    from zstock.data_management.script import nightly_pipeline as np
+
+    @contextlib.contextmanager
+    def _no_external_lock():
+        yield True
+
+    monkeypatch.setattr(
+        "zstock.data_management.script.nightly_pipeline_lock.nightly_pipeline_locked",
+        _no_external_lock,
+    )
+
+    async def _ok(*a, **kw):
+        return {"ok": True}
+
+    async def _ok_int(*a, **kw):
+        return 1
+
+    monkeypatch.setattr(np, "_run_stockdb_update", _ok)
+    monkeypatch.setattr(np, "_run_ohlcv_sync", _ok)
+    monkeypatch.setattr(np, "_run_capital_flow_sync", _ok_int)
+    monkeypatch.setattr(np, "_run_lhb_sync", _ok)
+    monkeypatch.setattr(np, "_run_precompute", _ok)
+    shadow = mock.AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(np, "_run_shadow", shadow)
+    monkeypatch.setattr("zstock.data_management.script.audit_db_completeness.quick_completeness_check",
+                        _ok)
+    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager.close_connections", _ok)
+
+    async def _boom(*a, **kw):
+        raise RuntimeError(f"{fail_key} 崩了")
+
+    monkeypatch.setattr(np, "_run_lhb_sync" if fail_key == "lhb" else "_run_ohlcv_sync", _boom)
+
+    args = np._parse_args(["--skip-data-update"])
+    code = await np.run_nightly(args)
+    assert code == 1
+    assert args.errors and f"{fail_key}: {fail_key} 崩了" in args.errors
+    assert len(args.failed_steps) == 1
+    item = args.failed_steps[0]
+    assert fail_key in item["reason"]
+    assert item["step"] == ("第五步" if fail_key == "lhb" else "第三步")
+    assert shadow.call_count == (1 if shadow_should_run else 0)
+
+
+@pytest.mark.asyncio
+async def test_nightly_scheduler_status_uses_failed_steps(tmp_path, monkeypatch):
+    """夜跑调度状态栏复用统一 failed_steps 文案（步骤 + 原因）。"""
+    from web.backend.job_scripts import nightly_2000
+
+    state = tmp_path / "scheduler_state.json"
+    monkeypatch.setattr(nightly_2000, "NIGHTLY_STATE_PATH", state)
+    monkeypatch.setattr(nightly_2000.NightlyScheduler, "_other_process_running",
+                        staticmethod(lambda: False))
+    monkeypatch.setattr("zstock.common.logging_setup.attach_file_log",
+                        lambda name: tmp_path / f"{name}.log")
+    (tmp_path / "nightly_pipeline.log").write_text("每晚流水线开始\n摘要: {}\n", encoding="utf-8")
+
+    class _Args:
+        errors = ["ohlcv: 批次 3 失败"]
+        failed_steps = [{"step": "第三步", "name": "同步日线 OHLCV（stockdb → Mongo）", "reason": "批次 3 失败"}]
+
+    async def _fake_run_nightly(args):
+        args.errors = _Args.errors
+        args.failed_steps = _Args.failed_steps
+        return 1
+
+    monkeypatch.setattr("zstock.data_management.script.nightly_pipeline._parse_args",
+                        lambda argv: _Args())
+    monkeypatch.setattr("zstock.data_management.script.nightly_pipeline.run_nightly",
+                        _fake_run_nightly)
+    import zstock.monitor_management.alerts as alerts_mod
+    monkeypatch.setattr(alerts_mod, "send_alert_async", lambda content: asyncio.sleep(0))
+    monkeypatch.setattr(alerts_mod, "flush_current", lambda: asyncio.sleep(0))
+
+    sched = nightly_2000.NightlyScheduler()
+    await sched._execute(claimed=True)
+    assert sched.last_status == "error"
+    assert sched.last_message == "失败 1 步：第三步 同步日线 OHLCV（stockdb → Mongo）：批次 3 失败"
+    md = (tmp_path / "output/nightly" / f"{datetime.now().strftime('%Y-%m-%d')}.md").read_text(encoding="utf-8")
+    assert "## 失败步骤（1 步）" in md and "批次 3 失败" in md

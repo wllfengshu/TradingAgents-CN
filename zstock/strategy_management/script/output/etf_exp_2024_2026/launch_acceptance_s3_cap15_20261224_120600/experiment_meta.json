@@ -1,0 +1,10 @@
+{
+  "experiment": "s3_cap15",
+  "note": "单只ETF全账户上限 0.20 -> 0.15",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "max_weight": 0.15
+    }
+  }
+}

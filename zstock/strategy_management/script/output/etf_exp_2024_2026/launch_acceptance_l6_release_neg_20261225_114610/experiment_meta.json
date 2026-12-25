@@ -1,0 +1,10 @@
+{
+  "experiment": "l6_release_neg",
+  "note": "绿灯灭灯线 0.0 -> -0.02",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "trend_release": -0.02
+    }
+  }
+}

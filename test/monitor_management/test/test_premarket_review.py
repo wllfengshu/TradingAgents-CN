@@ -314,19 +314,20 @@ def test_run_logs_every_step_payload(tmp_path, monkeypatch, caplog):
     with caplog.at_level("INFO", logger="zstock.monitor_management.script.premarket_review"):
         pr.run()
 
-    # 步骤1：采集到的原始数据（目标 code、快讯标题都要出现）
-    assert "步骤1 收集数据·调仓目标 targets" in caplog.text
+    # 第一步～第五步：严格按中文步号连续打印，且原始数据都要留痕
+    assert "第一步开始：收集数据·调仓目标" in caplog.text
     assert "511090" in caplog.text
-    assert "步骤1 收集数据·财经快讯 news" in caplog.text
+    assert "第二步开始：收集数据·系统状况" in caplog.text
+    assert "第三步开始：规则引擎评估" in caplog.text
+    assert "第四步开始：收集财经快讯并交给 AI" in caplog.text
+    assert "财经快讯 news" in caplog.text
     assert "测试快讯" in caplog.text
-    # 步骤2：给 AI 的 prompt 原文（build_prompt 里的章节标题）
-    assert "步骤2 给AI的数据 prompt" in caplog.text
+    assert "给 AI 的数据 prompt" in caplog.text
     assert "当天影子账调仓目标" in caplog.text
-    # 步骤3：AI 返回的数据（summary 字段名与值）
-    assert "步骤3 AI返回的数据 analysis" in caplog.text
+    assert "AI 返回的数据 analysis" in caplog.text
     assert "AI摘要" in caplog.text
-    # 步骤4：给企微推送的数据（消息正文）
-    assert "步骤4 给企微推送的数据 message" in caplog.text
+    assert "第五步开始：企微推送" in caplog.text
+    assert "给企微推送的数据 message" in caplog.text
     assert "盘前体检" in caplog.text
 
 

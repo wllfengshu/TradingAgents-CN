@@ -18,14 +18,15 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 from ._base import (
     PREMARKET_STATE_PATH,
+    StepFailures,
     JobScheduler,
-    _next_weekday,
     _now,
     _parse_hhmm,
+    apply_scheduled_result,
     run_standalone,
     write_task_report,
 )
@@ -79,8 +80,37 @@ def run() -> Dict[str, Any]:
     return result
 
 
+def _premarket_failures(result: Dict[str, Any]) -> StepFailures:
+    """把盘前体检结果归一为统一失败明细。
+
+    正常路径由 premarket_review._run_collected 直接给出 failed_steps；这里兼容
+    直接注入的旧结构（rules / analysis / llm_skip_reason），保证无论哪条入口
+    走都按同一套「哪一步、什么原因」收口。
+    """
+    failures = StepFailures()
+    if not isinstance(result, dict):
+        return failures
+    items = result.get("failed_steps")
+    if items:
+        failures.extend(items)
+        return failures
+
+    from zstock.monitor_management.premarket_rules import failed_validation_checks
+
+    for check in failed_validation_checks(result.get("rules")):
+        check_name = str(check.get("name") or check.get("id") or "检查项")
+        failures.add("第三步", "规则验证失败",
+                     f"{check_name}: {check.get('detail') or '未通过'}", log=False)
+    analysis = result.get("analysis") or {}
+    skip_reason = str(result.get("llm_skip_reason") or "").strip()
+    if not analysis and skip_reason != "--no-llm":
+        failures.add("第四步", "AI 分析",
+                     skip_reason or "AI 未返回分析结论", log=False)
+    return failures
+
+
 class PremarketScheduler(JobScheduler):
-    """盘前体检调度器：run() 返回体检报告而非 status 字段，单独解释执行结果。"""
+    """盘前体检调度器：通过公共 StepFailures 统一解释执行结果。"""
 
     def __init__(self) -> None:
         hour, minute = _default_hhmm()
@@ -124,47 +154,27 @@ class PremarketScheduler(JobScheduler):
             self._exec_future = fut
             result = await asyncio.shield(fut)
             self._exec_future = None
-            analysis = result.get("analysis") or {}
-            rules = result.get("rules") or {}
-            risk = analysis.get("risk_level")
-            pushed = result.get("pushed")
-            skip_reason = str(result.get("llm_skip_reason") or "").strip()
-            from zstock.monitor_management.premarket_rules import failed_validation_checks
-
-            failed_checks = failed_validation_checks(rules)
-            if failed_checks:
-                brief = "；".join(
-                    f"{c.get('name')}: {c.get('detail')}" for c in failed_checks[:4]
-                )[:220]
-                self.last_status = "error"
-                self.last_message = (
-                    f"规则验证失败({len(failed_checks)}): {brief} "
-                    f"risk_level={risk} pushed={pushed}"
+            failures = _premarket_failures(result)
+            if failures.has_failures:
+                # 执行体已有 failed_steps 时沿用，不重复拼接到 message；
+                # 旧结构补出来的失败明细同样写回 result 并走统一收口。
+                apply_scheduled_result(
+                    self,
+                    failures.finalize(dict(result)) if not result.get("failed_steps") else result,
                 )
-                logger.error(
-                    "盘前体检规则验证未通过（含 QMT 等硬项），状态记 error: %s",
-                    brief,
-                )
-            # premarket_review.run() 会把 AI 不可用（额度耗尽/超时/未配 key/
-            # 返回空对象）catch 住，走降级告警后"正常返回"。若仍一律记 ok，
-            # 就会出现日志里是 ERROR/降级、页面却显示 ok 的误导。
-            # 显式 --no-llm（skip_reason == "--no-llm"）是主动跳过，不算失败；
-            # 其余"AI 没给出结论"的情况都记为 error，并带上原因。
-            elif not analysis and skip_reason != "--no-llm":
-                reason = skip_reason or "AI 未返回分析结论"
-                self.last_status = "error"
-                self.last_message = f"AI分析不可用（降级）: {reason[:150]} pushed={pushed}"
-                logger.error("盘前体检 AI 分析不可用，状态记 error: %s", reason)
             else:
-                self.last_status = "ok"
-                self.last_message = f"完成 risk_level={risk} pushed={pushed}"
+                analysis = result.get("analysis") or {}
+                apply_scheduled_result(self, {
+                    **result,
+                    "status": "ok",
+                    "message": f"完成 risk_level={analysis.get('risk_level')} "
+                               f"pushed={result.get('pushed')}",
+                })
         except asyncio.CancelledError:
-            self.last_status = "error"
-            self.last_message = "任务被取消（调度关闭）"
+            apply_scheduled_result(self, "任务被取消（调度关闭）")
             raise
         except Exception as e:
-            self.last_status = "error"
-            self.last_message = str(e)[:240]
+            apply_scheduled_result(self, e)
             logger.exception("盘前体检执行失败")
         finally:
             logger.info("盘前体检执行结束 status=%s message=%s",

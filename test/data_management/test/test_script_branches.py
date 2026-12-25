@@ -12,6 +12,29 @@ from test.data_management.test.conftest import FakeMongoDB
 from zstock.data_management.query_service import COL_CAPITAL_FLOW, PERIOD_L2_DAILY
 
 
+@pytest.fixture(autouse=True)
+def _no_real_stockdb_service(monkeypatch):
+    """本模块直接调 np.run_nightly：隔离本机 stockdb.exe 与真实 pipeline.lock。
+
+    用模块级局部夹具而非 conftest，避免污染 test/common/test/test_stockdb_utils.py
+    里对真实 ensure_stockdb_service 的测试。
+    """
+    import contextlib
+    import zstock.common.utils.stockdb_utils as su
+    import zstock.data_management.script.nightly_pipeline_lock as lock_mod
+
+    monkeypatch.setattr(
+        su, "ensure_stockdb_service",
+        lambda **kw: {"ok": True, "started": False, "alive": True, "exe": "stub", "port": 7899},
+    )
+
+    @contextlib.contextmanager
+    def _free_lock():
+        yield True
+
+    monkeypatch.setattr(lock_mod, "nightly_pipeline_locked", _free_lock)
+
+
 @pytest.mark.asyncio
 async def test_nightly_pipeline_step_failures(monkeypatch, tmp_path):
     from zstock.data_management.script import nightly_pipeline as np

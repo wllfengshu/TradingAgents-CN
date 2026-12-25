@@ -1,0 +1,10 @@
+{
+  "experiment": "t3_mom40",
+  "note": "ETF动量窗口 20 -> 40",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "mom_window": 40
+    }
+  }
+}

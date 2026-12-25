@@ -24,11 +24,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ._base import (
     NIGHTLY_STATE_PATH,
+    StepFailures,
     _STOP_WAIT_SECONDS,
     JobScheduler,
-    _next_weekday,
     _now,
     _parse_hhmm,
+    apply_scheduled_result,
     default_hhmm,
     run_async_with_isolated_db,
     run_standalone,
@@ -85,7 +86,8 @@ class NightlyScheduler(JobScheduler):
             )
 
             holder = active_lock_holder()
-        except Exception:
+        except Exception as e:
+            logger.debug("检查夜跑锁持有者失败，按未持有处理: %s", e)
             return False
         return bool(holder and holder != os.getpid())
 
@@ -262,7 +264,7 @@ class NightlyScheduler(JobScheduler):
                     self.cn_name,
                 )
 
-    def _write_report(self) -> None:
+    def _write_report(self, failed_steps: Optional[List[Dict[str, Any]]] = None) -> None:
         """与其余 6 个任务同一做法：把本次夜跑流水线日志落成最近一份报告。
 
         夜跑没有独立 md 产物，历来靠 logs/nightly_pipeline/<日期>.log 摘要；
@@ -294,7 +296,7 @@ class NightlyScheduler(JobScheduler):
                 "",
                 f"── {path.name} ──",
                 *body,
-            ]) + "\n"
+            ] + StepFailures.report_lines(failed_steps)) + "\n"
             out = write_task_report("nightly", day, text)
             if out:
                 logger.info("夜跑任务报告已写入 %s", out)
@@ -337,19 +339,36 @@ class NightlyScheduler(JobScheduler):
                 logger.info("夜跑开始执行 at=%s", self.last_run)
                 args = _parse_args([])
                 code = await run_nightly(args)
-                self.last_status = "ok" if code == 0 else "error"
-                if code == 0:
-                    self.last_message = "完成"
-                else:
-                    detail = "；".join(getattr(args, "errors", None) or [])
-                    self.last_message = detail or f"退出码 {code}"
+                # 统一口径：流水线把每步失败写进 args.failed_steps（兼容旧 args.errors），
+                # 由 apply_scheduled_result 收口 status/状态栏文案，与另三个任务一致。
+                failures = StepFailures()
+                items = getattr(args, "failed_steps", None)
+                if items:
+                    failures.extend(items)
+                elif code != 0:
+                    legacy = getattr(args, "errors", None) or []
+                    if legacy:
+                        failures.from_strings("执行", legacy)
+                    else:
+                        failures.add("执行", "夜跑流水线", f"退出码 {code}", log=False)
+                result = {
+                    "status": "ok" if code == 0 else "error",
+                    "message": "完成" if code == 0 else None,
+                    "failed_steps": list(failures.items),
+                }
+                apply_scheduled_result(self, failures.finalize(result))
+                failed_steps = list(failures.items)
             except asyncio.CancelledError:
-                self.last_status = "error"
-                self.last_message = "任务被取消（调度关闭）"
+                failures = StepFailures()
+                failures.add("执行", self.cn_name, "任务被取消（调度关闭）", log=False)
+                failed_steps = failures.items
+                apply_scheduled_result(self, "任务被取消（调度关闭）")
                 raise
             except Exception as e:
-                self.last_status = "error"
-                self.last_message = str(e)[:240]
+                failures = StepFailures()
+                failures.add("执行", self.cn_name, e, log=False)
+                failed_steps = failures.items
+                apply_scheduled_result(self, e)
                 logger.exception("夜跑执行失败")
             finally:
                 # 先做本地收口（state 落盘 / running=False / 唤醒 stop），再做
@@ -358,7 +377,7 @@ class NightlyScheduler(JobScheduler):
                     # 结束日志在 reset 前打，保证落进本任务文件。
                     logger.info("夜跑执行结束 status=%s exit=%s message=%s",
                                 self.last_status, code, self.last_message)
-                    self._write_report()
+                    self._write_report(failed_steps)
                 finally:
                     reset_active_log_script(script_token)
                     self.running = False

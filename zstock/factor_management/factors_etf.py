@@ -210,3 +210,52 @@ class EtfFactors:
         if base is None or last is None or base <= 0 or last <= 0:
             return None
         return last / base - 1.0
+
+    @staticmethod
+    @factor(
+        FactorSpec(
+            field="etf_mom_skip1w",
+            name_en="etf_mom_skip1w",
+            name_cn="ETF跳周动量",
+            definition="close[i-5] / close[i-5-window] − 1（N 日动量整体前移 5 个交易日，"
+            "跳过最近一周，规避短期反转污染）",
+            inputs=("series", "i", "window"),
+            outputs=("float",),
+            layer="etf",
+            default_polarity="positive",
+            catalog=False,
+        )
+    )
+    def etf_mom_skip1w(
+        series: Sequence[float], i: int, window: int, skip: int = 5
+    ) -> Optional[float]:
+        """跳过最近 skip 个交易日的 N 日动量（默认 skip=5，即跳过最近一周）。
+
+        2026-12-24：2024 ETF 腿根因诊断显示，2024 新入选标的入场前 20 日涨幅
+        均值 +9.27%（2025 +5.42%、2026 +6.10%）、入场后 1/3/5/10 日全负；把
+        20 日动量拆成「前段 t-20→t-5」与「最近 5 日 t-5→t」后，最近 5 日与未来
+        收益的符号三年翻转（不能作连续因子），前段系数三年为正。本因子是经典
+        skip-week momentum 的日频版：保留完整 N 日窗口，只整体前移 skip 天，
+        把最近一周排除在排序分之外（默认 t-25→t-5）。
+
+        与 etf_mom_skip（formation=60/120 的长周期跳过版）同族但窗口不同，专门
+        给行业 ETF 20 日轮动排序使用；只改变排序分，不改变 gate。
+
+        2026-12-24 回测结论（2024-01-02~2026-12-22，720 交易日，_run_one 临时
+        实验 v1_mom_skip）：年化 20.27%/最大回撤 -14.37%，对照基线 20.71%/
+        -14.49%；分年 2024 +2.20%（ETF 腿 -5.73%）、2025 +26.50%、2026
+        +31.06%，三年全面略差于基线（+2.44%/-5.51%、+26.67%、+31.94%）。
+        排序分不采用，配置已回滚 momentum；因子定义保留仅作留痕（与 etf_mom_skip
+        同例），不代表推荐使用。
+        """
+        if window <= 0 or skip < 0 or i < 0 or i >= len(series):
+            return None
+        j = i - skip
+        base_i = j - window
+        if base_i < 0:
+            return None
+        base = series[base_i]
+        last = series[j]
+        if base is None or last is None or base <= 0 or last <= 0:
+            return None
+        return float(last) / float(base) - 1.0

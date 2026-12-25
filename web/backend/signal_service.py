@@ -298,49 +298,42 @@ class StrategySignalService:
         prefer_precomputed: bool = True,
     ) -> Dict[str, Any]:
         """读当天影子账目标 → OrderManagementPipeline（与 09:15 早盘同一数据源）。"""
-        from zstock.common.logging_setup import attach_file_log
+        from web.backend.action_log import action_log
 
-        # 2026-12-10 新增：之前这条链路的日志只进 web_backend.log（单进程
-        # 一份，和夜跑/盘前体检等其它日志混在一起），Job 面板里"日志 N 条"
-        # 还受 API 返回条数上限约束，不是随时能查到的完整记录。这里额外
-        # 挂一份 logs/order_execute/<日期>.log，和其它脚本按天分文件夹的
-        # 约定一致（见 zstock/common/logging_setup.py），给这个"按钮"一份
-        # 独立、完整、按天归档的记录。
-        log_path = attach_file_log("order_execute")
-        # 这行本身也进 job.logs（JobLogHandler 会捕获 root logger 的 INFO+），
-        # 所以即使后面失败、没能走到下面 return 那行，用户也能在 Job 面板的
-        # 日志区看到完整路径，不是只有成功时才看得到。
-        logger.info("日志文件: %s", log_path)
-        logger.info(
-            "execute_orders 开始 trade_date=%s（目标来自影子账，非在线重算）",
-            trade_date,
-        )
-        try:
-            from web.backend.job_scripts._base import (
-                SHADOW_LIVE_SUBMIT_STRATEGY,
-                pipeline_for_shadow_live_submit,
+        # 统一走 action_log：logs/order_execute/<日期>.log，一天一个文件；
+        # active script 隔离，日志只写本脚本文件，不串进其它任务日志。
+        with action_log("order_execute", "立即下单（今日目标仓）") as log_path:
+            logger.info("日志文件: %s", log_path)
+            logger.info(
+                "execute_orders 开始 trade_date=%s（目标来自影子账，非在线重算）",
+                trade_date,
             )
+            try:
+                from web.backend.job_scripts._base import (
+                    SHADOW_LIVE_SUBMIT_STRATEGY,
+                    pipeline_for_shadow_live_submit,
+                )
 
-            holdings, payload = await self._targets_from_shadow_snapshot(trade_date)
-            pipe = pipeline_for_shadow_live_submit()
-            execution = await pipe.execute_full_pipeline(
-                target_positions=holdings,
-                trade_date=str(trade_date or "").strip()[:10],
-                strategy=SHADOW_LIVE_SUBMIT_STRATEGY,
+                holdings, payload = await self._targets_from_shadow_snapshot(trade_date)
+                pipe = pipeline_for_shadow_live_submit()
+                execution = await pipe.execute_full_pipeline(
+                    target_positions=holdings,
+                    trade_date=str(trade_date or "").strip()[:10],
+                    strategy=SHADOW_LIVE_SUBMIT_STRATEGY,
+                )
+            except Exception:
+                logger.error(
+                    "execute_orders 失败 trade_date=%s", trade_date,
+                    exc_info=True,
+                )
+                raise
+            logger.info(
+                "execute_orders 结束 trade_date=%s status=%s",
+                trade_date, (execution or {}).get("status"),
             )
-        except Exception:
-            logger.error(
-                "execute_orders 失败 trade_date=%s", trade_date,
-                exc_info=True,
-            )
-            raise
-        logger.info(
-            "execute_orders 结束 trade_date=%s status=%s",
-            trade_date, (execution or {}).get("status"),
-        )
-        # log_file 带完整路径回传给前端：面板里只展示最近 100 行，完整记录
-        # 要让用户能直接在本机打开这份文件看。
-        return {"signals": payload, "execution": execution, "log_file": str(log_path)}
+            # log_file 带完整路径回传给前端：面板里只展示最近 100 行，完整记录
+            # 要让用户能直接在本机打开这份文件看。
+            return {"signals": payload, "execution": execution, "log_file": str(log_path)}
 
     async def validate_consistency(
         self,
@@ -426,8 +419,8 @@ class StrategySignalService:
             if "position_scale" in signals_df.columns:
                 try:
                     scale = float(signals_df["position_scale"].iloc[0])
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as e:
+                    logger.debug("position_scale 非数值，沿用 attrs 中的值: %s", e)
         buy_count = len(StrategySignalService._filter_buy(signals_df))
         return {
             "trade_date": trade_date,

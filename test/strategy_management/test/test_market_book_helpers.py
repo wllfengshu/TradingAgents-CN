@@ -105,9 +105,9 @@ def test_industry_and_defense_edge(tmp_path):
     w = industry_targets(closes, held=[INDUSTRY_ETFS[0]])
     assert INDUSTRY_ETFS[0] in w
     assert w[INDUSTRY_ETFS[0]] > 0
-    # 2026-12-10 起 industry_targets 不再把没用满的权重塞给国债——没选满的部分
-    # 原样留空，交给调用方（combine_by_light）填低波，所以这里权重和 < 1。
-    assert sum(w.values()) < 1.0 - 1e-6
+    # 2026-12-23 分层收敛：industry_targets 返回内部相对权重，归一到 1；
+    # 预算/上限/缩仓由外层统一决定。
+    assert abs(sum(w.values()) - 1.0) < 1e-6
 
     # 指数历史远长于 ETF 时，不得把全部行业 ETF 踢掉退化成空仓
     closes_long_idx = dict(closes)
@@ -119,13 +119,17 @@ def test_industry_and_defense_edge(tmp_path):
 
 def test_industry_exit_needs_two_consecutive_failing_days():
     """已持有的 ETF 动量/相对强度不达标：1 天在确认期内（继续持有），
-    连续 2 天（industry_exit_confirm_days 的生产默认值）才真退出。"""
+    连续 2 天（industry_exit_confirm_days=2）才真退出。
+
+    生产配置自 2026-12-21 起为 1 天（连续失败满 1 日即退出），本用例显式
+    传 2 天来验证"连续 N 天确认"机制本身，不依赖生产默认值。"""
     flat = [100.0] * 100
     other_codes = {
         c: list(flat)
         for c in INDUSTRY_ETFS
         if c != "512480"
     }
+    params = {"book_regime": {"industry_exit_confirm_days": 2}}
 
     series = [100.0]
     for _ in range(84):
@@ -134,17 +138,17 @@ def test_industry_exit_needs_two_consecutive_failing_days():
     # 场景一：最近只有 1 天动量转负（急跌一下）→ 还在确认期内，继续持有
     one_day_fail = series + [series[-1] * 0.80]
     closes_1 = {"512480": one_day_fail, mb.INDEX_CODE: list(flat), **other_codes}
-    w1 = industry_targets(closes_1, held=["512480"])
+    w1 = industry_targets(closes_1, held=["512480"], params=params)
     assert "512480" in w1
 
     # 场景二：连续 2 天动量转负（急跌后又跌）→ 确认退出
     two_day_fail = one_day_fail + [one_day_fail[-1] * 0.995]
     closes_2 = {"512480": two_day_fail, mb.INDEX_CODE: list(flat), **other_codes}
-    w2 = industry_targets(closes_2, held=["512480"])
+    w2 = industry_targets(closes_2, held=["512480"], params=params)
     assert "512480" not in w2
 
     # 新候选（没有持有）没有这个确认期：当天不达标直接淘汰，哪怕只失败 1 天
-    w3 = industry_targets(closes_1, held=[])
+    w3 = industry_targets(closes_1, held=[], params=params)
     assert "512480" not in w3
 
 

@@ -25,9 +25,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from zstock.common import job_context
 from zstock.common.job_context import (
     JobLogHandler,
-    check_job_aborted,
     get_current_job_id,
 )
+
+# re-export：兼容 web 侧既有调用（真正实现在 zstock.common.job_context）
+check_job_aborted = job_context.check_job_aborted
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,9 @@ class Job:
 class JobStore:
     def __init__(self) -> None:
         self._jobs: Dict[str, Job] = {}
+        # 显式持有后台任务引用：asyncio.create_task 的返回值若不被引用，
+        # 可能被 GC 提前回收导致「立即跑」任务无声消失。
+        self._bg_tasks: set = set()
 
     def get(self, job_id: str) -> Optional[Job]:
         return self._jobs.get(job_id)
@@ -198,6 +203,9 @@ class JobStore:
                         job.message = (
                             msg if st == "error" else (job.message or msg)
                         )
+                except asyncio.CancelledError:
+                    await self._mark_cancelled(job)
+                    raise
                 except Exception as e:
                     if job.abort_requested or "已手动终止" in str(e):
                         job.status = "error"
@@ -209,6 +217,12 @@ class JobStore:
                 finally:
                     job.finished_at = job.finished_at or datetime.now(timezone.utc).isoformat()
                     await self._persist(job)
+            except asyncio.CancelledError:
+                # 取消也可能发生在进入 coro 之前的 running 落库阶段；
+                # 不把 job 永久粘在 queued/running，否则下次启动会被当成幽灵任务。
+                if job.status in ("queued", "running"):
+                    await self._mark_cancelled(job)
+                raise
             finally:
                 # 不管 runner 是否真正进入 coro（排队中被终止时不会调用 _run），
                 # 都要执行清理回调（调度器占位释放等），避免占位泄漏到超时自愈。
@@ -223,9 +237,18 @@ class JobStore:
         if wait:
             await _runner()
         else:
-            asyncio.create_task(_runner())
+            task = asyncio.create_task(_runner())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
             await asyncio.sleep(0)
         return job
+
+    async def _mark_cancelled(self, job: Job) -> None:
+        """取消收口：补齐错误状态与结束时间并落库，避免幽灵任务。"""
+        job.status = "error"
+        job.message = "任务已取消（事件循环关闭或主动取消）"
+        job.finished_at = job.finished_at or datetime.now(timezone.utc).isoformat()
+        await self._persist(job)
 
     async def _prune_scheduled(self, kind: str, keep: int = SCHEDULED_KEEP) -> None:
         """裁剪旧的定时记录；Mongo 和进程内字典一起清，避免合并列表时复活。"""

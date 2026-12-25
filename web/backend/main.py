@@ -87,14 +87,14 @@ async def lifespan(app: FastAPI):
 
         for _sched in ALL_SCHEDULERS.values():
             await _sched.stop()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("停止定时调度时忽略异常: %s", e)
     try:
         from zstock.common.utils import db_utils as db_module
 
         await db_module.db_manager.close_connections()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("关闭 MongoDB 连接时忽略异常: %s", e)
 
 
 app = FastAPI(title="ZStock Web API", version="0.1.0", lifespan=lifespan)

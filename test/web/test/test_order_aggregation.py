@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import pytest
+from fastapi import HTTPException
 
 from web.backend.routers import orders as order_router
 
@@ -260,3 +261,195 @@ def test_aggregate_keeps_zero_commissions_for_unsubmitted_created_order():
     out = order_router.aggregate_order(doc)
     assert out["commission_count"] == 0
     assert out["commissions"] == []
+
+
+def test_order_stock_code_and_shadow_weights_edges(monkeypatch):
+    assert order_router._order_stock_code({"code": "600000.SH"}) == "600000"
+    assert order_router._order_stock_code({"code": "CUSTOM-ID"}) == "CUSTOM-ID"
+    assert order_router._order_stock_code({"broker_code": "000001.SZ"}) == "000001"
+    assert order_router._shadow_weights("  ") == {}
+
+    from zstock.data_management import shadow_store
+
+    monkeypatch.setattr(
+        shadow_store, "load_snapshot",
+        lambda day: {"holdings": [{"code": "511090", "weight": "bad"}]},
+    )
+    assert order_router._shadow_weights("2026-12-18") == {}
+
+
+def test_fill_details_dedup_and_aggregate_bad_numbers(monkeypatch):
+    doc = {
+        "order_id": "20261218-511090-B",
+        "stock_code": "511090",
+        "filled_volume": "bad",
+        "commissions": [
+            {"commission_id": "C1", "fills": [
+                {"broker_trade_id": "T1", "filled_volume": 100, "filled_price": 10.0, "filled_amount": "bad"},
+                {"broker_trade_id": "T1", "filled_volume": 999, "filled_price": 10.0},
+                {"broker_trade_id": "T2", "filled_volume": "bad", "filled_price": 10.0},
+                {"broker_trade_id": "T3", "filled_volume": 0, "filled_price": 10.0},
+            ]},
+        ],
+    }
+    fills = order_router._fill_details(doc)
+    assert len(fills) == 3
+    assert fills[0]["commission_id"] == "C1"
+
+    def boom_infer(*a, **kw):
+        raise RuntimeError("no infer")
+
+    monkeypatch.setattr("zstock.order_management.broker.infer_batch", boom_infer)
+    out = order_router.aggregate_order(doc)
+    assert out["filled_volume"] == 100
+    assert out["avg_fill_price"] == pytest.approx(10.0)
+    assert out["commission_count"] == 1
+    rebuilt = order_router._synthesize_commission(doc, fills, "2026-12-18T09:15:00+08:00")
+    assert rebuilt["batch"] == "" and rebuilt["synthesized"] is True
+
+
+def test_order_date_clause_bad_date_and_zoneinfo_fallback(monkeypatch):
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as ei:
+        order_router.order_date_clause("not-a-date")
+    assert ei.value.status_code == 400
+
+    import zoneinfo
+
+    def broken_zoneinfo(name):
+        raise RuntimeError("no tzdata")
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", broken_zoneinfo)
+    clause = order_router.order_date_clause("2026-12-18")
+    assert clause["$or"][3]["created_at"]["$lt"].startswith("2026-12-18T16:00:00")
+
+
+def test_and_query_branches():
+    clause = {"trade_date": "2026-12-18"}
+    assert order_router._and_query({}, clause) == clause
+    assert order_router._and_query({"status": "filled"}, clause) == {
+        "$and": [{"status": "filled"}, clause]
+    }
+
+
+class _FakeCursor:
+    def __init__(self, docs):
+        self._docs = docs
+
+    def sort(self, *a, **kw):
+        return self
+
+    def limit(self, n):
+        self._docs = self._docs[:n]
+        return self
+
+    def __aiter__(self):
+        docs = self._docs
+
+        async def gen():
+            for d in docs:
+                yield dict(d)
+
+        return gen()
+
+
+class _FakeOrdersDB:
+    def __init__(self, docs):
+        self._docs = docs
+        self.queries = []
+
+    def __getitem__(self, name):
+        return self
+
+    def find(self, query):
+        self.queries.append(query)
+        return _FakeCursor(self._docs)
+
+    async def find_one(self, query):
+        for d in self._docs:
+            if d.get("order_id") == query.get("order_id"):
+                return dict(d)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_list_orders_filters_and_raw_view(monkeypatch):
+    db = _FakeOrdersDB([
+        {"_id": 1, "order_id": "20261218-511090-B", "stock_code": "511090",
+         "status": "filled", "env": "sim", "trade_date": "2026-12-18"},
+        {"_id": 2, "order_id": "20261218-600000-S", "stock_code": "600000",
+         "status": "filled", "env": "real", "trade_date": "2026-12-18"},
+    ])
+    monkeypatch.setattr(order_router, "resolve_stock_names", lambda d, codes: _async_return({}))
+
+    async def _async_return(v):
+        return v
+
+    out = await order_router.list_orders(
+        code="511090", status="filled", env="sim", trade_date="2026-12-18",
+        view="raw", limit=10, db=db,
+    )
+    assert out["count"] == 2
+    assert out["items"][0]["id"] == "1"
+    assert out["items"][0]["stock_name"] == "511090"
+    assert "$and" in db.queries[0]
+
+
+@pytest.mark.asyncio
+async def test_order_detail_found_and_missing(monkeypatch):
+    monkeypatch.setattr(order_router, "_shadow_weights", lambda day: {"511090": 0.5})
+    db = _FakeOrdersDB([{"_id": 1, "order_id": "20261218-511090-B", "stock_code": "511090"}])
+    out = await order_router.order_detail("20261218-511090-B", db=db)
+    assert out["id"] == "1" and out["order_group_key"] == "2026-12-18|511090"
+    with pytest.raises(HTTPException) as ei:
+        await order_router.order_detail("missing", db=db)
+    assert ei.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_execute_orders_success_and_business_failure(monkeypatch):
+    from web.backend.job_store import Job
+
+    jobs = []
+
+    async def fake_run(kind, coro, message, isolated):
+        job = Job(id="j_test", kind=kind, message=message)
+        jobs.append((job, coro))
+        return job
+
+    monkeypatch.setattr(order_router.job_store, "run", fake_run)
+    monkeypatch.setattr(order_router.job_store, "log", lambda jid, msg: None)
+
+    class FakeSvc:
+        def __init__(self, payload):
+            self.payload = payload
+
+        @classmethod
+        def instance(cls):
+            return cls(cls._next)
+
+        async def execute_orders(self, trade_date, prefer_precomputed=True):
+            return self.payload
+
+    # 成功分支
+    FakeSvc._next = {"execution": {"status": "success"}}
+    monkeypatch.setattr("web.backend.signal_service.StrategySignalService", FakeSvc)
+    out = await order_router.execute_orders(order_router.ExecuteOrdersRequest(trade_date="2026-12-18"))
+    assert out["trade_date"] == "2026-12-18" and "job_id" in out
+    job, coro = jobs[-1]
+    assert await coro(job) == {"execution": {"status": "success"}}
+
+    # 业务失败分支：不抛异常也要让任务收口为 error
+    FakeSvc._next = {"execution": {"status": "failed", "error": "桥不可用"}}
+    job, coro = jobs[-1]
+    with pytest.raises(RuntimeError, match="桥不可用"):
+        await coro(job)
+
+    # 默认日期 + 未知状态
+    FakeSvc._next = {"execution": {"status": "weird"}}
+    out = await order_router.execute_orders(order_router.ExecuteOrdersRequest())
+    assert out["trade_date"]
+    job, coro = jobs[-1]
+    with pytest.raises(RuntimeError, match="下单执行失败"):
+        await coro(job)

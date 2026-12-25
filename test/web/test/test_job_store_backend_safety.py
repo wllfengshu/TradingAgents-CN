@@ -213,3 +213,36 @@ async def test_job_store_records_started_at(monkeypatch):
     job = await store.run("t", _coro, wait=True)
     assert job.created_at <= job.started_at <= job.finished_at
 
+
+@pytest.mark.asyncio
+async def test_job_store_background_task_kept_and_cancel_closes_error(monkeypatch):
+    """后台任务持有强引用避免 GC；取消时不把任务永久粘在 running。"""
+    from web.backend.job_store import JobStore
+
+    store = JobStore()
+    monkeypatch.setattr(store, "_persist", lambda job: asyncio.sleep(0))
+    monkeypatch.setattr(store, "_prune_scheduled", lambda *a, **k: None)
+
+    gate = asyncio.Event()
+    cleaned = []
+
+    async def _coro(job):
+        await gate.wait()
+        return {"ok": True}
+
+    job = await store.run(
+        "t_cancel", _coro, wait=False,
+        on_finally=lambda _j: cleaned.append(_j.id),
+    )
+    assert len(store._bg_tasks) == 1
+    task = next(iter(store._bg_tasks))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert job.status == "error"
+    assert "已取消" in job.message
+    assert job.finished_at
+    assert cleaned == [job.id]
+    assert not store._bg_tasks
+    gate.set()
+

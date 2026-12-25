@@ -87,3 +87,113 @@ def test_split_by_bytes_does_not_cut_multibyte_char():
     assert rebuilt.replace("\n", "") == text.replace("\n", "")
     for chunk in chunks:
         chunk.encode("utf-8")  # 不应该抛 UnicodeEncodeError（说明没有切断字符）
+
+
+def test_day_dir_cleans_expired_date_dirs(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+
+    monkeypatch.setenv("WECOM_STATE_DIR", str(tmp_path))
+    today = date.today()
+    old = tmp_path / (today - timedelta(days=10)).isoformat()
+    old.mkdir()
+    stale_file = old / "invalid.old"
+    stale_file.write_text("2026-01-01", encoding="utf-8")
+    keep = tmp_path / today.isoformat()
+    keep.mkdir()
+    # 清理过程中单个文件删除失败也不能影响当天目录返回
+    path_cls = type(stale_file)
+    real_unlink = path_cls.unlink
+    block = {"on": True}
+
+    def maybe_fail_unlink(self, *a, **kw):
+        if block["on"] and self == stale_file:
+            raise OSError("locked")
+        return real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(path_cls, "unlink", maybe_fail_unlink)
+    assert wecom_sender._day_dir() == keep
+    assert stale_file.exists()
+    block["on"] = False
+    assert wecom_sender._day_dir() == keep
+    assert not old.exists()
+
+
+def test_day_dir_iterdir_error_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("WECOM_STATE_DIR", str(tmp_path))
+    root_iterdir = type(tmp_path).iterdir
+
+    def broken_iterdir(self):
+        if self == tmp_path:
+            raise OSError("permission denied")
+        return root_iterdir(self)
+
+    monkeypatch.setattr(type(tmp_path), "iterdir", broken_iterdir)
+    assert wecom_sender._day_dir().is_dir()
+
+
+def test_circuit_open_and_trip_oserror_are_safe(tmp_path, monkeypatch):
+    monkeypatch.setenv("WECOM_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(wecom_sender, "_circuit_path", lambda url: (_ for _ in ()).throw(OSError("no path")))
+    assert wecom_sender._circuit_open("https://example.com") is False
+    wecom_sender._trip_circuit("https://example.com")  # 写失败只记 debug，不抛错
+
+
+def test_send_markdown_open_circuit_skips(monkeypatch, tmp_path):
+    monkeypatch.setenv("WECOM_STATE_DIR", str(tmp_path))
+    url = "https://example.com/webhook"
+    monkeypatch.setenv("WECOM_WEBHOOK_URL", url)
+    wecom_sender._trip_circuit(url)
+    with pytest.raises(wecom_sender.WeComUnavailable, match="当日熔断"):
+        wecom_sender.send_markdown("内容")
+
+
+def test_send_markdown_requests_import_error(monkeypatch):
+    import builtins
+    import sys
+
+    monkeypatch.setenv("WECOM_WEBHOOK_URL", "https://example.com/webhook")
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **kw):
+        if name == "requests":
+            raise ImportError("no requests")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setitem(sys.modules, "requests", None)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with pytest.raises(wecom_sender.WeComUnavailable, match="requests 未安装"):
+        wecom_sender.send_markdown("内容")
+
+
+def test_send_markdown_post_exception_redacts_key(monkeypatch):
+    monkeypatch.setenv("WECOM_WEBHOOK_URL", "https://example.com/webhook?key=secret123")
+    import requests
+
+    def fail_post(*a, **kw):
+        raise RuntimeError("timeout https://example.com/webhook?key=secret123")
+
+    monkeypatch.setattr(requests, "post", fail_post)
+    with pytest.raises(wecom_sender.WeComUnavailable, match="key=\\*\\*\\*") as ei:
+        wecom_sender.send_markdown("内容")
+    assert "secret123" not in str(ei.value)
+
+
+def test_send_markdown_non_json_response(monkeypatch):
+    monkeypatch.setenv("WECOM_WEBHOOK_URL", "https://example.com/webhook")
+    import requests
+
+    resp = types.SimpleNamespace(status_code=200, text="not json")
+    resp.json = lambda: (_ for _ in ()).throw(ValueError("bad json"))
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: resp)
+    with pytest.raises(wecom_sender.WeComUnavailable, match="响应不是 JSON"):
+        wecom_sender.send_markdown("内容")
+
+
+def test_record_wecom_event_error_is_ignored(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.monitor_management.event_log.record_event",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("db down")),
+    )
+    wecom_sender._record_wecom(
+        status="ok", summary="s", content="c", error="", chunks=1
+    )

@@ -167,7 +167,8 @@ class OrderSessionRunner:
     async def _open_order_rows(self) -> List[dict]:
         try:
             docs = await self._executor.query_all_orders()
-        except Exception:
+        except Exception as e:
+            logger.warning("查询在途委托失败，本次 tick 按空委托集合继续: %s", e)
             return []
         rows = []
         for doc in docs or []:

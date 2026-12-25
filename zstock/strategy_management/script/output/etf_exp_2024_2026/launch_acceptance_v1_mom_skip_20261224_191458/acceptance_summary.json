@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2026868624726883,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1436599742759581,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.694366414227308,
+    "total_return_gross": 0.881345411047697,
+    "annualized_return": 0.2026868624726883,
+    "annualized_vol": 0.1448848091426832,
+    "sharpe": 1.3466734946964416,
+    "sortino": 1.75593318685,
+    "calmar": 1.4108791505373985,
+    "max_drawdown": -0.1436599742759581,
+    "max_drawdown_duration": 331.0,
+    "downside_vol": 0.11111614822123159,
+    "win_rate": 0.5527777777777778,
+    "profit_loss_ratio": 1.0432545015209815,
+    "best_day": 0.043139383729045244,
+    "worst_day": -0.05178281382119987,
+    "avg_turnover": 0.09488000776949665,
+    "max_turnover": 0.6823007810401436,
+    "total_cost": 0.10465915578703533
+  },
+  "generated_at": "2026-12-24T19:42:13",
+  "experiment": "v1_mom_skip",
+  "experiment_note": "排序分 momentum -> mom_skip（etf_mom_skip1w 跳周动量，t-25→t-5 跳过最近5日）",
+  "baseline_version": "1.38.3"
+}

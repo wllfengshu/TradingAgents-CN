@@ -333,6 +333,8 @@ async def get_market_bundle(*, force: bool = False) -> Dict[str, Any]:
         if sh:
             bundle["index"] = sh
 
-    _CACHE["ts"] = now
+    # 以写入时刻为缓存起点：同步拉取最多耗时 12s，若用进入函数的 now，
+    # 实际缓存有效期会被无声缩短。
+    _CACHE["ts"] = time.time()
     _CACHE["payload"] = bundle
     return bundle

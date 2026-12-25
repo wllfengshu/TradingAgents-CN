@@ -1,0 +1,10 @@
+{
+  "experiment": "t1_min_hold5",
+  "note": "ETF最短持有 2 -> 5 日历日",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_min_hold_days": 5
+    }
+  }
+}

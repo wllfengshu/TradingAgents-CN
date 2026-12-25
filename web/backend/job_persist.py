@@ -35,14 +35,15 @@ def _jsonable(obj: Any) -> Any:
             return _jsonable(obj.item())
         if isinstance(obj, np.ndarray):
             return _jsonable(obj.tolist())
-    except Exception:
-        pass
+    except Exception as e:
+        # numpy 未安装或对象不是 numpy 类型时继续走后续兜底
+        logger.debug("numpy 转换跳过: %s", e)
     # pandas Timestamp 等
     if hasattr(obj, "isoformat") and callable(obj.isoformat):
         try:
             return obj.isoformat()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("isoformat 转换失败，继续按普通类型兜底: %s", e)
     try:
         num = float(obj)
         return num if math.isfinite(num) else None
@@ -141,7 +142,8 @@ async def list_jobs(limit: int = 50) -> List[Dict[str, Any]]:
 async def get_job(job_id: str) -> Optional[Dict[str, Any]]:
     try:
         db = get_database()
-    except Exception:
+    except Exception as e:
+        logger.debug("读取任务 %s 时数据库未就绪: %s", job_id, e)
         return None
     doc = await db[COL_JOBS].find_one({"_id": job_id})
     if not doc:
@@ -206,7 +208,8 @@ async def mark_job_error(
 ) -> Optional[Dict[str, Any]]:
     try:
         db = get_database()
-    except Exception:
+    except Exception as e:
+        logger.debug("标记任务 %s 失败时数据库未就绪: %s", job_id, e)
         return None
     now = _now()
     from pymongo import ReturnDocument

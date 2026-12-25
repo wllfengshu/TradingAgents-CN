@@ -193,9 +193,11 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "top_n": int(br.get("top_n", 4)),
         "rank_buffer": int(br.get("rank_buffer", 2)),
         "max_weight": float(br.get("max_weight", 0.40)),
-        "vol_target": float(br.get("vol_target", 0.25)),
         "min_history": int(br.get("min_history", 60)),
         "industry_rel_index_gate": float(br.get("industry_rel_index_gate", 0.0)),
+        # 2026-12-24 实验：新开仓"入场过热"上限（近 5 日涨幅超过该值当日不准新买；
+        # 已持有/受保护的不受影响）。0 表示关闭（默认，不改变现有行为）。
+        "industry_entry_max_ret5": float(br.get("industry_entry_max_ret5", 0) or 0),
         "industry_exit_confirm_days": int(br.get("industry_exit_confirm_days", 2) or 0),
         # 2026-12-12 新增：行业ETF最短持有天数（交易日）。之前完全没有这个
         # 机制——已持有的ETF只有两种退出路径：①动量/相对强度门槛失败，给
@@ -207,8 +209,6 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         # 机制默认关闭，不改变现有行为，和仓库里其它新开关一致）；生产值见
         # strategy_params.json。
         "industry_min_hold_days": int(br.get("industry_min_hold_days", 0) or 0),
-        "industry_min_positive_mom": int(br.get("industry_min_positive_mom", 2)),
-        "industry_narrow_max_weight": float(br.get("industry_narrow_max_weight", 0.30)),
         "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
         "industry_exit_below_ma20_confirm_days": int(
             br.get("industry_exit_below_ma20_confirm_days", 2) or 0
@@ -232,6 +232,8 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         # 和改动前完全一致）或 "combo"（纯动量+风险调整动量+趋势稳定度等权
         # 排名组合，样本外 IC 检验更稳健，见 strategy_etf/rotation.py 顶部
         # 注释）。只影响 gate 通过之后的排序，不改变 gate 本身。
+        # 2026-12-24 试过 "mom_skip"（etf_mom_skip1w 跳周动量），2024–2026
+        # 分年全面略差于纯动量，已回滚，不再作为可选值。
         "industry_rank_score": str(br.get("industry_rank_score", "momentum") or "momentum"),
         # 2026-12-12 新增：低波防御 sleeve 的三档权重，之前硬编码在
         # strategy_low/allocation.py 的模块常量里（WEIGHT_30Y/WEIGHT_10Y/

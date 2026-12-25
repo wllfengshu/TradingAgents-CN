@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.20937059932336188,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.14329544360617075,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7214087978291865,
+    "total_return_gross": 0.9095043468851127,
+    "annualized_return": 0.20937059932336188,
+    "annualized_vol": 0.1451886903043504,
+    "sharpe": 1.3823648104069772,
+    "sortino": 1.802364097940483,
+    "calmar": 1.461111351863987,
+    "max_drawdown": -0.14329544360617075,
+    "max_drawdown_duration": 329.0,
+    "downside_vol": 0.1113558223752625,
+    "win_rate": 0.5513888888888889,
+    "profit_loss_ratio": 1.0571540947809752,
+    "best_day": 0.04313938372904502,
+    "worst_day": -0.05463920906321573,
+    "avg_turnover": 0.09472486152030207,
+    "max_turnover": 0.6574389532901949,
+    "total_cost": 0.10368204815542771
+  },
+  "generated_at": "2026-12-24T12:40:54",
+  "experiment": "s4_rankbuf4",
+  "experiment_note": "已持有排名缓冲 2 -> 4（延长持仓段）",
+  "baseline_version": "1.38.3"
+}

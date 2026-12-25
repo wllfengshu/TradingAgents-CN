@@ -43,9 +43,9 @@ def test_industry_alignment_with_longer_index():
     w = industry_targets(closes, held=[INDUSTRY_ETFS[0]])
     assert INDUSTRY_ETFS[0] in w
     assert w[INDUSTRY_ETFS[0]] > 0
-    # 2026-12-10 起 industry_targets 不再把没用满的权重塞给国债——没选满的部分
-    # 原样留空，交给调用方（combine_by_light）填低波，所以权重和 < 1。
-    assert sum(w.values()) < 1.0 - 1e-6
+    # 2026-12-23 分层收敛：industry_targets 返回内部相对权重（归一到 1），
+    # 预算/上限/缩仓由外层统一决定。
+    assert abs(sum(w.values()) - 1.0) < 1e-6
 
 
 def test_entry_price_fill_open_and_hard_stop_on_low():

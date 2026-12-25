@@ -31,6 +31,14 @@ from .tail_hedge import (  # noqa: F401
     _write_tail_report,
 )
 
+__all__ = [
+    "run_tail_hedge_async",
+    "should_run_tail_hedge",
+    "_format_tail_detail",
+    "_tail_report_text",
+    "_write_tail_report",
+]
+
 
 async def _run_async(*, now: Optional[datetime] = None) -> Dict[str, Any]:
     """独立调试执行体：自建 executor 并轮询回报（生产路径由盘中任务传入 executor）。"""

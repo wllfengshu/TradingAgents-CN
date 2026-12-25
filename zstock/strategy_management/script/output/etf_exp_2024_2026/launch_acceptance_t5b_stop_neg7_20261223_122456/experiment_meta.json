@@ -1,0 +1,10 @@
+{
+  "experiment": "t5b_stop_neg7",
+  "note": "ETF硬止损 -6% -> -7%（邻域稳定性）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "etf_hard_stop_pct": -0.07
+    }
+  }
+}

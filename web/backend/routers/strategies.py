@@ -167,15 +167,18 @@ async def run_backtest(strategy_id: str, body: BacktestRequest, db=Depends(get_d
     backtest_id = record["id"]
 
     async def _run(job: Job):
-        from zstock.common.logging_setup import attach_file_log
+        from web.backend.action_log import action_log
+
+        # 与 CLI backtester 共用脚本名和目录 logs/backtester/<日期>.log；
+        # 走统一 action_log，日志只写本脚本文件且按天归档。
+        with action_log("backtester", "策略回测") as log_path:
+            job_store.log(job.id, f"日志文件: {log_path}")
+            return await _run_backtest(job, log_path)
+
+    async def _run_backtest(job: Job, log_path) -> dict:
         from zstock.common.utils.db_utils import get_database
         from zstock.strategy_management.script.backtester import Backtester
 
-        # 2026-12-11 新增：策略回测之前完全没有专属日志文件，只有 job.logs
-        # 这份内存记录（受 /api/jobs/{id} 的条数上限约束）。和其它脚本同一
-        # 个约定：logs/backtest/<日期>.log，一天一个文件。
-        log_path = attach_file_log("backtest")
-        job_store.log(job.id, f"日志文件: {log_path}")
         job_store.log(
             job.id,
             f"回测 {start} ~ {end} strategy={strategy_id} universe={universe_mode}",

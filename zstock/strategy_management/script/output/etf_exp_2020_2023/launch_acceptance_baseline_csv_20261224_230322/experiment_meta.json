@@ -1,0 +1,6 @@
+{
+  "experiment": "baseline_csv",
+  "note": "生产基线（同口径留档 CSV）",
+  "baseline_version": "1.38.3",
+  "override": {}
+}

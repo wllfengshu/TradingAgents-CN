@@ -40,6 +40,9 @@ async def run_morning_auction_async(
     executor: Any,
     now: Optional[datetime] = None,
     submit_to_broker: bool = True,
+    push_wecom: bool = True,
+    auction_wide_price: Optional[bool] = None,
+    buy_cap_at_open: bool = False,
 ) -> Dict[str, Any]:
     """执行早盘集合竞价报单；任何异常收敛为 result，不向外抛。
 
@@ -49,5 +52,7 @@ async def run_morning_auction_async(
     from .morning_0927 import _run_async
 
     return await _run_async(
-        day, executor=executor, poll_reports=False, submit_to_broker=submit_to_broker
+        day, executor=executor, poll_reports=False,
+        submit_to_broker=submit_to_broker, push_wecom=push_wecom,
+        auction_wide_price=auction_wide_price, buy_cap_at_open=buy_cap_at_open,
     )

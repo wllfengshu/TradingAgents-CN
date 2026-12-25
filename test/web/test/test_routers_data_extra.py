@@ -36,6 +36,7 @@ def test_default_range_and_attach_log(monkeypatch, tmp_path):
 
     calls = {"day": [], "script": [], "reset_day": [], "reset_script": []}
     monkeypatch.setattr(ls, "attach_file_log", lambda name: tmp_path / f"{name}.log")
+    monkeypatch.setattr(ls, "default_log_path", lambda name, **kw: tmp_path / f"{name}.log")
     monkeypatch.setattr(ls, "set_active_log_day", lambda d: calls["day"].append(d) or "dtok")
     monkeypatch.setattr(ls, "set_active_log_script", lambda n: calls["script"].append(n) or "stok")
     monkeypatch.setattr(ls, "reset_active_log_day", lambda tok: calls["reset_day"].append(tok))
@@ -62,16 +63,26 @@ def test_default_range_and_attach_log(monkeypatch, tmp_path):
     assert out2["log_file"] == "own"
     assert asyncio.run(data._attach_log_and_run(job, "x", _raw)) == "raw"
 
+    # 所有手动动作都设置 active log script；普通动作不设置 day
+    assert calls["script"] == ["sync_ohlcv", "sync_ohlcv", "data_x"]
+    assert calls["day"] == []
+    assert calls["reset_script"] == ["stok", "stok", "stok"]
+    assert calls["reset_day"] == []
+
     # 手动任务 + trade_date：设置并恢复 day/script token
     out3 = asyncio.run(data._attach_log_and_run(job, "task_nightly", _dict_dispatch, trade_date="2026-12-18"))
     assert out3["log_file"].endswith("nightly_pipeline.log")
-    assert calls["day"] == ["2026-12-18"] and calls["script"] == ["nightly_pipeline"]
-    assert calls["reset_day"] == ["dtok"] and calls["reset_script"] == ["stok"]
+    assert calls["day"] == ["2026-12-18"]
+    assert calls["script"] == ["sync_ohlcv", "sync_ohlcv", "data_x", "nightly_pipeline"]
+    assert calls["reset_day"] == ["dtok"]
+    assert calls["reset_script"] == ["stok", "stok", "stok", "stok"]
 
     # 异常时也恢复 token
     with pytest.raises(RuntimeError):
         asyncio.run(data._attach_log_and_run(job, "task_premarket", _boom, trade_date="2026-12-18"))
-    assert len(calls["reset_day"]) == 2 and len(calls["reset_script"]) == 2
+    assert calls["day"] == ["2026-12-18", "2026-12-18"]
+    assert calls["script"][-1] == "premarket_review"
+    assert len(calls["reset_day"]) == 2 and len(calls["reset_script"]) == 5
 
 
 def test_run_nightly_range_no_precompute(monkeypatch):

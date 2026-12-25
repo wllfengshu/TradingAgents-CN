@@ -88,6 +88,23 @@ def save_daily_reconciliation(doc: Dict[str, Any]) -> Dict[str, Any]:
             "available": False, "trade_date": day,
             "skipped": "复盘状态=error，拒绝写入日结对账结论",
         }
+    # 实盘账户取数失败时 total_value=0、L1 跟踪误差=1 都是伪值，
+    # 写进权威源会让收益曲线的实盘对照点消失、对账页显示假偏离。
+    tracking = doc.get("shadow_tracking") or {}
+    if tracking.get("actual_available") is False:
+        return {
+            "available": False, "trade_date": day,
+            "skipped": f"实盘账户取数失败（{str(tracking.get('actual_error') or 'actual_available=False')[:120]}），拒绝写入伪对账结论",
+        }
+    try:
+        total_value = float(tracking.get("total_value")) if tracking.get("total_value") is not None else None
+    except (TypeError, ValueError):
+        total_value = None
+    if total_value is not None and total_value <= 0:
+        return {
+            "available": False, "trade_date": day,
+            "skipped": "实盘 total_value<=0，拒绝写入伪对账结论",
+        }
 
     async def _run() -> Dict[str, Any]:
         from zstock.common.utils.db_utils import get_database

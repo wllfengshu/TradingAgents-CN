@@ -347,3 +347,145 @@ async def test_dispatch_intraday_resubmits_when_cancel_succeeds(
     assert len(submitted) == 1
     assert submitted[0].volume == 300
     assert done[0]["action"] == "cancel_then_resubmit"
+
+
+def _stub_runner(monkeypatch):
+    """轻量 runner：只做编排层验证，不触真实 QMT/DB。"""
+    from types import SimpleNamespace
+    from datetime import datetime
+
+    class Executor:
+        def get_positions(self):
+            return []
+
+        def get_price_map(self, codes):
+            return {c: 10.0 for c in codes}
+
+        async def query_all_orders(self):
+            return [{"status": "filled", "code": "600000"}]
+
+        async def poll_broker_reports(self):
+            return None
+
+        async def cancel_order(self, order_id):
+            return True
+
+        async def submit_order(self, order):
+            return 1
+
+    class Strategy:
+        def _now_shanghai(self):
+            return datetime(2024, 1, 2, 9, 30)
+
+    async def execute_full_pipeline(*a, **kw):
+        return {"status": "no_orders"}
+
+    exe = Executor()
+    pipe = SimpleNamespace(
+        _xtquant_executor=exe,
+        _execution_strategy=Strategy(),
+        execute_full_pipeline=execute_full_pipeline,
+    )
+    return OrderSessionRunner(pipe), exe
+
+
+def test_next_five_rounds_up_to_next_slot():
+    from datetime import datetime
+
+    assert OrderSessionRunner._next_five(datetime(2024, 1, 2, 9, 30)) == datetime(2024, 1, 2, 9, 35)
+    assert OrderSessionRunner._next_five(datetime(2024, 1, 2, 9, 32, 10)) == datetime(2024, 1, 2, 9, 35)
+
+
+@pytest.mark.asyncio
+async def test_live_clocks_waits_until_stop_after(monkeypatch):
+    from datetime import datetime
+
+    runner, _ = _stub_runner(monkeypatch)
+    ticks = iter([
+        datetime(2024, 1, 2, 9, 30),
+        datetime(2024, 1, 2, 9, 35),
+        datetime(2024, 1, 2, 14, 50),
+    ])
+    runner._strategy._now_shanghai = lambda: next(ticks)
+    waits = []
+
+    async def fake_wait(delay):
+        waits.append(delay)
+
+    clocks = await runner._live_clocks(fake_wait)
+    assert clocks == [
+        datetime(2024, 1, 2, 9, 30),
+        datetime(2024, 1, 2, 9, 40),
+    ]
+    assert waits and all(d >= 0 for d in waits)
+
+    # 14:45 下一拍正好到 14:50：append 后由 nxt >= _STOP_AFTER 停
+    runner._strategy._now_shanghai = lambda: datetime(2024, 1, 2, 14, 45)
+    assert await runner._live_clocks(fake_wait) == [
+        datetime(2024, 1, 2, 14, 45),
+        datetime(2024, 1, 2, 14, 50),
+    ]
+    # 已过收盘直接停
+    runner._strategy._now_shanghai = lambda: datetime(2024, 1, 2, 15, 5)
+    assert await runner._live_clocks(fake_wait) == [datetime(2024, 1, 2, 15, 5)]
+
+
+@pytest.mark.asyncio
+async def test_default_prices_and_open_order_rows_error_branches(monkeypatch):
+    runner, exe = _stub_runner(monkeypatch)
+    assert runner._default_prices_at(None) == {}
+    runner._intraday.note_targets(["600000"])
+    monkeypatch.setattr(exe, "get_price_map", lambda codes: (_ for _ in ()).throw(RuntimeError("not ready")))
+    assert runner._default_prices_at(None) == {}
+
+    monkeypatch.setattr(
+        exe, "query_all_orders",
+        lambda: (_ for _ in ()).throw(RuntimeError("query down")),
+    )
+    assert await runner._open_order_rows() == []
+
+
+@pytest.mark.asyncio
+async def test_dispatch_intraday_skips_nonpositive_volume(monkeypatch):
+    runner, exe = _stub_runner(monkeypatch)
+    submitted = []
+
+    async def record(order):
+        submitted.append(order)
+        return 1
+
+    monkeypatch.setattr(exe, "submit_order", record)
+    out = await runner._dispatch_intraday([
+        {"action": "cancel_then_resubmit", "code": "600000", "side": "buy", "volume": 0, "price": 10.0},
+        {"action": "buy", "code": "600000", "volume": 0, "price": 10.0},
+        {"action": "buy", "code": "600000", "volume": 100, "price": 10.0},
+    ], "2024-01-02")
+    assert len(submitted) == 1
+    assert [a["action"] for a in out] == [
+        "cancel_then_resubmit", "buy",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_order_session_convenience_entry_and_close_break(monkeypatch):
+    from datetime import datetime
+    from web.backend import order_session
+
+    runner, exe = _stub_runner(monkeypatch)
+
+    async def poll_fail():
+        raise RuntimeError("poller down")
+
+    monkeypatch.setattr(exe, "poll_broker_reports", poll_fail)
+    monkeypatch.setattr(order_session, "OrderSessionRunner", lambda pipe: runner)
+    out = await order_session.run_order_session(
+        runner._pipe,
+        pd.DataFrame(),
+        trade_date="2024-01-02",
+        clocks=[
+            datetime(2024, 1, 2, 9, 30),
+            datetime(2024, 1, 2, 10, 0),
+            datetime(2024, 1, 2, 15, 5),
+        ],
+    )
+    assert out["status"] == "no_orders"

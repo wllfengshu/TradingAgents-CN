@@ -109,7 +109,8 @@ async def test_manual_task_log_file_is_named_by_trade_date(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 async def test_trade_date_only_applies_to_manual_task_actions(tmp_path, monkeypatch):
-    """普通同步 action 即使被误传 trade_date，也不改日志日期/脚本上下文。"""
+    """普通同步 action 即使被误传 trade_date，也不改日志日期（仍按运行当天）；
+    但执行期间必须设置 active log script，保证日志只写本脚本文件。"""
     import zstock.common.logging_setup as ls
 
     monkeypatch.setattr(ls, "project_root", lambda: tmp_path)
@@ -117,6 +118,7 @@ async def test_trade_date_only_applies_to_manual_task_actions(tmp_path, monkeypa
 
     async def _dispatch(job):
         captured["script"] = ls._active_log_script.get()
+        captured["day"] = ls._active_log_day.get()
         return {"ok": True}
 
     out = await data_mod._attach_log_and_run(
@@ -124,7 +126,9 @@ async def test_trade_date_only_applies_to_manual_task_actions(tmp_path, monkeypa
     )
     assert not out["log_file"].endswith("2026-12-18.log")
     assert "sync_ohlcv" in out["log_file"]
-    assert captured["script"] is None
+    assert captured["script"] == "sync_ohlcv"
+    assert captured["day"] is None
+    assert ls._active_log_script.get() is None
 
 
 @pytest.mark.asyncio

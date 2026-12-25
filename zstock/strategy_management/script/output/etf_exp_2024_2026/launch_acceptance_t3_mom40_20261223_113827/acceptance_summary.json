@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.15743173848109393,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.14089899539425987,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.5185020828563056,
+    "total_return_gross": 0.6576678264133884,
+    "annualized_return": 0.15743173848109393,
+    "annualized_vol": 0.13876421143857337,
+    "sharpe": 1.1232245496647217,
+    "sortino": 1.4957492269071064,
+    "calmar": 1.1173375512051917,
+    "max_drawdown": -0.14089899539425987,
+    "max_drawdown_duration": 334.0,
+    "downside_vol": 0.10420421157426527,
+    "win_rate": 0.5458333333333333,
+    "profit_loss_ratio": 1.0240810233440927,
+    "best_day": 0.037967782810602646,
+    "worst_day": -0.05052559595361805,
+    "avg_turnover": 0.07923766481321502,
+    "max_turnover": 0.7042535864976982,
+    "total_cost": 0.08767181381037138
+  },
+  "generated_at": "2026-12-23T12:23:46",
+  "experiment": "t3_mom40",
+  "experiment_note": "ETF动量窗口 20 -> 40",
+  "baseline_version": "1.38.3"
+}

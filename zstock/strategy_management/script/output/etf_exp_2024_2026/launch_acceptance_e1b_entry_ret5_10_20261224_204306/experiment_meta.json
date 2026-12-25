@@ -1,0 +1,10 @@
+{
+  "experiment": "e1b_entry_ret5_10",
+  "note": "新开仓入场过热闸门：近5日涨幅>10%当日不准新买（阈值邻域稳健性）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_entry_max_ret5": 0.1
+    }
+  }
+}

@@ -59,11 +59,10 @@ def test_industry_book_keeps_strong_etf_and_leaves_rest_for_caller():
     closes["399300"] = _flat(n)
     weights = industry_targets(closes, held=[])
     assert "512480" in weights
-    assert weights["512480"] <= 0.40 + 1e-8
-    # 2026-12-10 起 industry_targets 不再把没用满的权重塞给国债——没选满的部分
-    # 原样留空，交给调用方（combine_by_light）填低波。
+    # 2026-12-23 分层收敛：industry_targets 只返回选中标的 + 内部相对权重
+    # （波动倒数归一到 1），单只上限与整体缩仓都由外层合成层施加。
+    assert abs(sum(weights.values()) - 1.0) < 1e-6
     assert BOND not in weights
-    assert sum(weights.values()) < 1.0 - 1e-6
 
 
 def test_park_treasury_fills_gap_and_band_ignores_bond():

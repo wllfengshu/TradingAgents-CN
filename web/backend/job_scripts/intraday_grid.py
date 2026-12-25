@@ -27,7 +27,6 @@ from zstock.common.book_codes import (
     INDUSTRY_ETFS,
     POLICY,
 )
-from zstock.common.config.strategy_config import load_strategy_params
 from zstock.common.utils.db_utils import close_zstock_database, init_zstock_database
 from .intraday_book import RiskRow, RiskTable
 from .intraday_backtest import load_context, replay

@@ -400,45 +400,6 @@ def test_industry_targets_exclude_hard_removes_even_when_held():
     assert INDUSTRY_ETFS[0] not in excluded
 
 
-def test_industry_narrow_max_weight_explicit_zero_empties_narrow_breadth():
-    """2026-12-12 回归：rotation.py 原来写成
-    `float(cfg.get("industry_narrow_max_weight", 0.30) or 0.30)`，
-    `0.0 or 0.30` 会把显式配成 0 的收窄上限悄悄改回 0.30。
-
-    构造：10 只候选里只有 1 只动量为正（positive_n=1），
-    industry_min_positive_mom=2 触发"行业整体动量不足就收窄"这条规则。
-    显式把 industry_narrow_max_weight 配成 0——修复前会被静默改回 0.30、
-    选中的那只还能留下 30% 权重；修复后应该被压到 0，整组返回空字典。"""
-    n = 80
-    flat = [100.0] * n
-    winner = []
-    px = 100.0
-    for i in range(n):
-        wobble = 1.01 if i % 5 == 0 else 0.997
-        px *= 1.01 * wobble
-        winner.append(px)
-    closes = {code: list(flat) for code in INDUSTRY_ETFS}
-    closes[INDUSTRY_ETFS[0]] = list(winner)
-    closes["399300"] = list(flat)
-
-    base_params = {
-        "book_regime": {
-            "top_n": 4,
-            "rank_buffer": 0,
-            "industry_min_positive_mom": 2,
-        }
-    }
-    # 先确认不收窄时这只 ETF 本该正常入选（排除“根本没选出来”这种假阳性）。
-    unclamped = industry_targets(closes, params=base_params)
-    assert INDUSTRY_ETFS[0] in unclamped
-
-    narrowed_params = {
-        "book_regime": {**base_params["book_regime"], "industry_narrow_max_weight": 0.0}
-    }
-    narrowed = industry_targets(closes, params=narrowed_params)
-    assert narrowed == {}
-
-
 def _flat_and_falling(n: int = 80) -> tuple[list[float], list[float]]:
     """flat 给指数和陪跑ETF，falling 给"已持有但门槛失败"的那只——20日动量
     明确为负，确保能真实触发门槛失败，不是碰巧算不出来。"""

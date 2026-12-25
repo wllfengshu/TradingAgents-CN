@@ -1,0 +1,10 @@
+{
+  "experiment": "l4_ma60",
+  "note": "灯色均线窗口 120 -> 60",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "ma_window": 60
+    }
+  }
+}

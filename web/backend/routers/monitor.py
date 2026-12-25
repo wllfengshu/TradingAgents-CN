@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections import Counter
 from datetime import datetime, timedelta
@@ -15,6 +16,7 @@ from web.backend.job_store import job_store
 from zstock.monitor_management.event_log import list_events
 
 router = APIRouter(prefix="/api/monitor", tags=["monitor"])
+logger = logging.getLogger(__name__)
 
 _SOURCE_LABEL = {
     "premarket_review": "盘前体检",
@@ -29,8 +31,8 @@ def _load_env() -> None:
         from zstock.common.utils.db_utils import _load_project_env
 
         _load_project_env()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("加载项目环境变量失败，继续按现有环境执行: %s", e)
 
 
 def _local_day(ts: str) -> str:
@@ -183,31 +185,44 @@ async def run_script(body: ScriptRun) -> Dict[str, Any]:
             raise HTTPException(400, str(e)) from e
 
         async def _review(job):
-            from zstock.common.logging_setup import attach_file_log
+            from web.backend.action_log import action_log
+            from zstock.common.job_context import StepFailures
             from zstock.monitor_management.script.premarket_review import run
 
-            # 2026-12-11 新增：这条试跑路径直接调 run()，不经过 premarket_
-            # review.py 的 CLI main()（那里才会 setup_logging），之前完全
-            # 没有专属日志文件——和 premarket_scheduler._execute() 用同一个
-            # 名字 "premarket_review"，两条路径落到同一份 logs/
-            # premarket_review/<日期>.log，不会各写各的。
-            log_path = attach_file_log("premarket_review")
-            job_store.log(job.id, f"日志文件: {log_path}")
-            job_store.log(job.id, message)
-            result = await asyncio.to_thread(run, use_llm=use_llm, push=push)
-            analysis = result.get("analysis") or {}
-            job_store.log(
-                job.id,
-                f"结束 risk_level={analysis.get('risk_level')} pushed={result.get('pushed')} "
-                f"llm_skipped={result.get('llm_skipped')}",
-            )
-            return {
-                "risk_level": analysis.get("risk_level"),
-                "pushed": result.get("pushed"),
-                "llm_skipped": result.get("llm_skipped"),
-                "push_skip_reason": result.get("push_skip_reason"),
-                "log_file": str(log_path),
-            }
+            # 与 premarket_scheduler._execute() 同一个脚本名 "premarket_review"，
+            # 两条路径落到同一份 logs/premarket_review/<日期>.log；走统一
+            # action_log 设置 active script，避免串进其它任务日志文件。
+            with action_log("premarket_review", "盘前体检试跑 premarket_review") as log_path:
+                job_store.log(job.id, f"日志文件: {log_path}")
+                job_store.log(job.id, message)
+                result = await asyncio.to_thread(run, use_llm=use_llm, push=push)
+                analysis = result.get("analysis") or {}
+                failed_steps = result.get("failed_steps") or []
+                status = str(result.get("status") or "").strip().lower()
+                out = {
+                    "risk_level": analysis.get("risk_level"),
+                    "pushed": result.get("pushed"),
+                    "llm_skipped": result.get("llm_skipped"),
+                    "push_skip_reason": result.get("push_skip_reason"),
+                    "log_file": str(log_path),
+                }
+                # premarket_review 已有统一失败收口：任一步失败都返回 status=error +
+                # failed_steps。这里必须原样透传，否则 job_store 会因为缺 status 字段
+                # 把失败的试跑记成 ok（与四个定时任务的收口原则不一致）。
+                if result.get("ok") is False or status in ("error", "failed", "unresolved") or failed_steps:
+                    detail = StepFailures.format_detail(failed_steps) or str(
+                        result.get("error") or result.get("message") or "盘前体检失败"
+                    )
+                    job_store.log(job.id, f"结束失败：{detail}")
+                    logger.error("盘前体检试跑失败：%s", detail)
+                    out.update({"status": "error", "error": detail[:400], "failed_steps": failed_steps})
+                    return out
+                job_store.log(
+                    job.id,
+                    f"结束 risk_level={analysis.get('risk_level')} pushed={result.get('pushed')} "
+                    f"llm_skipped={result.get('llm_skipped')}",
+                )
+                return out
 
         job = await job_store.run(
             "monitor:premarket_review",

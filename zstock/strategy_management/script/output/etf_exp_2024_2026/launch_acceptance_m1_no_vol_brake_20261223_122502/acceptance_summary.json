@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.20735467319568168,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.19285252201575698,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7132230425712225,
+    "total_return_gross": 0.9536425355410376,
+    "annualized_return": 0.20735467319568168,
+    "annualized_vol": 0.17817209533879072,
+    "sharpe": 1.1470550532683619,
+    "sortino": 1.4818066941801247,
+    "calmar": 1.0751981411927805,
+    "max_drawdown": -0.19285252201575698,
+    "max_drawdown_duration": 209.0,
+    "downside_vol": 0.1379216351987469,
+    "win_rate": 0.5458333333333333,
+    "profit_loss_ratio": 1.0310506620022717,
+    "best_day": 0.055615777747131556,
+    "worst_day": -0.059684969457629355,
+    "avg_turnover": 0.11576026214940975,
+    "max_turnover": 0.9023826430652608,
+    "total_cost": 0.13129049080433725
+  },
+  "generated_at": "2026-12-23T12:53:06",
+  "experiment": "m1_no_vol_brake",
+  "experiment_note": "关闭波动率刹车三档缩放",
+  "baseline_version": "1.38.3"
+}

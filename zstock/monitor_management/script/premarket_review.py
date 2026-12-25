@@ -25,6 +25,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from zstock.common.job_context import (
+    StepFailures,
+    log_payload as _shared_log_payload,
+    step_end,
+    step_start,
+)
+
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output" / "premarket"
@@ -89,21 +96,8 @@ def _fmt_holdings(holdings: list) -> str:
 
 
 def _log_payload(title: str, payload: Any) -> None:
-    """把某一步的完整输入/输出写进日志，便于事后还原每一步的数据。
-
-    盘前体检的四步（采集 → 给 AI → AI 返回 → 给企微）都要留痕，否则日志里
-    只有"收集完成/分析完成/已推送"这种概要，出问题时没法判断是哪一步的数据
-    出了问题。dict/list 用缩进 JSON 打印，字符串原样打印；序列化失败也不能
-    影响主流程，兜底用 repr。
-    """
-    if isinstance(payload, str):
-        body = payload
-    else:
-        try:
-            body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-        except Exception as e:  # pragma: no cover - 仅极端不可序列化对象
-            body = f"<序列化失败: {e}> {payload!r}"
-    logger.info("\n----- %s -----\n%s\n----- %s 结束 -----", title, body, title)
+    """把某一步的完整输入/输出写进日志，统一复用公共序列化格式。"""
+    _shared_log_payload(title, payload, log=logger)
 
 
 def build_prompt(
@@ -372,11 +366,14 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
     """backfill=True 为「按结束日期补跑历史交易日」：跳过实时快讯与 QMT
     实时 ping，并在 prompt 里声明调度状态的快照口径。实时体检不传，行为不变。
     """
+    from zstock.common.job_context import JobStepError
     from zstock.monitor_management import collectors
     from zstock.monitor_management.event_log import record_event
     from zstock.monitor_management.llm_client import LLMUnavailable, analyze
+    from zstock.monitor_management.premarket_rules import failed_validation_checks
     from zstock.monitor_management.wecom_sender import WeComUnavailable, send_markdown
 
+    failures = StepFailures()
     shadow_day = collectors.calendar_today(now)
     log_day = collectors.calendar_yesterday(now)
     # 夜跑日志文件按执行当晚的自然日命名：周一盘前要读上周五的，
@@ -386,23 +383,27 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
         "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s；夜跑日志读执行日 %s；补跑=%s）",
         shadow_day, log_day, nightly_log_day, backfill,
     )
+    step_start(1, "收集数据·调仓目标（影子账/策略摘要）", log=logger)
     targets = collectors.collect_target_positions(required_trade_date=shadow_day)
     if not targets.get("available"):
         err = str(targets.get("error") or "当天影子账不可用")
         logger.error("盘前体检终止: %s", err)
-        raise RuntimeError(err)
+        step_end(1, log=logger, payload={"ok": False, "error": err})
+        failures.add("第一步", "收集数据·调仓目标", err)
+        raise JobStepError("第一步", "收集数据·调仓目标", err)
+    step_end(1, log=logger, payload=targets)
+
+    step_start(2, "收集数据·系统状况（健康/夜跑日志 ERROR）", log=logger)
     health = collectors.collect_system_health(
         log_date=log_day, nightly_log_date=nightly_log_day
     )
-    news = collectors.collect_news(limit=int(cfg["news_limit"]), backfill=backfill)
-    # 每一步的原始数据全部落日志：调仓目标、系统状况、财经快讯。
-    _log_payload("步骤1 收集数据·调仓目标 targets", targets)
-    _log_payload("步骤1 收集数据·系统状况 health", health)
-    _log_payload("步骤1 收集数据·财经快讯 news", news)
-    logger.info(
-        "数据收集完成 targets.available=%s news.available=%s",
-        targets.get("available"), news.get("available"),
-    )
+    step_end(2, log=logger, payload=health)
+    logger.info("调仓目标收集完成 targets.available=%s", targets.get("available"))
+    # 第二步失败不影响规则引擎与后续步骤，但必须进入最终 failed_steps。
+    # 调仓目标不可用已在上面直接终止（raise），走调度层的统一异常收口。
+    if health.get("available") is False:
+        failures.add("第二步", "收集数据·系统状况",
+                     health.get("error") or "系统状况采集失败")
 
     import asyncio
     from zstock.monitor_management.premarket_rules import (
@@ -422,11 +423,22 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
         )
     )
     rules["nightly_log_filter"] = health.get("nightly_log_errors") or {}
-    _log_payload("步骤1.5 规则引擎 rules", rules)
+    step_start(3, "规则引擎评估（rules）", log=logger)
+    step_end(3, log=logger, payload=rules)
+    for check in failed_validation_checks(rules):
+        check_name = str(check.get("name") or check.get("id") or "检查项")
+        failures.add("第三步", "规则验证失败",
+                     f"{check_name}: {check.get('detail') or '未通过'}")
 
+    step_start(4, "收集财经快讯并交给 AI（prompt → analysis）", log=logger)
+    news = collectors.collect_news(limit=int(cfg["news_limit"]), backfill=backfill)
+    _log_payload("财经快讯 news", news)
+    if news.get("available") is False:
+        failures.add("第四步", "收集数据·财经快讯",
+                     news.get("error") or "财经快讯抓取失败")
     prompt = build_prompt(targets, health, news, rules=rules, as_of=now, backfill=backfill)
     # 交给 AI 的完整内容（prompt 就是 AI 看到的全部输入）。
-    _log_payload("步骤2 给AI的数据 prompt", prompt)
+    _log_payload("给 AI 的数据 prompt", prompt)
 
     result: Dict[str, Any] = {
         "generated_at": now.isoformat(sep=" "),
@@ -455,16 +467,25 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
                 analysis["risk_level"] = final_level
             result["analysis"] = analysis
             # AI 返回的完整结构化结果。
-            _log_payload("步骤3 AI返回的数据 analysis", analysis)
+            _log_payload("AI 返回的数据 analysis", analysis)
             logger.info(
                 "AI 分析完成 risk_level=%s (floor=%s)",
                 analysis.get("risk_level"),
                 floor,
             )
         except LLMUnavailable as e:
+            failures.add("第四步", "AI 分析", e)
             result["llm_skipped"] = True
             result["llm_skip_reason"] = str(e)
             logger.error("AI 分析跳过: %s", e)
+        if not analysis and result.get("llm_skip_reason") != "--no-llm":
+            # LLMUnavailable 已记过具体原因，这里只补「返回空对象」的情况
+            if not any(
+                item["step"] == "第四步" and item["name"] == "AI 分析"
+                for item in failures.items
+            ):
+                failures.add("第四步", "AI 分析",
+                             result.get("llm_skip_reason") or "AI 未返回分析结论")
     else:
         result["llm_skipped"] = True
         result["llm_skip_reason"] = "--no-llm"
@@ -474,16 +495,21 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
             "未调用 AI（--no-llm）",
             detail={"error": "--no-llm", "prompt_chars": len(prompt)},
         )
+    step_end(4, log=logger, payload={"analysis": analysis,
+                                     "llm_skipped": result["llm_skipped"],
+                                     "llm_skip_reason": result["llm_skip_reason"]})
 
+    step_start(5, "企微推送（message）", log=logger)
     if push and analysis:
         level = analysis.get("risk_level", "none")
         message = _format_wecom_message(analysis, prompt, rules=rules)
-        _log_payload("步骤4 给企微推送的数据 message", message)
+        _log_payload("给企微推送的数据 message", message)
         try:
             send_markdown(message)
             result["pushed"] = True
             logger.info("已推送企微 risk_level=%s（全量推送）", level)
         except WeComUnavailable as e:
+            failures.add("第五步", "企微推送", e)
             result["push_skip_reason"] = str(e)
             logger.error("推送跳过: %s", e)
     elif push:
@@ -506,7 +532,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
                 health, targets, result.get("llm_skip_reason"), rules=rules
             )
             # 降级推送的内容同样要留痕（AI 不可用时唯一的对外输出）。
-            _log_payload("步骤4 给企微推送的数据 message（降级）", message)
+            _log_payload("给企微推送的数据 message（降级）", message)
             try:
                 send_markdown(message)
                 result["pushed"] = True
@@ -514,6 +540,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
                     "AI 不可用（%s），已推送降级体检告警", result.get("llm_skip_reason")
                 )
             except WeComUnavailable as e:
+                failures.add("第五步", "企微推送（降级告警）", e)
                 result["push_skip_reason"] = str(e)
                 logger.error("降级告警推送跳过: %s", e)
     elif not push:
@@ -524,7 +551,11 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
             "未推送企微（--no-push）",
             detail={"error": "--no-push"},
         )
+    step_end(5, log=logger, payload={"pushed": result["pushed"],
+                                     "push_skip_reason": result["push_skip_reason"]})
 
+    # 统一收口：任一步失败最终都记 error 并附失败步骤/原因（与另三个定时任务同口径）。
+    failures.finalize(result)
     _write_report(now, prompt, result)
     return result
 
@@ -579,6 +610,7 @@ def _write_report(now: datetime, prompt: str, result: Dict[str, Any]) -> None:
         lines.append("已推送企微。")
     else:
         lines.append(f"未推送企微：{result.get('push_skip_reason')}")
+    lines.extend(StepFailures.report_lines(result.get("failed_steps")))
 
     md_path.write_text("\n".join(lines), encoding="utf-8")
     logger.info("本地报告已写入 %s / %s", md_path, json_path)

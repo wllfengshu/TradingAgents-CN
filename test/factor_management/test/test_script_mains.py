@@ -778,6 +778,20 @@ async def test_grid_search_run_one_and_grid(tmp_path, overnight_dir, monkeypatch
     opt._log_row(rows[0])
 
 
+@pytest.mark.asyncio
+async def test_factor_evaluation_compare_report_and_async_main(
+    tmp_path, monkeypatch, factor_eval_2024_csv
+):
+    """因子测评对比报告 + compare CLI（此前误拼在网格测试尾部，缺少定义与导入）。"""
+    from zstock.factor_management.script.factor_evaluation import FactorEvaluation
+
+    class Mgr:
+        async def init_mongodb(self):
+            return None
+
+    async def stub_run(self):
+        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+        return [{"layer": "dragon", "field": "f32_amount", "Total_Score": 10, "Grade": "D"}]
 
     monkeypatch.setattr(
         FactorEvaluation,
@@ -814,6 +828,7 @@ async def test_grid_search_run_one_and_grid(tmp_path, overnight_dir, monkeypatch
         field=None,
     )
     monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", Mgr())
+    monkeypatch.setattr(FactorEvaluation, "run", stub_run)
     assert await FactorEvaluation.async_main(ns) == 0
     ns_bad = SimpleNamespace(**{**ns.__dict__, "modes": "nope", "output": None})
     assert await FactorEvaluation.async_main(ns_bad) == 1

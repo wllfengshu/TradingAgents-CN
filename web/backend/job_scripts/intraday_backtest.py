@@ -370,7 +370,6 @@ async def run(start: str, end: str, *, risk: bool = True, output: Optional[Path]
 
 
 def main() -> None:
-    params = load_strategy_params()
     parser = argparse.ArgumentParser(description="用 stockdb 5 分钟线回测日内规则")
     parser.add_argument("--start", default="2025-01-02")
     parser.add_argument("--end", default="2026-11-18")

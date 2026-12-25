@@ -329,6 +329,9 @@ async def _run_async(
     executor: Any = None,
     poll_reports: bool = True,
     submit_to_broker: bool = True,
+    push_wecom: bool = True,
+    auction_wide_price: Optional[bool] = None,
+    buy_cap_at_open: bool = False,
 ) -> Dict[str, Any]:
     """早盘集合竞价执行体。
 
@@ -355,7 +358,7 @@ async def _run_async(
     by_code: Dict[str, str] = {}
     market_day = ""
     try:
-        logger.info("步骤1 从 MongoDB 读取影子账快照 trade_date=%s", label_day)
+        logger.info("9:15 集合竞价·从 MongoDB 读取影子账快照 trade_date=%s", label_day)
         snapshot, shadow_err = load_shadow_for_calendar_day(
             label_day, require_non_empty_holdings=True,
         )
@@ -365,11 +368,11 @@ async def _run_async(
             return result
         snapshot_date = str(snapshot.get("trade_date") or "").strip()[:10]
         result["snapshot_date"] = snapshot_date
-        log_payload(f"步骤1 影子账快照 {label_day}", snapshot)
+        log_payload(f"9:15 集合竞价·影子账快照 {label_day}", snapshot)
         holdings = snapshot.get("holdings") or []
         result["target_count"] = len(holdings)
         signal_day = str(snapshot.get("signal_trade_date") or "").strip()[:10]
-        logger.info("步骤2 校验 signal_trade_date（影子账 %s，行情库最新待查）", signal_day or "-")
+        logger.info("9:15 集合竞价·校验 signal_trade_date（影子账 %s，行情库最新待查）", signal_day or "-")
         # 口径收紧：只有补跑（submit_to_broker=False）才按「严格早于执行日」取行情日，
         # 避免历史日已入库当日行情导致 signal 被误判过旧；实时定时跑/立即跑/CLI 一律
         # 传空串走原来的「全库最大行情日」口径，下单决策与改动前完全一致。
@@ -384,7 +387,7 @@ async def _run_async(
             logger.error("早盘任务：%s", result["error"])
             return result
         logger.info(
-            "步骤2 完成 signal=%s 全市场最新行情日=%s",
+            "9:15 集合竞价·signal 校验完成 signal=%s 全市场最新行情日=%s",
             signal_day or "-",
             market_day or "-",
         )
@@ -396,9 +399,17 @@ async def _run_async(
         # 显式 strategy 绕过 closed 判定。集合竞价统一价撮合：卖报跌停、买报涨停，
         # 按开盘价成交。自有现金按涨停价覆盖的买单本拍一并报出，只有现金不足、
         # 依赖卖单回款的才落 created 留到 9:30 后按权重补发。
+        wide_price = (
+            MORNING_AUCTION_WIDE_PRICE if auction_wide_price is None else bool(auction_wide_price)
+        )
+        price_mode_text = (
+            "集合竞价宽价报价（卖报跌停/买报涨停）"
+            if wide_price
+            else ("现价限价、买单封顶 min(开盘价,现价)" if buy_cap_at_open else "现价限价")
+        )
         logger.info(
-            "步骤3 执行层：生成订单并提交（strategy=%s，集合竞价宽价报价、现金够的买单本拍报）",
-            SHADOW_LIVE_SUBMIT_STRATEGY,
+            "9:15 集合竞价·执行层生成订单并提交（strategy=%s，%s、现金够的买单本拍报）",
+            SHADOW_LIVE_SUBMIT_STRATEGY, price_mode_text,
         )
         # 并入盘中首拍时传入盘中已建好的 executor（已 poll 过回报）；独立 CLI
         # 自建 executor 时在此 poll 一次，保持与盘中一致的委托状态起点。
@@ -410,8 +421,8 @@ async def _run_async(
                 except Exception:
                     logger.exception("早盘 CLI 轮询券商回报失败，按下单路径继续")
         pipe = pipeline_for_shadow_live_submit(
-            auction_wide_price=MORNING_AUCTION_WIDE_PRICE, xtquant_executor=executor,
-            submit_to_broker=submit_to_broker,
+            auction_wide_price=wide_price, buy_cap_at_open=buy_cap_at_open,
+            xtquant_executor=executor, submit_to_broker=submit_to_broker,
         )
         execution = await pipe.execute_full_pipeline(
             target_positions=frame,
@@ -462,13 +473,13 @@ async def _run_async(
         else:
             result["error"] = pipe_err
         logger.info(
-            "步骤3 完成 管道 status=%s 新提交=%d 复用=%d 推迟=%d",
+            "9:15 集合竞价·执行层完成 管道 status=%s 新提交=%d 复用=%d 推迟=%d",
             execution.get("status"),
             result["orders_submitted"],
             result["orders_reused"],
             result["orders_deferred"],
         )
-        logger.info("步骤4 写调仓回执与早盘报告")
+        logger.info("9:15 集合竞价·写调仓回执与早盘报告")
         # 影子账页面「调仓状态」列的数据源：按快照交易日记录每个目标标的结果。
         by_code = build_rebalance_by_code(execution, holdings)
         result["rebalance_receipt"] = write_rebalance_receipt(
@@ -483,7 +494,7 @@ async def _run_async(
         logger.exception("早盘任务执行失败")
     finally:
         _write_morning_report(result, snapshot, by_code, market_day)
-        if submit_to_broker:
+        if submit_to_broker and push_wecom:
             from .morning_wecom import push_morning_wecom
 
             pushed, skip = push_morning_wecom(
@@ -495,10 +506,14 @@ async def _run_async(
             )
             result["wecom_pushed"] = pushed
             result["wecom_skip_reason"] = skip
-        else:
+        elif not submit_to_broker:
             # 补跑历史日：不向企微推送「早盘完成」，避免把回放当成当日真实执行。
             result["wecom_pushed"] = False
             result["wecom_skip_reason"] = "补跑模式跳过企微推送"
+        else:
+            # 手动「重新生成订单并提交」：真实报单但不重复推早盘企微（盘中任务另有汇总）。
+            result["wecom_pushed"] = False
+            result["wecom_skip_reason"] = "手动重新生成订单跳过企微推送"
     return result
 
 

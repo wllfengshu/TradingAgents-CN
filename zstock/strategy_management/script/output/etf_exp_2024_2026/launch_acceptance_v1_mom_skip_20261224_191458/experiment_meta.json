@@ -1,0 +1,10 @@
+{
+  "experiment": "v1_mom_skip",
+  "note": "排序分 momentum -> mom_skip（etf_mom_skip1w 跳周动量，t-25→t-5 跳过最近5日）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_rank_score": "mom_skip"
+    }
+  }
+}

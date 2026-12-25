@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.19791033733402652,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1571329464056016,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.6752108020484364,
+    "total_return_gross": 0.8549769926521751,
+    "annualized_return": 0.19791033733402652,
+    "annualized_vol": 0.14796970324169623,
+    "sharpe": 1.29476291342856,
+    "sortino": 1.6806671033505367,
+    "calmar": 1.2595088545158932,
+    "max_drawdown": -0.1571329464056016,
+    "max_drawdown_duration": 336.0,
+    "downside_vol": 0.11399383238146184,
+    "win_rate": 0.5513888888888889,
+    "profit_loss_ratio": 1.0395008510499772,
+    "best_day": 0.043444952441728635,
+    "worst_day": -0.05671586662693706,
+    "avg_turnover": 0.08913217710143352,
+    "max_turnover": 0.8028522791365736,
+    "total_cost": 0.10191473893108527
+  },
+  "generated_at": "2026-12-23T12:18:07",
+  "experiment": "c1_gate0",
+  "experiment_note": "相对沪深300超额门槛 0.01 -> 0",
+  "baseline_version": "1.38.3"
+}

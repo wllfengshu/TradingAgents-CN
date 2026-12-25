@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import {
   Button,
   Card,
@@ -30,6 +31,7 @@ type Props = {
   busy: string
   runConfig: TradingRunConfig
   onAction: (key: TradingTaskKey, action: string) => void
+  extraActions?: ReactNode
   showReport?: boolean
   reportLabel?: string
 }
@@ -55,6 +57,7 @@ export default function TradingTaskCard({
   busy,
   runConfig,
   onAction,
+  extraActions,
   showReport = false,
   reportLabel,
 }: Props) {
@@ -95,73 +98,6 @@ export default function TradingTaskCard({
               </Text>
             </div>
           ))}
-          <Space wrap style={{ marginTop: 12 }}>
-            <Button
-              type="primary"
-              icon={<PlayCircleOutlined />}
-              loading={busy === runKey}
-              disabled={!!busy && busy !== runKey}
-              onClick={() => {
-                Modal.confirm({
-                  title: runConfig.title,
-                  width: 520,
-                  content: (
-                    <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
-                      <Text>{runConfig.intro}</Text>
-                      {runConfig.params && runConfig.params.length > 0 && (
-                        <div>
-                          <Text strong>参数</Text>
-                          {runConfig.params.map((p) => (
-                            <div className="kv-row" key={p.label}>
-                              <Text type="secondary">{p.label}</Text>
-                              <Text code>{p.value}</Text>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      <div>
-                        <Text strong>将依次执行</Text>
-                        <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
-                          {runConfig.steps.map((step, i) => (
-                            <li key={i}>{step}</li>
-                          ))}
-                        </ol>
-                      </div>
-                      {runConfig.warning && (
-                        <Text type="warning" style={{ fontSize: 12 }}>
-                          {runConfig.warning}
-                        </Text>
-                      )}
-                      {runConfig.footer && (
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {runConfig.footer}
-                        </Text>
-                      )}
-                    </Space>
-                  ),
-                  okText: '开始执行',
-                  cancelText: '取消',
-                  onOk: () => onAction(taskKey, 'run'),
-                })
-              }}
-            >
-              立即跑
-            </Button>
-            <Button
-              disabled={!!busy}
-              loading={busy === `${taskKey}-enable`}
-              onClick={() => onAction(taskKey, 'enable')}
-            >
-              启用
-            </Button>
-            <Button
-              disabled={!!busy}
-              loading={busy === `${taskKey}-disable`}
-              onClick={() => onAction(taskKey, 'disable')}
-            >
-              禁用
-            </Button>
-          </Space>
         </div>
         <div>
           <Collapse
@@ -200,6 +136,76 @@ export default function TradingTaskCard({
             ]}
           />
         </div>
+      </div>
+      <div style={{ marginTop: 12, overflowX: 'auto' }}>
+        <Space size={8} wrap={false} style={{ whiteSpace: 'nowrap' }}>
+          <Button
+            type="primary"
+            icon={<PlayCircleOutlined />}
+            loading={busy === runKey}
+            disabled={!!busy && busy !== runKey}
+            onClick={() => {
+              Modal.confirm({
+                title: runConfig.title,
+                width: 520,
+                content: (
+                  <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
+                    <Text>{runConfig.intro}</Text>
+                    {runConfig.params && runConfig.params.length > 0 && (
+                      <div>
+                        <Text strong>参数</Text>
+                        {runConfig.params.map((p) => (
+                          <div className="kv-row" key={p.label}>
+                            <Text type="secondary">{p.label}</Text>
+                            <Text code>{p.value}</Text>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div>
+                      <Text strong>将依次执行</Text>
+                      <ol style={{ margin: '8px 0 0', paddingLeft: 20 }}>
+                        {runConfig.steps.map((step, i) => (
+                          <li key={i}>{step}</li>
+                        ))}
+                      </ol>
+                    </div>
+                    {runConfig.warning && (
+                      <Text type="warning" style={{ fontSize: 12 }}>
+                        {runConfig.warning}
+                      </Text>
+                    )}
+                    {runConfig.footer && (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {runConfig.footer}
+                      </Text>
+                    )}
+                  </Space>
+                ),
+                okText: '开始执行',
+                cancelText: '取消',
+                onOk: () => onAction(taskKey, 'run'),
+              })
+            }}
+          >
+            立即跑
+          </Button>
+          <Button
+            disabled={!!busy}
+            loading={busy === `${taskKey}-enable`}
+            onClick={() => onAction(taskKey, 'enable')}
+          >
+            启用
+          </Button>
+          <Button
+            disabled={!!busy}
+            loading={busy === `${taskKey}-disable`}
+            onClick={() => onAction(taskKey, 'disable')}
+          >
+            禁用
+          </Button>
+          {extraActions}
+        </Space>
       </div>
     </Card>
   )

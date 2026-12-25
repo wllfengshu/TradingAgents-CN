@@ -19,8 +19,7 @@
     "industry_exit_confirm_days": 1,
     "_comment_industry_min_hold_days": "2026-12-12 新增：行业ETF最短持有天数（日历日）。之前没有任何机制保证最短持有——用2024/2025两年真实持仓核实过，73笔持有期低于10个交易日的仓位里，21%是门槛仍通过、纯粹被排名挤出前top_n+rank_buffer名额（0天保护），其余79%属于动量/相对强度门槛失败但宽限期（industry_exit_confirm_days）也常被排名提前截断。用户确认先设为2天。",
     "industry_min_hold_days": 2,
-    "industry_min_positive_mom": 2,
-    "industry_narrow_max_weight": 0.3,
+    "_comment_sub_strategy_boundary": "2026-12-23 分层收敛：外层'灯 + 波动率刹车'唯一决定开仓与整体缩仓，内层子策略（股票/ETF/低波）只做标的选择与内部相对权重，外部组合到 100%。已删除 ETF 子策略内部的 vol_target（组合波动缩仓）、industry_min_positive_mom + industry_narrow_max_weight（广度收缩）、以及内部重复的 cap_weights 单只封顶；单只 ETF 上限仍由外层 fit_industry_beside_stocks(per_code_cap=max_weight) 唯一施加。",
     "_comment_industry_exit_below_ma20": "2026-12-18 曾开持有侧MA20出场；逐年回测2022/2025各少约4.5pp收益，用户偏收益故关。代码仍在，改true可灰度。",
     "industry_exit_below_ma20": false,
     "industry_exit_below_ma20_confirm_days": 2,
@@ -84,7 +83,6 @@
     "top_n": 4,
     "rank_buffer": 2,
     "max_weight": 0.2,
-    "vol_target": 0.25,
     "min_history": 60,
     "_comment_drawdown_brake_removed": "2026-12-12 删除：drawdown_brake（账户净值相对120日高点回撤12%~20%线性让仓给低波）按用户要求整段移除——用户明确不要根据账户自己的盈亏历史做仓位判断，只靠每个标的自己管好自己（个股硬止损/移动止盈、ETF/黄金/银行各自的止损）。pipeline.py 对应的 _note_drawdown_scale 方法和 self._account_navs 状态已一并删除。",
     "volatility_brake": {

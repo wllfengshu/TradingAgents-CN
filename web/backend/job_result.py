@@ -1,7 +1,7 @@
 """后台任务业务结果 → Job 状态的统一收口（job_store / manual_task 共用）。"""
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Tuple
 
 # 业务层显式失败
 FAIL_STATUSES = frozenset({"error", "failed", "unresolved"})

@@ -1,0 +1,10 @@
+{
+  "experiment": "t2_exit_confirm2",
+  "note": "ETF退出确认 1 -> 2 天",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "industry_exit_confirm_days": 2
+    }
+  }
+}

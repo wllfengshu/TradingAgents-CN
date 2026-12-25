@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.20588463603469775,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.14663798012873797,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.707269873884883,
+    "total_return_gross": 0.8974535250747062,
+    "annualized_return": 0.20588463603469775,
+    "annualized_vol": 0.14519024959888685,
+    "sharpe": 1.3624692325296424,
+    "sortino": 1.7616933317722419,
+    "calmar": 1.404033497010429,
+    "max_drawdown": -0.14663798012873797,
+    "max_drawdown_duration": 329.0,
+    "downside_vol": 0.11228812891218748,
+    "win_rate": 0.5555555555555556,
+    "profit_loss_ratio": 1.0362678190153436,
+    "best_day": 0.043139383729045244,
+    "worst_day": -0.05611685896566998,
+    "avg_turnover": 0.09614270581599516,
+    "max_turnover": 0.6823007810401436,
+    "total_cost": 0.10559793936019665
+  },
+  "generated_at": "2026-12-23T12:18:07",
+  "experiment": "c2_combo",
+  "experiment_note": "排序分 momentum -> combo",
+  "baseline_version": "1.38.3"
+}

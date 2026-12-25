@@ -833,6 +833,10 @@ def test_mongo_browser_clean_and_routes(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         asyncio.run(mongo_browser.query_collection(collection="ok_col", filter="[1]", db=db))
     assert ei.value.status_code == 400
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(mongo_browser.query_collection(
+            collection="ok_col", filter='{"$where": "this.x > 1"}', db=db))
+    assert ei.value.status_code == 400
     # 无过滤走 estimated，异常时 total=0
     db["ok_col"].estimated_raises = True
     q2 = asyncio.run(mongo_browser.query_collection(collection="ok_col", filter=None, page=1, page_size=10, db=db))

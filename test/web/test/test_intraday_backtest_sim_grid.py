@@ -580,6 +580,8 @@ def test_backtest_main(monkeypatch, tmp_path):
     monkeypatch.setattr(ib, "init_zstock_database", _init)
     monkeypatch.setattr(ib, "close_zstock_database", _close)
     monkeypatch.setattr(ib, "run", _run)
+    # CLI main() 会 logging.basicConfig 改动进程级 root logger，污染后续用例的 caplog
+    monkeypatch.setattr(ib.logging, "basicConfig", lambda *a, **k: None)
     monkeypatch.setattr(sys, "argv", ["prog", "--start", "20260102", "--end", "2026-01-05",
                                       "--no-risk", "--output", str(tmp_path)])
     ib.main()
@@ -625,6 +627,11 @@ def test_grid_table_record_summary(monkeypatch, tmp_path):
 
 def test_grid_go(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(grid, "OUT", tmp_path)
+    # grid._go() 会把 "zstock" logger 长期调到 ERROR，测试内拦掉避免污染
+    # 后续用例的日志捕获（caplog）。
+    import logging
+
+    monkeypatch.setattr(logging.getLogger("zstock"), "setLevel", lambda *a, **k: None)
 
     async def _init():
         return None

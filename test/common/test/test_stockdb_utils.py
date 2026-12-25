@@ -15,7 +15,6 @@ from zstock.common.utils.stockdb_utils import (
     update_data,
 )
 
-
 def test_normalize_bar_timestamp_shapes():
     assert _normalize_bar_timestamp("20240102") == "2024-01-02"
     assert _normalize_bar_timestamp(20260916093500) == "2026-09-16 09:35:00"
@@ -455,3 +454,94 @@ def test_wait_updater_self_exit_reports_manifest_updated(tmp_path, monkeypatch):
     assert out["returncode"] == 1
     assert out["closed_after_idle"] is False
     assert out["manifest_updated"] is True
+
+
+def test_ensure_stockdb_service_idempotent_when_alive(monkeypatch, tmp_path):
+    """7899 已在监听时直接返回 started=False，不重复启动实例。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    calls = []
+    monkeypatch.setattr(su, "stockdb_service_alive", lambda *a, **kw: True)
+    monkeypatch.setattr(su.subprocess, "Popen", lambda *a, **kw: calls.append((a, kw)))
+    out = su.ensure_stockdb_service(exe_path=str(tmp_path / "stockdb.exe"))
+    assert out["ok"] is True and out["started"] is False and out["alive"] is True
+    assert calls == []
+
+
+def test_ensure_stockdb_service_starts_with_cwd_and_waits_ready(monkeypatch, tmp_path):
+    """服务未跑时以 D://stockdb 为工作目录后台启动，并等端口就绪。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    exe = tmp_path / "stockdb.exe"
+    exe.write_bytes(b"fake")
+    state = {"alive": False, "calls": []}
+
+    class FakePopen:
+        pid = 4321
+
+        def __init__(self, args, **kw):
+            state["calls"].append((args, kw))
+
+    def _alive(*a, **kw):
+        return state["alive"]
+
+    def _sleep(_s):
+        state["alive"] = True
+
+    monkeypatch.setattr(su, "stockdb_service_alive", _alive)
+    monkeypatch.setattr(su, "_stockdb_service_process_running", lambda: False)
+    monkeypatch.setattr(su.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(su.time, "sleep", _sleep)
+
+    out = su.ensure_stockdb_service(exe_path=str(exe), wait_seconds=5, poll_seconds=0.01)
+    assert out["ok"] is True and out["started"] is True
+    assert state["calls"][0][0] == [str(exe)]
+    assert state["calls"][0][1]["cwd"] == str(tmp_path)
+    assert state["calls"][0][1]["close_fds"] is True
+
+
+def test_ensure_stockdb_service_existing_process_waits_without_spawn(monkeypatch, tmp_path):
+    """已有 stockdb.exe 进程但端口尚未就绪：只等待，不重复拉起。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    exe = tmp_path / "stockdb.exe"
+    exe.write_bytes(b"fake")
+    state = {"polls": 0, "calls": []}
+
+    def _alive(*a, **kw):
+        state["polls"] += 1
+        return state["polls"] >= 2
+
+    monkeypatch.setattr(su, "stockdb_service_alive", _alive)
+    monkeypatch.setattr(su, "_stockdb_service_process_running", lambda: True)
+    monkeypatch.setattr(su.subprocess, "Popen", lambda *a, **kw: state["calls"].append((a, kw)))
+    monkeypatch.setattr(su.time, "sleep", lambda _s: None)
+
+    out = su.ensure_stockdb_service(exe_path=str(exe), wait_seconds=5, poll_seconds=0.01)
+    assert out["ok"] is True and out["started"] is False and state["calls"] == []
+
+
+def test_ensure_stockdb_service_missing_exe_timeout_and_spawn_error(monkeypatch, tmp_path):
+    """exe 缺失、启动失败、端口超时都要抛 StockDbError，由调用方记入 failed_steps。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    # 本机 7899 可能已有真实 stockdb.exe 在跑，先隔离端口探测再测缺失 exe 分支。
+    monkeypatch.setattr(su, "stockdb_service_alive", lambda *a, **kw: False)
+    with pytest.raises(su.StockDbError, match="不存在"):
+        su.ensure_stockdb_service(exe_path=str(tmp_path / "missing.exe"))
+
+    exe = tmp_path / "stockdb.exe"
+    exe.write_bytes(b"fake")
+    monkeypatch.setattr(su, "_stockdb_service_process_running", lambda: False)
+
+    def _boom(*a, **kw):
+        raise OSError("拒绝访问")
+
+    monkeypatch.setattr(su.subprocess, "Popen", _boom)
+    with pytest.raises(su.StockDbError, match="启动 stockdb 服务失败"):
+        su.ensure_stockdb_service(exe_path=str(exe))
+
+    monkeypatch.setattr(su.subprocess, "Popen", lambda *a, **kw: type("P", (), {"pid": 4321})())
+    monkeypatch.setattr(su.time, "sleep", lambda _s: None)
+    with pytest.raises(su.StockDbError, match="未监听"):
+        su.ensure_stockdb_service(exe_path=str(exe), wait_seconds=0, poll_seconds=0.01)

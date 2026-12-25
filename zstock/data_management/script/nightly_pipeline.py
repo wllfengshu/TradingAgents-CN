@@ -44,7 +44,50 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from zstock.common.job_context import (
+    StepFailures,
+    cn_step,
+    step_end,
+    step_start,
+)
+
 logger = logging.getLogger(__name__)
+
+# 夜跑步骤规范：第一步～第八步，日志步号与 failed_steps 共用同一份定义，
+# 严格连续、不跳号、不混排「准备 / [1/6] / 第1步」等旧写法。
+_STEP_DEFS: Dict[str, tuple] = {
+    "service": (1, "启动 stockdb 本地服务"),
+    "data_update": (2, "更新 stockdb 本地行情（数据更新.exe）"),
+    "ohlcv": (3, "同步日线 OHLCV（stockdb → Mongo）"),
+    "capital_flow": (4, "同步资金流（stockdb → Mongo）"),
+    "lhb": (5, "同步龙虎榜（stockdb → Mongo）"),
+    "factors": (6, "预计算因子（写入 Mongo）"),
+    "shadow": (7, "写影子账（shadow/{下一工作日}.json）"),
+    "completeness": (8, "完整性抽查（最近 10 天全市场日线覆盖率）"),
+}
+_STEP_LABELS: Dict[str, tuple] = {
+    "pipeline": ("启动", "夜跑实例检查"),
+    **{key: (cn_step(idx), name) for key, (idx, name) in _STEP_DEFS.items()},
+}
+
+
+def _begin_step(key: str) -> None:
+    idx, name = _STEP_DEFS[key]
+    step_start(idx, name, log=logger)
+
+
+def _end_step(key: str, payload: Any = None) -> None:
+    idx, _ = _STEP_DEFS[key]
+    step_end(idx, log=logger, payload=payload)
+
+
+def _record_step_error(
+    failures: StepFailures, errors: List[str], key: str, reason: Any
+) -> None:
+    """同时维护旧版 errors 字符串列表与统一 failed_steps 明细。"""
+    step, name = _STEP_LABELS.get(key, ("执行", key))
+    failures.add(step, name, reason, log=False)
+    errors.append(f"{key}: {reason}")
 
 
 def _today() -> str:
@@ -242,7 +285,7 @@ async def _run_ohlcv_sync(start: str, end: str) -> Dict[str, Any]:
 
 
 def run_ohlcv_sync_sync(start: str, end: str) -> Dict[str, Any]:
-    """同步入口：供 18:00 盘后复盘复用夜跑的 [1/6] sync_ohlcv 日线入库步骤。
+    """同步入口：供 18:00 盘后复盘复用夜跑的第三步「同步日线 OHLCV」。
 
     只开事件循环调用夜跑同一份 _run_ohlcv_sync；本地 D:\\stockdb 更新后还
     必须把日线导入 MongoDB，影子账收益曲线/最大回撤读的才是当日新数据。
@@ -257,7 +300,7 @@ async def _run_capital_flow_sync(start: str, end: str) -> int:
 
 
 def run_capital_flow_sync_sync(start: str, end: str) -> int:
-    """同步入口：供 18:00 盘后复盘复用夜跑的 [2/6] sync_capital_flow。"""
+    """同步入口：供 18:00 盘后复盘复用夜跑的第四步「同步资金流」。"""
     return _run_isolated(lambda: _run_capital_flow_sync(start, end))
 
 
@@ -407,6 +450,10 @@ async def run_nightly(args: argparse.Namespace) -> int:
         if not lock_ok:
             msg = "已有夜跑实例在运行（pipeline.lock），本次拒绝启动"
             args.errors = [f"pipeline: {msg}"]
+            failures = StepFailures()
+            step, name = _STEP_LABELS["pipeline"]
+            failures.add(step, name, msg, log=False)
+            args.failed_steps = failures.items
             logger.error(msg)
             return 1
         return await _run_nightly_body(args)
@@ -427,7 +474,28 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
     logger.info("每晚流水线开始  end=%s sync=%s~  factors=%s~ lookback=%s", end, sync_start, factor_start, args.lookback)
     logger.info("=" * 60)
 
+    # 第一步：先确保 stockdb.exe 本地服务已启动并监听 127.0.0.1:7899。
+    # 服务被关掉时，哪怕「数据更新.exe」把本地数据拉齐，后面各步读 7899
+    # 仍然全部失败；这一步失败直接终止流水线，不浪费时间跑注定失败的下游。
+    from zstock.common.utils.stockdb_utils import ensure_stockdb_service
+
+    _begin_step("service")
+    try:
+        summary["steps"]["service"] = {"ok": True, **ensure_stockdb_service()}
+        _end_step("service", summary["steps"]["service"])
+    except Exception as e:
+        summary["steps"]["service"] = f"fail: {e}"
+        logger.error("启动 stockdb 本地服务失败: %s\n%s", e, traceback.format_exc())
+        _end_step("service", {"ok": False, "error": str(e)})
+        args.errors = [f"service: {e}"]
+        failures = StepFailures()
+        _record_step_error(failures, args.errors, "service", e)
+        failures.finalize(summary)
+        args.failed_steps = list(summary["failed_steps"])
+        return 1
+
     errors: List[str] = []
+    failures = StepFailures()
     # critical_errors 只收数据更新/行情/资金流/因子预计算这几步——它们是策略
     # 当天打分真正依赖的数据，任意一步没跑成，当天目标仓的试算（影子账）就建立在
     # 残缺数据上，必须跳过。errors 收全部步骤的失败，用于整体 ok/exit code
@@ -436,102 +504,120 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
     # 账也挡掉，没必要。
     critical_errors: List[str] = []
 
-    # [准备] 先跑 stockdb 数据更新.exe，把当天行情拉进本地库。2026-12-15 之前
+    # 第二步：先跑 stockdb 数据更新.exe，把当天行情拉进本地库。2026-12-15 之前
     # 没有这一步：夜跑只读本地库、从不更新它，某天忘了手动双击数据更新.exe，
     # 本地库停在 T-1，整晚六步全"成功"却同步的是旧数据，直到最后的完整性抽查
     # 才发现当天只有 4 条指数。这里把它接进来，失败按关键步骤处理（后续同步
     # 读到的仍是旧数据，影子账必须跳过）。--skip-data-update 供离线测试/确认
     # 库已是最新时用。
     if not args.skip_data_update:
-        logger.info("[准备] stockdb 数据更新.exe")
+        _begin_step("data_update")
         try:
             result = await _run_stockdb_update(end)
             summary["steps"]["data_update"] = {"ok": True, **(result or {})}
+            _end_step("data_update", summary["steps"]["data_update"])
         except Exception as e:
-            errors.append(f"data_update: {e}")
+            _record_step_error(failures, errors, "data_update", e)
             critical_errors.append(f"data_update: {e}")
             summary["steps"]["data_update"] = f"fail: {e}"
             logger.error("stockdb 数据更新失败: %s\n%s", e, traceback.format_exc())
+            _end_step("data_update", {"ok": False, "error": str(e)})
     else:
         summary["steps"]["data_update"] = "skipped"
-        logger.info("[准备] stockdb 数据更新跳过（--skip-data-update）")
+        _begin_step("data_update")
+        _end_step("data_update", {"ok": True, "skipped": "--skip-data-update"})
 
     if not args.skip_sync and not args.skip_ohlcv:
-        logger.info("[1/6] sync_ohlcv (stockdb)")
+        _begin_step("ohlcv")
         try:
             result = await _run_ohlcv_sync(sync_start, end)
             summary["steps"]["ohlcv"] = {"ok": True, **(result or {})}
+            _end_step("ohlcv", summary["steps"]["ohlcv"])
         except Exception as e:
             # sync_ohlcv.main 现在会在有失败批次时主动 raise，这里不能再把
             # "跑完没抛异常"当成"今天数据齐了"——批次级失败必须算真失败，
             # 阻断后面的影子账，否则策略层会悄悄读到不完整的当天数据。
-            errors.append(f"ohlcv: {e}")
+            _record_step_error(failures, errors, "ohlcv", e)
             critical_errors.append(f"ohlcv: {e}")
             summary["steps"]["ohlcv"] = f"fail: {e}"
             logger.error("ohlcv 同步失败: %s\n%s", e, traceback.format_exc())
+            _end_step("ohlcv", {"ok": False, "error": str(e)})
     else:
         summary["steps"]["ohlcv"] = "skipped"
-        logger.info("[1/6] sync_ohlcv 跳过")
+        _begin_step("ohlcv")
+        _end_step("ohlcv", {"ok": True, "skipped": True})
 
     if not args.skip_sync and not args.skip_flow:
-        logger.info("[2/6] sync_capital_flow (stockdb)")
+        _begin_step("capital_flow")
         try:
             n = await _run_capital_flow_sync(sync_start, end)
             summary["steps"]["capital_flow"] = {"ok": True, "written": n}
+            _end_step("capital_flow", summary["steps"]["capital_flow"])
         except Exception as e:
             # 同上：sync_capital_flow_range 现在批次失败会 raise，不再是
             # "写了 n 条就永远标 ok" 的硬编码。
-            errors.append(f"capital_flow: {e}")
+            _record_step_error(failures, errors, "capital_flow", e)
             critical_errors.append(f"capital_flow: {e}")
             summary["steps"]["capital_flow"] = f"fail: {e}"
             logger.error("资金流同步失败: %s\n%s", e, traceback.format_exc())
+            _end_step("capital_flow", {"ok": False, "error": str(e)})
     else:
         summary["steps"]["capital_flow"] = "skipped"
-        logger.info("[2/6] sync_capital_flow 跳过")
+        _begin_step("capital_flow")
+        _end_step("capital_flow", {"ok": True, "skipped": True})
 
     if not args.skip_sync and not args.skip_lhb:
-        logger.info("[3/6] sync_lhb (stockdb)")
+        _begin_step("lhb")
         try:
             result = await _run_lhb_sync(sync_start, end)
             summary["steps"]["lhb"] = {"ok": True, **(result or {})}
+            _end_step("lhb", summary["steps"]["lhb"])
         except Exception as e:
             # 龙虎榜加分因子目前不在生效权重表里（active_factors.force 没有
             # longhu_board_bonus），这一步失败只计入 errors 影响整体 ok/
             # 告警，不计入 critical_errors——不应该因为一个当前不影响选股
             # 打分的辅助数据源失败，就连带把下面的因子预计算、影子账都挡掉。
-            errors.append(f"lhb: {e}")
+            _record_step_error(failures, errors, "lhb", e)
             summary["steps"]["lhb"] = f"fail: {e}"
             logger.error("龙虎榜同步失败: %s\n%s", e, traceback.format_exc())
+            _end_step("lhb", {"ok": False, "error": str(e)})
     else:
         summary["steps"]["lhb"] = "skipped"
-        logger.info("[3/6] sync_lhb 跳过")
+        _begin_step("lhb")
+        _end_step("lhb", {"ok": True, "skipped": True})
 
     if not args.skip_factors:
-        logger.info("[4/6] precompute_factors -> MongoDB")
+        _begin_step("factors")
         try:
             result = await _run_precompute(factor_start, end, int(args.lookback))
             summary["steps"]["factors"] = result
+            _end_step("factors", result)
         except Exception as e:
-            errors.append(f"factors: {e}")
+            _record_step_error(failures, errors, "factors", e)
             critical_errors.append(f"factors: {e}")
             summary["steps"]["factors"] = f"fail: {e}"
             logger.error("因子预计算失败: %s\n%s", e, traceback.format_exc())
+            _end_step("factors", {"ok": False, "error": str(e)})
     else:
         summary["steps"]["factors"] = "skipped"
-        logger.info("[4/6] precompute_factors 跳过")
+        _begin_step("factors")
+        _end_step("factors", {"ok": True, "skipped": True})
 
     if not critical_errors:
-        logger.info("[5/6] 影子账")
+        _begin_step("shadow")
         try:
             summary["steps"]["shadow"] = await _run_shadow(end)
+            _end_step("shadow", summary["steps"]["shadow"])
         except Exception as e:
-            errors.append(f"shadow: {e}")
+            _record_step_error(failures, errors, "shadow", e)
             critical_errors.append(f"shadow: {e}")
             summary["steps"]["shadow"] = f"fail: {e}"
             logger.error("影子账失败: %s\n%s", e, traceback.format_exc())
+            _end_step("shadow", {"ok": False, "error": str(e)})
     else:
         summary["steps"]["shadow"] = "skipped"
-        logger.info("[5/6] 影子账跳过：前置关键步骤失败")
+        _begin_step("shadow")
+        _end_step("shadow", {"ok": True, "skipped": "前置关键步骤失败"})
 
     # 2026-12-11 新增：前 5 步各自内部都有批次级终止检查（sync_ohlcv.py /
     # sync_capital_flow.py / sync_lhb.py / precompute_factors.py），终止后
@@ -552,31 +638,36 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
         pass
     except Exception as e:
         aborted = True
-        errors.append(f"completeness: {e}")
+        _record_step_error(failures, errors, "completeness", e)
         summary["steps"]["completeness"] = "skipped: 已手动终止"
         logger.error("完整性抽查跳过：%s", e)
+        _begin_step("completeness")
+        _end_step("completeness", {"ok": True, "skipped": "已手动终止"})
 
     if not aborted:
-        logger.info("[6/6] 完整性抽查（最近 10 天全市场日线覆盖率）")
+        _begin_step("completeness")
         try:
             from zstock.data_management.script.audit_db_completeness import quick_completeness_check
 
             check = await quick_completeness_check(end)
             summary["steps"]["completeness"] = check
+            _end_step("completeness", check)
             if not check.get("ok"):
                 # 完整审计脚本本身能发现重复键/日期缺口，但从来没有接入任何自动化
                 # 流程——写得再好也没人会在它之外发现"今晚数据其实不全"。这里只
                 # 接一个最小子集（覆盖率），覆盖率不达标就算这一步失败，和其它
                 # 步骤一样推进 errors，触发调度层的失败告警（见 nightly_scheduler）。
-                errors.append(
-                    f"completeness: 最近 10 天全市场日线覆盖率 "
-                    f"{check.get('calendar_coverage_pct')}% 低于阈值"
+                _record_step_error(
+                    failures, errors, "completeness",
+                    f"最近 10 天全市场日线覆盖率 "
+                    f"{check.get('calendar_coverage_pct')}% 低于阈值",
                 )
                 logger.error("完整性抽查未达标: %s", check)
         except Exception as e:
-            errors.append(f"completeness: {e}")
+            _record_step_error(failures, errors, "completeness", e)
             summary["steps"]["completeness"] = f"fail: {e}"
             logger.error("完整性抽查异常: %s\n%s", e, traceback.format_exc())
+            _end_step("completeness", {"ok": False, "error": str(e)})
 
     elapsed = (datetime.now() - t0).total_seconds()
     summary["elapsed_sec"] = round(elapsed, 1)
@@ -596,6 +687,10 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
     # 对象上——调用方 await 完之后自己读 getattr(args, "errors", None)，
     # 不用的调用方（CLI/现有测试）完全不受影响。
     args.errors = list(errors)
+    # 与另三个定时任务共用同一 failed_steps 契约：步骤名 + 失败原因。
+    # 保留 args.errors / int 退出码，CLI 与现有测试完全兼容。
+    failures.finalize(summary)
+    args.failed_steps = list(summary["failed_steps"])
 
     try:
         from zstock.common.utils import db_utils as db_module

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.21186739561863321,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.14126656613450383,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.731582334311299,
+    "total_return_gross": 0.9221459778166601,
+    "annualized_return": 0.21186739561863321,
+    "annualized_vol": 0.14525869157303214,
+    "sharpe": 1.3959675531346383,
+    "sortino": 1.8196088061427202,
+    "calmar": 1.4997702670631092,
+    "max_drawdown": -0.14126656613450383,
+    "max_drawdown_duration": 331.0,
+    "downside_vol": 0.11143956852824778,
+    "win_rate": 0.5569444444444445,
+    "profit_loss_ratio": 1.0360068931939947,
+    "best_day": 0.043139383729045244,
+    "worst_day": -0.05336183685882523,
+    "avg_turnover": 0.09535881256290213,
+    "max_turnover": 0.8045754264765255,
+    "total_cost": 0.10438770374042071
+  },
+  "generated_at": "2026-12-23T12:53:25",
+  "experiment": "t5b_stop_neg7",
+  "experiment_note": "ETF硬止损 -6% -> -7%（邻域稳定性）",
+  "baseline_version": "1.38.3"
+}

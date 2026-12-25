@@ -123,46 +123,51 @@ def _default_range(days: int) -> tuple[str, str]:
     return start, end
 
 
+# 页面按钮/任务名（仅用于日志起止行的可读标题；落盘目录仍用脚本名）。
+_ACTION_TITLE = {
+    "ohlcv": "同步日线",
+    "ohlcv_1d": "同步日线",
+    "ohlcv_5m": "同步 5 分钟",
+    "ohlcv_1m": "同步 1 分钟",
+    "ohlcv_index": "同步指数",
+    "capital_flow": "同步资金流",
+    "lhb": "同步龙虎榜",
+    "sector": "同步板块成分",
+    "precompute": "区间预计算因子",
+    "nightly": "区间夜间计算任务（无预计算）",
+    "factor_eval": "因子测评（当前区间）",
+    "overnight_backtest": "隔夜回测（跳过网格）",
+    "light_detector": "市场灯色检测",
+    "volatility_detector": "市场波动检测",
+    **TASK_LABELS,
+}
+
+
 async def _attach_log_and_run(
     job: Job, action: str, dispatch, *, trade_date: Optional[str] = None
 ) -> Any:
     """给一次 trigger_sync 任务挂上按天日志文件，再跑真正的 dispatch。
 
-    抽成独立函数（不是内嵌在 trigger_sync 里的闭包）方便单测直接验证
-    "log_file 会被塞进返回的 dict、且不覆盖 dispatch 自己已经设置的同名
-    key"这条行为，不用把整个 trigger_sync 端点（连着 Mongo/各种 service）
-    一起跑起来才能测到这一小段逻辑。
+    统一走 action_log：所有手动触发动作（不只 4 个「结束时间」任务）都会
+    设置 active log script，使该动作期间的日志只写入自己的日志文件，不与
+    并发的定时任务/其它手动动作串日志；同时负责清理该脚本过期日期的旧
+    handler，跨天后不会重复写入历史文件。
 
     ``trade_date`` 只对 4 个「（结束时间）」手动任务生效：它们跑的是所选
-    交易日而非运行当天，日志要落进 logs/<log_name>/<trade_date>.log，且只
-    放行本任务的日志（并发的同步/夜跑任务不会串进这份文件）。
+    交易日而非运行当天，日志落进 logs/<log_name>/<trade_date>.log。
     """
-    from zstock.common.logging_setup import (
-        attach_file_log,
-        reset_active_log_day,
-        reset_active_log_script,
-        set_active_log_day,
-        set_active_log_script,
-    )
+    from web.backend.action_log import action_log
 
     name = _ACTION_LOG_NAME.get(action, f"data_{action}")
-    day_token = script_token = None
-    if trade_date and action in TASK_ACTIONS:
-        day_token = set_active_log_day(trade_date)
-        script_token = set_active_log_script(name)
-    try:
-        log_path = attach_file_log(name)
+    title = _ACTION_TITLE.get(action) or action
+    with action_log(
+        name, title, day=trade_date if action in TASK_ACTIONS else None
+    ) as log_path:
         job_store.log(job.id, f"日志文件: {log_path}")
         result = await dispatch(job)
-    finally:
-        if script_token is not None:
-            reset_active_log_script(script_token)
-        if day_token is not None:
-            reset_active_log_day(day_token)
     if isinstance(result, dict):
         result.setdefault("log_file", str(log_path))
     return result
-
 
 async def run_nightly_range_no_precompute(
     start: str,
@@ -235,7 +240,13 @@ async def run_nightly_range_no_precompute(
             succeeded.append(day)
             _log(f"[{day}] 夜跑完成")
         else:
-            detail = "；".join(getattr(args, "errors", None) or [])
+            from zstock.common.job_context import StepFailures
+
+            # 夜跑已统一 failed_steps（中文步号 + 步骤名 + 原因），优先展示它，
+            # 兼容旧 args.errors Only 的调用路径。
+            detail = StepFailures.format_detail(getattr(args, "failed_steps", None))
+            if not detail:
+                detail = "；".join(getattr(args, "errors", None) or [])
             failed_days.append({"trade_date": day, "errors": detail or f"退出码 {code}"})
             _log(f"[{day}] 夜跑失败：{detail or f'退出码 {code}'}")
 

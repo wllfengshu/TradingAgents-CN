@@ -90,3 +90,113 @@ async def test_sync_lhb_range_empty_result_returns_zero(monkeypatch):
 
     result = await sync_lhb.sync_lhb_range("2026-12-07", "2026-12-07")
     assert result == {"written": 0, "total": 0}
+
+
+def test_today_and_to_float_edges():
+    assert len(sync_lhb._today()) == 10
+    assert sync_lhb._to_float("12.5") == 12.5
+    assert sync_lhb._to_float("bad") is None
+    assert sync_lhb._to_float(None) is None
+    assert sync_lhb._to_float(float("nan")) is None
+
+
+def test_fetch_billboard_list_uses_stockdb_client(monkeypatch):
+    seen = {}
+
+    class FakeClient:
+        def connect(self):
+            seen["connected"] = True
+
+        def get_billboard_list(self, start, end):
+            seen["range"] = (start, end)
+            return [{"code": "000062", "day": "2026-12-07"}]
+
+    monkeypatch.setattr("zstock.common.utils.stockdb_utils.StockDbClient", FakeClient)
+    rows = sync_lhb._fetch_billboard_list("2026-12-01", "2026-12-07")
+    assert seen == {"connected": True, "range": ("2026-12-01", "2026-12-07")}
+    assert rows[0]["code"] == "000062"
+
+
+def test_aggregate_fallback_date_and_invalid_numbers():
+    rows = [
+        {"code": "000062", "trade_date": "2026-12-07", "buy_value": "bad",
+         "sell_value": float("nan"), "net_value": 10.0},
+        {"code": "600000", "day": "2026-12-07", "buy_value": 20.0, "sell_value": 10.0,
+         "net_value": -10.0},
+    ]
+    docs = sync_lhb._aggregate_by_code_day(rows)
+    by_code = {d["code"]: d for d in docs}
+    assert by_code["000062"]["net_buy_ratio"] == 0.0
+    assert by_code["000062"]["buy_value"] == 0.0
+    assert by_code["000062"]["reasons"] == []
+    assert by_code["600000"]["net_buy_ratio"] == pytest.approx(-10.0 / 30.0)
+
+
+@pytest.mark.asyncio
+async def test_persist_lhb_bulk_upserts(monkeypatch):
+    calls = {}
+
+    class FakeCollection:
+        async def bulk_write(self, ops, ordered=False):
+            calls["ops"] = ops
+            calls["ordered"] = ordered
+            return type("Res", (), {"upserted_count": 2, "modified_count": 1})()
+
+    class FakeDB:
+        def __getitem__(self, name):
+            calls["collection"] = name
+            return FakeCollection()
+
+    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _noop)
+    monkeypatch.setattr(db_module, "get_database", lambda: FakeDB())
+    assert await sync_lhb._persist_lhb_bulk([]) == 0
+    written = await sync_lhb._persist_lhb_bulk([
+        {"code": "000062", "trade_date": "2026-12-07", "buy_value": 1.0},
+        {"code": "600000", "trade_date": "2026-12-07", "buy_value": 2.0},
+    ])
+    assert written == 3
+    assert calls["collection"] == sync_lhb.COL_LHB
+    assert calls["ordered"] is False
+    assert len(calls["ops"]) == 2
+
+
+def test_abort_checkpoint_import_error_ignored(monkeypatch):
+    import builtins
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **kw):
+        if name == "zstock.common.job_context":
+            raise ImportError("no job context")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    sync_lhb._abort_checkpoint()
+
+
+def test_parse_args_defaults_and_explicit(monkeypatch):
+    from datetime import datetime, timedelta
+
+    monkeypatch.setattr(sync_lhb, "_today", lambda: "2026-12-15")
+    args = sync_lhb._parse_args([])
+    assert args.end == "2026-12-15"
+    assert args.start == (datetime.now() - timedelta(days=15)).strftime("%Y-%m-%d")
+    args = sync_lhb._parse_args(["--start", "2026-01-01", "--end", "2026-01-02", "--other", "x"])
+    assert (args.start, args.end) == ("2026-01-01", "2026-01-02")
+
+
+@pytest.mark.asyncio
+async def test_main_success_and_close_error_ignored(monkeypatch):
+    monkeypatch.setattr("zstock.common.logging_setup.setup_logging", lambda *a, **kw: None)
+    seen = []
+
+    async def ok_range(start, end):
+        seen.append((start, end))
+        return {"written": 1, "total": 1}
+
+    async def bad_close():
+        raise RuntimeError("db not open")
+
+    monkeypatch.setattr(sync_lhb, "sync_lhb_range", ok_range)
+    monkeypatch.setattr(db_module.db_manager, "close_connections", bad_close)
+    assert await sync_lhb.main(["--start", "2026-12-01", "--end", "2026-12-07"]) == 0
+    assert seen == [("2026-12-01", "2026-12-07")]

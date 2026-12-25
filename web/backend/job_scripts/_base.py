@@ -29,6 +29,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from zstock.common.job_context import (
+    JobStepError,
+    StepFailures,
+    cn_step as cn_step,
+    log_payload as _shared_log_payload,
+    log_step as _shared_log_step,
+    payload_body as _payload_body,
+    step_end as step_end,
+    step_start as step_start,
+)
+
+# 兼容各 job 脚本从 _base 统一导入公共步骤日志工具（实现在 zstock.common.job_context）
+__all__ = ["cn_step", "_payload_body", "step_start", "step_end"]
+
 logger = logging.getLogger(__name__)
 
 # 交易时段任务的 state 根目录（随 job 脚本一起放进 web 层）。
@@ -162,43 +176,25 @@ def latest_task_report(key: str) -> str:
         return f"读取 {files[-1].name} 失败: {e}"
 
 
-def _payload_body(payload: Any) -> str:
-    """把 payload 序列化成日志正文（dict/list 缩进 JSON，字符串原样）。"""
-    if isinstance(payload, str):
-        return payload
-    try:
-        return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
-    except Exception as e:  # pragma: no cover - 仅极端不可序列化对象
-        return f"<序列化失败: {e}> {payload!r}"
-
-
 def log_payload(title: str, payload: Any, log: Optional[logging.Logger] = None) -> None:
     """把某一步的完整输入/输出写进任务日志，便于事后还原现场。
 
-    定时任务日志里只有"收集完成/共 N 单/已推送"这类概要时，出问题没法判断
-    到底读到了哪份影子账、生成了哪些订单、给 AI 喂了什么、企微推了什么。
-    和 zstock/monitor_management/script/premarket_review.py 的 _log_payload
-    保持同一格式（----- 标题 ----- 分隔）。
+    统一复用 zstock.common.job_context.log_payload，与 zstock 侧四个定时任务
+    共用同一套「----- 标题 -----」分隔格式。
     """
-    (log or logger).info("\n----- %s -----\n%s\n----- %s 结束 -----",
-                         title, _payload_body(payload), title)
+    _shared_log_payload(title, payload, log=log or logger)
 
 
-def log_step(step: str, subtitle: str, payload: Any,
+def log_step(step: Any, subtitle: str, payload: Any,
              log: Optional[logging.Logger] = None) -> None:
-    """带时间戳的步骤开始/结束标记，正文复用 log_payload 的序列化。
+    """带时间戳的步骤开始/结束标记，正文复用公共序列化。
 
     输出形如：
         ----- 第一步开始：收集数据·定时任务状态  2026-12-22 18:50:01 -----
         {...}
         ----- 第一步结束：2026-12-22 18:50:01 -----
     """
-    active = log or logger
-    active.info("----- %s开始：%s  %s -----",
-                step, subtitle, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    active.info("\n%s", _payload_body(payload))
-    active.info("----- %s结束：%s -----",
-                step, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    _shared_log_step(step, subtitle, payload, log=log or logger)
 
 
 def _setup_logging(name: str) -> Path:
@@ -248,8 +244,8 @@ def execution_strategy_for_shadow_live(
 
 
 def pipeline_for_shadow_live_submit(
-    *, auction_wide_price: bool = False, xtquant_executor=None,
-    submit_to_broker: bool = True,
+    *, auction_wide_price: bool = False, buy_cap_at_open: bool = False,
+    xtquant_executor=None, submit_to_broker: bool = True,
 ):
     """OrderManagementPipeline 实盘口径：只判定委托提交；对账在 18:00 复盘 + 日结。
 
@@ -266,7 +262,9 @@ def pipeline_for_shadow_live_submit(
         suppress_failure_alerts=True,
         xtquant_executor=xtquant_executor,
         execution_strategy=execution_strategy_for_shadow_live(
-            open_auction_mode=True, auction_wide_price=auction_wide_price
+            open_auction_mode=True,
+            auction_wide_price=auction_wide_price,
+            buy_cap_at_open=buy_cap_at_open,
         ),
         submit_to_broker=submit_to_broker,
     )
@@ -484,8 +482,9 @@ def classify_submit(result: Any) -> str:
 
         if last_submit_was_reused():
             return "reused"
-    except ImportError:
-        pass
+    except ImportError as e:
+        # 测试环境或独立进程中可能没有 broker 模块，按默认语义归类
+        logger.debug("last_submit_was_reused 不可用，按默认规则归类: %s", e)
     return "submitted" if result else "failed"
 
 
@@ -672,8 +671,8 @@ class JobScheduler:
                 try:
                     if tmp.exists():
                         tmp.unlink()
-                except OSError:
-                    pass
+                except OSError as e:
+                    logger.debug("清理临时状态文件失败（可忽略）: %s", e)
 
     def _recompute_next(self) -> None:
         if not self.enabled:
@@ -704,7 +703,6 @@ class JobScheduler:
         base = after or _now()
         if base.weekday() >= 5:
             return _next_weekday(9, 15, base)
-        t = base.time()
         morning_open = base.replace(hour=9, minute=15, second=0, microsecond=0)
         morning_close = base.replace(hour=11, minute=30, second=0, microsecond=0)
         afternoon_open = base.replace(hour=13, minute=0, second=0, microsecond=0)
@@ -833,17 +831,12 @@ class JobScheduler:
                 self._exec_future = fut
                 result = await asyncio.shield(fut)
                 self._exec_future = None
-                from web.backend.job_result import scheduler_execution_ok
-
-                self.last_status = "ok" if scheduler_execution_ok(result) else "error"
-                self.last_message = self._summarize(result)
+                apply_scheduled_result(self, result)
             except asyncio.CancelledError:
-                self.last_status = "error"
-                self.last_message = "任务被取消（调度关闭）"
+                apply_scheduled_error(self, "任务被取消（调度关闭）")
                 raise
             except Exception as e:
-                self.last_status = "error"
-                self.last_message = str(e)[:240]
+                apply_scheduled_error(self, e)
                 logger.exception("%s执行失败", self.cn_name)
             finally:
                 # 在 reset_active_log_script 之前 flush，汇总推送的日志仍归属
@@ -974,7 +967,8 @@ class JobScheduler:
             try:
                 await self._task
             except asyncio.CancelledError:
-                pass
+                # 主动 stop() 取消 _loop 是正常的收口路径
+                logger.debug("%s 调度循环已取消", self.cn_name)
         self._task = None
         # 线程池里的同步执行体无法被中断，只能等它自己跑完再让进程退出。
         # 之前 stop() 只 cancel _loop，关闭后仍可能继续委托。
@@ -988,6 +982,42 @@ class JobScheduler:
                     self.cn_name,
                 )
         self._exec_future = None
+
+
+def apply_scheduled_result(scheduler: "JobScheduler", result: Any) -> None:
+    """四个定时任务统一的结果解释（复用 StepFailures 的失败明细）。
+
+    只要执行体返回 failed_steps（任一步失败），最终状态一律 error，
+    并把「哪一步、什么原因」写进状态栏文案；否则沿用白名单与常规摘要。
+    """
+    from web.backend.job_result import scheduler_execution_ok
+
+    if isinstance(result, BaseException):
+        apply_scheduled_error(scheduler, result)
+        return
+    items = result.get("failed_steps") if isinstance(result, dict) else None
+    if items:
+        scheduler.last_status = "error"
+        scheduler.last_message = StepFailures.format_detail(items)[:400]
+    else:
+        scheduler.last_status = "ok" if scheduler_execution_ok(result) else "error"
+        scheduler.last_message = scheduler._summarize(result)
+
+
+def apply_scheduled_error(
+    scheduler: "JobScheduler",
+    reason: Any,
+    *,
+    step: str = "执行",
+    name: Optional[str] = None,
+) -> None:
+    """执行体抛异常/被取消时，也按统一 failed_steps 口径记状态与失败原因。"""
+    failures = StepFailures()
+    if isinstance(reason, JobStepError):
+        failures.add(reason.step, reason.name, reason, log=False)
+    else:
+        failures.add(step, name or scheduler.cn_name, reason, log=False)
+    apply_scheduled_result(scheduler, failures.finalize({"status": "error"}))
 
 
 def run_standalone(
