@@ -1,0 +1,11 @@
+{
+  "experiment": "r1_rail_hold",
+  "note": "上下轨双线确认：gap>上轨(0)转绿、gap<=-下轨(-3%)转红、轨内保持原灯色，confirm=1",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "light_mode": "rail_hold",
+      "confirm_days": 1
+    }
+  }
+}

@@ -95,7 +95,7 @@ class TriggerBody(BaseModel):
 # factors/factor_evaluation/run_light_detector 的 CLI
 # main() 本身也用这个名字 setup_logging，attach_file_log 的去重判断按
 # 完整路径匹配，同名同天会落到同一份文件，不会各写各的）；nightly 这里特意
-# 和 nightly_scheduler.py 用同一个 "nightly_pipeline"，两条触发路径（页面
+# 和 nightly_2000.py 用同一个 "nightly_2000"，两条触发路径（页面
 # 自选区间 vs 调度器默认区间）共用同一份当天日志。
 _ACTION_LOG_NAME = {
     "ohlcv": "sync_ohlcv",
@@ -107,7 +107,7 @@ _ACTION_LOG_NAME = {
     "lhb": "sync_lhb",
     "sector": "sync_sector",
     "precompute": "precompute_factors",
-    "nightly": "nightly_pipeline",
+    "nightly": "nightly_2000",
     "factor_eval": "factor_evaluation",
     "overnight_backtest": "overnight_backtest",
     "light_detector": "run_light_detector",

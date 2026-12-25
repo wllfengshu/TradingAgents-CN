@@ -9,10 +9,11 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
+from zstock.common.logging_setup import output_dir
+
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_LIMIT_LOG_DIR = _PROJECT_ROOT / "logs" / "limit_blocks"
+_LIMIT_LOG_DIR = output_dir("limit_blocks")
 _LOCK = Lock()
 
 

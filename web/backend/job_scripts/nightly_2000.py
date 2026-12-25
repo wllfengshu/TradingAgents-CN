@@ -1,6 +1,6 @@
 """20:00 夜间计算任务：每天定点跑全市场同步 / 因子预计算 / 影子账等六步流水线。
 
-日志：logs/nightly_pipeline/<执行当晚日期>.log。影子账：MongoDB zstock_shadow_snapshots（trade_date 为下一工作日）
+日志：logs/nightly_2000/<执行当晚日期>.log。影子账：MongoDB zstock_shadow_snapshots（trade_date 为下一工作日）
 （按最新行情日算策略，见 nightly_pipeline._run_shadow）。
 
 执行体调用 nightly_pipeline.run_nightly；调度器行为与旧 nightly_scheduler.py
@@ -63,7 +63,7 @@ class NightlyScheduler(JobScheduler):
             task_name="ZStockNightlyPipeline",
             cn_name="20:00夜间计算任务",
             hour=DEFAULT_HOUR, minute=DEFAULT_MINUTE,
-            log_name="nightly_pipeline",
+            log_name="nightly_2000",
             executor=self._noop_executor,
             state_path=NIGHTLY_STATE_PATH,
         )
@@ -267,7 +267,7 @@ class NightlyScheduler(JobScheduler):
     def _write_report(self, failed_steps: Optional[List[Dict[str, Any]]] = None) -> None:
         """与其余 6 个任务同一做法：把本次夜跑流水线日志落成最近一份报告。
 
-        夜跑没有独立 md 产物，历来靠 logs/nightly_pipeline/<日期>.log 摘要；
+        夜跑没有独立 md 产物，历来靠 logs/nightly_2000/<日期>.log 摘要；
         这里在收口时把同一份摘要写进 output/nightly/<日期>.md，页面统一读它。
         """
         try:
@@ -333,7 +333,7 @@ class NightlyScheduler(JobScheduler):
             try:
                 from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
 
-                log_path = attach_file_log("nightly_pipeline")
+                log_path = attach_file_log(self.log_name)
                 self.last_log_file = str(log_path)
                 logger.info("夜跑日志文件: %s", log_path)
                 logger.info("夜跑开始执行 at=%s", self.last_run)

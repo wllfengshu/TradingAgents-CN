@@ -26,7 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 logger = logging.getLogger(__name__)
 
-STATE_DIR = PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly"
+from zstock.common.logging_setup import output_dir
+
+STATE_DIR = output_dir("nightly")
 STATE_PATH = STATE_DIR / "scheduler_state.json"
 DEFAULT_HOUR = 20
 DEFAULT_MINUTE = 0
@@ -236,7 +238,7 @@ class NightlyScheduler:
             from zstock.data_management.script.nightly_pipeline import _parse_args, run_nightly
 
             # Web 进程内不能 setup_logging（会拆掉 web_backend handler）；追加专用文件
-            log_path = attach_file_log("nightly_pipeline")
+            log_path = attach_file_log("nightly_scheduler")
             self.last_log_file = str(log_path)
             logger.info("夜跑日志文件: %s", log_path)
             args = _parse_args([])

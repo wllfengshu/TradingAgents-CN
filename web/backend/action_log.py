@@ -7,7 +7,7 @@ factor_evaluation ...）的口径：``logs/<script_name>/<YYYY-MM-DD>.log``，
 - 进入上下文时设置 active log script（与可选 active log day），该动作期间
   产生的所有 logger 记录（含 zstock.order_management.broker / qmt_util
   的下单日志）只归到这个脚本文件，不会串进其它任务/脚本的专属文件；
-- 同时给 root 追加文件 handler，不拆除 web_backend.log；
+- 同时给 root 追加文件 handler，不拆除 logs/web_backend/<日期>.log；
 - 只保留该脚本当天的文件 handler，跨天后清掉旧日期 handler，避免把今天
   的日志同时写进历史文件；
 - 日志路径写进任务日志（「日志文件: ...」）和结果 log_file，页面任务详情

@@ -1,6 +1,6 @@
 """AI 触发与企微消息的本地事件日志。
 
-追加写 ``logs/monitor_events.jsonl``。发送/调用失败不能反过来打断业务，
+追加写 ``output/monitor_events.jsonl``。发送/调用失败不能反过来打断业务，
 所以 ``record_event`` 自己吞掉落盘异常。
 """
 
@@ -31,9 +31,9 @@ def events_path() -> Path:
     override = os.environ.get("MONITOR_EVENTS_PATH", "").strip()
     if override:
         return Path(override)
-    from zstock.common.logging_setup import logs_dir
+    from zstock.common.logging_setup import output_dir
 
-    return logs_dir() / "monitor_events.jsonl"
+    return output_dir() / "monitor_events.jsonl"
 
 
 @contextmanager

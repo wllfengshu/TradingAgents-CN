@@ -201,7 +201,7 @@ def test_tail_bridge_errors_filters_event_type_and_time(tmp_path, monkeypatch):
 def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
     monkeypatch.setattr(collectors, "NIGHTLY_STATE_PATH", tmp_path / "missing.json")
     monkeypatch.setattr(collectors, "LOGS_DIR", tmp_path)
-    monkeypatch.setattr(collectors, "WEB_BACKEND_LOG", tmp_path / "missing.log")
+    monkeypatch.setattr(collectors, "WEB_BACKEND_LOG_DIR", tmp_path / "web_backend")
     monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "missing.log")
     out = collectors.collect_system_health(lookback_hours=1)
     assert set(out.keys()) == {
@@ -229,7 +229,7 @@ def test_collect_system_health_uses_separate_nightly_log_date(tmp_path, monkeypa
     (nightly_dir / "2026-12-18.log").write_text("2026-12-18 20:00:01  INFO  ok\n", encoding="utf-8")
     monkeypatch.setattr(collectors, "NIGHTLY_STATE_PATH", tmp_path / "missing.json")
     monkeypatch.setattr(collectors, "LOGS_DIR", tmp_path)
-    monkeypatch.setattr(collectors, "WEB_BACKEND_LOG", tmp_path / "web_backend.log")
+    monkeypatch.setattr(collectors, "WEB_BACKEND_LOG_DIR", tmp_path / "web_backend")
     monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "bridge.log")
 
     out = collectors.collect_system_health(

@@ -145,6 +145,11 @@ def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
         "trend_band_green": float(cfg.get("trend_band_green", cfg.get("trend_band", 0.03))),
         "trend_release": float(cfg.get("trend_release", 0.0)),
         "confirm_days": int(cfg.get("confirm_days", 5)),
+        # 2026-12-25：灯色规则。默认 "ma_gap" 为原来的单线 + 黄灯状态机；
+        # "rail_hold" 为上下轨双线确认：gap 站上上轨（trend_band_green）转绿、
+        # 跌破下轨（-trend_band）转红、轨内保持原灯色，不再在 0 线附近反复
+        # 绿黄切换。两种模式都用 trend_gap 序列重放，实盘/回测口径一致。
+        "light_mode": str(cfg.get("light_mode", "ma_gap") or "ma_gap").lower(),
     }
     if params is None:
         _market_factors_cfg_cache = out

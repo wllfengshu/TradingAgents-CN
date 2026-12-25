@@ -54,7 +54,7 @@ async def test_run_now_ok_writes_isolated_log_file(scheduler, monkeypatch, tmp_p
     assert out["last_status"] == "ok"
     assert "low" in out["last_message"]
     # attach_file_log 必须落在隔离出来的 tmp_path 下，不是真实项目 logs/。
-    log_file = tmp_path / "logs" / "premarket_review"
+    log_file = tmp_path / "logs" / "premarket_scheduler"
     assert log_file.is_dir()
     assert list(log_file.glob("*.log"))
     # 2026-12-11 新增：路径要记在 scheduler.last_log_file 上，供
@@ -63,7 +63,7 @@ async def test_run_now_ok_writes_isolated_log_file(scheduler, monkeypatch, tmp_p
     # 把它塞进 job.result——之前点"详情"只能看到 job.logs 里一行
     # "盘前体检日志文件: ..."，没有结构化字段。
     assert scheduler.last_log_file
-    assert "premarket_review" in scheduler.last_log_file
+    assert "premarket_scheduler" in scheduler.last_log_file
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,36 @@
+{
+  "completed_steps": [
+    "preflight",
+    "factor_coverage",
+    "ohlcv"
+  ],
+  "results": {
+    "preflight": {
+      "ok": true,
+      "issues": [],
+      "mongo": "ok",
+      "stock_info_count": 5604,
+      "strategy_params_exists": true
+    },
+    "factor_coverage": {
+      "by_year": {
+        "2024": {
+          "start": "2024-01-01",
+          "end": "2024-12-31",
+          "market_days": 242,
+          "sector_docs": 31702,
+          "dragon_docs": 1351945,
+          "force_docs": 1283938
+        }
+      },
+      "start": "2024-01-01",
+      "end": "2024-12-31"
+    },
+    "ohlcv": {
+      "count": 3154
+    }
+  },
+  "output_dir": "E:\\TradingAgents-CN\\zstock\\strategy_management\\script\\output\\overnight_20261225_150945",
+  "updated_at": "2026-12-25T15:09:59.721306",
+  "ohlcv_count": 3154
+}

@@ -26,7 +26,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 logger = logging.getLogger(__name__)
 
-STATE_DIR = Path(__file__).resolve().parent / "output"
+from zstock.common.logging_setup import output_dir
+
+STATE_DIR = output_dir("premarket")
 STATE_PATH = STATE_DIR / "scheduler_state.json"
 DEFAULT_HOUR = 8
 DEFAULT_MINUTE = 0
@@ -189,8 +191,8 @@ class PremarketScheduler:
             # 文件，Web 页面「调度日志预览」的完整路径只能指向旧的/不存在
             # 的文件。和 nightly_scheduler._execute() 同一个模式：Web 进程内
             # 不能 setup_logging（会拆掉 web_backend handler），用
-            # attach_file_log 追加一份 logs/premarket_review/<日期>.log。
-            log_path = attach_file_log("premarket_review")
+            # attach_file_log 追加一份 logs/premarket_scheduler/<日期>.log。
+            log_path = attach_file_log("premarket_scheduler")
             self.last_log_file = str(log_path)
             logger.info("盘前体检日志文件: %s", log_path)
             result = await asyncio.to_thread(run)

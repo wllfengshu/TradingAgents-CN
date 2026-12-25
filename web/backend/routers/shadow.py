@@ -5,7 +5,7 @@
 行情日算策略，落库标签 trade_date 为 T 的下一工作日（见 live_target.write_shadow_snapshot
 与 payload.signal_trade_date）。盘前/早盘读「当天」标签快照。
 
-流水线日志仍为 logs/nightly_pipeline/<执行当晚>.log，与影子账交易日无关。
+流水线日志仍为 logs/nightly_2000/<执行当晚>.log，与影子账交易日无关。
 """
 from __future__ import annotations
 

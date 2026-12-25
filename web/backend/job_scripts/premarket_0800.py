@@ -1,6 +1,6 @@
 """08:00 盘前体检任务：每天定点跑市场体检，AI 判定风险后推企微。
 
-数据：MongoDB 中当天影子账快照；系统日志读前一晚夜跑 logs/nightly_pipeline/{昨晚}.log
+数据：MongoDB 中当天影子账快照；系统日志读前一晚夜跑 logs/nightly_2000/{昨晚}.log
 （按执行日期命名）。见 collectors.collect_target_positions(calendar_today) 与
 collect_system_health(log_date=calendar_yesterday)。
 
@@ -119,7 +119,7 @@ class PremarketScheduler(JobScheduler):
             task_name="ZStockPremarketReview",
             cn_name="8:00盘前体检任务",
             hour=hour, minute=minute,
-            log_name="premarket_review",
+            log_name="premarket_0800",
             executor=run,
             state_path=PREMARKET_STATE_PATH,
         )
@@ -145,7 +145,7 @@ class PremarketScheduler(JobScheduler):
         # 与基类一致：标记本任务日志脚本名，避免与其他任务日志串台。
         script_token = set_active_log_script(self.log_name)
         try:
-            log_path = attach_file_log("premarket_review")
+            log_path = attach_file_log(self.log_name)
             self.last_log_file = str(log_path)
             logger.info("盘前体检日志文件: %s", log_path)
             logger.info("盘前体检开始执行 at=%s", self.last_run)

@@ -1989,20 +1989,43 @@ class StrategyPipeline(SignalFunnelMixin):
             low_vol = dict(low_vol_weights)
         current = weight_map(current_positions)
         book = cfg.get("book_regime") or {}
+        held_etf_now = {
+            code: weight
+            for code, weight in current.items()
+            if code in industry_codes and weight > 1e-8
+        }
+        combine_grade = combine_grade_for_gate(risk_gate)
+        # 2026-12-25 实验（默认关闭）：红灯对 ETF 只“禁止新开仓”，不强平已有持仓。
+        # 保留“当前持有且仍被 ETF 选码 select 选中”的 ETF，权重沿用当前权重
+        # （不新开、不加仓、不重新归一）；ETF 自己选码不再选中（含硬止损/门槛
+        # 失败/最短持有保护外的）就卖出，腾出的权重给低波。股票腿仍按红灯清零。
+        red_hold_etf = bool(book.get("red_hold_etf")) and combine_grade == "red"
         # stock_room = equity_budget(灯[,风格])；波动率三档在合成后统一缩风险腿。
         stock_budget = stock_room
         industry_room = stock_room
-        industry = fit_industry_beside_stocks(
-            industry,
-            stocks,
-            _sector_by_code(signals_df),
-            {code: weight for code, weight in current.items() if code in industry_codes},
-            industry_room,
-            etf_sw2=etf_sector_map(cfg),
-            per_code_cap=book.get("max_weight"),
-        )
+        if red_hold_etf:
+            industry = {
+                code: weight
+                for code, weight in held_etf_now.items()
+                if code in industry
+            }
+            industry_room = 0.0
+        else:
+            industry = fit_industry_beside_stocks(
+                industry,
+                stocks,
+                _sector_by_code(signals_df),
+                held_etf_now,
+                industry_room,
+                etf_sw2=etf_sector_map(cfg),
+                per_code_cap=book.get("max_weight"),
+            )
         target = combine_by_light(
-            combine_grade_for_gate(risk_gate), stocks, industry, low_vol
+            combine_grade,
+            stocks,
+            industry,
+            low_vol,
+            red_hold_industry=red_hold_etf,
         )
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         # 2026-12-12 删除：账户净值回撤刹车（drawdown_brake / _note_drawdown_

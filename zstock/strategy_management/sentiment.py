@@ -87,6 +87,30 @@ def _hold_light(
     return _instant_grade(gap, green_band, red_band)
 
 
+def _next_light(
+    previous: str,
+    gap: float,
+    green_band: float,
+    red_band: float,
+    release: float,
+    mode: str = "ma_gap",
+) -> str:
+    """当日目标灯色。
+
+    - ma_gap（默认）：原单线规则，_hold_light，绿灯跌破 0 线回黄灯。
+    - rail_hold：带上下轨的双线确认。gap > 上轨（green_band）→ 绿；
+      gap <= -下轨（red_band）→ 红；轨内保持 previous。上/下轨之外才换灯，
+      不再在 0 线附近反复绿黄切换，换灯由"跨过另一条轨"确认而不是靠时间确认。
+    """
+    if str(mode or "ma_gap").lower() == "rail_hold":
+        if gap > green_band:
+            return "green"
+        if gap <= -red_band:
+            return "red"
+        return previous
+    return _hold_light(previous, gap, green_band, red_band, release)
+
+
 def _light_result(
     gap: float,
     grade: str,
@@ -178,6 +202,7 @@ def score_market_from_closes(
         )
     green_band, red_band, release = _band(params)
     confirm = max(1, int(mc.get("confirm_days", 5)))
+    mode = str(mc.get("light_mode") or "ma_gap").lower()
     grade = "yellow"
     count = 0
     gap = float("nan")
@@ -186,7 +211,7 @@ def score_market_from_closes(
         if ma <= 0:
             continue
         gap = series[end - 1] / ma - 1.0
-        desired = _hold_light(grade, gap, green_band, red_band, release)
+        desired = _next_light(grade, gap, green_band, red_band, release, mode)
         grade, count = _apply_confirm(grade, desired, count, confirm)
     if gap != gap:
         return _neutral_market_result("沪深300", reason="trend_gap_nan", params=params)
@@ -200,6 +225,7 @@ def score_market_from_closes(
             "trend_band": red_band,
             "trend_band_green": green_band,
             "trend_release": release,
+            "light_mode": mode,
         },
         params=params,
     )
@@ -265,10 +291,11 @@ def score_market_from_doc_series(
     green_band, red_band, release = _band(params)
     mc = get_market_factors_config(params)
     confirm = max(1, int(mc.get("confirm_days", 5)))
+    mode = str(mc.get("light_mode") or "ma_gap").lower()
     grade = "yellow"
     count = 0
     for _trade_date, gap in gaps:
-        desired = _hold_light(grade, gap, green_band, red_band, release)
+        desired = _next_light(grade, gap, green_band, red_band, release, mode)
         grade, count = _apply_confirm(grade, desired, count, confirm)
     final_gap = gaps[-1][1]
     return _light_result(
@@ -282,6 +309,7 @@ def score_market_from_doc_series(
             "trend_release": release,
             "confirm_days": confirm,
             "confirm_window_days": len(gaps),
+            "light_mode": mode,
         },
         params=params,
     )

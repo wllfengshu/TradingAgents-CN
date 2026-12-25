@@ -1447,8 +1447,8 @@ async def test_premarket_execute_status_on_llm_degradation(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mod_name,log_name", [
-    ("premarket_0800", "premarket_review"),
-    ("nightly_2000", "nightly_pipeline"),
+    ("premarket_0800", "premarket_0800"),
+    ("nightly_2000", "nightly_2000"),
 ])
 async def test_rewritten_execute_sets_log_isolation(
     tmp_path, monkeypatch, mod_name, log_name
@@ -4277,10 +4277,11 @@ async def test_deferred_submit_resets_failed_parent_before_resubmit(monkeypatch)
 
 
 def test_read_tail_web_backend_only_task_logger_lines(tmp_path):
-    """web_backend.log 兜底预览不能把复盘正文里的「夜跑/盘前」字样当成任务日志。"""
+    """logs/web_backend/<日期>.log 兜底预览不能把复盘正文里的「夜跑/盘前」字样当成任务日志。"""
     from web.backend.routers import jobs
 
-    log = tmp_path / "web_backend.log"
+    log = tmp_path / "web_backend" / "2026-12-21.log"
+    log.parent.mkdir(parents=True)
     log.write_text(
         "\n".join([
             '2026-12-21 18:00:05 INFO web.backend.job_scripts.postmarket_1800: '
@@ -5155,7 +5156,7 @@ async def test_nightly_scheduler_status_uses_failed_steps(tmp_path, monkeypatch)
                         staticmethod(lambda: False))
     monkeypatch.setattr("zstock.common.logging_setup.attach_file_log",
                         lambda name: tmp_path / f"{name}.log")
-    (tmp_path / "nightly_pipeline.log").write_text("每晚流水线开始\n摘要: {}\n", encoding="utf-8")
+    (tmp_path / "nightly_2000.log").write_text("每晚流水线开始\n摘要: {}\n", encoding="utf-8")
 
     class _Args:
         errors = ["ohlcv: 批次 3 失败"]

@@ -36,7 +36,7 @@ from zstock.strategy_management.pipeline import StrategyPipeline
 from zstock.strategy_management.script.backtester import _append_book_bars
 
 logger = logging.getLogger(__name__)
-OUTPUT = Path(__file__).resolve().parent / "output" / "intraday_5m"
+OUTPUT = Path(__file__).resolve().parents[3] / "output" / "intraday_5m"
 
 
 def _close_map(frame: pd.DataFrame) -> Dict[str, float]:
@@ -374,7 +374,7 @@ def main() -> None:
     parser.add_argument("--start", default="2025-01-02")
     parser.add_argument("--end", default="2026-11-18")
     parser.add_argument("--no-risk", action="store_true", help="关掉持仓/日内/盈利回撤，只留 09:30 调仓")
-    parser.add_argument("--output", default="", help="结果目录，默认 script/output/intraday_5m")
+    parser.add_argument("--output", default="", help="结果目录，默认 output/intraday_5m")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 

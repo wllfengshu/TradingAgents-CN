@@ -89,7 +89,8 @@ def test_log_helpers(monkeypatch, tmp_path):
     assert jobs._last_run_lines(["a", "b"]) == ["a", "b"]
 
     # _read_tail: web_backend 按 hint 过滤；任务日志取最近一次运行
-    web = tmp_path / "web_backend.log"
+    web = tmp_path / "web_backend" / "2026-12-21.log"
+    web.parent.mkdir(parents=True)
     web.write_text("noise line\nnightly_pipeline start\npremarket_review run\nerror noise\n", encoding="utf-8")
     assert jobs._read_tail(web, 10) == ["nightly_pipeline start", "premarket_review run"]
     task = tmp_path / "2026-12-21.log"
@@ -114,24 +115,32 @@ def test_log_helpers(monkeypatch, tmp_path):
 
 def test_nightly_log_picking_and_reports(monkeypatch, tmp_path):
     logs = tmp_path / "logs"
-    (logs / "nightly_pipeline").mkdir(parents=True)
-    (logs / "nightly_pipeline" / "2026-12-21.log").write_text("pipeline", encoding="utf-8")
-    (logs / "nightly_scheduler.log").write_text("sched", encoding="utf-8")
-    (logs / "web_backend.log").write_text("web", encoding="utf-8")
+    (logs / "nightly_2000").mkdir(parents=True)
+    (logs / "nightly_2000" / "2026-12-21.log").write_text("pipeline", encoding="utf-8")
+    (logs / "nightly_scheduler").mkdir(parents=True)
+    (logs / "nightly_scheduler" / "sched.log").write_text("sched", encoding="utf-8")
+    (logs / "web_backend").mkdir(parents=True)
+    (logs / "web_backend" / "2026-12-21.log").write_text("web", encoding="utf-8")
+    # 固定 mtime：web 调度器 nightly_2000 是最近一次运行，优先于回退来源
+    import os
+    import time
+    now = time.time()
+    os.utime(logs / "nightly_2000" / "2026-12-21.log", (now - 10, now - 10))
+    os.utime(logs / "nightly_scheduler" / "sched.log", (now - 50, now - 50))
+    os.utime(logs / "web_backend" / "2026-12-21.log", (now - 100, now - 100))
     monkeypatch.setattr(jobs, "NIGHTLY_LOG_DIRS", [logs, tmp_path / "missing"])
 
     p = jobs._pick_nightly_log_path()
-    assert p and p.name == "2026-12-21.log"
+    assert p and p.parent.name == "nightly_2000"
     lines = jobs._tail_logs(10)
     assert lines[0] == "── 2026-12-21.log ──" and "pipeline" in lines
 
-    # 无 pipeline 时回退 scheduler，再回退 web_backend
-    for f in (logs / "nightly_pipeline").glob("*.log"):
-        f.unlink()
-    assert jobs._pick_nightly_log_path().name == "nightly_scheduler.log"
-    (logs / "nightly_scheduler.log").unlink()
-    assert jobs._pick_nightly_log_path().name == "web_backend.log"
-    (logs / "web_backend.log").unlink()
+    # 无 nightly_2000 时回退 nightly_pipeline / nightly_scheduler，再回退 web_backend
+    (logs / "nightly_2000" / "2026-12-21.log").unlink()
+    assert jobs._pick_nightly_log_path().parent.name == "nightly_scheduler"
+    (logs / "nightly_scheduler" / "sched.log").unlink()
+    assert jobs._pick_nightly_log_path().parent.name == "web_backend"
+    (logs / "web_backend" / "2026-12-21.log").unlink()
     assert jobs._pick_nightly_log_path() is None
     assert jobs._tail_logs() == []
 
@@ -170,15 +179,19 @@ def test_premarket_log_picking(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "PROJECT_ROOT", root)
     assert jobs._pick_premarket_log_path() is None
     (root / "logs").mkdir(parents=True)
-    (root / "logs" / "web_backend.log").write_text("premarket_review x", encoding="utf-8")
-    assert jobs._pick_premarket_log_path().name == "web_backend.log"
+    web_dir = root / "logs" / "web_backend"
+    web_dir.mkdir(parents=True)
+    (web_dir / "2026-12-21.log").write_text("premarket_review x", encoding="utf-8")
+    assert jobs._pick_premarket_log_path().parent.name == "web_backend"
     assert "premarket_review x" in jobs._tail_premarket_logs()[1]
-    (root / "logs" / "premarket_scheduler.log").write_text("sched", encoding="utf-8")
-    assert jobs._pick_premarket_log_path().name == "premarket_scheduler.log"
-    review = root / "logs" / "premarket_review"
+    sched_dir = root / "logs" / "premarket_scheduler"
+    sched_dir.mkdir(parents=True)
+    (sched_dir / "sched.log").write_text("sched", encoding="utf-8")
+    assert jobs._pick_premarket_log_path().parent.name == "premarket_scheduler"
+    review = root / "logs" / "premarket_0800"
     review.mkdir()
     (review / "2026-12-21.log").write_text("rev", encoding="utf-8")
-    assert jobs._pick_premarket_log_path().name == "2026-12-21.log"
+    assert jobs._pick_premarket_log_path().parent.name == "premarket_0800"
 
     monkeypatch.setattr(jobs, "_pick_premarket_log_path", lambda: None)
     assert jobs._tail_premarket_logs() == []
@@ -188,7 +201,7 @@ def test_premarket_log_picking(monkeypatch, tmp_path):
 
     # _latest_premarket_report
     assert jobs._latest_premarket_report() == ""
-    out_dir = root / "zstock" / "monitor_management" / "script" / "output" / "premarket"
+    out_dir = root / "output" / "premarket"
     out_dir.mkdir(parents=True)
     assert jobs._latest_premarket_report() == ""
     (out_dir / "a.md").write_text("r1", encoding="utf-8")

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2385445518631517,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11953102314694453,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8427304372417845,
+    "total_return_gross": 1.0537736753220717,
+    "annualized_return": 0.2385445518631517,
+    "annualized_vol": 0.14558729935472992,
+    "sharpe": 1.5425171882923965,
+    "sortino": 2.0861145558094476,
+    "calmar": 1.9956706266112927,
+    "max_drawdown": -0.11953102314694453,
+    "max_drawdown_duration": 168.0,
+    "downside_vol": 0.10765032583007127,
+    "win_rate": 0.5680555555555555,
+    "profit_loss_ratio": 1.0241537400506087,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.05701296201157113,
+    "avg_turnover": 0.09638854040018391,
+    "max_turnover": 1.0020496998877548,
+    "total_cost": 0.10840994349261146
+  },
+  "generated_at": "2026-12-25T15:00:08",
+  "experiment": "h1_red_hold_etf",
+  "experiment_note": "红灯：ETF 禁止新开、已持有继续持有到 ETF 自身选码/硬止损卖出（股票仍红灯清零）",
+  "baseline_version": "1.38.3"
+}

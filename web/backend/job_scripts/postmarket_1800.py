@@ -42,15 +42,15 @@ _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 _RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
 
 # 复盘要读的各调度器状态文件（相对 PROJECT_ROOT），键是展示名。
-# 交易类任务随 job 脚本放进 web 层；盘前体检 / 夜跑的 state 仍在各自 zstock 目录。
+# 7 个任务的 state 全部统一在项目根 output/<key>/scheduler_state.json。
 # 路径与各 job 脚本的 state_path 严格一致，不能改。
-_TRADING_OUT = "web/backend/job_scripts/output"
+_TRADING_OUT = str(OUTPUT_ROOT.relative_to(PROJECT_ROOT)).replace("\\", "/")
 _SCHEDULER_STATES = {
-    "8:00盘前体检": "zstock/monitor_management/script/output/scheduler_state.json",
+    "8:00盘前体检": f"{_TRADING_OUT}/premarket/scheduler_state.json",
     # 早盘集合竞价（原 9:15）与盘尾避险已并入盘中任务，只留一个盘中 state。
     "9:15~14:55盘中任务(含9:15集合竞价报单/14:00撤挂/14:55盘尾避险)": f"{_TRADING_OUT}/intraday/scheduler_state.json",
     "18:00盘后复盘": f"{_TRADING_OUT}/postmarket/scheduler_state.json",
-    "20:00夜间计算": "zstock/data_management/script/output/nightly/scheduler_state.json",
+    "20:00夜间计算": f"{_TRADING_OUT}/nightly/scheduler_state.json",
 }
 
 
@@ -353,7 +353,7 @@ def _format_degraded_message(tasks: Dict[str, Any], orders: Dict[str, Any], reas
         targets = ", ".join(f"{h['code']}:{h['weight']}" for h in shadow.get("holdings") or [])
         lines.append(f"- 影子账（{shadow.get('trade_date')}）{len(shadow.get('holdings') or [])} 只：{targets}")
     lines.append("")
-    lines.append("建议：人工查看 web_backend.log 与任务调度日志，检查 AI key 配置。")
+    lines.append("建议：人工查看 logs/web_backend/<日期>.log 与任务调度日志，检查 AI key 配置。")
     return "\n".join(lines)
 
 
@@ -614,7 +614,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             failures.add("第五步", "影子账调仓结果回写", e)
 
         # 组合级结论按 trade_date upsert 进 daily_reconciliation，历史可查、不再只靠
-        # 会被同日覆盖的 logs/daily_summary/<day>.json。
+        # 会被同日覆盖的 output/daily_summary/<day>.json。
         if block_daily_recon:
             reason = (
                 f"复盘数据不完整（{'、'.join(recon_skip_reasons)}），"
@@ -732,9 +732,10 @@ def main(argv=None) -> int:
     p.add_argument("--no-push", action="store_true", help="不发企微，只写本地报告")
     # 复用 run_standalone 的通用参数（--time/--run-once/--disable），这里额外加 no-llm/no-push。
     args, rest = p.parse_known_args(argv)
-    log_path = _setup_logging("postmarket_review")
-    logger.info("日志文件: %s", log_path)
     if args.no_llm or args.no_push:
+        # 调试分支不走 run_standalone，单独按同一口径初始化 logs/postmarket_review/<日期>.log
+        log_path = _setup_logging("postmarket_review")
+        logger.info("日志文件: %s", log_path)
         result = run(use_llm=not args.no_llm, push=not args.no_push)
         logger.info("盘后复盘结束 risk_level=%s pushed=%s",
                     (result.get("analysis") or {}).get("risk_level"), result.get("pushed"))

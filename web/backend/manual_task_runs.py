@@ -37,10 +37,10 @@ TASK_CLOCK = {
 
 # 与各调度器的 log_name 一致，让手动跑的日志落进同一个文件夹。
 TASK_LOG_NAME = {
-    "task_premarket": "premarket_review",
+    "task_premarket": "premarket_0800",
     "task_intraday": "trading_intraday",
     "task_postmarket": "postmarket_review",
-    "task_nightly": "nightly_pipeline",
+    "task_nightly": "nightly_2000",
 }
 
 

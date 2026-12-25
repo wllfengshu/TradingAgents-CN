@@ -189,9 +189,9 @@ async def run_script(body: ScriptRun) -> Dict[str, Any]:
             from zstock.common.job_context import StepFailures
             from zstock.monitor_management.script.premarket_review import run
 
-            # 与 premarket_scheduler._execute() 同一个脚本名 "premarket_review"，
-            # 两条路径落到同一份 logs/premarket_review/<日期>.log；走统一
-            # action_log 设置 active script，避免串进其它任务日志文件。
+            # 与执行体 premarket_review.py 的 setup_logging 同名，落到同一份
+            # logs/premarket_review/<日期>.log；调度器脚本另用 premarket_0800/。
+            # 走统一 action_log 设置 active script，避免串进其它任务日志文件。
             with action_log("premarket_review", "盘前体检试跑 premarket_review") as log_path:
                 job_store.log(job.id, f"日志文件: {log_path}")
                 job_store.log(job.id, message)

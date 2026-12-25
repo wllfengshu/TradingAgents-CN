@@ -29,6 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from zstock.common.logging_setup import output_dir
 from zstock.common.job_context import (
     JobStepError,
     StepFailures,
@@ -45,13 +46,15 @@ __all__ = ["cn_step", "_payload_body", "step_start", "step_end"]
 
 logger = logging.getLogger(__name__)
 
-# 交易时段任务的 state 根目录（随 job 脚本一起放进 web 层）。
-OUTPUT_ROOT = Path(__file__).resolve().parent / "output"
+# 所有定时任务脚本的公共产物根目录（任务报告 / 调度 state / 守卫 / 待补发清单）。
+# 统一由 zstock.common.logging_setup.output_dir 派生到项目根 output/，
+# web 与 zstock 两侧不再各写一份路径。
+OUTPUT_ROOT = output_dir()
 # 影子账快照 / 调仓回执已迁 MongoDB（zstock.data_management.shadow_store），
 # 2026-12-19 起不再落 shadow/ 与 rebalance/ 下的 JSON 文件。
-# 盘前体检 / 夜跑的 state 文件（与旧调度器一致，不能改，前端与复盘都读这里）。
-PREMARKET_STATE_PATH = PROJECT_ROOT / "zstock" / "monitor_management" / "script" / "output" / "scheduler_state.json"
-NIGHTLY_STATE_PATH = PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly" / "scheduler_state.json"
+# 盘前体检 / 夜跑的 state 也统一进 output/（与旧 zstock 调度器、前端、复盘同源）。
+PREMARKET_STATE_PATH = output_dir("premarket") / "scheduler_state.json"
+NIGHTLY_STATE_PATH = output_dir("nightly") / "scheduler_state.json"
 
 # 7 个调度器 + 独立 CLI 可能并发读写 state（_execute 在线程池、_loop 在主循环）。
 # 进程内用同一把锁串行化读写；跨进程靠"临时文件 + os.replace 原子替换"保证
@@ -1027,12 +1030,15 @@ def run_standalone(
     argv: Optional[List[str]] = None,
 ) -> int:
     """各 job 脚本 main() 共用的 CLI：--run-once / --time / --disable / 常驻。"""
-    setup_logging_name = f"zstock_{sched.key}"
+    # 与调度器内部 attach_file_log(self.log_name) 共用脚本名，并采用 stamped=True：
+    # 独立 CLI 与 Web 进程内调度都落 logs/<log_name>/<YYYY-MM-DD>.log，
+    # 不再额外生成 logs/zstock_<key>.log 这种根目录平铺、跨天混写的日志文件。
+    setup_logging_name = sched.log_name
     from zstock.common.logging_setup import setup_logging
 
     setup_logging(
         setup_logging_name,
-        stamped=False,
+        stamped=True,
         file_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
         console_fmt="%(asctime)s  %(levelname)-7s  %(message)s",
     )

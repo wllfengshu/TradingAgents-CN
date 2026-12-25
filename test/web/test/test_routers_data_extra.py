@@ -25,6 +25,13 @@ def _fake_mod(monkeypatch, fullname, **attrs):
     for k, v in attrs.items():
         setattr(mod, k, v)
     monkeypatch.setitem(sys.modules, fullname, mod)
+    # `from pkg import sub` 优先取父包上的属性；如果全量测试里此前已导入过
+    # 真实子模块，只替换 sys.modules 不生效，会误跑真实模块（连 Mongo/发网络请求）。
+    if "." in fullname:
+        parent_name, leaf = fullname.rsplit(".", 1)
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            monkeypatch.setattr(parent, leaf, mod, raising=False)
     return mod
 
 
@@ -71,9 +78,9 @@ def test_default_range_and_attach_log(monkeypatch, tmp_path):
 
     # 手动任务 + trade_date：设置并恢复 day/script token
     out3 = asyncio.run(data._attach_log_and_run(job, "task_nightly", _dict_dispatch, trade_date="2026-12-18"))
-    assert out3["log_file"].endswith("nightly_pipeline.log")
+    assert out3["log_file"].endswith("nightly_2000.log")
     assert calls["day"] == ["2026-12-18"]
-    assert calls["script"] == ["sync_ohlcv", "sync_ohlcv", "data_x", "nightly_pipeline"]
+    assert calls["script"] == ["sync_ohlcv", "sync_ohlcv", "data_x", "nightly_2000"]
     assert calls["reset_day"] == ["dtok"]
     assert calls["reset_script"] == ["stok", "stok", "stok", "stok"]
 
@@ -81,7 +88,7 @@ def test_default_range_and_attach_log(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError):
         asyncio.run(data._attach_log_and_run(job, "task_premarket", _boom, trade_date="2026-12-18"))
     assert calls["day"] == ["2026-12-18", "2026-12-18"]
-    assert calls["script"][-1] == "premarket_review"
+    assert calls["script"][-1] == "premarket_0800"
     assert len(calls["reset_day"]) == 2 and len(calls["reset_script"]) == 5
 
 

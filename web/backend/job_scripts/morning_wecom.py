@@ -7,13 +7,11 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ._base import PROJECT_ROOT, log_payload
+from ._base import log_payload, output_dir
 
 logger = logging.getLogger(__name__)
 
-PREMARKET_JSON_DIR = (
-    PROJECT_ROOT / "zstock" / "monitor_management" / "script" / "output" / "premarket"
-)
+PREMARKET_JSON_DIR = output_dir("premarket")
 
 _RISK_LABEL = {
     "none": "无/未判",

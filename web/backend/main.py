@@ -20,13 +20,13 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from zstock.common.logging_setup import setup_logging
 
-# 实盘入口：配置 root logger 落盘到 logs/web_backend.log（追加写，不按启动时间分文件，
-# 和 nightly_scheduler 单独跑时的约定一致，方便连续多天做 AI 日志分析）。
+# 实盘入口：配置 root logger 落盘到 logs/web_backend/<YYYY-MM-DD>.log
+# （与其他脚本同一口径：每脚本一个文件夹、每天一个文件；常驻进程跨午夜由
+# _DayRollingFileHandler 自动切到新日期文件，同一天反复启动追加写）。
 # 这里配置的是 root logger，同进程内 order_management/strategy_management 等模块的
 # logging.getLogger(__name__) 调用都会继承这个 handler，不用在每个模块里单独配置。
 setup_logging(
     "web_backend",
-    stamped=False,
     file_fmt="%(asctime)s  %(levelname)-7s  %(name)s: %(message)s",
     console_fmt="%(asctime)s  %(levelname)-7s  %(name)s: %(message)s",
 )

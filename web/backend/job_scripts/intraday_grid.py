@@ -5,10 +5,10 @@ intraday_backtest.py 的 A/B 证明它们净拖累收益、不防回撤）。这
 股票/行业 ETF 的 profit_activate_pct（浮盈多少开始武装）和 profit_dd（武装后
 从峰值回撤多少就卖）。国债、黄金固定用 strategy_params.json 里的值，不扫。
 
-结果写到 script/output/intraday_grid/。每组跑完就追加 results.csv。
+结果写到项目根 output/intraday_grid/。每组跑完就追加 results.csv。
 这是样本内搜索，不能把夏普最高的一行直接当成参数。
 
-    python -m zstock.strategy_management.script.intraday_grid
+    python -m web.backend.job_scripts.intraday_grid
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from zstock.common.utils.db_utils import close_zstock_database, init_zstock_data
 from .intraday_book import RiskRow, RiskTable
 from .intraday_backtest import load_context, replay
 
-OUT = Path(__file__).resolve().parent / "output" / "intraday_grid"
+OUT = Path(__file__).resolve().parents[3] / "output" / "intraday_grid"
 START = "2025-01-02"
 END = "2026-11-18"
 

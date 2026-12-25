@@ -48,9 +48,9 @@ def _day_dir() -> Path:
     if override:
         root = Path(override)
     else:
-        from zstock.common.logging_setup import logs_dir
+        from zstock.common.logging_setup import output_dir
 
-        root = logs_dir() / "wecom_state"
+        root = output_dir("wecom_state")
     today = date.today()
     day = root / today.isoformat()
     day.mkdir(parents=True, exist_ok=True)

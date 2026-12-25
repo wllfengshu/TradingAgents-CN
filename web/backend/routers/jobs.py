@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 # 夜跑日志：新路径 logs/；兼容旧 output/nightly/
 NIGHTLY_LOG_DIRS = [
     PROJECT_ROOT / "logs",
-    PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly",
+    PROJECT_ROOT / "output" / "nightly",
 ]
 
 
@@ -54,7 +54,7 @@ def _last_run_lines(text: List[str]) -> List[str]:
     return text[last:] if last >= 0 else text
 
 
-# web_backend.log 兜底预览只认任务自身 logger/标题开头的行；不能用泛泛的
+# logs/web_backend/<日期>.log 兜底预览只认任务自身 logger/标题开头的行；不能用泛泛的
 # 「夜跑/盘前」关键字——复盘 AI 结论里引用「8:00盘前体检失败」这类正文会被
 # 误当成夜跑日志显示在页面上（2026-12-21 实测）。
 _TASK_LOG_HINT_RE = re.compile(
@@ -65,7 +65,7 @@ _TASK_LOG_HINT_RE = re.compile(
 
 def _read_tail(path: Path, n: int) -> List[str]:
     text = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    if path.name == "web_backend.log":
+    if path.parent.name == "web_backend":
         return [
             ln
             for ln in text[-max(400, n * 5) :]
@@ -102,19 +102,21 @@ def _pick_nightly_log_path() -> Path | None:
     for log_dir in NIGHTLY_LOG_DIRS:
         if not log_dir.is_dir():
             continue
-        # 2026-12-10 起 nightly_pipeline 日志按天分文件夹存放（见
-        # zstock/common/logging_setup.py::default_log_path），不再是
-        # logs/ 根目录下的 nightly_pipeline_<时间戳>.log 平铺文件。
-        nightly_subdir = log_dir / "nightly_pipeline"
-        if nightly_subdir.is_dir():
-            pipelines.extend(nightly_subdir.glob("*.log"))
+        # 每个脚本一个文件夹、每天一个 .log（见
+        # zstock/common/logging_setup.py::default_log_path）。web 调度器写
+        # nightly_2000/，zstock 流水线写 nightly_pipeline/，旧调度器写
+        # nightly_scheduler/；按 mtime 取最新一份即最近一次夜跑。
+        for sub in ("nightly_2000", "nightly_pipeline", "nightly_scheduler"):
+            nightly_subdir = log_dir / sub
+            if nightly_subdir.is_dir():
+                pipelines.extend(nightly_subdir.glob("*.log"))
         for name in ("nightly_scheduler.log", "scheduler.log"):
             p = log_dir / name
             if p.is_file():
                 sched_files.append(p)
-        web = log_dir / "web_backend.log"
-        if web.is_file():
-            web_files.append(web)
+        web_dir = log_dir / "web_backend"
+        if web_dir.is_dir():
+            web_files.extend(web_dir.glob("*.log"))
 
     pipelines = _newest(pipelines)
     sched_files = _newest(sched_files)
@@ -144,9 +146,10 @@ def _latest_nightly_report(max_lines: int = 160) -> str:
     """最近一次夜跑流水线日志。短则全文，长则保留开头和收尾摘要。"""
     files: List[Path] = []
     for log_dir in NIGHTLY_LOG_DIRS:
-        nightly_subdir = log_dir / "nightly_pipeline"
-        if nightly_subdir.is_dir():
-            files.extend(nightly_subdir.glob("*.log"))
+        for sub in ("nightly_2000", "nightly_pipeline", "nightly_scheduler"):
+            nightly_subdir = log_dir / sub
+            if nightly_subdir.is_dir():
+                files.extend(nightly_subdir.glob("*.log"))
     files = _newest(files)
     if not files:
         return ""
@@ -172,16 +175,21 @@ def _pick_premarket_log_path() -> Path | None:
     log_dir = PROJECT_ROOT / "logs"
     if not log_dir.is_dir():
         return None
-    review_subdir = log_dir / "premarket_review"
-    reviews = _newest(list(review_subdir.glob("*.log"))) if review_subdir.is_dir() else []
+    candidates: List[Path] = []
+    for sub in ("premarket_0800", "premarket_review", "premarket_scheduler"):
+        subdir = log_dir / sub
+        if subdir.is_dir():
+            candidates.extend(subdir.glob("*.log"))
+    reviews = _newest(candidates)
     if reviews:
         return reviews[0]
     sched = log_dir / "premarket_scheduler.log"
     if sched.is_file():
         return sched
-    web = log_dir / "web_backend.log"
-    if web.is_file():
-        return web
+    web_dir = log_dir / "web_backend"
+    webs = _newest(list(web_dir.glob("*.log"))) if web_dir.is_dir() else []
+    if webs:
+        return webs[0]
     return None
 
 
@@ -380,7 +388,7 @@ def _premarket_scheduler():
 
 
 def _latest_premarket_report() -> str:
-    out_dir = PROJECT_ROOT / "zstock" / "monitor_management" / "script" / "output" / "premarket"
+    out_dir = PROJECT_ROOT / "output" / "premarket"
     if not out_dir.is_dir():
         return ""
     files = sorted(out_dir.glob("*.md"), key=lambda p: p.name)

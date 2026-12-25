@@ -17,10 +17,11 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NIGHTLY_STATE_PATH = (
-    PROJECT_ROOT / "zstock" / "data_management" / "script" / "output" / "nightly" / "scheduler_state.json"
+    PROJECT_ROOT / "output" / "nightly" / "scheduler_state.json"
 )
 LOGS_DIR = PROJECT_ROOT / "logs"
-WEB_BACKEND_LOG = LOGS_DIR / "web_backend.log"
+# Web 服务日志目录：logs/web_backend/<YYYY-MM-DD>.log（每脚本一个文件夹、每天一个文件）
+WEB_BACKEND_LOG_DIR = LOGS_DIR / "web_backend"
 
 # QMT 桥的日志路径：和 D:\GJZQqmt\1-脚本\HTTP桥_API.py 里 LOG_FILES 常量保持一致。
 # 桥和这个监控脚本是两个独立进程，没有办法互相 import 常量，这里只能手动对齐，
@@ -251,6 +252,15 @@ def nightly_log_filter_anchor(
     return None
 
 
+def _nightly_log_dir() -> Path:
+    """夜跑日志目录：web 调度器 nightly_2000 优先，兼容 zstock 流水线与旧调度器。"""
+    for sub in ("nightly_2000", "nightly_pipeline", "nightly_scheduler"):
+        d = LOGS_DIR / sub
+        if d.is_dir() and any(d.glob("*.log")):
+            return d
+    return LOGS_DIR / "nightly_2000"
+
+
 def collect_system_health(
     lookback_hours: int = 16,
     *,
@@ -273,21 +283,25 @@ def collect_system_health(
     )
     nightly_scheduler = _read_nightly_scheduler_state()
     if day:
-        log_path = LOGS_DIR / "nightly_pipeline" / f"{nightly_day}.log"
+        candidates = [
+            LOGS_DIR / sub / f"{nightly_day}.log"
+            for sub in ("nightly_2000", "nightly_pipeline", "nightly_scheduler")
+        ]
+        log_path = next((p for p in candidates if p.is_file()), candidates[0])
         anchor = nightly_log_filter_anchor(log_path, nightly_scheduler)
         nightly_log = _tail_errors_in_file(
             log_path, None, max_lines=80, min_time_str=anchor
         )
         if anchor:
             nightly_log["filtered_after"] = anchor
-        web_backend = _tail_errors_in_file(WEB_BACKEND_LOG, None, max_lines=80, date_prefix=day)
+        web_backend = _tail_errors_in_file(
+            WEB_BACKEND_LOG_DIR / f"{day}.log", None, max_lines=80, date_prefix=day
+        )
         bridge = _tail_bridge_errors(None, date_prefix=day)
     else:
         cutoff = datetime.now() - timedelta(hours=lookback_hours)
-        nightly_log = _tail_errors_in_latest(
-            LOGS_DIR / "nightly_pipeline", "*.log", cutoff
-        )
-        web_backend = _tail_errors_in_file(WEB_BACKEND_LOG, cutoff)
+        nightly_log = _tail_errors_in_latest(_nightly_log_dir(), "*.log", cutoff)
+        web_backend = _tail_errors_in_latest(WEB_BACKEND_LOG_DIR, "*.log", cutoff)
         bridge = _tail_bridge_errors(cutoff)
     out: Dict[str, Any] = {
         "nightly_scheduler": nightly_scheduler,

@@ -211,3 +211,39 @@ def test_no_warning_level_only_info_and_error(_isolate_logs_dir):
     assert "ERROR    third_party_demo: UPGRADED_LINE" in text
     assert "ERROR    third_party_demo: UPGRADED_LOG_LINE" in text
     assert "WARNING" not in text
+
+
+def test_output_dir_under_isolated_project_root(_isolate_logs_dir):
+    """所有层的产物目录都从 output_dir() 派生，随 project_root 一起隔离。"""
+    from zstock.common.logging_setup import output_dir
+
+    assert output_dir() == _isolate_logs_dir / "output"
+    assert output_dir("premarket") == _isolate_logs_dir / "output" / "premarket"
+    assert (output_dir("premarket") / "scheduler_state.json").parent.is_dir()
+
+
+def test_day_rolling_handler_switches_when_active_day_changes(_isolate_logs_dir):
+    """常驻 Web 进程跨午夜必须切到新日期文件，而不是继续写昨天的文件。"""
+    p1 = setup_logging("web_backend", console=False)
+    assert p1.parent.name == "web_backend" and p1.name.endswith(".log")
+    handlers = [h for h in logging.getLogger().handlers
+                if isinstance(h, logging.FileHandler)]
+    assert len(handlers) == 1
+    assert hasattr(handlers[0], "_current_day")
+
+    logging.getLogger("web_backend_day_roll").info("DAY_ONE")
+    handlers[0].flush()
+
+    token = set_active_log_day("2020-01-02")
+    try:
+        logging.getLogger("web_backend_day_roll").info("DAY_TWO")
+        handlers[0].flush()
+    finally:
+        reset_active_log_day(token)
+
+    p2 = logging.getLogger().handlers[0].baseFilename
+    from pathlib import Path
+    assert Path(p2).name == "2020-01-02.log"
+    assert "DAY_ONE" in p1.read_text(encoding="utf-8")
+    assert "DAY_TWO" not in p1.read_text(encoding="utf-8")
+    assert "DAY_TWO" in Path(p2).read_text(encoding="utf-8")

@@ -16,7 +16,9 @@ def test_tail_logs_prefers_pipeline_over_fresher_web_backend(tmp_path, monkeypat
     nightly_subdir = log_dir / "nightly_pipeline"
     nightly_subdir.mkdir()
     new = nightly_subdir / "2026-12-09.log"
-    web = log_dir / "web_backend.log"
+    web_dir = log_dir / "web_backend"
+    web_dir.mkdir()
+    web = web_dir / "2026-12-09.log"
     old.write_text("OLD line 1\nmongo.test boom\nOLD end\n", encoding="utf-8")
     new.write_text("NEW start\n每晚流水线开始\nNEW end\n", encoding="utf-8")
     web.write_text(

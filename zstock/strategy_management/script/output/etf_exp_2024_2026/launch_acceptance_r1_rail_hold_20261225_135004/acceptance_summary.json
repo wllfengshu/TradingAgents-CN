@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2434811328067752,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11801171776506503,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.863793165002888,
+    "total_return_gross": 1.0772484717225903,
+    "annualized_return": 0.2434811328067752,
+    "annualized_vol": 0.1451910845992837,
+    "sharpe": 1.5737509379817411,
+    "sortino": 2.12100343808854,
+    "calmar": 2.063194548964127,
+    "max_drawdown": -0.11801171776506503,
+    "max_drawdown_duration": 168.0,
+    "downside_vol": 0.10772948382423635,
+    "win_rate": 0.5708333333333333,
+    "profit_loss_ratio": 1.0198362574277267,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.05701296201157091,
+    "avg_turnover": 0.0965403407957169,
+    "max_turnover": 1.0020496998877548,
+    "total_cost": 0.10840932539022616
+  },
+  "generated_at": "2026-12-25T14:15:45",
+  "experiment": "r1_rail_hold",
+  "experiment_note": "上下轨双线确认：gap>上轨(0)转绿、gap<=-下轨(-3%)转红、轨内保持原灯色，confirm=1",
+  "baseline_version": "1.38.3"
+}

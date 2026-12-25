@@ -17,13 +17,13 @@ def scheduler(tmp_path, monkeypatch):
     monkeypatch.setattr(ns, "STATE_DIR", tmp_path)
     monkeypatch.setattr(ns, "STATE_PATH", state)
     # 2026-12-11 新增：run_now()/_execute() 内部会调用真实的
-    # logging_setup.attach_file_log("nightly_pipeline")，这个函数没有被
+    # logging_setup.attach_file_log("nightly_scheduler")，这个函数没有被
     # monkeypatch 过（只 patch 了 run_nightly/_parse_args），之前会直接往
-    # 项目真实的 logs/nightly_pipeline/<今天日期>.log 里写——这份文件是
+    # 项目真实的 logs/nightly_scheduler/<今天日期>.log 里写——这份文件是
     # 「调度日志预览」在生产环境真正读取展示给用户的那份，被测试的
     # "pipeline boom" 等假报错污染了，用户会在页面上看到这些测试产物。
     # 把 project_root 重定向到 tmp_path，attach_file_log 落到
-    # tmp_path/logs/nightly_pipeline/ 下，不碰真实项目目录。
+    # tmp_path/logs/nightly_scheduler/ 下，不碰真实项目目录。
     import zstock.common.logging_setup as logging_setup
 
     monkeypatch.setattr(logging_setup, "project_root", lambda: tmp_path)
@@ -78,7 +78,7 @@ async def test_run_now_ok_and_busy(scheduler, monkeypatch):
     # scheduler:nightly job 把它塞进 job.result——之前点"详情"只能看到
     # job.logs 里一行"夜跑日志文件: ..."，没有结构化字段。
     assert scheduler.last_log_file
-    assert "nightly_pipeline" in scheduler.last_log_file
+    assert "nightly_scheduler" in scheduler.last_log_file
 
     scheduler.running = True
     busy = await scheduler.run_now()

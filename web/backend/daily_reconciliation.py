@@ -1,6 +1,6 @@
 """日结对账落库：组合级结论一天一条，供历史查询。
 
-18:00 盘后复盘的产物原本只落在 ``logs/daily_summary/<day>.json``（同日覆盖、
+18:00 盘后复盘的产物原本只落在 ``output/daily_summary/<day>.json``（同日覆盖、
 无查询入口、还可能被测试/手工调用冲掉）和 ``output/postmarket/<day>.{md,json}``。
 这里把「一天一条」的组合级结论按 trade_date upsert 进 Mongo，作为权威源：
 

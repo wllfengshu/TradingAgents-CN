@@ -1,0 +1,10 @@
+{
+  "experiment": "h1_red_hold_etf",
+  "note": "红灯：ETF 禁止新开、已持有继续持有到 ETF 自身选码/硬止损卖出（股票仍红灯清零）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "book_regime": {
+      "red_hold_etf": true
+    }
+  }
+}

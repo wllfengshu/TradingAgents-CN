@@ -453,6 +453,8 @@ def combine_by_light(
     stocks: Mapping[str, float],
     industry: Mapping[str, float],
     low_vol: Mapping[str, float],
+    *,
+    red_hold_industry: bool = False,
 ) -> Dict[str, float]:
     """返回合计为 1 的 {代码: 权重}。
 
@@ -461,12 +463,21 @@ def combine_by_light(
     held_industry 参数。这里以前有一个同名 current 形参，算了却从没在函数体
     里用过——那份延续性从来不是靠它生效的，删掉避免误导后来人以为改它能
     影响换手。
+
+    red_hold_industry=True（2026-12-25 实验，默认关闭）：红灯不再把 industry
+    全清成低波，而是保留传入的行业 ETF 权重（由调用方保证只含"已持有且仍被
+    ETF 选码选中"的代码），剩余给低波。默认 False 行为不变：红灯 100% 低波。
     """
     grade = str(grade or "yellow").lower()
     stock_w = {c: w for c, w in _clean(stocks).items() if is_stock(c)}
     industry_w = _clean(industry)
     low_w = _clean(low_vol)
     if grade == "red":
+        if red_hold_industry and industry_w:
+            out = {c: w for c, w in industry_w.items() if c in _INDUSTRY}
+            residual = 1.0 - sum(out.values())
+            _add(out, _fill(low_w, residual))
+            return _clean(out)
         return _clean(_fill(low_w, 1.0))
     out = _fit(stock_w, 1.0)
     residual = 1.0 - sum(out.values())

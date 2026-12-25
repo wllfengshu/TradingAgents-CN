@@ -31,10 +31,11 @@ from zstock.common.job_context import (
     step_end,
     step_start,
 )
+from zstock.common.logging_setup import output_dir
 
 logger = logging.getLogger(__name__)
 
-OUTPUT_DIR = Path(__file__).resolve().parent / "output" / "premarket"
+OUTPUT_DIR = output_dir("premarket")
 
 _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 _RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
@@ -342,7 +343,7 @@ def _format_degraded_message(
         lines.append(f"  - {json.dumps(bridge['events'][-1], ensure_ascii=False)}")
 
     lines.append("")
-    lines.append("建议：人工查看 night.log / web_backend.log，并检查 AI key 配置。")
+    lines.append("建议：人工查看 night.log / logs/web_backend/<日期>.log，并检查 AI key 配置。")
     return "\n".join(lines)
 
 

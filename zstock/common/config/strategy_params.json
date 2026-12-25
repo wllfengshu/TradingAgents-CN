@@ -201,11 +201,13 @@
   "_comment_target_equity_removed": "2026-12-12 删除：target_equity 这个配置段（enabled:false + by_context 一张仓位表）核实过在 zstock/strategy_management/*.py 里完全没有任何代码读取——哪怕手动改成 enabled:true 也不会发生任何事，纯摆设，不是『实现了但关闭』。",
   "_comment_market_factors_scale_removed": "2026-12-12 删除：market_factors 原来的 scale_green/scale_yellow/scale_red 三个数（配合 market_selection.position_scale_applied_in=\"strategy\"）只会写进信号表的 position_scale_factor 诊断字段，sleeve_combine.py/pipeline.py 真正合成目标仓位的代码从不读取这三个数，仓位由闸门 + equity_scale.cap + volatility_brake 决定。sentiment.py::score_market_from_closes 现在对这个字段固定返回 1.0（和 _output_position_scale 的处理方式一致），不再按灯色变化，避免有人误以为这是另一层在生效的仓位缩放。",
   "market_factors": {
+    "_comment_light_mode": "2026-12-25：灯色改为上下轨双线确认 rail_hold——沪深300收盘站上上轨（trend_band_green=0，即站上120日均线）转绿、跌破下轨（-trend_band=-3%）转红、轨内保持原灯色（取消0线附近反复绿/黄切换），时间确认由双线替代故 confirm_days=1。实验 2024-01-02~2026-12-22：年化24.35%/回撤-11.80%/累计86.38%（基线20.71%/-14.49%/71.20%），分年 2024 +14.54%、2025 +27.14%、2026 +27.98%（基线 +2.44%/+26.67%/+31.94%）。回退方法：把 light_mode 改回 ma_gap、confirm_days 改回 5。",
     "ma_window": 120,
     "trend_band": 0.03,
     "trend_band_green": 0.0,
     "trend_release": 0.0,
-    "confirm_days": 5
+    "confirm_days": 1,
+    "light_mode": "rail_hold"
   },
   "_comment_weak_regime_protection_removed": "2026-12-12 删除：weak_regime_protection（enabled:false，reduce_only/drawdown_throttle 两个子配置）核实过没有任何生产代码读取它决定仓位——pipeline.py/sleeve_combine.py 都不引用这个配置段。backtester.py 里有两个形状刚好匹配它子键（drawdown_throttle 的 lookback_days/drawdown_threshold/scale_factor）的静态方法 _compute_drawdown_scale/_compute_vol_scale，但这两个方法本身也从未被回测主循环调用过，只在单测里被直接调用验证——是一段孤立的、从未接入主流程的遗留脚手架，和这个配置段一起删除，不是『接入了但关闭』。",
   "active_factors": {

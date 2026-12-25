@@ -152,6 +152,21 @@ def logs_dir() -> Path:
     return d
 
 
+def output_dir(*parts: str) -> Path:
+    """项目根 ``output/`` 下的产物目录（任务报告 / 调度 state / JSON / 状态文件）。
+
+    与 ``logs_dir`` 对称：所有层的可落盘产物都从这里派生，避免各模块再手写
+    ``Path(__file__).resolve().parents[N] / "output"`` 造成路径漂移。
+    """
+    d = project_root() / "output"
+    for part in parts:
+        piece = str(part).strip().replace("\\", "/").strip("/")
+        if piece:
+            d = d / piece
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def default_log_path(script_name: str, *, stamped: bool = True) -> Path:
     """``stamped=True``：``logs/<script_name>/<YYYY-MM-DD>.log``——按脚本
     （也就是每个会被按钮/调度触发的任务）单开一个文件夹，文件夹里一天一个
@@ -193,6 +208,37 @@ def _write_run_banner(path: Path, script_name: str) -> None:
         pass
 
 
+class _DayRollingFileHandler(logging.FileHandler):
+    """常驻进程按天自动切换 ``logs/<script_name>/<YYYY-MM-DD>.log``。
+
+    ``FileHandler`` 一旦打开就一直写同一个文件，Web 常驻进程（如 web_backend）
+    或跨午夜的长任务在 00:00 后仍会写进昨天的日志。这里在每次 emit 前按
+    ``_active_log_day``（补跑历史交易日时指定）或系统当天检查日期，跨天时
+    关闭旧流、按新日期重开并写启动分隔线；``baseFilename`` 同步更新，
+    ``attach_file_log`` 的去重与 ``action_log`` 的跨天清理逻辑照常生效。
+    """
+
+    def __init__(self, script_name: str, encoding: str = "utf-8") -> None:
+        self.script_name = script_name
+        self._current_day = _active_log_day.get() or datetime.now().strftime("%Y-%m-%d")
+        super().__init__(self._path_for_day(self._current_day), encoding=encoding)
+
+    def _path_for_day(self, day: str) -> Path:
+        d = logs_dir() / self.script_name
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{day}.log"
+
+    def emit(self, record: logging.LogRecord) -> None:
+        day = _active_log_day.get() or datetime.now().strftime("%Y-%m-%d")
+        if day != self._current_day:
+            self.close()
+            self._current_day = day
+            self.baseFilename = str(self._path_for_day(day))
+            self.stream = self._open()
+            _write_run_banner(Path(self.baseFilename), self.script_name)
+        super().emit(record)
+
+
 def setup_logging(
     script_name: str,
     *,
@@ -210,7 +256,7 @@ def setup_logging(
     ``log_file`` 显式传入时按该路径写（单测可用临时目录）。
 
     Web 隔离任务上下文（``job_store.get_current_job_id()`` 有值）下**不拆除**
-    已有 handler，改走 ``attach_file_log``，避免拆掉 ``web_backend.log``。
+    已有 handler，改走 ``attach_file_log``，避免拆掉 ``logs/web_backend/<日期>.log``。
     """
     try:
         from zstock.common.job_context import ensure_job_log_handler, get_current_job_id
@@ -252,7 +298,11 @@ def setup_logging(
         sh.addFilter(_NoWarningFilter())
         root.addHandler(sh)
 
-    fh = logging.FileHandler(path, encoding="utf-8")
+    if log_file is None and stamped:
+        fh = _DayRollingFileHandler(script_name)
+        path = Path(fh.baseFilename)
+    else:
+        fh = logging.FileHandler(path, encoding="utf-8")
     fh.setFormatter(f_fmt)
     fh.addFilter(_NoWarningFilter())
     root.addHandler(fh)
@@ -270,7 +320,7 @@ def attach_file_log(
 ) -> Path:
     """给 root logger **追加**文件 handler，不拆除已有控制台/Web 落盘。
 
-    Web API 进程里跑 nightly_pipeline 时用这个：既保留 ``logs/web_backend.log``，
+    Web API 进程里跑 nightly_pipeline 时用这个：既保留 ``logs/web_backend/<日期>.log``，
     又单独生成 ``logs/nightly_pipeline/<日期>.log`` 供调度日志预览读取。
     同一路径已挂过则复用，避免重复写（也不会重复写启动横线）。
     """
@@ -295,7 +345,11 @@ def attach_file_log(
         file_fmt or "%(asctime)s  %(levelname)-7s  %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    fh = logging.FileHandler(path, encoding="utf-8")
+    if log_file is None and stamped:
+        fh = _DayRollingFileHandler(script_name)
+        path = Path(fh.baseFilename)
+    else:
+        fh = logging.FileHandler(path, encoding="utf-8")
     fh.setFormatter(fmt)
     fh.setLevel(level)
     fh.addFilter(_NoWarningFilter())
