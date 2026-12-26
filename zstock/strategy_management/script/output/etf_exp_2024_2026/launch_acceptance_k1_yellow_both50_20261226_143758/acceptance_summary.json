@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23452329234327496,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11728385946497577,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8256879043228169,
+    "total_return_gross": 1.0461508492754787,
+    "annualized_return": 0.23452329234327496,
+    "annualized_vol": 0.14752950940417775,
+    "sharpe": 1.5019252765462012,
+    "sortino": 2.1387445526057385,
+    "calmar": 1.9996212045981498,
+    "max_drawdown": -0.11728385946497577,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.10360204024395303,
+    "win_rate": 0.5458333333333333,
+    "profit_loss_ratio": 1.11781068292715,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.10775114877667069,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.11398334917853398
+  },
+  "generated_at": "2026-12-26T15:12:30",
+  "experiment": "k1_yellow_both50",
+  "experiment_note": "对称降档：黄灯存量股票×0.5 + 行业ETF×0.5，少拿的给低波",
+  "baseline_version": "1.38.4"
+}

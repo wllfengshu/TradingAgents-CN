@@ -1,0 +1,11 @@
+{
+  "experiment": "k1_yellow_both50",
+  "note": "对称降档：黄灯存量股票×0.5 + 行业ETF×0.5，少拿的给低波",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_etf_scale": 0.5,
+      "yellow_stock_scale": 0.5
+    }
+  }
+}

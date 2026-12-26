@@ -1,0 +1,10 @@
+{
+  "experiment": "k3_yellow_stock50",
+  "note": "单变量：只缩黄灯存量股票×0.5（ETF×1.0；释放的权重先看ETF余量）",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_stock_scale": 0.5
+    }
+  }
+}

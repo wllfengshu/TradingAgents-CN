@@ -1,0 +1,11 @@
+{
+  "experiment": "k2_yellow_etf50_stock0",
+  "note": "对称降档（强）：黄灯存量股票清零 + 行业ETF×0.5",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_etf_scale": 0.5,
+      "yellow_stock_scale": 0.0
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.5",
+  "start": "2020-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.12709676585440732,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.18442175114994708,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 1690.0,
+    "total_return": 1.23084798002035,
+    "total_return_gross": 1.8225484226939552,
+    "annualized_return": 0.12709676585440732,
+    "annualized_vol": 0.1314377454252888,
+    "sharpe": 0.9758351487043759,
+    "sortino": 1.3602582109174712,
+    "calmar": 0.6891636429103705,
+    "max_drawdown": -0.18442175114994708,
+    "max_drawdown_duration": 924.0,
+    "downside_vol": 0.09429207691820829,
+    "win_rate": 0.5355029585798816,
+    "profit_loss_ratio": 1.0571902981239527,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.09763456994994697,
+    "max_turnover": 0.6988107899283253,
+    "total_cost": 0.2352163146122497
+  },
+  "generated_at": "2026-12-26T17:05:44",
+  "experiment": "p1_prod_k1_2020",
+  "experiment_note": "生产 1.38.5（已采纳 k1：黄灯存量股/ETF 各×0.5，其余给低波）2020-01-02~2026-12-22 全样本",
+  "baseline_version": "1.38.5"
+}

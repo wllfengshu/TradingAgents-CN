@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2754768542740935,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.10358561098399865,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 1.0041104973816921,
+    "total_return_gross": 1.2432433743356879,
+    "annualized_return": 0.2754768542740935,
+    "annualized_vol": 0.14711747872080685,
+    "sharpe": 1.7277129128430901,
+    "sortino": 2.4616968008168807,
+    "calmar": 2.6594123610145783,
+    "max_drawdown": -0.10358561098399865,
+    "max_drawdown_duration": 168.0,
+    "downside_vol": 0.1032526701121403,
+    "win_rate": 0.5625,
+    "profit_loss_ratio": 1.0939492868050869,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.10686156085121229,
+    "max_turnover": 0.9999999999999999,
+    "total_cost": 0.11269932549639029
+  },
+  "generated_at": "2026-12-26T15:12:45",
+  "experiment": "k4_yellow_both0",
+  "experiment_note": "边界：黄灯风险腿（存量股+行业ETF）全清，接近半个红灯",
+  "baseline_version": "1.38.4"
+}

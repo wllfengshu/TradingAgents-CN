@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.22615017378924018,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.13280715912039476,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7905312174285035,
+    "total_return_gross": 1.0092537925627,
+    "annualized_return": 0.22615017378924018,
+    "annualized_vol": 0.15177537713900843,
+    "sharpe": 1.4192774261459427,
+    "sortino": 1.9637828708649285,
+    "calmar": 1.7028462568363985,
+    "max_drawdown": -0.13280715912039476,
+    "max_drawdown_duration": 186.0,
+    "downside_vol": 0.10969204885838824,
+    "win_rate": 0.5541666666666667,
+    "profit_loss_ratio": 1.0620894126384823,
+    "best_day": 0.07769186991844235,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.10754394173597832,
+    "max_turnover": 0.8564408250272303,
+    "total_cost": 0.11523024817853113
+  },
+  "generated_at": "2026-12-26T12:44:02",
+  "experiment": "y1_yellow_etf80",
+  "experiment_note": "黄灯（stock_no_new）行业ETF目标权重×0.8，少拿的权重由低波补满；绿灯 1.0、红灯 0 不变",
+  "baseline_version": "1.38.4"
+}

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2599193435245648,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11289647307205963,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.9350560692070709,
+    "total_return_gross": 1.1774058626069652,
+    "annualized_return": 0.2599193435245648,
+    "annualized_vol": 0.1477033933684067,
+    "sharpe": 1.6382969820366426,
+    "sortino": 2.351913424638709,
+    "calmar": 2.302280456172119,
+    "max_drawdown": -0.11289647307205963,
+    "max_drawdown_duration": 170.0,
+    "downside_vol": 0.10288730063658871,
+    "win_rate": 0.5541666666666667,
+    "profit_loss_ratio": 1.1093490521937737,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.11040543987444815,
+    "max_turnover": 0.6232397078090215,
+    "total_cost": 0.11797617357775418
+  },
+  "generated_at": "2026-12-26T15:13:02",
+  "experiment": "k2_yellow_etf50_stock0",
+  "experiment_note": "对称降档（强）：黄灯存量股票清零 + 行业ETF×0.5",
+  "baseline_version": "1.38.4"
+}

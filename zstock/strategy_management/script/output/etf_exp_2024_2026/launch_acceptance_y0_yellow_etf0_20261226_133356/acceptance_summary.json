@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.24254330492907905,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11299519549845183,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8597797929642692,
+    "total_return_gross": 1.0722872747090801,
+    "annualized_return": 0.24254330492907905,
+    "annualized_vol": 0.14739872921192457,
+    "sharpe": 1.5470671522260053,
+    "sortino": 2.197914543609204,
+    "calmar": 2.1464921925145233,
+    "max_drawdown": -0.11299519549845183,
+    "max_drawdown_duration": 184.0,
+    "downside_vol": 0.10375095469779544,
+    "win_rate": 0.5611111111111111,
+    "profit_loss_ratio": 1.0599814219592627,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.10342450201476426,
+    "max_turnover": 0.800686862177746,
+    "total_cost": 0.10817424824195329
+  },
+  "generated_at": "2026-12-26T13:58:11",
+  "experiment": "y0_yellow_etf0",
+  "experiment_note": "边界对照：黄灯行业ETF实际权重清零（仅股已持有+低波）",
+  "baseline_version": "1.38.4"
+}

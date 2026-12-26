@@ -1,0 +1,10 @@
+{
+  "experiment": "y0_yellow_etf0",
+  "note": "边界对照：黄灯行业ETF实际权重清零（仅股已持有+低波）",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_etf_scale": 0.0
+    }
+  }
+}

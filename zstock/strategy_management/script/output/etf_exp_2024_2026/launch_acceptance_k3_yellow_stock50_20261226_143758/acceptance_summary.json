@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.22922474881187171,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.12837884846875225,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8033889988958738,
+    "total_return_gross": 1.0257798918182606,
+    "annualized_return": 0.22922474881187171,
+    "annualized_vol": 0.15187143704125577,
+    "sharpe": 1.4349976747567423,
+    "sortino": 1.9784080531332953,
+    "calmar": 1.7855336104503665,
+    "max_drawdown": -0.12837884846875225,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.11015682971519104,
+    "win_rate": 0.5541666666666667,
+    "profit_loss_ratio": 1.0658178912786707,
+    "best_day": 0.07769186991844212,
+    "worst_day": -0.05228133467014451,
+    "avg_turnover": 0.10893041180409016,
+    "max_turnover": 0.9508121554872261,
+    "total_cost": 0.1162657857921599
+  },
+  "generated_at": "2026-12-26T15:13:05",
+  "experiment": "k3_yellow_stock50",
+  "experiment_note": "单变量：只缩黄灯存量股票×0.5（ETF×1.0；释放的权重先看ETF余量）",
+  "baseline_version": "1.38.4"
+}

@@ -1,0 +1,11 @@
+{
+  "experiment": "k4_yellow_both0",
+  "note": "边界：黄灯风险腿（存量股+行业ETF）全清，接近半个红灯",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_etf_scale": 0.0,
+      "yellow_stock_scale": 0.0
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23195090020610443,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.12166796500636423,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8148397523623858,
+    "total_return_gross": 1.0300849447019194,
+    "annualized_return": 0.23195090020610443,
+    "annualized_vol": 0.14864803776037652,
+    "sharpe": 1.4777147072571073,
+    "sortino": 2.0762759070496637,
+    "calmar": 1.9064254111094197,
+    "max_drawdown": -0.12166796500636423,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.1057948950125558,
+    "win_rate": 0.5486111111111112,
+    "profit_loss_ratio": 1.1001066472651242,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.10536177577167548,
+    "max_turnover": 0.640538169491052,
+    "total_cost": 0.11206102981745228
+  },
+  "generated_at": "2026-12-26T13:33:33",
+  "experiment": "y2_yellow_etf50",
+  "experiment_note": "剂量对照：黄灯行业ETF实际权重整体×0.5，少拿的权重由低波补满",
+  "baseline_version": "1.38.4"
+}

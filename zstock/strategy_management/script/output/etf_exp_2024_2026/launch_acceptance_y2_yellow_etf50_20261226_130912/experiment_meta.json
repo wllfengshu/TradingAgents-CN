@@ -1,0 +1,10 @@
+{
+  "experiment": "y2_yellow_etf50",
+  "note": "剂量对照：黄灯行业ETF实际权重整体×0.5，少拿的权重由低波补满",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_etf_scale": 0.5
+    }
+  }
+}
