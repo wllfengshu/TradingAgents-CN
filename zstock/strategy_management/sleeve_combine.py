@@ -456,6 +456,7 @@ def combine_by_light(
     *,
     red_hold_industry: bool = False,
     etf_scale: float = 1.0,
+    stock_scale: float = 1.0,
 ) -> Dict[str, float]:
     """返回合计为 1 的 {代码: 权重}。
 
@@ -469,10 +470,13 @@ def combine_by_light(
     全清成低波，而是保留传入的行业 ETF 权重（由调用方保证只含"已持有且仍被
     ETF 选码选中"的代码），剩余给低波。默认 False 行为不变：红灯 100% 低波。
 
-    etf_scale（2026-12-26，默认 1.0 不压缩）：行业 ETF 实际能拿到的预算系数，
-    乘在 residual 上（`_fit(etf, residual * etf_scale)`），少拿的部分按既有规则
-    由低波补满。只是给调用方（黄灯 ETF 压缩实验）一个统一的缩放口；红灯分支
-    本来就不放 ETF，不受它影响。
+    etf_scale / stock_scale（2026-12-26 1.38.5 起由黄灯降档使用，默认 1.0 不压缩）：
+    行业 ETF / 股票腿实际落到组合的目标权重系数——先按原位放好（股票
+    `_fit(stock_w, 1.0)`，ETF `_fit(etf, residual)`），再各自整体乘系数，少拿的
+    部分按既有优先序流向下一位（ETF 先用剩余 residual，其余给低波）。黄灯
+    （stock_no_new）时 pipeline 读 book_regime.yellow_etf_scale /
+    yellow_stock_scale 传入（当前均 0.5，存量与新开同一目标一并缩，不是只限
+    新开）；绿灯不传（1.0），红灯分支本来就不放这些腿，不受影响。
     """
     grade = str(grade or "yellow").lower()
     stock_w = {c: w for c, w in _clean(stocks).items() if is_stock(c)}
@@ -490,10 +494,19 @@ def combine_by_light(
     except (TypeError, ValueError):
         keep = 1.0
     keep = max(0.0, min(1.0, keep))
+    try:
+        keep_stock = float(stock_scale)
+    except (TypeError, ValueError):
+        keep_stock = 1.0
+    keep_stock = max(0.0, min(1.0, keep_stock))
     out = _fit(stock_w, 1.0)
+    if keep_stock < 1.0 - 1e-12:
+        out = {c: w * keep_stock for c, w in out.items()}
     residual = 1.0 - sum(out.values())
     etf = {c: w for c, w in industry_w.items() if c in _INDUSTRY}
-    taken = _fit(etf, residual * keep)
+    taken = _fit(etf, residual)
+    if keep < 1.0 - 1e-12:
+        taken = {c: w * keep for c, w in taken.items()}
     _add(out, taken)
     residual = 1.0 - sum(out.values())
     _add(out, _fill(low_w, residual))

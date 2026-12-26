@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "宏观两维：灯=开仓闸门（黄灯A：股不新开、ETF/低波可买），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。",
-  "version": "1.38.4",
+  "description": "宏观两维：灯=开仓闸门（绿灯全开；黄灯A：股不新开，且既有股票/行业ETF 目标权重×0.5、其余给低波；红灯清股清ETF），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。",
+  "version": "1.38.5",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
@@ -13,6 +13,9 @@
     "_comment_gold_hard_stop_pct": "2026-12-13：原来行业ETF轮动池和黄金共用同一个etf_hard_stop_pct止损比例，按用户要求拆成两个独立变量（本键只管行业ETF+银行，黄金单独见gold_hard_stop_pct）。默认值都还是-0.06，这次拆分本身不改变任何已验证过的历史回测结果，只是以后调整一个不会牵连另一个。",
     "etf_hard_stop_pct": -0.06,
     "gold_hard_stop_pct": -0.06,
+    "_comment_yellow_scale": "2026-12-26 1.38.5（采纳 k1 对称降档）：黄灯（stock_no_new）时，既有行业ETF目标权重×yellow_etf_scale、既有股票目标权重×yellow_stock_scale（存量一起缩，不是只限新开）；先按原目标放好再整体乘，少拿的权重由低波补满。绿灯 1.0、红灯本来清空，均不受影响。2024–2026 连续：年化 22.47→23.45%、MDD -13.32→-11.73%、Calmar 1.687→2.000、成本 11.53→11.40%；逐年独立 2024/2025/2026=15.82/24.28/23.77（基线 15.84/24.13/20.37），每年 MDD 均降 1.2~2.9pp。详见 docs/decisions.md。",
+    "yellow_etf_scale": 0.5,
+    "yellow_stock_scale": 0.5,
     "_comment_industry_rel_index_gate": "2026-12-21 1.38.1 试 rel_gate=0 + exit_grace 修复，全样本验收 FAIL（年化/回撤穿线），优化方向不对，回滚到 1.38.0 的 0.01；exit_grace 代码修复保留。",
     "industry_rel_index_gate": 0.01,
     "_comment_industry_exit_confirm_days": "2026-12-21：exit_grace 排名 bug 已修；确认期由 2 改为 1（门槛连续失败满 1 日即退出）。",
