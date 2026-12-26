@@ -54,8 +54,8 @@ def action_log(
                 continue
             try:
                 h.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("关闭旧日志文件 handler 失败（继续清理）: %s", e)
             root.removeHandler(h)
         path = attach_file_log(script_name)
         logger.info("%s开始执行（日志文件: %s）", title, path)

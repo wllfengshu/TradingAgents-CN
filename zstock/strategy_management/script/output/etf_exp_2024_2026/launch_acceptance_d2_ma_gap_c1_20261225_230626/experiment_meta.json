@@ -1,0 +1,11 @@
+{
+  "experiment": "d2_ma_gap_c1",
+  "note": "旧三色路径规则仅去掉确认期：绿跌破0转黄、<=-3%红；红>0直接转绿（无黄灯恢复期）",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "light_mode": "ma_gap",
+      "confirm_days": 1
+    }
+  }
+}

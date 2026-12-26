@@ -669,17 +669,45 @@ def passes_gate_value(val, gate: dict) -> bool:
     return True
 
 
-# 新浪 A 股交易日历（含法定节假日）进程内缓存：(monotonic 时间戳, 交易日集合)
+# 新浪 A 股交易日历（含法定节假日）进程内缓存：(monotonic 时间戳, 交易日集合, 覆盖上限)
+# 覆盖上限 = 日历里的最大交易日（ISO）：新浪日历通常只发布到当年年底，
+# 超出上限的日期属于「日历没有覆盖」而不是「休市」，不能参与 True/False 判定。
 _TRADE_CALENDAR_CACHE = None
 _TRADE_CALENDAR_TTL_SECONDS = 3600.0
 
 
+def _calendar_max_day(cache) -> Optional[str]:
+    """日历覆盖上限（ISO 日期）；取不到（空日历/老二元组为空）返回 None。"""
+    if not cache:
+        return None
+    if len(cache) > 2 and cache[2]:
+        return str(cache[2])[:10]
+    days = cache[1] if len(cache) > 1 else None
+    if not days:
+        return None
+    try:
+        return str(max(days))[:10]
+    except Exception:
+        return None
+
+
+def _in_calendar_scope(cache, iso_day: str) -> bool:
+    """iso_day 是否落在日历覆盖范围内。
+
+    超出覆盖范围（典型场景：跨年后新浪日历还没发布新一年数据）不能判成休市，
+    否则调度会把下一个交易日一路推到「30 天兜底」、盘中任务整月静默跳过。
+    """
+    max_day = _calendar_max_day(cache)
+    return max_day is None or iso_day <= max_day
+
+
 def trading_day_status(day: str):
-    """确认 day 是否为 A 股交易日：True=交易日，False=非交易日，None=日历不可用。
+    """确认 day 是否为 A 股交易日：True=交易日，False=非交易日，None=未知/日历不可用。
 
     周末直接判 False；工作日查 akshare 交易日历并缓存 1 小时，避免节假日
-    被误判成「数据缺失」。日历接口不可用时返回 None，调用方应保守跳过强校验，
-    防止日历故障反过来把休市日误报成同步失败。
+    被误判成「数据缺失」。日历接口不可用、或查询日期超出日历覆盖上限
+    （新浪日历只发布到当年年底）时返回 None，调用方按「日历不可用」保守处理，
+    防止旧日历把新一年的交易日误判成休市。
     """
     import time as _time
     from datetime import date as _date
@@ -704,7 +732,68 @@ def trading_day_status(day: str):
             if df is None or not hasattr(df, "columns") or "trade_date" not in df.columns:
                 return None
             days = {str(x)[:10] for x in df["trade_date"].tolist()}
-            _TRADE_CALENDAR_CACHE = (now, days)
+            _TRADE_CALENDAR_CACHE = (now, days, max(days) if days else None)
         except Exception:
             return None
-    return d.isoformat() in _TRADE_CALENDAR_CACHE[1]
+    cache = _TRADE_CALENDAR_CACHE
+    iso = d.isoformat()
+    if not _in_calendar_scope(cache, iso):
+        return None
+    return iso in cache[1]
+
+
+def trading_day_status_cached(day: str):
+    """只读交易日历进程内缓存，不触发任何网络 IO（事件循环同步路径专用）。
+
+    语义与 ``trading_day_status`` 一致（True/False/None）：周末直接 False；
+    工作日只查内存缓存，缓存未预热或日期超出日历覆盖上限时返回 None
+    （调用方按「日历不可用」保守处理）。
+    预热/续期由调用方在 worker 线程里执行 ``trading_day_status`` 完成。
+    """
+    from datetime import date as _date
+
+    try:
+        d = _date.fromisoformat(str(day)[:10])
+    except (TypeError, ValueError):
+        return None
+    if d.weekday() >= 5:
+        return False
+    cache = _TRADE_CALENDAR_CACHE
+    if cache is None:
+        return None
+    iso = d.isoformat()
+    if not _in_calendar_scope(cache, iso):
+        return None
+    return iso in cache[1]
+
+
+async def trading_day_status_async(day: str, *, timeout: float = 5.0):
+    """事件循环里用的交易日判断：只读内存缓存，冷缓存才退到 worker 线程查一次。
+
+    与 ``trading_day_status`` 语义一致（True/False/None）。async 路径禁止直接
+    调同步版（akshare 无超时，会把事件循环卡死），统一走这里：
+    - 缓存可用（``trading_day_status_cached``）直接返回，零 IO、不阻塞；
+    - 缓存未预热（独立进程 / 预热失败）时用 ``to_thread`` 查一次并限时，
+      超时或异常按未知（None）返回，由调用方按「日历不可用」保守处理。
+    """
+    import asyncio as _asyncio
+
+    status = trading_day_status_cached(day)
+    if status is not None:
+        return status
+    try:
+        return await _asyncio.wait_for(
+            _asyncio.to_thread(trading_day_status, day), timeout=timeout
+        )
+    except Exception:
+        return None
+
+
+def trade_calendar_cache_age():
+    """进程内交易日历缓存年龄（秒）；尚未预热返回 None。"""
+    import time as _time
+
+    cache = _TRADE_CALENDAR_CACHE
+    if not cache:
+        return None
+    return max(0.0, _time.monotonic() - float(cache[0] or 0.0))

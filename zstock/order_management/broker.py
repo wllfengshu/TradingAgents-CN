@@ -1473,6 +1473,9 @@ class XtQuantExecutor:
             "trade_updates": trade_updates,
             "unresolved": unresolved,
             "external": external,
+            # 券商委托查询是否成功：单次失败只记日志不抛，但调用方（如清空本地订单
+            # 前的在途校验）必须能看见失败，否则会把「没查成」误当成「没有在途委托」。
+            "orders_ok": 1 if orders_query_ok else 0,
         }
 
     def get_account_info(self) -> Optional[Dict]:

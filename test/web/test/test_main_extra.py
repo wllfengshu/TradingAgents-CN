@@ -176,6 +176,15 @@ def test_lifespan_branches(monkeypatch):
 
     monkeypatch.setattr(js, "ALL_SCHEDULERS", {"nightly": _Sched(), "premarket": _Sched()},
                         raising=False)
+    # 启动预热交易日历会访问 akshare：单测替换为无网络桩，并验证确实被调用
+    from web.backend.job_scripts import _base as js_base
+
+    warm_calls = []
+
+    async def _fake_warm(*, force=False):
+        warm_calls.append(force)
+
+    monkeypatch.setattr(js_base, "warm_trading_calendar", _fake_warm)
     orig_getattr = js.__getattr__
 
     async def _run():
@@ -184,6 +193,7 @@ def test_lifespan_branches(monkeypatch):
 
     asyncio.run(_run())
     assert started == {"start": 2, "stop": 2}
+    assert warm_calls == [True]
 
     # 异常分支：init 失败 + 调度启动失败 + stop/close 失败都吞掉
     class _BadMgr:

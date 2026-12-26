@@ -171,10 +171,11 @@ async def _mongo_index_fallback(code: str, name: str) -> Dict[str, Any]:
 
         qs = get_data_query_service()
         # 取一段足够覆盖最近交易日
-        from datetime import datetime, timedelta
+        from datetime import datetime, timedelta, timezone
 
-        end = datetime.now().strftime("%Y-%m-%d")
-        start = (datetime.now() - timedelta(days=20)).strftime("%Y-%m-%d")
+        now_sh = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        end = now_sh.strftime("%Y-%m-%d")
+        start = (now_sh - timedelta(days=20)).strftime("%Y-%m-%d")
         # 沪深300 库内常见 399300
         candidates = [code]
         if code == "000300":

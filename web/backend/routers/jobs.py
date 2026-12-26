@@ -476,7 +476,7 @@ async def premarket_action(body: SchedulerAction):
 
 
 # ===========================================================================
-# 交易时段定时任务：09:15~14:55 盘中（含 9:15 集合竞价报单 + 14:00 撤挂 + 14:55 盘尾避险）
+# 交易时段定时任务：09:15~14:59 盘中（含 9:15 集合竞价报单 + 14:00 撤挂 + 14:55~14:59 盘尾避险窗口）
 # / 18:00 盘后复盘，两个任务共用同一套 GET/POST 路由（和 nightly/premarket 同一模式）。
 # 早盘集合竞价、午盘撤挂、盘尾避险均已并入盘中任务，不再有独立路由/调度。
 # ===========================================================================
@@ -520,7 +520,7 @@ _TASK_REPORT_KEYS = (
 
 
 def _latest_task_report(key: str) -> str:
-    """读 output/<key>/<交易日>.md 的最新一份（7 个任务共用）。
+    """读 output/<key>/<交易日>.md 的最新一份（4 个调度任务共用）。
 
     目录与写报告的 ``_base.write_task_report`` 同源，避免前端展示路径和
     任务落盘路径各写一份、日后改了一边忘了另一边。统一目录尚未产出时
@@ -592,6 +592,9 @@ def _make_trading_routes(key: str):
                     isolated=True,
                     params={"action": key},
                     on_finally=lambda _job: sched.release_claim(),
+                    # 与定时拍同池：盘中「立即跑」必须走交易专用名额，不能被回测/同步
+                    # 占满通用池后排队到集合竞价窗口外（postmarket 是盘后重任务，走通用池）。
+                    slot_group="trading" if key == "intraday" else "user",
                 )
             except Exception:
                 sched.release_claim()
@@ -764,6 +767,8 @@ def _make_trading_routes(key: str):
                 _run_regen,
                 message="盘中任务·重新生成订单并提交",
                 isolated=True,
+                # 盘中下单路径：走交易专用名额，避免排在两个重任务（回测/同步）之后。
+                slot_group="trading",
                 params={
                     "action": "intraday", "op": "regenerate_orders",
                     "session": pricing_plan["session"],

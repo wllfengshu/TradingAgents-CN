@@ -455,6 +455,7 @@ def combine_by_light(
     low_vol: Mapping[str, float],
     *,
     red_hold_industry: bool = False,
+    etf_scale: float = 1.0,
 ) -> Dict[str, float]:
     """返回合计为 1 的 {代码: 权重}。
 
@@ -467,6 +468,11 @@ def combine_by_light(
     red_hold_industry=True（2026-12-25 实验，默认关闭）：红灯不再把 industry
     全清成低波，而是保留传入的行业 ETF 权重（由调用方保证只含"已持有且仍被
     ETF 选码选中"的代码），剩余给低波。默认 False 行为不变：红灯 100% 低波。
+
+    etf_scale（2026-12-26，默认 1.0 不压缩）：行业 ETF 实际能拿到的预算系数，
+    乘在 residual 上（`_fit(etf, residual * etf_scale)`），少拿的部分按既有规则
+    由低波补满。只是给调用方（黄灯 ETF 压缩实验）一个统一的缩放口；红灯分支
+    本来就不放 ETF，不受它影响。
     """
     grade = str(grade or "yellow").lower()
     stock_w = {c: w for c, w in _clean(stocks).items() if is_stock(c)}
@@ -479,10 +485,15 @@ def combine_by_light(
             _add(out, _fill(low_w, residual))
             return _clean(out)
         return _clean(_fill(low_w, 1.0))
+    try:
+        keep = float(etf_scale)
+    except (TypeError, ValueError):
+        keep = 1.0
+    keep = max(0.0, min(1.0, keep))
     out = _fit(stock_w, 1.0)
     residual = 1.0 - sum(out.values())
     etf = {c: w for c, w in industry_w.items() if c in _INDUSTRY}
-    taken = _fit(etf, residual)
+    taken = _fit(etf, residual * keep)
     _add(out, taken)
     residual = 1.0 - sum(out.values())
     _add(out, _fill(low_w, residual))

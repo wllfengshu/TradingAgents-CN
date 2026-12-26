@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.3",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.22470160322466248,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.13320629110189453,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.78449404864041,
+    "total_return_gross": 1.0025594130160926,
+    "annualized_return": 0.22470160322466248,
+    "annualized_vol": 0.15297261215662128,
+    "sharpe": 1.4016766899843394,
+    "sortino": 1.9081496406618965,
+    "calmar": 1.6868693014865173,
+    "max_drawdown": -0.13320629110189453,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.11236966959864526,
+    "win_rate": 0.5569444444444445,
+    "profit_loss_ratio": 1.0472084166286568,
+    "best_day": 0.07769186991844212,
+    "worst_day": -0.0556951989714104,
+    "avg_turnover": 0.10797578332770755,
+    "max_turnover": 1.002165741850226,
+    "total_cost": 0.1152702827543125
+  },
+  "generated_at": "2026-12-25T23:06:26",
+  "experiment": "d1_three_color",
+  "experiment_note": "三色空间分区无确认：gap>0绿；-3%<gap<=0黄（股票禁新开/已持有维护，ETF正常）；gap<=-3%红",
+  "baseline_version": "1.38.3"
+}

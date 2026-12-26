@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from zstock.common.utils.common_utils import normalize_code, to_shanghai_iso
+from zstock.common.utils.common_utils import normalize_code, shanghai_now_iso, to_shanghai_iso
 
 from web.backend.deps import get_db
 from web.backend.job_store import Job, job_store
@@ -372,7 +372,7 @@ async def execute_orders(body: ExecuteOrdersRequest):
     """从 MongoDB 读当天影子账目标仓 → 真实下单（通过 QMT 桥，与 09:15 早盘一致）。
     这里补上手动触发入口：异步起一个 job，调用方轮询 GET /api/jobs/{job_id} 看结果。
     """
-    trade_date = body.trade_date or date.today().isoformat()
+    trade_date = body.trade_date or shanghai_now_iso()[:10]
 
     async def _run(job: Job) -> Dict[str, Any]:
         job_store.log(job.id, f"execute_orders trade_date={trade_date}")
@@ -399,7 +399,10 @@ async def execute_orders(body: ExecuteOrdersRequest):
         "order_execute",
         _run,
         message=f"下单执行 trade_date={trade_date}",
-        isolated=False,
+        # 真实报单路径：与盘中定时拍共用唯一交易名额（互斥），并跑在隔离线程，
+        # 避免主事件循环被同步 QMT 桥/管道调用占住，也避免与 9:15 拍并发下单。
+        isolated=True,
+        slot_group="trading",
     )
     return {"job_id": job.id, "status": job.status, "trade_date": trade_date}
 
@@ -456,7 +459,7 @@ async def manual_quote(body: ManualQuoteRequest):
     order_id = (
         "MANUAL-%s-%s-%s-%s"
         % (
-            datetime.now().strftime("%Y%m%d-%H%M%S"),
+            datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d-%H%M%S"),
             code,
             "B" if direction == "buy" else "S",
             uuid.uuid4().hex[:4].upper(),
@@ -541,6 +544,10 @@ async def manual_quote(body: ManualQuoteRequest):
             "action": "manual_quote", "code": code, "direction": direction,
             "price": price, "volume": volume,
         },
+        # 真实报单：走交易专用名额（与盘中定时拍互斥），并放到隔离线程执行，
+        # 不在主事件循环里做券商桥调用。
+        isolated=True,
+        slot_group="trading",
         wait=True,
     )
     if job.status != "ok":

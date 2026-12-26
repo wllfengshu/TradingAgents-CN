@@ -513,6 +513,7 @@ async def test_run_stockdb_update_idle_close_stale_local_db_fails(monkeypatch):
     from zstock.common.utils import common_utils as cu
     from zstock.data_management.script import nightly_pipeline as np
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: True)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: True)
     monkeypatch.setattr(np, "_stockdb_has_daily_bar", lambda day: asyncio.sleep(0, result=False))
     monkeypatch.setattr(
@@ -529,6 +530,7 @@ async def test_run_stockdb_update_idle_close_skips_non_trading_day(monkeypatch):
     from zstock.common.utils import common_utils as cu
     from zstock.data_management.script import nightly_pipeline as np
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: False)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: False)
     monkeypatch.setattr(np, "_stockdb_has_daily_bar", lambda day: asyncio.sleep(0, result=False))
     monkeypatch.setattr(
@@ -548,6 +550,7 @@ async def test_run_stockdb_update_idle_close_backfill_and_repeat_idempotent(monk
     def _calendar_unavailable(day):
         raise AssertionError("本地库已有目标日日线时不应调用交易日历")
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", _calendar_unavailable)
     monkeypatch.setattr(cu, "trading_day_status", _calendar_unavailable)
     monkeypatch.setattr(np, "_stockdb_has_daily_bar", lambda day: asyncio.sleep(0, result=True))
     monkeypatch.setattr(

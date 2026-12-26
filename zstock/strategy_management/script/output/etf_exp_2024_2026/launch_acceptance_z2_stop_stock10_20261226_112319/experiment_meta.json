@@ -1,0 +1,10 @@
+{
+  "experiment": "z2_stop_stock10",
+  "note": "单变量：只把股票硬止损 -8%→-10%（行业ETF -6%、黄金 -6% 不动）",
+  "baseline_version": "1.38.4",
+  "override": {
+    "exit_rules": {
+      "hard_stop_loss_pct": -0.1
+    }
+  }
+}

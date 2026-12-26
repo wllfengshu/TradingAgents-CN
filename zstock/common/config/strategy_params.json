@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
   "description": "宏观两维：灯=开仓闸门（黄灯A：股不新开、ETF/低波可买），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。",
-  "version": "1.38.3",
+  "version": "1.38.4",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
@@ -201,13 +201,13 @@
   "_comment_target_equity_removed": "2026-12-12 删除：target_equity 这个配置段（enabled:false + by_context 一张仓位表）核实过在 zstock/strategy_management/*.py 里完全没有任何代码读取——哪怕手动改成 enabled:true 也不会发生任何事，纯摆设，不是『实现了但关闭』。",
   "_comment_market_factors_scale_removed": "2026-12-12 删除：market_factors 原来的 scale_green/scale_yellow/scale_red 三个数（配合 market_selection.position_scale_applied_in=\"strategy\"）只会写进信号表的 position_scale_factor 诊断字段，sleeve_combine.py/pipeline.py 真正合成目标仓位的代码从不读取这三个数，仓位由闸门 + equity_scale.cap + volatility_brake 决定。sentiment.py::score_market_from_closes 现在对这个字段固定返回 1.0（和 _output_position_scale 的处理方式一致），不再按灯色变化，避免有人误以为这是另一层在生效的仓位缩放。",
   "market_factors": {
-    "_comment_light_mode": "2026-12-25：灯色改为上下轨双线确认 rail_hold——沪深300收盘站上上轨（trend_band_green=0，即站上120日均线）转绿、跌破下轨（-trend_band=-3%）转红、轨内保持原灯色（取消0线附近反复绿/黄切换），时间确认由双线替代故 confirm_days=1。实验 2024-01-02~2026-12-22：年化24.35%/回撤-11.80%/累计86.38%（基线20.71%/-14.49%/71.20%），分年 2024 +14.54%、2025 +27.14%、2026 +27.98%（基线 +2.44%/+26.67%/+31.94%）。回退方法：把 light_mode 改回 ma_gap、confirm_days 改回 5。",
+    "_comment_light_mode": "2026-12-25：灯色改为三色空间分区 three_color——当日 gap（沪深300收盘/MA120-1）>0 为绿、<=-3% 为红、其余（-3%<gap<=0）为黄；不再设确认天数（无时间记忆、无路径状态，sentiment.py 内对 three_color 强制 confirm=1），黄灯只作股票腿缓冲（股票禁新开、已持有可维护，ETF 与低波照常）。实验 2024-01-02~2026-12-22：年化22.47%/回撤-13.32%/累计78.45%/夏普1.402；分年切片 2024 +15.84%、2025 +27.23%、2026 +21.08%；逐年独立 2024 +15.84%(-13.32%)、2025 +24.13%(-9.75%)、2026 +20.37%(-8.92%)，最低年15.84%/极差8.29pp/标准差4.15pp（对照 rail_hold 逐年独立 14.54%/24.19%/25.64%，极差11.10pp/标准差6.03pp）。回退方法：把 light_mode 改回 rail_hold（即 r1 上下轨双线，confirm_days=1）；更早的旧灯为 light_mode=ma_gap、confirm_days=5。",
     "ma_window": 120,
     "trend_band": 0.03,
     "trend_band_green": 0.0,
     "trend_release": 0.0,
     "confirm_days": 1,
-    "light_mode": "rail_hold"
+    "light_mode": "three_color"
   },
   "_comment_weak_regime_protection_removed": "2026-12-12 删除：weak_regime_protection（enabled:false，reduce_only/drawdown_throttle 两个子配置）核实过没有任何生产代码读取它决定仓位——pipeline.py/sleeve_combine.py 都不引用这个配置段。backtester.py 里有两个形状刚好匹配它子键（drawdown_throttle 的 lookback_days/drawdown_threshold/scale_factor）的静态方法 _compute_drawdown_scale/_compute_vol_scale，但这两个方法本身也从未被回测主循环调用过，只在单测里被直接调用验证——是一段孤立的、从未接入主流程的遗留脚手架，和这个配置段一起删除，不是『接入了但关闭』。",
   "active_factors": {

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -24,7 +24,7 @@ def _parse_backtest_range(start: str, end: str) -> Tuple[str, str]:
         raise HTTPException(400, f"日期格式无效: {ex}") from ex
     if e < s:
         raise HTTPException(400, "结束日期不能早于开始日期")
-    today = date.today()
+    today = datetime.now(timezone(timedelta(hours=8))).date()
     if e > today:
         e = today
     days = (e - s).days

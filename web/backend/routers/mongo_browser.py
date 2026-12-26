@@ -14,6 +14,11 @@ from zstock.common.utils import db_utils as db_module
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/mongo", tags=["mongo"])
 
+# 深分页与计数护栏：避免任意页数/复杂 filter 拖垮 Mongo
+_MAX_SKIP = 10_000
+_COUNT_TIMEOUT_SEC = 2.0
+_QUERY_MAX_TIME_MS = 5_000
+
 
 def _clean_value(v: Any) -> Any:
     """递归：ObjectId → str，datetime → isoformat，NaN/Inf → None。
@@ -169,21 +174,32 @@ async def query_collection(
             date_q["$lte"] = end
         query["trade_date"] = date_q
 
+    skip = (page - 1) * page_size
+    if skip > _MAX_SKIP:
+        raise HTTPException(400, f"深分页上限 {_MAX_SKIP} 条，请收窄 filter 后重试")
+
     col = db[collection]
     sort = [("trade_date", -1), ("_id", -1)]
-    # 无过滤条件时用估计行数，避免大表精确 count 拖慢查询
+    # 无过滤条件时用估计行数；带 filter 的精确 count 加超时，避免拖慢 Mongo
     try:
+        import asyncio
+
         if query:
-            total = await col.count_documents(query)
+            total = await asyncio.wait_for(col.count_documents(query), timeout=_COUNT_TIMEOUT_SEC)
         else:
             total = int(await col.estimated_document_count() or 0)
     except Exception:
         total = 0
 
-    skip = (page - 1) * page_size
-    cursor = col.find(query).sort(sort).skip(skip).limit(page_size)
+    # 真实 Motor Collection 支持 max_time_ms 做服务端超时；测试替身/简化游标
+    # 不接受该参数时降级为普通 find，护栏仍有 skip 上限与 count 超时兜底。
+    try:
+        cursor = col.find(query, max_time_ms=_QUERY_MAX_TIME_MS)
+    except TypeError:
+        logger.debug("当前游标不支持 max_time_ms，降级为普通 find")
+        cursor = col.find(query)
     rows: List[Dict[str, Any]] = []
-    async for doc in cursor:
+    async for doc in cursor.sort(sort).skip(skip).limit(page_size):
         rows.append(_serialize(doc))
 
     fields: List[str] = []

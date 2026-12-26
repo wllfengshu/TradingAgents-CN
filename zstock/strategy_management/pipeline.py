@@ -1995,6 +1995,15 @@ class StrategyPipeline(SignalFunnelMixin):
             if code in industry_codes and weight > 1e-8
         }
         combine_grade = combine_grade_for_gate(risk_gate)
+        # 2026-12-26 黄灯 ETF 压缩（默认 1.0 = 不压缩）：黄灯（stock_no_new）时行业 ETF
+        # 目标权重 × yellow_etf_scale，少拿的部分按 combine_by_light 的既有规则由低波补满；
+        # 绿灯不缩（1.0），红灯清空行业 ETF 是既有行为（combine_by_light 的 red 分支）。
+        etf_light_scale = 1.0
+        if risk_gate == RISK_GATE_STOCK_NO_NEW:
+            try:
+                etf_light_scale = float(book.get("yellow_etf_scale", 1.0))
+            except (TypeError, ValueError):
+                etf_light_scale = 1.0
         # 2026-12-25 实验（默认关闭）：红灯对 ETF 只“禁止新开仓”，不强平已有持仓。
         # 保留“当前持有且仍被 ETF 选码 select 选中”的 ETF，权重沿用当前权重
         # （不新开、不加仓、不重新归一）；ETF 自己选码不再选中（含硬止损/门槛
@@ -2026,6 +2035,7 @@ class StrategyPipeline(SignalFunnelMixin):
             industry,
             low_vol,
             red_hold_industry=red_hold_etf,
+            etf_scale=etf_light_scale,
         )
         target = lock_same_day_buys(target, _same_day_buy_floors(current_positions, trade_date))
         # 2026-12-12 删除：账户净值回撤刹车（drawdown_brake / _note_drawdown_

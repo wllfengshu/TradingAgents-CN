@@ -198,12 +198,12 @@ def _install_patches() -> None:
             **kwargs,
         )
 
-    def combine(grade, stocks, industry_w, low_w):
+    def combine(grade, stocks, industry_w, low_w, **kwargs):
         current = last_current["w"]
         if str(grade or "").lower() == "yellow" and CTX.yellow_mode:
             out = _yellow_targets(CTX.yellow_mode, current, stocks, industry_w, low_w)
         else:
-            out = orig_combine(grade, stocks, industry_w, low_w)
+            out = orig_combine(grade, stocks, industry_w, low_w, **kwargs)
         return _cap_red(grade, out, low_w, CTX.industry_cap)
 
     StrategyPipeline.score_signals = score

@@ -21,7 +21,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -69,8 +69,81 @@ _CLAIM_TIMEOUT_SECONDS = 600
 # ---------------------------------------------------------------------------
 # 公共工具（各 job 脚本 import 使用）
 # ---------------------------------------------------------------------------
+# 调度口径统一使用上海时间（Asia/Shanghai），避免依赖服务器本机时区
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
 def _now() -> datetime:
-    return datetime.now().replace(microsecond=0)
+    """上海时间的 naive datetime（调度与交易时段判断统一口径）。"""
+    return datetime.now(_SHANGHAI_TZ).replace(tzinfo=None, microsecond=0)
+
+
+# 交易日历预热：trading_day_status 缓存 1 小时，过期后会同步访问 akshare。
+# 调度循环跑在主事件循环里，不能直接同步网络 IO：这里在独立守护线程里预热/续期，
+# 之后的同步路径（_next_weekday / _next_intraday_minute）只读内存缓存。
+_CALENDAR_WARM_SECONDS = 600.0
+# 预热超时上限（秒）：akshare 的 requests 没设超时，网络挂起时不能把调度循环
+# 一起卡死（_loop 每拍都会 await 这里）；超时后按缓存/退化为只跳周末处理。
+_CALENDAR_WARM_TIMEOUT_SECONDS = 5.0
+_calendar_warm_at = -1e18
+# 预热专用线程：同一时刻最多只允许一个在跑。akshare 挂死时该线程不可取消，
+# 但下一次续期只看还活着就直接放弃，不会叠加新线程；独立 daemon 线程也不占用
+# asyncio 默认执行器，避免把全进程的 to_thread 一起拖死、也不拖住进程退出。
+_calendar_warm_thread: Optional[threading.Thread] = None
+_calendar_warm_thread_lock = threading.Lock()
+
+
+async def warm_trading_calendar(force: bool = False) -> None:
+    """在独立守护线程里刷新交易日历缓存，避免主事件循环同步访问 akshare。
+
+    - ``force=True``：启动时首次预热（进程内缓存为空也去取一次）；
+    - 默认：仅当缓存已存在且年龄超过 10 分钟时续期（小于内部 1 小时 TTL，
+      保证缓存始终命中内存）；缓存缺失（日历不可用/单测环境）时不做任何
+      网络访问，同步路径退化为只跳周末；
+    - 无论哪种调用，等待线程的时间都有上限（``_CALENDAR_WARM_TIMEOUT_SECONDS``），
+      超时视为预热失败，不阻塞调用方（调度循环/启动流程）；
+    - 上一次预热线程还活着（akshare 永久挂起）时直接放弃本次续期，不叠加线程。
+    """
+    global _calendar_warm_at, _calendar_warm_thread
+    from zstock.common.utils import common_utils as cu
+
+    now = time.monotonic()
+    if not force:
+        age = cu.trade_calendar_cache_age()
+        if age is None or age < _CALENDAR_WARM_SECONDS:
+            return
+        if now - _calendar_warm_at < _CALENDAR_WARM_SECONDS:
+            return  # 上次续期尝试刚失败：退避，避免每拍都去触网
+    _calendar_warm_at = now
+
+    with _calendar_warm_thread_lock:
+        if _calendar_warm_thread is not None and _calendar_warm_thread.is_alive():
+            logger.debug("交易日历预热线程仍在运行（akshare 挂起？），放弃本次续期")
+            return
+        done = threading.Event()
+
+        def _pull() -> None:
+            try:
+                cu.trading_day_status(_now().date().isoformat())
+            except Exception as e:  # pragma: no cover - 防御：线程内异常不外溢
+                logger.debug("交易日历预热线程失败: %s", e)
+            finally:
+                done.set()
+
+        thread = threading.Thread(
+            target=_pull, name="trading-calendar-warm", daemon=True
+        )
+        _calendar_warm_thread = thread
+        thread.start()
+
+    deadline = time.monotonic() + _CALENDAR_WARM_TIMEOUT_SECONDS
+    while not done.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    if not done.is_set():
+        logger.debug(
+            "交易日历预热超时（%.1fs），线程仍在后台运行，本次按缓存/退化为只跳周末",
+            _CALENDAR_WARM_TIMEOUT_SECONDS,
+        )
 
 
 def _parse_hhmm(value: str, default: Tuple[int, int]) -> Tuple[int, int]:
@@ -105,13 +178,22 @@ def default_hhmm(key: str, default: Tuple[int, int]) -> Tuple[int, int]:
 
 
 def _next_weekday(hour: int, minute: int, after: Optional[datetime] = None) -> datetime:
-    """下一个定点（工作日）；周六/周日顺延到周一。"""
+    """下一个定点（A 股交易日）；跳过周末与法定节假日，日历未预热时退化为只跳周末。
+
+    只读交易日历内存缓存（trading_day_status_cached），不在事件循环里同步触网。
+    """
+    from zstock.common.utils.common_utils import trading_day_status_cached
+
     base = after or _now()
     candidate = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if candidate <= base:
         candidate = candidate + timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate = candidate + timedelta(days=1)
+    for _ in range(30):
+        if trading_day_status_cached(candidate.date().isoformat()) is not False:
+            return candidate
+        candidate += timedelta(days=1)
+    # 30 天全区休市（理论上不存在）：仍返回兜底日期，绝不返回 None 让
+    # _recompute_next 的 nxt.isoformat() 抛 AttributeError。
     return candidate
 
 
@@ -615,8 +697,12 @@ class JobScheduler:
         self.last_log_file: Optional[str] = None
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
-        # 线程池里执行体的 Future：stop() 靠它等待收口，避免 Web 关闭后仍下单。
+        # 线程池里执行体的 Future（仅保留引用，跨事件循环等待必须用 threading.Event）
         self._exec_future: Optional[asyncio.Future] = None
+        # 跨事件循环/线程的收口信号：生产路径的 _execute 跑在隔离线程的新事件循环里，
+        # 主循环不能对它的 Future 调 asyncio.wait（会抛 attached to a different loop）。
+        self._exec_done = threading.Event()
+        self._exec_done.set()
         # 「立即跑」占位后是否仍未真正启动（供 _loop 超时自愈）。
         self._claim_pending = False
         self._claim_at = 0.0
@@ -629,6 +715,7 @@ class JobScheduler:
             self._recompute_next()
             self._save()
             return
+        needs_save = False
         try:
             with _STATE_LOCK:
                 data = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -643,10 +730,16 @@ class JobScheduler:
             if self.last_status == "running":
                 self.last_status = "error"
                 self.last_message = "进程重启，上次任务已中断"
+                needs_save = True
         except Exception as e:
             logger.error("读取 %s 调度状态失败，使用默认: %s", self.cn_name, e)
+            needs_save = True
         self._recompute_next()
-        self._save()
+        # 多进程下不能无条件 _save()：后启动的进程会用读到的旧快照覆盖另一进程
+        # 刚写入的 last_run / last_status / next_run。仅文件缺失、损坏或需要修正
+        # 「进程重启中断态」时回写；正常启动直接复用磁盘状态。
+        if needs_save:
+            self._save()
 
     def _save(self) -> None:
         payload = {
@@ -701,17 +794,22 @@ class JobScheduler:
         起点 9:15：早盘 9:15 集合竞价报单已并入本任务首拍（原独立早盘任务已撤销），
         9:25 补发第一批、9:30 进柜台核对 + 补发第二批；9:30 前只做这几件定时事，
         浮盈保护从 9:30 连续竞价开始才跑。9:15~9:25 集合竞价、9:25~9:30 静默期
-        都按分钟轮询，保证三个时点都能踩到。
+        都按分钟轮询，保证三个时点都能踩到。14:55~14:59 盘尾避险窗口同样按分钟
+        轮询（守卫幂等，成功即收口），避免 14:55 单点一拍被占名额时当天丢失避险。
         """
+        from zstock.common.utils.common_utils import trading_day_status_cached
+
         base = after or _now()
-        if base.weekday() >= 5:
+        if trading_day_status_cached(base.date().isoformat()) is False:
             return _next_weekday(9, 15, base)
         morning_open = base.replace(hour=9, minute=15, second=0, microsecond=0)
         morning_close = base.replace(hour=11, minute=30, second=0, microsecond=0)
         afternoon_open = base.replace(hour=13, minute=0, second=0, microsecond=0)
-        # 14:55 是盘中最后一个下单拍：盘尾避险（撤单 + 全现金买 511090）已并入这一拍，
-        # 不再单列 14:56 任务；15:01 另补一拍只扫回报，不下单。
+        # 14:55~14:59 是盘尾避险窗口：盘尾避险（撤单 + 全现金买 511090）并入这一窗口，
+        # 不再单列 14:56 任务。窗口内按分钟重试，不能只在 14:55 单点触发——那一拍若
+        # 被手动交易占住名额（或手动「立即跑」跨过 14:55）错过，当天就再没机会。
         afternoon_close = base.replace(hour=14, minute=55, second=0, microsecond=0)
+        tail_last_minute = base.replace(hour=14, minute=59, second=0, microsecond=0)
         # 15:01 是收盘回报核对拍：15:00 收盘集合竞价撮合的委托（手动报价、
         # 盘尾避险买入）在 14:55 之后才成交，留这一拍只扫券商回报、不下单，
         # 把成交状态收敛进本地账本，避免隔天才看到 filled。
@@ -719,6 +817,9 @@ class JobScheduler:
         if morning_open <= base < morning_close:
             return (base + timedelta(minutes=1)).replace(second=0, microsecond=0)
         if afternoon_open <= base < afternoon_close:
+            return (base + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        # 盘尾避险窗口 14:55~14:58 → 下一分钟（最后=14:59 拍）；14:59 起 → 15:01 核对拍。
+        if afternoon_close <= base < tail_last_minute:
             return (base + timedelta(minutes=1)).replace(second=0, microsecond=0)
         if base < morning_open:
             return morning_open
@@ -737,7 +838,7 @@ class JobScheduler:
         else:
             st = "Ready"
         schedule = (
-            "09:15-14:55 每分钟 + 15:01 收盘回报核对"
+            "09:15-14:59 每分钟 + 15:01 收盘回报核对"
             if self.interval_minutes else f"{self.hour:02d}:{self.minute:02d}"
         )
         return {
@@ -839,10 +940,14 @@ class JobScheduler:
                 logger.info("%s开始执行 at=%s", self.cn_name, self.last_run)
                 # shield：stop() 取消调度循环时不会打断线程池里的执行体，
                 # 由 stop() 等待它真正收口，避免「Web 已关闭、线程仍在下单」。
+                self._exec_done.clear()
                 fut = asyncio.ensure_future(asyncio.to_thread(self._executor))
+                fut.add_done_callback(lambda _f: self._exec_done.set())
                 self._exec_future = fut
-                result = await asyncio.shield(fut)
-                self._exec_future = None
+                try:
+                    result = await asyncio.shield(fut)
+                finally:
+                    self._exec_future = None
                 apply_scheduled_result(self, result)
             except asyncio.CancelledError:
                 apply_scheduled_error(self, "任务被取消（调度关闭）")
@@ -891,7 +996,7 @@ class JobScheduler:
         之前 ``_loop`` 直接 ``await self._execute()``，只写本地
         ``scheduler_state.json``，页面「异步任务」列表（数据源 zstock_jobs）
         看不到定时触发，容易被误判成「任务没运行」。这里走 job_store.run
-        的 wait=True 分支，与「立即跑」复用同一套记录/日志/持久化，7 个任务
+        的 wait=True 分支，与「立即跑」复用同一套记录/日志/持久化，各调度任务
         统一留痕；wait=True 保证跑完才进下一拍，语义与原来一致。
 
         与「立即跑」必须完全同一条执行路径：
@@ -907,11 +1012,22 @@ class JobScheduler:
         from web.backend.job_store import job_store
 
         scheduled_at = self.next_run
+        # 只有盘中任务独占交易名额（slot_group="trading"）：盘前体检 / 盘后复盘 / 夜跑
+        # 都是重任务，走通用池；否则它们占住唯一交易名额会把 9:15 集合竞价拍挡在队列里。
+        slot_group = "trading" if self.key == "intraday" else "user"
         # 与路由「立即跑」同一套占位：claim 失败说明已有执行在跑/在排队。
         if not self.claim():
             return
 
+        started = {"value": False}
+
         async def _run(job):
+            # stop() 取消调度循环时排队线程可能刚好拿到名额：此时不得再进入执行体，
+            # 避免「Web 已关闭、线程仍在下单」。claimed=True 会绕过 _execute 里的
+            # _stopping 检查，所以必须在进入前显式拦住。
+            if self._stopping or getattr(job, "abort_requested", False):
+                raise RuntimeError("调度已停止，取消本次执行")
+            started["value"] = True
             job_store.log(job.id, f"{self.job_kind} 开始（定时触发）")
             await self._execute(claimed=True)
             job_store.log(
@@ -930,17 +1046,71 @@ class JobScheduler:
                 "status": self.status(),
             }
 
+        alert_reason: Optional[str] = None
         try:
-            await job_store.run(
+            job = await job_store.run(
                 self.job_kind,
                 _run,
                 message=f"定时触发{self.cn_name}",
                 isolated=True,
                 params={"trigger": "scheduled", "scheduled_at": scheduled_at},
                 wait=True,
+                slot_group=slot_group,
             )
+            if not started["value"] and job.status == "error":
+                # 等名额超时 / 排队被取消等：执行体没起来，失败原因也要落到调度状态，
+                # 不能停在 claim() 写入的「已提交，等待并发名额」。
+                reason = job.message or f"{self.cn_name}未能获取执行名额"
+                apply_scheduled_error(self, reason)
+                # 这种情况没进过 _execute 的 alert_session，任务自己的告警通道
+                # 不会覆盖；先释放占位再补企微 + 事件日志（放在 release 之后：
+                # 企微 HTTP 最长 10s，不能因为它推慢把下一拍的 next_run 推过整分）。
+                if not getattr(job, "abort_requested", False):
+                    alert_reason = reason
         finally:
             self.release_claim()
+        if alert_reason is not None:
+            await self._alert_not_started(alert_reason, scheduled_at=scheduled_at)
+
+    async def _alert_not_started(self, reason: Any, *, scheduled_at: Optional[str] = None) -> None:
+        """定时拍到点后执行体没能启动（等名额超时/排队被取消）：推企微 + 记事件日志。
+
+        这类失败发生在执行体进入 alert_session 之前，盘中没人盯状态栏就发现不了
+        （14:55 盘尾避险这类拍点错过还会丢当天动作）。停机收口（_stopping）不告警；
+        推送/落盘异常只记 debug，绝不影响调度循环自身收口。
+        """
+        if self._stopping:
+            return
+        reason_text = str(reason or f"{self.cn_name}未能获取执行名额")
+        try:
+            from zstock.monitor_management.event_log import record_event
+
+            record_event(
+                "scheduler",
+                "error",
+                f"{self.cn_name} 定时拍未启动：{reason_text}",
+                source=f"job_scheduler:{self.key}",
+                detail={
+                    "key": self.key,
+                    "scheduled_at": scheduled_at or self.next_run,
+                    "reason": reason_text[:300],
+                },
+            )
+        except Exception:
+            logger.debug("记录定时拍未启动事件失败", exc_info=True)
+        try:
+            from zstock.monitor_management.alerts import send_alert_async
+
+            await send_alert_async(
+                f"### ⚠️ 定时任务到点未启动\n"
+                f"> 任务: {self.cn_name}\n"
+                f"> 计划触发: {scheduled_at or self.next_run or '-'}\n\n"
+                f"原因：{reason_text}\n\n"
+                "本拍执行体没有运行（不是任务内部报错），调度循环已按下一拍时间继续；"
+                "若该任务当日已无后续拍次，这一拍就丢了，请人工确认。"
+            )
+        except Exception:
+            logger.debug("推送定时拍未启动告警失败", exc_info=True)
 
     async def _loop(self) -> None:
         logger.info(
@@ -949,6 +1119,9 @@ class JobScheduler:
         )
         while True:
             try:
+                # 交易日历续期放 worker 线程（10 分钟一次，平时只是内存判断），
+                # 保证 _recompute_next 里的同步路径只命中缓存、不阻塞事件循环。
+                await warm_trading_calendar()
                 # 占位后排队被终止/放弃时 job_store 不会再调 _run，占位会永久
                 # 卡住定时循环；超时自愈（正常执行时 last_message 已被覆盖）。
                 if (self._claim_pending
@@ -983,17 +1156,13 @@ class JobScheduler:
                 logger.debug("%s 调度循环已取消", self.cn_name)
         self._task = None
         # 线程池里的同步执行体无法被中断，只能等它自己跑完再让进程退出。
-        # 之前 stop() 只 cancel _loop，关闭后仍可能继续委托。
-        fut = self._exec_future
-        if fut is not None and not fut.done():
-            logger.info("%s 等待执行体收口（最多 %ss）", self.cn_name, _STOP_WAIT_SECONDS)
-            await asyncio.wait([fut], timeout=_STOP_WAIT_SECONDS)
-            if not fut.done():
-                logger.error(
-                    "%s 执行体仍在线程池中且无法中断，进程退出时会被强制结束",
-                    self.cn_name,
-                )
-        self._exec_future = None
+        # _exec_done 是 threading.Event，可安全跨事件循环等待（_exec_future 属于隔离线程
+        # 的 loop，主循环对它 asyncio.wait 会抛 AttributeError/ValueError）。
+        if not await asyncio.to_thread(self._exec_done.wait, _STOP_WAIT_SECONDS):
+            logger.error(
+                "%s 执行体仍在线程池中且无法中断，进程退出时会被强制结束",
+                self.cn_name,
+            )
 
 
 def apply_scheduled_result(scheduler: "JobScheduler", result: Any) -> None:

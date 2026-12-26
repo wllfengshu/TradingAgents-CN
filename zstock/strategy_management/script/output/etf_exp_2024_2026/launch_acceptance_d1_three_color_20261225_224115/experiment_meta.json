@@ -1,0 +1,11 @@
+{
+  "experiment": "d1_three_color",
+  "note": "三色空间分区无确认：gap>0绿；-3%<gap<=0黄（股票禁新开/已持有维护，ETF正常）；gap<=-3%红",
+  "baseline_version": "1.38.3",
+  "override": {
+    "market_factors": {
+      "light_mode": "three_color",
+      "confirm_days": 1
+    }
+  }
+}

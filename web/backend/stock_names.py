@@ -115,9 +115,12 @@ async def resolve_stock_names(db: Any, codes: Iterable[Any]) -> Dict[str, str]:
     missing = [c for c in uniq if not out.get(c) or out.get(c) == c]
     if missing:
         try:
+            import asyncio
+
             from zstock.common.utils.akshare_utils import _build_name_cache, _get_ak
 
-            cache = _build_name_cache(_get_ak())
+            # 全市场现货快照是同步网络 IO，必须下沉线程池，避免阻塞主事件循环与调度循环
+            cache = await asyncio.to_thread(lambda: _build_name_cache(_get_ak()))
             for c in missing:
                 hit = _lookup_spot_name(cache, c)
                 if hit:

@@ -105,6 +105,7 @@ async def test_sync_ohlcv_require_end_day_bars_catches_zero_rows(monkeypatch):
             [{"trade_date": "2026-12-25", "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1}]
         ),
     )
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: True)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: True)
 
     state = {"count": 0}
@@ -120,6 +121,7 @@ async def test_sync_ohlcv_require_end_day_bars_catches_zero_rows(monkeypatch):
     assert out["ohlcv_rows"] == 0
     assert out["failed_batches"] == 0
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: False)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: False)
     state["count"] = 0
     out = await sync_ohlcv.main(argv)
@@ -130,11 +132,13 @@ async def test_sync_ohlcv_require_end_day_bars_catches_zero_rows(monkeypatch):
     def _calendar_unavailable(day):
         raise AssertionError("已有足量日线时不应调用交易日历")
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", _calendar_unavailable)
     monkeypatch.setattr(cu, "trading_day_status", _calendar_unavailable)
     state["count"] = sync_ohlcv.MIN_REQUIRED_END_DAY_STOCKS
     out = await sync_ohlcv.main(argv)
     assert out["failed_batches"] == 0
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: None)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: None)
     state["count"] = 0
     out = await sync_ohlcv.main(argv)
@@ -196,6 +200,7 @@ async def test_sync_capital_flow_require_end_day_flow_catches_zero_rows(monkeypa
     monkeypatch.setattr("zstock.data_management.query_service.DataQueryService", lambda: _FakeQS())
     monkeypatch.setattr(sync_capital_flow, "_load_money_flow", lambda *a, **k: {})
     monkeypatch.setattr(sync_capital_flow, "_load_ohlcv_amount_map", _noop)
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: True)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: True)
 
     state = {"count": 0}
@@ -210,6 +215,7 @@ async def test_sync_capital_flow_require_end_day_flow_catches_zero_rows(monkeypa
     assert await sync_capital_flow.sync_capital_flow_range("2026-12-25", "2026-12-25", **kwargs) == 0
 
     # 休市日跳过
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: False)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: False)
     state["count"] = 0
     assert await sync_capital_flow.sync_capital_flow_range("2026-12-25", "2026-12-25", **kwargs) == 0
@@ -218,11 +224,13 @@ async def test_sync_capital_flow_require_end_day_flow_catches_zero_rows(monkeypa
     def _calendar_unavailable(day):
         raise AssertionError("已有足量资金流时不应调用交易日历")
 
+    monkeypatch.setattr(cu, "trading_day_status_cached", _calendar_unavailable)
     monkeypatch.setattr(cu, "trading_day_status", _calendar_unavailable)
     state["count"] = sync_capital_flow.MIN_REQUIRED_END_DAY_FLOW_ROWS
     assert await sync_capital_flow.sync_capital_flow_range("2026-12-25", "2026-12-25", **kwargs) == 0
 
     # 日历不可用时缺数据保守跳过，避免误报
+    monkeypatch.setattr(cu, "trading_day_status_cached", lambda day: None)
     monkeypatch.setattr(cu, "trading_day_status", lambda day: None)
     state["count"] = 0
     assert await sync_capital_flow.sync_capital_flow_range("2026-12-25", "2026-12-25", **kwargs) == 0

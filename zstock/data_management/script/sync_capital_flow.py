@@ -200,7 +200,7 @@ async def _verify_end_day_flow(end: str) -> None:
     休市日与日历接口不可用时保守跳过，避免日历故障导致误报。
     """
     from zstock.common.utils import db_utils as db_module
-    from zstock.common.utils.common_utils import trading_day_status
+    from zstock.common.utils.common_utils import trading_day_status_async
 
     db = db_module.get_database()
     n = await db[COL_CAPITAL_FLOW].count_documents({
@@ -209,7 +209,8 @@ async def _verify_end_day_flow(end: str) -> None:
     })
     if n >= MIN_REQUIRED_END_DAY_FLOW_ROWS:
         return
-    if trading_day_status(end) is not True:
+    # 异步路径禁止直接调同步交易日历（akshare 无超时会卡住事件循环）
+    if await trading_day_status_async(end) is not True:
         return
     raise RuntimeError(
         f"sync_capital_flow 交易日 {end} 资金流仅 {n} 条"

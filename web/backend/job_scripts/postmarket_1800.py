@@ -44,7 +44,7 @@ _RISK_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 _RISK_LABEL = {"none": "正常", "low": "轻微", "medium": "中等", "high": "严重"}
 
 # 复盘要读的各调度器状态文件（相对 PROJECT_ROOT），键是展示名。
-# 7 个任务的 state 全部统一在项目根 output/<key>/scheduler_state.json。
+# 4 个调度任务的 state 全部统一在项目根 output/<key>/scheduler_state.json。
 # 路径与各 job 脚本的 state_path 严格一致，不能改。
 # 用 output_dir() 而不是 _base.OUTPUT_ROOT：后者会被 UT 的 tmp_path 顶掉，
 # 模块导入时 relative_to(PROJECT_ROOT) 就会抛 ValueError。
@@ -388,7 +388,7 @@ def sync_stockdb_data(day: Optional[str] = None) -> Dict[str, Any]:
         run_stockdb_update_sync,
     )
 
-    target_day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    target_day = str(day or _now().strftime("%Y-%m-%d"))[:10]
     logger.info("盘后复盘开始同步 stockdb 数据（目标交易日 %s）", target_day)
     try:
         update_out = run_stockdb_update_sync(target_day)
@@ -415,7 +415,7 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
     from zstock.monitor_management.event_log import event_source
 
     _load_project_env()
-    now = datetime.now()
+    now = _now()
     with event_source("postmarket_review"):
         return _run_collected(now, use_llm=use_llm, push=push)
 
@@ -604,6 +604,23 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
             log_step("第五步", "订单级对账回写", order_recon)
         except Exception as e:
             failures.add("第五步", "订单级对账回写", e)
+
+        # 订单扫描完整性自检：全量订单数必须等于收益曲线键集分页实际扫描条数。
+        # 两者不一致（或扫描超上限）说明账本存在漏读/截断，收益曲线会静默失真，
+        # 记入失败步骤触发告警，不让它只在收益页上表现为「曲线忽然变短」。
+        try:
+            from web.backend.daily_reconciliation import check_order_ledger_integrity
+
+            integrity = check_order_ledger_integrity()
+            result["order_ledger_integrity"] = integrity
+            log_step("第五步", "订单扫描完整性自检", integrity)
+            if not integrity.get("ok"):
+                failures.add(
+                    "第五步", "订单扫描完整性自检",
+                    integrity.get("error") or "自检未通过",
+                )
+        except Exception as e:
+            failures.add("第五步", "订单扫描完整性自检", e)
 
         # 影子账调仓结果：按订单终态给每只目标标的生成盘后结果，写回回执的
         # postmarket_by_code。必须在订单对账之后（要读 reconcile_status），

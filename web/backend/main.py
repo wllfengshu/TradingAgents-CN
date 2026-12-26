@@ -6,6 +6,7 @@ ZStock Web API
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from contextlib import asynccontextmanager
@@ -60,6 +61,9 @@ async def lifespan(app: FastAPI):
         from zstock.data_management.strategy_store import ensure_strategy_indexes
 
         await ensure_strategy_indexes(db_module.db_manager.mongo_db)
+        from web.backend.daily_reconciliation import ensure_daily_reconciliation_indexes
+
+        await ensure_daily_reconciliation_indexes(db_module.db_manager.mongo_db)
         # 上次进程被杀时，隔离任务不会走 finally，Mongo 里会永久 running
         from web.backend import job_persist
 
@@ -71,8 +75,16 @@ async def lifespan(app: FastAPI):
         # 允许 API 启动；具体接口在缺库时返回 503
         logger.error("Mongo 初始化跳过/失败: %s", e)
     # 4 个定时调度 + 3 个调试 CLI（web.backend.job_scripts）：
-    # 08:00 盘前 / 09:15~14:55 盘中（含 9:15 集合竞价报单 + 14:00 撤挂 + 14:55 盘尾避险）/
+    # 08:00 盘前 / 09:15~14:59 盘中（含 9:15 集合竞价报单 + 14:00 撤挂 + 14:55~14:59 盘尾避险窗口）/
     # 18:00 复盘 / 20:00 夜跑；早盘集合竞价/午盘撤挂/盘尾避险保留 CLI，生产并入盘中任务。
+    try:
+        # 调度器构造/_load 会在主事件循环里同步算 next_run（只读交易日历内存缓存）。
+        # 首次预热放到 worker 线程，避免启动阶段在主循环里同步访问 akshare。
+        from web.backend.job_scripts._base import warm_trading_calendar
+
+        await asyncio.wait_for(warm_trading_calendar(force=True), timeout=10.0)
+    except Exception as e:
+        logger.warning("预热交易日历失败（调度退化为只跳周末）: %s", e)
     try:
         from web.backend.job_scripts import ALL_SCHEDULERS
 
@@ -85,8 +97,11 @@ async def lifespan(app: FastAPI):
     try:
         from web.backend.job_scripts import ALL_SCHEDULERS
 
-        for _sched in ALL_SCHEDULERS.values():
-            await _sched.stop()
+        for _key, _sched in ALL_SCHEDULERS.items():
+            try:
+                await _sched.stop()
+            except Exception as e:
+                logger.warning("停止调度 [%s] 失败（继续收口其余调度）: %s", _key, e)
     except Exception as e:
         logger.warning("停止定时调度时忽略异常: %s", e)
     try:

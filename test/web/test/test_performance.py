@@ -179,6 +179,58 @@ def test_load_filled_orders_falls_back_to_order_id_date():
     assert len(out) == 1 and out[0]["day"] == "2026-12-03"
 
 
+def test_iter_order_batches_pages_by_id_without_duplicates():
+    """订单按 _id 键集分批读取：不重复、不漏读；超上限时显式报错而不是静默截断。"""
+    docs = [{"_id": i, "trade_date": "2026-12-03"} for i in range(1, 8)]
+
+    class _BatchCursor:
+        def __init__(self, rows):
+            self.docs = rows
+
+        def sort(self, key, direction=1):
+            assert key == "_id" and direction == 1
+            self.docs.sort(key=lambda d: d["_id"], reverse=direction == -1)
+            return self
+
+        def limit(self, n):
+            self.docs = self.docs[:n]
+            return self
+
+        def __aiter__(self):
+            async def gen():
+                for d in self.docs:
+                    yield d
+            return gen()
+
+    class _BatchCol:
+        def __init__(self):
+            self.queries = []
+
+        def find(self, q=None):
+            self.queries.append(q or {})
+            gt = (q or {}).get("_id", {}).get("$gt")
+            return _BatchCursor([d for d in docs if gt is None or d["_id"] > gt])
+
+    async def _collect(col, **kwargs):
+        return [d async for d in perf._iter_order_batches(col, **kwargs)]
+
+    col = _BatchCol()
+    out = asyncio.run(_collect(col, batch_size=3, max_scan=100))
+    assert [d["_id"] for d in out] == list(range(1, 8))
+    assert col.queries == [{}, {"_id": {"$gt": 3}}, {"_id": {"$gt": 6}}]
+
+    # 恰好等于上限：探针确认没有更多文档，不误报截断
+    col3 = _BatchCol()
+    exact = asyncio.run(_collect(col3, batch_size=3, max_scan=7))
+    assert [d["_id"] for d in exact] == list(range(1, 8))
+
+    # 超过上限：显式抛错，绝不静默返回「只剩最旧几条」的残缺账单
+    col2 = _BatchCol()
+    with pytest.raises(perf.OrderScanTruncated) as ei:
+        asyncio.run(_collect(col2, batch_size=2, max_scan=4))
+    assert "4" in str(ei.value)
+
+
 # ---- 成本法净值合成 ----------------------------------------------------------
 def test_build_nav_from_fills_buy_then_price_move():
     fills = [{"day": "2026-12-03", "code": "511090", "direction": "buy", "volume": 100, "price": 10.0}]

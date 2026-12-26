@@ -162,6 +162,11 @@ def _isolate_task_report_dir(tmp_path, monkeypatch):
     order_recon = importlib.import_module("web.backend.order_reconciliation")
     monkeypatch.setattr(daily, "save_daily_reconciliation",
                         mock.Mock(return_value={"available": True, "trade_date": "ut"}))
+    # 订单扫描完整性自检走独立 DB 会话（FakeDB 注入不到），UT 里顶掉避免扫生产库
+    monkeypatch.setattr(
+        daily, "check_order_ledger_integrity",
+        mock.Mock(return_value={"ok": True, "total": 0, "scanned": 0, "error": None}),
+    )
     monkeypatch.setattr(order_recon, "reconcile_today_orders",
                         mock.Mock(return_value={"available": True, "total": 0, "by_status": {}}))
     # 18:00 影子账调仓结果回写走独立 DB 会话（FakeDB 注入不到），必须顶掉，
@@ -870,6 +875,10 @@ def test_postmarket_run_no_llm_no_push_writes_report(tmp_path, monkeypatch):
                         lambda **kw: {"available": True, "items": []})
     monkeypatch.setattr(pm, "_load_config", lambda: {"risk_alert_threshold": "medium",
         "news_limit": 20, "log_lookback_hours": 12})
+    # 单测不依赖本机 QMT 桥的实时资金字段（非交易时段可能返回 total_value=0）
+    monkeypatch.setattr("web.backend.daily_trading_summary._actual_portfolio_weights",
+                        lambda day: {"available": True, "weights": {"511090": 1.0},
+                                     "cash": 0.0, "total_value": 1000.0, "error": None})
 
     result = pm.run(use_llm=False, push=False)
     assert result["llm_skipped"] is True and result["analysis"] is None
@@ -1083,6 +1092,10 @@ async def test_tail_no_price_returns_error(monkeypatch):
 async def test_intraday_tick_builds_book_and_syncs_positions(monkeypatch):
     """盘中 tick：能建账本、同步持仓、推进价格机，不连真实桥；卖出决策由 IntradayBook 单测覆盖。"""
     intraday = _load("intraday_0930")
+    # 本用例验证 tick 主流程，不依赖真实交易日历（否则周六/节假日会整拍跳过）
+    monkeypatch.setattr(
+        "zstock.common.utils.common_utils.trading_day_status_cached", lambda day: True
+    )
     monkeypatch.setattr(intraday, "_intraday_book", None)
     monkeypatch.setattr(intraday, "_intraday_book_day", "")
     # 固定在新交易时段内，避免受当前系统时钟（午休/收盘）影响
@@ -1119,6 +1132,9 @@ async def test_intraday_logs_shadow_and_generated_orders(monkeypatch, caplog):
     import web.backend.job_scripts.intraday_book as ib
 
     intraday = _load("intraday_0930")
+    monkeypatch.setattr(
+        "zstock.common.utils.common_utils.trading_day_status_cached", lambda day: True
+    )
     monkeypatch.setattr(intraday, "_intraday_book", None)
     monkeypatch.setattr(intraday, "_intraday_book_day", "")
     monkeypatch.setattr(intraday, "_load_env", lambda: None)
@@ -1165,6 +1181,9 @@ async def test_intraday_logs_shadow_and_generated_orders(monkeypatch, caplog):
 async def test_intraday_rejects_missing_shadow_file(monkeypatch):
     """盘中必须读 shadow/{今天}.json，缺文件时不沿用目录里其它日期的快照。"""
     intraday = _load("intraday_0930")
+    monkeypatch.setattr(
+        "zstock.common.utils.common_utils.trading_day_status_cached", lambda day: True
+    )
     monkeypatch.setattr(intraday, "_intraday_book", None)
     monkeypatch.setattr(intraday, "_intraday_book_day", "")
     monkeypatch.setattr(intraday, "_load_env", lambda: None)
@@ -4603,8 +4622,12 @@ def test_intraday_run_skips_when_another_run_holds_lock(monkeypatch):
         out = intraday.run(now=datetime(2026, 12, 21, 10, 0))
         assert out["status"] == "skipped" and out["task"] == "intraday"
         assert "已有实例在执行" in out["error"]
+        # 锁超时代表本拍漏跑，必须被调度收口判为失败而不是成功
+        from web.backend.job_result import scheduler_execution_ok
+        assert scheduler_execution_ok(out) is False
         out2 = intraday.run(now=datetime(2026, 12, 17, 9, 15), skip_qmt_orders=True)
         assert out2["status"] == "skipped" and out2["qmt_orders_skipped"] is True
+        assert scheduler_execution_ok(out2) is False
     finally:
         intraday._RUN_LOCK.release()
     # 锁已释放，可正常再次获取
@@ -4913,6 +4936,10 @@ def test_postmarket_runs_stockdb_sync_as_last_step(tmp_path, monkeypatch, caplog
         return {"ok": False, "error": "sync failed"}
 
     monkeypatch.setattr(pm, "sync_stockdb_data", _sync)
+    # 单测不依赖本机 QMT 桥的实时资金字段（非交易时段可能返回 total_value=0）
+    monkeypatch.setattr("web.backend.daily_trading_summary._actual_portfolio_weights",
+                        lambda day: {"available": True, "weights": {},
+                                     "cash": 1000.0, "total_value": 1000.0, "error": None})
     with caplog.at_level("INFO"):
         result = pm._run_collected(datetime(2026, 12, 22, 18, 0), use_llm=False, push=False)
     assert calls == ["2026-12-22"]
@@ -5091,7 +5118,7 @@ def test_intraday_finalize_collects_all_failed_steps():
 
 
 def test_next_intraday_minute_ends_with_1501_reconcile_tick():
-    """14:55 最后一个下单拍之后补 15:01 收盘回报核对拍，之后才是下一交易日。"""
+    """14:55~14:59 盘尾避险窗口逐分钟一拍，末拍之后补 15:01 核对拍，再到下一交易日。"""
     from web.backend.job_scripts._base import JobScheduler
 
     sched = JobScheduler(
@@ -5099,9 +5126,12 @@ def test_next_intraday_minute_ends_with_1501_reconcile_tick():
         hour=9, minute=15, log_name="trading_intraday",
         interval_minutes=True, executor=lambda: {},
     )
-    assert sched._next_intraday_minute(datetime(2026, 12, 25, 14, 55, 3)) == datetime(2026, 12, 25, 15, 1)
+    assert sched._next_intraday_minute(datetime(2026, 12, 25, 14, 55, 3)) == datetime(2026, 12, 25, 14, 56)
+    assert sched._next_intraday_minute(datetime(2026, 12, 25, 14, 58, 3)) == datetime(2026, 12, 25, 14, 59)
+    assert sched._next_intraday_minute(datetime(2026, 12, 25, 14, 59, 3)) == datetime(2026, 12, 25, 15, 1)
     assert sched._next_intraday_minute(datetime(2026, 12, 25, 15, 1, 5)) == datetime(2026, 12, 28, 9, 15)
     assert "15:01" in sched.status()["schedule"]
+    assert "14:59" in sched.status()["schedule"]
 
 
 @pytest.mark.asyncio

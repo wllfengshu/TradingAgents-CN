@@ -334,7 +334,7 @@ async def _verify_end_day_bars(end: str) -> None:
     同日重复执行）直接放行；不足时仅交易日判失败，休市日与日历不可用时保守跳过。
     """
     from zstock.common.utils import db_utils as db_module
-    from zstock.common.utils.common_utils import trading_day_status
+    from zstock.common.utils.common_utils import trading_day_status_async
     from zstock.data_management.query_service import COL_OHLCV
 
     db = db_module.get_database()
@@ -347,7 +347,8 @@ async def _verify_end_day_bars(end: str) -> None:
     # 不依赖交易日历接口；只有数据不足时才需确认是不是交易日。
     if n >= MIN_REQUIRED_END_DAY_STOCKS:
         return
-    if trading_day_status(end) is not True:
+    # 异步路径禁止直接调同步交易日历（akshare 无超时会卡住事件循环）
+    if await trading_day_status_async(end) is not True:
         return
     raise RuntimeError(
         f"sync_ohlcv 交易日 {end} 个股日线仅 {n} 条"

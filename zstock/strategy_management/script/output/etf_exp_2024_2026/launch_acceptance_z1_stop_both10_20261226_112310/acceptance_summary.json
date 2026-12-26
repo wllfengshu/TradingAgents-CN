@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.4",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.22751819647983074,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.13532482059888407,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7962448634967003,
+    "total_return_gross": 1.0132858860091654,
+    "annualized_return": 0.22751819647983074,
+    "annualized_vol": 0.15233887345938998,
+    "sharpe": 1.4219462936684126,
+    "sortino": 1.9252752029748235,
+    "calmar": 1.6812746950111748,
+    "max_drawdown": -0.13532482059888407,
+    "max_drawdown_duration": 184.0,
+    "downside_vol": 0.1125125884146307,
+    "win_rate": 0.5708333333333333,
+    "profit_loss_ratio": 0.9915557045968288,
+    "best_day": 0.07769186991844235,
+    "worst_day": -0.051022684779422844,
+    "avg_turnover": 0.10624511883388028,
+    "max_turnover": 1.0047918125970217,
+    "total_cost": 0.1140478261672551
+  },
+  "generated_at": "2026-12-26T11:54:42",
+  "experiment": "z1_stop_both10",
+  "experiment_note": "股票硬止损 -8%→-10%，行业ETF硬止损 -6%→-10%，黄金保持 -6%",
+  "baseline_version": "1.38.4"
+}

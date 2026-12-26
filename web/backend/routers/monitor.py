@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -57,7 +57,7 @@ def _counts(rows: List[Dict[str, Any]]) -> Dict[str, int]:
 
 
 def _daily(rows: List[Dict[str, Any]], days: int = 14) -> List[Dict[str, Any]]:
-    today = datetime.now().astimezone().date()
+    today = datetime.now(timezone(timedelta(hours=8))).date()
     buckets = {
         (today - timedelta(days=i)).isoformat(): {"date": (today - timedelta(days=i)).isoformat(), "ai": 0, "wecom": 0}
         for i in range(days - 1, -1, -1)

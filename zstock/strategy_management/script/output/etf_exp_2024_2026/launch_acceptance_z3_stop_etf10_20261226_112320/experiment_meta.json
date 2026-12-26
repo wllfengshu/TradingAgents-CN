@@ -1,0 +1,10 @@
+{
+  "experiment": "z3_stop_etf10",
+  "note": "单变量：只把行业ETF硬止损 -6%→-10%（股票 -8%、黄金 -6% 不动）",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "etf_hard_stop_pct": -0.1
+    }
+  }
+}

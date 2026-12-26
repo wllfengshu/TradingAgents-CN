@@ -1,0 +1,42 @@
+{
+  "pass": false,
+  "strategy_version": "1.38.3",
+  "start": "2020-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.10646056443878571,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.262791586822713,
+      "pass": false
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 1690.0,
+    "total_return": 0.970832678890871,
+    "total_return_gross": 1.4469510829644765,
+    "annualized_return": 0.10646056443878571,
+    "annualized_vol": 0.13229251124757685,
+    "sharpe": 0.8308578468683661,
+    "sortino": 1.065637265751171,
+    "calmar": 0.40511405150351015,
+    "max_drawdown": -0.262791586822713,
+    "max_drawdown_duration": 1147.0,
+    "downside_vol": 0.1031460465813294,
+    "win_rate": 0.5532544378698225,
+    "profit_loss_ratio": 0.9531258528128677,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.05701296201157102,
+    "avg_turnover": 0.08564916146771728,
+    "max_turnover": 1.0020496998877548,
+    "total_cost": 0.21634476847617712
+  },
+  "generated_at": "2026-12-25T21:12:37"
+}

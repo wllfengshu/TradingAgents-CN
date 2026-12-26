@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal
 
@@ -19,7 +20,7 @@ class TestBody(BaseModel):
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None).isoformat(timespec="seconds")
 
 
 def _akshare_meta() -> Dict[str, Any]:
@@ -174,7 +175,7 @@ def _test_stockdb() -> Dict[str, Any]:
         client = StockDbClient()
         client.connect()
         # 极少样本：单代码近端日线（失败也不阻断 connect 成功语义，但优先读到样本）
-        end = datetime.now().strftime("%Y-%m-%d")
+        end = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
         start = end
         try:
             bars = client.get_bars(["000001"], start=start, end=end, frequency="1d")
@@ -202,6 +203,7 @@ def _test_stockdb() -> Dict[str, Any]:
 
 
 _LAST: Dict[str, Dict[str, Any]] = {}
+_LAST_LOCK = threading.Lock()
 
 
 def _run_one(source: str) -> Dict[str, Any]:
@@ -213,7 +215,8 @@ def _run_one(source: str) -> Dict[str, Any]:
         result = _test_stockdb()
     else:
         raise ValueError(source)
-    _LAST[source] = result
+    with _LAST_LOCK:
+        _LAST[source] = result
     return result
 
 
@@ -226,7 +229,8 @@ async def sources_status():
         (_stockdb_meta, "stockdb"),
     ):
         meta = meta_fn()
-        last = _LAST.get(sid)
+        with _LAST_LOCK:
+            last = dict(_LAST.get(sid) or {})
         if last:
             items.append(last)
         else:

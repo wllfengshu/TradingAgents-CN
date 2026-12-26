@@ -53,6 +53,9 @@ from zstock.common.job_context import (
 
 logger = logging.getLogger(__name__)
 
+# 冷缓存兜底查交易日历的等待上限（秒）：超时按「未知」处理，不卡夜跑事件循环
+_CALENDAR_CHECK_TIMEOUT_SECONDS = 5.0
+
 # 夜跑步骤规范：第一步～第八步，日志步号与 failed_steps 共用同一份定义，
 # 严格连续、不跳号、不混排「准备 / [1/6] / 第1步」等旧写法。
 _STEP_DEFS: Dict[str, tuple] = {
@@ -167,13 +170,18 @@ async def _verify_local_daily_bar(target_day: str, reason: str) -> None:
     已有目标日日线（补跑历史日/同日重复执行）直接放行；缺线时仅交易日判失败，
     休市日与交易日历不可用时保守跳过，避免误报。
     """
-    from zstock.common.utils.common_utils import trading_day_status
+    from zstock.common.utils.common_utils import trading_day_status_async
 
     # 补跑历史日/同日重复执行时本地库通常已有该日日线，先查数据直接放行，
     # 连交易日历接口都不用碰；只有确实缺线时才需要确认是不是交易日。
     if await _stockdb_has_daily_bar(target_day):
         return
-    if trading_day_status(target_day) is not True:
+    # 事件循环里只读内存缓存、冷缓存退 worker 线程并限时，避免 akshare 无超时的
+    # 网络请求把整条夜跑流水线卡住；超时/失败按未知（None）处理，不误判失败。
+    status = await trading_day_status_async(
+        target_day, timeout=_CALENDAR_CHECK_TIMEOUT_SECONDS
+    )
+    if status is not True:
         return
     raise RuntimeError(
         f"{reason}，且本地 stockdb 尚无 {target_day} 日线："

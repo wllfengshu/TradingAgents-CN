@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List, Optional
@@ -31,9 +31,10 @@ def record_limit_block(
     order_id 提升到顶层，供 18:00 盘后对账精确回写到 zstock_orders；
     兼容调用方放在 extra["order_id"] 的老写法（broker.py 三处即如此）。
     """
-    day = (trade_date or datetime.now().strftime("%Y-%m-%d"))[:10]
+    now_sh = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+    day = (trade_date or now_sh.strftime("%Y-%m-%d"))[:10]
     row = {
-        "at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "at": now_sh.isoformat(sep=" ", timespec="seconds"),
         "trade_date": day,
         "code": str(code or "").strip(),
         "side": str(side or "").lower(),

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +24,13 @@ from zstock.data_management.query_service import (
 )
 
 router = APIRouter(prefix="/api/data", tags=["data"])
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def _shanghai_now() -> datetime:
+    """上海时间的 naive datetime，交易日/日期区间统一口径。"""
+    return datetime.now(_SHANGHAI_TZ).replace(tzinfo=None)
 
 _WATCH = [
     COL_STOCK_INFO,
@@ -118,8 +125,8 @@ _ACTION_LOG_NAME = {
 
 
 def _default_range(days: int) -> tuple[str, str]:
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=max(1, days))).strftime("%Y-%m-%d")
+    end = _shanghai_now().strftime("%Y-%m-%d")
+    start = (_shanghai_now() - timedelta(days=max(1, days))).strftime("%Y-%m-%d")
     return start, end
 
 
@@ -455,13 +462,13 @@ async def trigger_sync(body: TriggerBody):
         raise HTTPException(400, f"不支持的 action: {action}")
 
     # 空字符串不能当「未传」的假值漏掉——否则会静默退回 sync_days=15
-    end = (body.end or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    end = (body.end or "").strip() or _shanghai_now().strftime("%Y-%m-%d")
     start_raw = (body.start or "").strip()
     sync_start = start_raw or (
-        datetime.now() - timedelta(days=body.sync_days)
+        _shanghai_now() - timedelta(days=body.sync_days)
     ).strftime("%Y-%m-%d")
     factor_start = start_raw or (
-        datetime.now() - timedelta(days=body.factor_days)
+        _shanghai_now() - timedelta(days=body.factor_days)
     ).strftime("%Y-%m-%d")
     # 灯色检测至少回看 30 天（未传 start 时以用户选的 end 为终点回推）
     if start_raw:
@@ -470,7 +477,7 @@ async def trigger_sync(body: TriggerBody):
         try:
             end_dt = datetime.strptime(end, "%Y-%m-%d")
         except ValueError:
-            end_dt = datetime.now()
+            end_dt = _shanghai_now()
         light_end = end_dt.strftime("%Y-%m-%d")
         light_start = (
             end_dt - timedelta(days=max(int(body.sync_days), 30))
@@ -575,7 +582,7 @@ async def trigger_sync(body: TriggerBody):
             # years 批量时取各年窗口并集再构建宇宙
             if body.years:
                 years = [int(y.strip()) for y in body.years.split(",") if y.strip()]
-                today = datetime.now().strftime("%Y-%m-%d")
+                today = _shanghai_now().strftime("%Y-%m-%d")
                 windows = [FactorEvaluation.year_eval_window(y, today=today) for y in years]
                 u_start = min(w[0] for w in windows)
                 u_end = max(w[1] for w in windows)

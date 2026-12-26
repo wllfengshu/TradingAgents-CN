@@ -53,12 +53,12 @@ def _sync_task_report() -> None:
     """与其余 6 个任务同一做法：把体检报告同步进 output/premarket/<交易日>.md。
 
     报告正文仍由 zstock 的 premarket_review 生成（业务链路依赖那份历史文件），
-    这里只做一份同日落盘副本，让 7 个任务的「最近一份报告」读同一套目录。
+    这里只做一份同日落盘副本，让 4 个调度任务的「最近一份报告」读同一套目录。
     """
     try:
         from zstock.monitor_management.script import premarket_review
 
-        day = datetime.now().strftime("%Y-%m-%d")
+        day = _now().strftime("%Y-%m-%d")
         src = premarket_review.OUTPUT_DIR / f"{day}.md"
         if not src.is_file():
             return
@@ -149,11 +149,15 @@ class PremarketScheduler(JobScheduler):
             self.last_log_file = str(log_path)
             logger.info("盘前体检日志文件: %s", log_path)
             logger.info("盘前体检开始执行 at=%s", self.last_run)
-            # 与基类一致：shield + _exec_future，让 stop() 能等执行体收口。
+            # 与基类一致：shield + _exec_done，让 stop() 能跨事件循环等执行体收口。
+            self._exec_done.clear()
             fut = asyncio.ensure_future(asyncio.to_thread(self._executor))
+            fut.add_done_callback(lambda _f: self._exec_done.set())
             self._exec_future = fut
-            result = await asyncio.shield(fut)
-            self._exec_future = None
+            try:
+                result = await asyncio.shield(fut)
+            finally:
+                self._exec_future = None
             failures = _premarket_failures(result)
             if failures.has_failures:
                 # 执行体已有 failed_steps 时沿用，不重复拼接到 message；

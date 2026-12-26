@@ -841,6 +841,11 @@ def test_mongo_browser_clean_and_routes(monkeypatch):
     db["ok_col"].estimated_raises = True
     q2 = asyncio.run(mongo_browser.query_collection(collection="ok_col", filter=None, page=1, page_size=10, db=db))
     assert q2["total_estimate"] == 0
+    # 深分页护栏：skip 超过上限直接 400，不把大偏移打到 Mongo
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(mongo_browser.query_collection(
+            collection="ok_col", filter=None, page=1002, page_size=10, db=db))
+    assert ei.value.status_code == 400 and "深分页上限" in ei.value.detail
 
 
 # ---------------- shadow router ----------------

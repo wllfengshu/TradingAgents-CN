@@ -15,13 +15,103 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from web.backend.job_scripts._base import run_async_with_isolated_db
 
+logger = logging.getLogger(__name__)
+
 DAILY_RECON_COLLECTION = "daily_reconciliation"
 MAX_HISTORY = 365
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+async def ensure_daily_reconciliation_indexes(db: Any) -> None:
+    """保证 trade_date 唯一索引；历史重复按最新一条去重后再建，异常不阻断启动。"""
+    try:
+        col = db[DAILY_RECON_COLLECTION]
+        await col.create_index([("trade_date", 1)], unique=True, name="trade_date_unique")
+        return
+    except Exception as e:
+        logger.warning("日结对账唯一索引创建失败，尝试清理历史重复: %s", e)
+    try:
+        col = db[DAILY_RECON_COLLECTION]
+        docs = await col.find({}).to_list(length=None)
+        seen: Dict[str, Any] = {}
+        for doc in docs or []:
+            day = str(doc.get("trade_date") or "")[:10]
+            if not day:
+                continue
+            prev = seen.get(day)
+            if prev is None or str(doc.get("_id", "")) >= str(prev.get("_id", "")):
+                seen[day] = doc
+        for doc in docs or []:
+            day = str(doc.get("trade_date") or "")[:10]
+            if day and seen.get(day) is not doc and doc.get("_id") is not None:
+                await col.delete_one({"_id": doc["_id"]})
+        await col.create_index([("trade_date", 1)], unique=True, name="trade_date_unique")
+    except Exception as e:
+        logger.warning("日结对账去重/唯一索引创建失败: %s", e)
+
+
+async def check_order_scan_integrity(db: Any, *, max_scan: int = 0) -> Dict[str, Any]:
+    """订单账本完整性自检：全量订单数必须等于收益曲线键集分页实际扫描条数。
+
+    收益曲线（``performance.build_performance``）按 ``_id`` 键集分页读订单，
+    一旦分页漏读/超上限，净值会静默算错。这里用两条互不依赖的路径对照：
+    ``count_documents({})`` 全量计数 vs ``_iter_order_batches`` 实际逐条扫描数；
+    不相等或扫描超上限都返回 ``ok=False`` + 明确 error，供盘后任务记失败并告警。
+
+    ``max_scan``（扫描条数上限）默认用 performance 模块同一常量，可注入小值做单测。
+    """
+    from web.backend import performance as perf
+
+    cap = int(max_scan) if max_scan else int(perf._MAX_ORDER_SCAN)
+    out: Dict[str, Any] = {"ok": False, "total": None, "scanned": 0, "error": None}
+    col = db[perf.COL_ORDERS]
+    try:
+        out["total"] = int(await col.count_documents({}))
+    except Exception as e:
+        out["error"] = f"订单全量计数失败: {str(e)[:200]}"
+        return out
+    scanned = 0
+    try:
+        async for _doc in perf._iter_order_batches(col, max_scan=cap):
+            scanned += 1
+    except perf.OrderScanTruncated as e:
+        out["scanned"] = scanned
+        out["error"] = str(e)
+        return out
+    except Exception as e:
+        out["scanned"] = scanned
+        out["error"] = f"订单键集扫描失败: {str(e)[:200]}"
+        return out
+    out["scanned"] = scanned
+    if scanned != out["total"]:
+        out["error"] = (
+            f"订单扫描条数 {scanned} != 全量订单数 {out['total']}，"
+            "可能有订单被静默漏读（收益曲线/账本会失真）"
+        )
+        return out
+    out["ok"] = True
+    return out
+
+
+def check_order_ledger_integrity() -> Dict[str, Any]:
+    """盘后任务用的同步入口：开隔离事件循环 + 独立 Mongo 会话跑完整性自检。"""
+
+    async def _run() -> Dict[str, Any]:
+        from zstock.common.utils.db_utils import get_database
+
+        return await check_order_scan_integrity(get_database())
+
+    try:
+        return run_async_with_isolated_db(_run)
+    except Exception as e:
+        return {"ok": False, "total": None, "scanned": 0,
+                "error": f"订单扫描完整性自检异常: {str(e)[:200]}"}
 
 
 def build_reconciliation_doc(
@@ -50,7 +140,7 @@ def build_reconciliation_doc(
     orders_summary = {k: v for k, v in raw_orders.items() if k != "items"}
     return {
         "trade_date": (trade_date or "")[:10],
-        "generated_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "generated_at": datetime.now(_SHANGHAI_TZ).replace(tzinfo=None).isoformat(sep=" ", timespec="seconds"),
         "status": result.get("status"),
         "message": result.get("message"),
         "pushed": bool(result.get("pushed")),
@@ -71,6 +161,8 @@ def build_reconciliation_doc(
         },
         "orders_unfilled_or_failed": summary.get("orders_unfilled_or_failed") or [],
         "order_reconciliation": order_reconciliation or {},
+        # 订单扫描完整性自检（全量订单数 == 键集扫描条数）；空字典表示本次未采集
+        "order_ledger_integrity": result.get("order_ledger_integrity") or {},
         "daily_summary_path": result.get("daily_summary_path"),
         "intraday_profit_note": summary.get("intraday_profit_note"),
     }

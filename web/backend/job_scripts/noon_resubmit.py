@@ -11,6 +11,7 @@ from datetime import datetime, time as time_obj
 from typing import Any, Dict, List, Optional
 
 from ._base import (
+    _now,
     _rows_from_docs,
     classify_submit,
     confirm_order_cancels,
@@ -238,7 +239,7 @@ async def run_noon_resubmit_async(
     from zstock.common.entity.order_entity import Order
     from zstock.common.utils.common_utils import normalize_code
 
-    now = now or datetime.now()
+    now = now or _now()
     day = now.strftime("%Y-%m-%d")
     result: Dict[str, Any] = {
         "task": "noon", "trade_date": day, "status": "error",

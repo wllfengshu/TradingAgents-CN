@@ -413,7 +413,7 @@ async def test_execute_orders_success_and_business_failure(monkeypatch):
 
     jobs = []
 
-    async def fake_run(kind, coro, message, isolated):
+    async def fake_run(kind, coro, message, isolated, **kwargs):
         job = Job(id="j_test", kind=kind, message=message)
         jobs.append((job, coro))
         return job

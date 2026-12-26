@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
@@ -38,6 +39,13 @@ logger = logging.getLogger(__name__)
 # 2 路并发的连接数可控，同时避免所有重任务互相阻塞近十分钟。
 ISOLATED_MAX_CONCURRENCY = 2
 _isolated_slots = threading.BoundedSemaphore(ISOLATED_MAX_CONCURRENCY)
+# 交易关键调度专用名额：与用户触发的回测/同步/因子测评隔离，避免重任务占满
+# _isolated_slots 导致 9:15 集合竞价拍排队到窗口外而全天漏报。
+_TRADING_MAX_CONCURRENCY = 1
+_trading_slots = threading.BoundedSemaphore(_TRADING_MAX_CONCURRENCY)
+# 交易名额等待上限（秒）：等不到就明确失败，不能让调度循环在 _acquire 里无限挂起。
+_TRADING_ACQUIRE_TIMEOUT_SECONDS = 30.0
+# 通用名额不限时（用户手动任务可以排队，且随时可手动终止），仅交易名额有上限。
 # 每个定时任务在 zstock_jobs 里保留最近多少条「定时触发」记录。
 # 盘中任务每分钟一拍，不裁剪会把「异步任务」列表刷满，反而看不到定点任务。
 SCHEDULED_KEEP = 30
@@ -77,15 +85,20 @@ class Job:
 class JobStore:
     def __init__(self) -> None:
         self._jobs: Dict[str, Job] = {}
+        # _jobs 同时被主循环（路由/调度）与隔离线程（log_sink/终止检查）访问，
+        # 用 RLock 保护，避免 list() 排序时并发增删触发 dict changed size。
+        self._jobs_lock = threading.RLock()
         # 显式持有后台任务引用：asyncio.create_task 的返回值若不被引用，
         # 可能被 GC 提前回收导致「立即跑」任务无声消失。
         self._bg_tasks: set = set()
 
     def get(self, job_id: str) -> Optional[Job]:
-        return self._jobs.get(job_id)
+        with self._jobs_lock:
+            return self._jobs.get(job_id)
 
     def list(self, limit: int = 50) -> List[Job]:
-        rows = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+        with self._jobs_lock:
+            rows = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
         return rows[:limit]
 
     def create(
@@ -102,13 +115,15 @@ class JobStore:
             created_at=datetime.now(timezone.utc).isoformat(),
             params=dict(params or {}),
         )
-        self._jobs[job.id] = job
+        with self._jobs_lock:
+            self._jobs[job.id] = job
         return job
 
     def log(self, job_id: str, line: str) -> None:
-        job = self._jobs.get(job_id)
-        if job:
-            job.logs.append(line)
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            if job:
+                job.logs.append(line)
 
     def request_abort(self, job_id: str) -> Optional[Job]:
         """标记终止；隔离线程在批次间隙 / 抢锁前后会检查并退出。
@@ -116,21 +131,23 @@ class JobStore:
         不立刻改 ``error``：保持 queued/running，便于 UI 显示「终止中」；
         由 runner 在检查点退出后再收口为 error。
         """
-        job = self._jobs.get(job_id)
-        if not job:
-            return None
-        if job.status not in ("queued", "running"):
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return None
+            if job.status not in ("queued", "running"):
+                return job
+            if job.abort_requested:
+                return job
+            job.abort_requested = True
+            job.message = "终止中，等待当前批次结束"
+            job.logs.append("用户请求终止")
             return job
-        if job.abort_requested:
-            return job
-        job.abort_requested = True
-        job.message = "终止中，等待当前批次结束"
-        job.logs.append("用户请求终止")
-        return job
 
     def is_aborted(self, job_id: str) -> bool:
-        job = self._jobs.get(job_id)
-        return bool(job and job.abort_requested)
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+            return bool(job and job.abort_requested)
 
     def raise_if_aborted(self, job_id: Optional[str] = None) -> None:
         jid = job_id or get_current_job_id()
@@ -147,6 +164,7 @@ class JobStore:
         params: Optional[Dict[str, Any]] = None,
         wait: bool = False,
         on_finally: Optional[Callable[[Job], Any]] = None,
+        slot_group: str = "user",
     ) -> Job:
         """提交后台任务。
 
@@ -177,12 +195,13 @@ class JobStore:
                     job.started_at = job.started_at or datetime.now(timezone.utc).isoformat()
                     await self._persist(job)
                 else:
-                    job.logs.append(f"排队等待并发名额（最多 {ISOLATED_MAX_CONCURRENCY} 个）…")
+                    pool = "交易调度专用" if slot_group == "trading" else f"最多 {ISOLATED_MAX_CONCURRENCY} 个"
+                    job.logs.append(f"排队等待并发名额（{pool}）…")
                     await self._persist(job)
                 try:
                     if isolated:
                         job.result = await asyncio.to_thread(
-                            self._run_isolated, job, coro_factory
+                            self._run_isolated, job, coro_factory, slot_group
                         )
                     else:
                         token = job_context.set_current_job_id(job.id)
@@ -204,6 +223,9 @@ class JobStore:
                             msg if st == "error" else (job.message or msg)
                         )
                 except asyncio.CancelledError:
+                    # 取消（停机/强制取消）时让隔离线程看到终止标记：若它还排在
+                    # 并发名额队列里，会立刻抛「已手动终止」退出，不再等到名额后开跑。
+                    job.abort_requested = True
                     await self._mark_cancelled(job)
                     raise
                 except Exception as e:
@@ -220,6 +242,8 @@ class JobStore:
             except asyncio.CancelledError:
                 # 取消也可能发生在进入 coro 之前的 running 落库阶段；
                 # 不把 job 永久粘在 queued/running，否则下次启动会被当成幽灵任务。
+                # 同样置终止标记，避免排队中的隔离线程拿到名额后继续执行。
+                job.abort_requested = True
                 if job.status in ("queued", "running"):
                     await self._mark_cancelled(job)
                 raise
@@ -259,8 +283,9 @@ class JobStore:
         except Exception as e:
             logger.debug("prune scheduled jobs skip: %s", e)
             return
-        for jid in ids:
-            self._jobs.pop(jid, None)
+        with self._jobs_lock:
+            for jid in ids:
+                self._jobs.pop(jid, None)
 
     @staticmethod
     async def _persist(job: Job) -> None:
@@ -272,20 +297,37 @@ class JobStore:
             logger.error("job 状态写库失败（进程内任务仍有效）: %s", e)
 
     @staticmethod
-    def _acquire_isolated_slot(job: Job) -> None:
-        """等待并发名额；等待期间仍可响应手动终止。"""
+    def _acquire_isolated_slot(
+        job: Job,
+        slots: Optional[threading.BoundedSemaphore] = None,
+        timeout: Optional[float] = None,
+    ) -> None:
+        """等待并发名额；等待期间仍可响应手动终止，超时则放弃本次执行。
+
+        ``timeout=None``：一直等（通用池）；交易名额传有界秒数，超时抛错让
+        调用方拿到明确失败，而不是让调度循环无限挂在队列里。
+        """
+        slots = slots if slots is not None else _isolated_slots
+        deadline = (time.monotonic() + timeout) if timeout else None
         while True:
             if job.abort_requested:
                 raise RuntimeError("已手动终止")
-            if _isolated_slots.acquire(timeout=0.5):
+            if slots.acquire(timeout=0.5):
                 return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"等待交易并发名额超时（{int(timeout)}s），本次放弃执行"
+                )
 
     @staticmethod
     def _run_isolated(
         job: Job,
         coro_factory: Callable[[Job], Awaitable[Any]],
+        slot_group: str = "user",
     ) -> Any:
-        JobStore._acquire_isolated_slot(job)
+        slots = _trading_slots if slot_group == "trading" else _isolated_slots
+        timeout = _TRADING_ACQUIRE_TIMEOUT_SECONDS if slot_group == "trading" else None
+        JobStore._acquire_isolated_slot(job, slots, timeout)
         try:
             if job.abort_requested:
                 raise RuntimeError("已手动终止")
@@ -296,7 +338,7 @@ class JobStore:
                 job.logs.append("已获并发名额，开始执行")
             return asyncio.run(JobStore._run_isolated_async(job, coro_factory))
         finally:
-            _isolated_slots.release()
+            slots.release()
 
     @staticmethod
     async def _run_isolated_async(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -153,7 +153,7 @@ def build_daily_summary(
 
     return {
         "trade_date": day,
-        "generated_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "generated_at": datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None).isoformat(sep=" ", timespec="seconds"),
         "tasks": tasks,
         "orders": {
             "available": orders.get("available"),

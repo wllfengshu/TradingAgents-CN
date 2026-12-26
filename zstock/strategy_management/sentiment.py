@@ -1,10 +1,9 @@
 """市场情绪：红 / 黄 / 绿。
 
 灯只看沪深300收盘相对 120 日均线的距离（trend_gap）：
-收盘高于均线就亮绿灯，低于均线 3% 才亮红灯。
-绿灯要等收盘回到均线才灭，红灯要等重新站上均线才灭。
-均线下方、但还没低到 3% 的是黄灯。
-离开当前灯色的条件连续 5 个交易日成立才换；这几天的目标颜色可以不同，第 5 天落到当天的颜色。
+生产规则为 "three_color" 三色空间分区（2026-12-25 起）：gap > 0 绿、gap <= -3% 红、
+-3% < gap <= 0 黄；无确认天数、无路径记忆，黄灯只作股票腿缓冲（股票禁新开、已持有可维护）。
+旧的 "ma_gap" 规则：绿灯跌破均线回黄灯、连续 5 天确认才换；"rail_hold" 为上下轨双线保持。
 detect_style 用成交额相对 120 日水平、再加近 20 日涨跌判断顺势或抛售。离开当前风格同样连续 5 天才换。没有成交额时用成交量。
 
 灯×风格风险预算在 style_switching 且 book_regime.equity_scale 配置 light/style 时生效；波动率三档在合成后另算。
@@ -101,13 +100,19 @@ def _next_light(
     - rail_hold：带上下轨的双线确认。gap > 上轨（green_band）→ 绿；
       gap <= -下轨（red_band）→ 红；轨内保持 previous。上/下轨之外才换灯，
       不再在 0 线附近反复绿黄切换，换灯由"跨过另一条轨"确认而不是靠时间确认。
+    - three_color：三色空间分区，无确认天数、无路径记忆。
+      gap > green_band → 绿；gap <= -red_band → 红；其余 → 黄。
+      黄灯作为股票腿缓冲（股票禁新开、已持有可维护，ETF 与低波照常）。
     """
-    if str(mode or "ma_gap").lower() == "rail_hold":
+    mode_key = str(mode or "ma_gap").lower()
+    if mode_key == "rail_hold":
         if gap > green_band:
             return "green"
         if gap <= -red_band:
             return "red"
         return previous
+    if mode_key == "three_color":
+        return _instant_grade(gap, green_band, red_band)
     return _hold_light(previous, gap, green_band, red_band, release)
 
 
@@ -201,8 +206,10 @@ def score_market_from_closes(
             "沪深300", reason="data_insufficient", params=params
         )
     green_band, red_band, release = _band(params)
-    confirm = max(1, int(mc.get("confirm_days", 5)))
     mode = str(mc.get("light_mode") or "ma_gap").lower()
+    # three_color 是纯空间分区：当日 gap 落在哪个区间就是哪个灯色，
+    # 不设确认期（无时间记忆），因此强制 confirm=1，不受 confirm_days 影响。
+    confirm = 1 if mode == "three_color" else max(1, int(mc.get("confirm_days", 5)))
     grade = "yellow"
     count = 0
     gap = float("nan")
@@ -290,8 +297,9 @@ def score_market_from_doc_series(
         )
     green_band, red_band, release = _band(params)
     mc = get_market_factors_config(params)
-    confirm = max(1, int(mc.get("confirm_days", 5)))
     mode = str(mc.get("light_mode") or "ma_gap").lower()
+    # three_color 无确认期（见 score_market_from_closes 同口径说明）。
+    confirm = 1 if mode == "three_color" else max(1, int(mc.get("confirm_days", 5)))
     grade = "yellow"
     count = 0
     for _trade_date, gap in gaps:

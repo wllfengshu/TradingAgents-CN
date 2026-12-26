@@ -1,8 +1,8 @@
 """ZStock 5 个定时调度 + 3 个调试 CLI 的入口（每个 job 一个独立可运行脚本）。
 
     job_scripts/premarket_0800.py    08:00 盘前体检
-    job_scripts/intraday_0930.py     09:15~14:55 盘中（9:15 集合竞价报单 + 9:25/9:30 补发
-                                     + 每分钟浮盈保护 + 14:00 撤挂 + 14:55 盘尾避险）
+    job_scripts/intraday_0930.py     09:15~14:59 盘中（9:15 集合竞价报单 + 9:25/9:30 补发
+                                     + 每分钟浮盈保护 + 14:00 撤挂 + 14:55~14:59 盘尾避险）
     job_scripts/postmarket_1800.py   18:00 盘后复盘（AI 分析 → 企微 → 报告）
     job_scripts/nightly_2000.py      20:00 夜间计算（六步流水线）
     job_scripts/morning_0927.py      早盘集合竞价调试 CLI（生产逻辑在 intraday + morning_auction）

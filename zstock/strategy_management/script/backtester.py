@@ -811,6 +811,15 @@ class Backtester:
             normalize_code(str(c))
             for c in (book_cfg.get("industry_etfs") or [])
         } | {normalize_code(GOLD), normalize_code(BANK)}
+        # 2026-12-26：黄金单独用 gold_hard_stop_pct，与 pipeline 的 _gold_hard_stop_pct
+        # 对齐（历史上回测把 GOLD 并入 etf_codes、共用 etf_hard_stop_pct）。默认两值都是
+        # -0.06，默认口径结果不变；只有把行业 ETF 阈值调得与黄金不同时才分道。
+        gold_stop_pct = (
+            float(book_cfg.get("gold_hard_stop_pct", etf_stop_pct) or 0.0)
+            if etf_hard_stop_enabled
+            else 0.0
+        )
+        gold_codes = {normalize_code(GOLD)}
         bond_codes = {
             normalize_code(c) for c in (BOND, BOND_FALLBACK, BOND30, POLICY)
         }
@@ -898,6 +907,8 @@ class Backtester:
                     hard_stop_pct,
                     etf_stop_pct=etf_stop_pct,
                     etf_codes=etf_codes,
+                    gold_stop_pct=gold_stop_pct,
+                    gold_codes=gold_codes,
                     bond_codes=bond_codes,
                     enabled=hard_stops_enabled,
                 )
@@ -1688,6 +1699,8 @@ class Backtester:
         *,
         etf_stop_pct: Optional[float] = None,
         etf_codes: Optional[set] = None,
+        gold_stop_pct: Optional[float] = None,
+        gold_codes: Optional[set] = None,
         bond_codes: Optional[set] = None,
         enabled: bool = True,
     ) -> tuple:
@@ -1731,6 +1744,8 @@ class Backtester:
 
         etf_set = etf_codes or set()
         etf_stop = etf_stop_pct if etf_stop_pct is not None else 0.0
+        gold_set = gold_codes or set()
+        gold_stop = gold_stop_pct if gold_stop_pct is not None else etf_stop
         bond_set = bond_codes or set()
         # 股票止损和 ETF/黄金/银行止损各自独立开关：任一边有生效的止损就要往下走，
         # 不能因为股票止损关了（hard_stop_pct is None）就连 ETF 止损也一起跳过。
@@ -1765,7 +1780,10 @@ class Backtester:
             if code in bond_set:
                 stop = None
             elif code in etf_set:
-                stop = etf_stop if etf_stop < 0 else None
+                if code in gold_set:
+                    stop = gold_stop if gold_stop < 0 else None
+                else:
+                    stop = etf_stop if etf_stop < 0 else None
             else:
                 stop = hard_stop_pct
 

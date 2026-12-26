@@ -1,0 +1,10 @@
+{
+  "experiment": "y1_yellow_etf80",
+  "note": "黄灯（stock_no_new）行业ETF目标权重×0.8，少拿的权重由低波补满；绿灯 1.0、红灯 0 不变",
+  "baseline_version": "1.38.4",
+  "override": {
+    "book_regime": {
+      "yellow_etf_scale": 0.8
+    }
+  }
+}

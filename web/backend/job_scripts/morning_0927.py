@@ -175,7 +175,7 @@ def write_rebalance_receipt(
     payload = {
         "snapshot_date": snapshot_date,
         "execution_date": execution_date,
-        "executed_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "executed_at": _now().isoformat(sep=" ", timespec="seconds"),
         "status": execution.get("status"),
         "orders_submitted": int((execution.get("statistics") or {}).get("orders_submitted") or 0),
         "by_code": by_code,
@@ -278,7 +278,7 @@ def _write_morning_report(
     now: Optional[datetime] = None,
 ) -> None:
     """报告写入失败不影响下单主流程；缺影子账/行情过旧等提前 return 也要落报告。"""
-    now = now or datetime.now()
+    now = now or _now()
     try:
         path = write_task_report(
             "morning", str(result.get("trade_date") or now.strftime("%Y-%m-%d")),

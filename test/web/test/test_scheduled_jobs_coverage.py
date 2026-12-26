@@ -332,15 +332,15 @@ async def test_base_execute_scheduled_and_status(tmp_path, monkeypatch):
 
     calls = []
 
-    async def _fake_run(job_kind, factory, *, message, isolated, params, wait):
-        calls.append(job_kind)
+    async def _fake_run(job_kind, factory, *, message, isolated, params, wait, slot_group="user"):
+        calls.append((job_kind, slot_group))
         await factory(type("Job", (), {"id": "ut-job"})())
         return {"ok": True}
 
     monkeypatch.setattr(store_mod.job_store, "run", _fake_run)
     monkeypatch.setattr(store_mod.job_store, "log", lambda jid, line: None)
     await sched._execute_scheduled()
-    assert calls == ["scheduler:trading/ut_sched"]
+    assert calls == [("scheduler:trading/ut_sched", "user")]
     assert sched.last_status == "ok" and sched.running is False
 
 

@@ -1,5 +1,7 @@
-"""全天下单 + 日内风控会话编排（历史实现，订单页入口已下线）。
+"""全天下单 + 日内风控会话编排（DEPRECATED：历史实现，订单页入口已下线）。
 
+本模块**不在生产路由中暴露**，仅保留给历史单测（test/web/test/test_order_session.py）
+和脚本引用；请勿在新代码中调用 ``OrderSessionRunner`` / ``run_order_session``。
 生产由定时任务承担：``intraday_0930``（浮盈保护 + 14:00 午盘撤挂 + 14:55 盘尾避险）。
 盘尾避险核心在 ``tail_hedge.py``，``tail_1456`` 仅为调试入口。本模块仅保留供测试或脚本引用；
 生产请勿再依赖 ``OrderSessionRunner`` 长任务阻塞到收盘。

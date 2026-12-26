@@ -1,4 +1,4 @@
-"""09:15~14:55 盘中任务：每分钟一拍，早盘集合竞价报单 + 日内浮盈保护。
+"""09:15~14:59 盘中任务：每分钟一拍，早盘集合竞价报单 + 日内浮盈保护。
 
 原独立 9:15 早盘任务与 14:56 盘尾任务均已并入本任务；目标仓统一从 MongoDB 读影子账快照。
 
@@ -11,9 +11,10 @@
   静默期逐拍不发企微；9:30 批次的未完成告警按日一次，11:30 终局告警收口。
 - 9:30 首拍：核对 9:15 委托是否进券商柜台（morning_broker_check.py）+ 补发第二批。
 - 9:30~11:30：窗口内每拍按权重从大到小补发（created 父单、实时重算限价、退避重试、终局告警）。
-- 9:30~14:55：浮盈保护卖出（on_prices → 卖出），IntradayBook 进程内持久、跨分钟保留峰值。
+- 9:30~14:59：浮盈保护卖出（on_prices → 卖出），IntradayBook 进程内持久、跨分钟保留峰值。
 - 14:00~14:55 首拍：午盘撤挂（未成交单撤销后限价±0.2%重挂，noon_resubmit.py）。
-- 14:55 最后一个下单拍：盘尾避险（撤销全部未成交委托 + 全部可用现金买 511090，tail_hedge.py）。
+- 14:55~14:59 盘尾避险窗口：撤销全部未成交委托 + 全部可用现金买 511090（tail_hedge.py）；
+  成功/正常跳过即收口守卫，error 或该拍被占名额错过时窗口内下一分钟拍自动重试。
 - 15:01 收盘回报核对拍：只轮询 query_stock_orders/query_stock_trades 推进委托与成交状态，
   不读影子账/行情、不下单/撤单、不覆盖当天盘中报告（覆盖 15:00 收盘集合竞价成交）。
 所有卖出/买入均经 XtQuantExecutor：跌停不买、涨停不卖。
@@ -26,6 +27,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, time
@@ -34,6 +36,7 @@ from typing import Any, Dict, List, Optional
 from ._base import (
     StepFailures,
     _load_env,
+    _now,
     load_shadow_for_calendar_day,
     log_payload,
     step_end,
@@ -309,7 +312,7 @@ def reset_day_guards(day: Optional[str] = None) -> None:
     9:15 集合竞价 / 9:30 核对 / 早盘补发 / 14:00 撤挂 / 14:55 避险的
     「当天已成功过」标记复位，后续拍次才会重新执行对应步骤。
     """
-    day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    day = str(day or _now().strftime("%Y-%m-%d"))[:10]
     global _guards
     _load_guard_state(day)
     for field in _GUARD_FIELDS:
@@ -320,7 +323,7 @@ def reset_day_guards(day: Optional[str] = None) -> None:
 
 def count_generated_orders_today(day: Optional[str] = None) -> int:
     """统计 zstock_orders 中属于指定自然日的订单数（与订单页同一日期口径）。"""
-    day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    day = str(day or _now().strftime("%Y-%m-%d"))[:10]
     _load_env()
     from web.backend.routers.orders import order_date_clause
     from zstock.data_management.shadow_store import get_sync_database
@@ -330,17 +333,114 @@ def count_generated_orders_today(day: Optional[str] = None) -> int:
     return int(db[ORDER_COLLECTION_NAME].count_documents(order_date_clause(day)))
 
 
+# 券商侧仍可能有效的委托状态（非终态）；终态放在 _base._CANCEL_SETTLED_STATUSES
+_ACTIVE_BROKER_STATUSES = frozenset({
+    "accepted", "submitted", "reported", "partial", "pending_cancel", "cancel_failed",
+})
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _order_created_day(doc: Dict[str, Any]) -> str:
+    """订单创建/申报日的上海自然日（YYYY-MM-DD）；无法确定返回空串。
+
+    历史订单落库的是 UTC ISO（+00:00），直接取字符串前 10 位在 00:00~08:00
+    会差一天，导致跨日订单被误判成旧单而放行；这里先统一换算到上海时区
+    再取日期（不带偏移的串按上海本地时间解释）。
+    """
+    from zstock.common.utils.common_utils import to_shanghai_iso
+
+    raw = doc.get("created_at") or doc.get("submitted_at") or doc.get("trade_date") or ""
+    if not raw:
+        return ""
+    day = str(to_shanghai_iso(raw) or "")[:10]
+    return day if _DAY_RE.match(day) else ""
+
+
+def assert_no_active_broker_orders(day: str) -> None:
+    """清空本地订单前，确认券商侧没有当天在途委托，防止重建委托时重复报单。
+
+    先 poll_broker_reports() 把券商回报同步进本地账本，再查非终态委托。
+    fail-closed 闭环：
+    - 桥连不上（_new_executor 抛错）→ 失败；
+    - 桥连上但 query_stock_orders 失败（轮询不抛、只记为 orders_ok=0）→ 失败；
+    - 轮询结果缺 orders_ok 标记（旧实现/测试替身）→ 失败；
+    - 状态为空/未登记的委托 → 按在途保守处理，不当作「已终结」；
+    - 只有「确定从未报单」的本地单才豁免：状态为 created 类本地态、无券商
+      委托号（xt_order_id）、无申报时间（submitted_at），且被显式标记为
+      未报单（qmt_submitted=False 或 source=backfill）。只要留下过券商委托号，
+      即使仍标着未报单/补跑，也一律保守按在途处理。
+    """
+    from ._base import _CANCEL_SETTLED_STATUSES
+
+    async def _check() -> List[str]:
+        executor = _new_executor()
+        report = await executor.poll_broker_reports()
+        if not isinstance(report, dict) or report.get("orders_ok") != 1:
+            raise RuntimeError("券商委托查询失败，无法确认是否仍有在途委托")
+        docs = await executor.query_all_orders()
+        active: List[str] = []
+        for doc in docs or []:
+            if not isinstance(doc, dict):
+                continue
+            st = str(doc.get("status") or "").strip().lower()
+            if st in _CANCEL_SETTLED_STATUSES:
+                continue
+            xt_id = str(doc.get("xt_order_id") or "").strip()
+            submitted_flag = doc.get("qmt_submitted")
+            # 补跑/影子账补生成/仅本地生成：必须「没有任何券商委托号、没有
+            # 申报时间、也没有被标记为已报单」才算确定从未报单；否则标了
+            # backfill/qmt_submitted=False 也可能实际已报出去，保守按在途处理。
+            never_submitted = (
+                not xt_id
+                and not doc.get("submitted_at")
+                and submitted_flag is not True
+                and (submitted_flag is False or doc.get("source") == "backfill")
+            )
+            if never_submitted:
+                continue
+            # 仅本地生成、未拿到券商委托号、也未标记为已申报 → 只算本地单；
+            # 其余非终态单（含未知状态、空状态、无委托号的申报中单）一律保守按在途处理。
+            if st == "created" and not xt_id and submitted_flag is not True:
+                continue
+            if not st or st not in _ACTIVE_BROKER_STATUSES:
+                logger.warning(
+                    "在途校验遇到%s状态 %r（order=%s），按在途保守处理",
+                    "空" if not st else "未登记", st, doc.get("order_id") or "?",
+                )
+            created = _order_created_day(doc)
+            if created and created < day:
+                continue
+            active.append(f"{doc.get('order_id') or '?'}({st or 'unknown'})")
+        return active
+
+    try:
+        active = run_async_with_isolated_db(_check)
+    except Exception as e:
+        raise RuntimeError(
+            f"无法向 QMT 桥核对在途委托（{str(e)[:160]}），"
+            "为防重复报单已拒绝清空本地订单，请先在券商端确认委托状态"
+        ) from e
+    if active:
+        raise RuntimeError(
+            f"券商侧仍有 {len(active)} 笔在途委托（{', '.join(active[:5])}），"
+            "请先在券商端撤单并确认回报后再清空本地订单，避免重新生成时重复报单"
+        )
+
+
 def clear_today_generated_orders(day: Optional[str] = None) -> Dict[str, Any]:
     """清空当天本地已生成的订单记录、调仓回执与当日任务守卫。
 
     只删本地库（zstock_orders / zstock_shadow_receipts）和守卫 JSON；
-    **不会向券商/QMT 撤单**：若已有真实委托在途，须先在券商端撤掉再清。
+    **不会向券商/QMT 撤单**：清空前通过 assert_no_active_broker_orders()
+    校验券商侧无在途委托，否则拒绝清空，避免重建委托造成重复报单。
     """
-    day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    day = str(day or _now().strftime("%Y-%m-%d"))[:10]
     if not _RUN_LOCK.acquire(timeout=10.0):
         raise RuntimeError("盘中任务正在执行，请稍后再试")
     try:
+        # 先加载 .env 再读券商（QMT 桥地址/令牌存放在 .env，与盘中 tick 路径同序）。
         _load_env()
+        assert_no_active_broker_orders(day)
         from web.backend.routers.orders import order_date_clause
         from zstock.data_management.shadow_store import COL_RECEIPTS, get_sync_database
         from zstock.order_management.orders import ORDER_COLLECTION_NAME
@@ -386,7 +486,7 @@ def regenerate_pricing_plan(now: Optional[datetime] = None) -> Dict[str, Any]:
     - 11:30~13:00 午休、15:00 后、09:15 前：交易所不撮合，拒绝生成/报单。
     实际申报仍过 broker 限价风控（跌停不买、涨停不卖）。
     """
-    t = (now or datetime.now()).time()
+    t = (now or _now()).time()
     if time(9, 15) <= t < time(9, 25):
         return {
             "session": "开盘集合竞价",
@@ -437,7 +537,7 @@ async def regenerate_today_orders_async(
     """
     import asyncio
 
-    now = now or datetime.now()
+    now = now or _now()
     # 先判时段与报价方式：休市时段直接拒绝，不进入锁/清守卫/生成订单
     plan = regenerate_pricing_plan(now)
     day = str(day or now.strftime("%Y-%m-%d"))[:10]
@@ -555,7 +655,7 @@ def run(*, now: Optional[datetime] = None,
 
     global _guards, _intraday_book, _intraday_book_day
 
-    day = (now or datetime.now()).strftime("%Y-%m-%d")
+    day = (now or _now()).strftime("%Y-%m-%d")
     if not _RUN_LOCK.acquire(timeout=_RUN_LOCK_TIMEOUT_SECONDS):
         logger.error(
             "盘中任务已有实例在执行，本次%s跳过", "补跑" if skip_qmt_orders else "tick"
@@ -564,6 +664,9 @@ def run(*, now: Optional[datetime] = None,
             "task": "intraday",
             "trade_date": day,
             "status": "skipped",
+            # 锁超时属于本拍未完成（盘中关键窗口可能漏跑），不能让
+            # scheduler_execution_ok 因 skipped 在成功白名单里而记成 ok
+            "ok": False,
             "error": "盘中任务已有实例在执行，本次跳过",
             "qmt_orders_skipped": bool(skip_qmt_orders),
         }
@@ -601,8 +704,22 @@ async def _run_async(*, now: Optional[datetime] = None,
 
     global _intraday_book, _intraday_book_day
 
-    now = now or datetime.now()
+    now = now or _now()
     day = now.strftime("%Y-%m-%d")
+    from zstock.common.utils.common_utils import trading_day_status_async
+
+    # 事件循环里只读内存缓存，不在同步路径触网（akshare 无超时，会把整拍卡在
+    # 竞价窗口）。缓存未预热（独立进程/预热失败）时才退到 worker 线程查一次。
+    status = await trading_day_status_async(day)
+    if status is False:
+        # 法定节假日/周末静默跳过，不读影子账、不轮询券商、不刷错误告警
+        logger.info("盘中任务：%s 非 A 股交易日，跳过本拍", day)
+        return {
+            "task": "intraday", "trade_date": day, "status": "skipped",
+            "message": f"{day} 非 A 股交易日，跳过盘中任务",
+            "sells": 0, "orders_submitted": 0, "actions": [], "orders": [],
+            "qmt_orders_skipped": bool(skip_qmt_orders),
+        }
     result: Dict[str, Any] = {
         "task": "intraday", "trade_date": day, "status": "error",
         "sells": 0, "orders_submitted": 0, "actions": [], "orders": [],
@@ -630,8 +747,8 @@ async def _run_async(*, now: Optional[datetime] = None,
     def _end_step(payload: Any = None) -> None:
         step_end(step_no, log=logger, payload=payload)
 
-    # 15:01 收盘回报核对拍：15:00 收盘集合竞价才撮合的委托（手动报价、14:55
-    # 盘尾避险买入）在 14:55 最后一拍之后才成交。这一拍只推进订单状态机，
+    # 15:01 收盘回报核对拍：15:00 收盘集合竞价才撮合的委托（手动报价、14:55~14:59
+    # 盘尾避险窗口的买入）在 14:59 最后一拍之后才成交。这一拍只推进订单状态机，
     # 不读影子账/持仓/行情、不下单/撤单，也不覆盖当天盘中报告。
     if not skip_qmt_orders and now.time() >= time(15, 1):
         executor = _new_executor()
@@ -921,11 +1038,12 @@ async def _run_async(*, now: Optional[datetime] = None,
                         code, volume, price, action.get("reason"))
         _end_step({"ok": True, "actions": len(actions), "orders_submitted": len(applied)})
 
-        # 14:55 最后一拍：原 14:56 独立盘尾任务已并入本任务。放在当拍风控卖出提交之后，
-        # 才能把刚提交的未成交卖单一并撤销，再用全部可用现金买国债避险。executor 复用
-        # 本拍的（开头已 poll 过回报），不另开 DB 会话、不重复 poll。
+        # 14:55~14:59 盘尾避险窗口：原 14:56 独立盘尾任务已并入本任务。放在当拍风控
+        # 卖出提交之后，才能把刚提交的未成交卖单一并撤销，再用全部可用现金买国债避险。
+        # 窗口内按分钟重试（守卫幂等），14:55 那拍被占名额/错过时 14:56~14:59 仍可补做。
+        # executor 复用本拍的（开头已 poll 过回报），不另开 DB 会话、不重复 poll。
         if not skip_qmt_orders and should_run_tail_hedge(now, done_day=_guards.tail_hedge_day):
-            _begin_step("14:55 盘尾避险（并入盘中最后一拍）")
+            _begin_step("14:55 盘尾避险（并入盘中窗口拍）")
             tail_result = await run_tail_hedge_async(executor, now=now, poll_reports=False)
             result["tail_hedge"] = tail_result
             tstatus = tail_result.get("status")

@@ -46,6 +46,17 @@ DEFAULT_RANGE = "3m"
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TRADING_DAYS_PER_YEAR = 252
+# 订单分批读取护栏：键集分页，避免 find({}) 一次性把整表载入内存
+_ORDER_BATCH_SIZE = 500
+_MAX_ORDER_SCAN = 100_000
+
+
+class OrderScanTruncated(RuntimeError):
+    """成交订单数超过安全扫描上限。
+
+    截断后的账单会让成本法净值算错（首笔成交/本金/持仓全部失真），所以这里
+    显式失败，绝不静默返回一条残缺的收益曲线。
+    """
 
 
 def shanghai_today() -> str:
@@ -97,6 +108,51 @@ def _fill_day(fill: Dict[str, Any], doc: Dict[str, Any]) -> str:
     return ""
 
 
+async def _iter_order_batches(
+    col: Any,
+    batch_size: int = _ORDER_BATCH_SIZE,
+    max_scan: int = _MAX_ORDER_SCAN,
+) -> Iterable[Dict[str, Any]]:
+    """按 ``_id`` 键集分批读取订单，替代 ``find({})`` 一次性拉全表。
+
+    历史订单的日期字段不统一（trade_date / created_at / order_id 前缀 /
+    fills[].trade_time），无法安全地把日期条件下推给 Mongo 而不漏数据；
+    因此用 ``_id`` 键集分页：每批最多 batch_size 条，内存占用恒定，
+    且不像 skip 深分页那样随偏移增大变慢。
+
+    超过 max_scan 时抛 ``OrderScanTruncated`` 而不是悄悄截断：被截断的账本
+    会让成本法净值整体算错（首笔成交日、本金、持仓都会失真），宁可让调用方
+    显式失败/提示，也不能给用户一条静默少数据的曲线。
+    """
+    last_id: Any = None
+    scanned = 0
+    while scanned < max_scan:
+        take = min(batch_size, max_scan - scanned)
+        q: Dict[str, Any] = {"_id": {"$gt": last_id}} if last_id is not None else {}
+        batch: List[Dict[str, Any]] = []
+        async for doc in col.find(q).sort("_id", 1).limit(take):
+            batch.append(doc)
+        if not batch:
+            return
+        for doc in batch:
+            yield doc
+        scanned += len(batch)
+        if len(batch) < take:
+            return
+        new_last = batch[-1].get("_id")
+        if new_last is None or new_last == last_id:
+            # 无 _id 或游标无法推进时结束，避免重复读同一批
+            return
+        last_id = new_last
+    # 到达上限：再探一条确认集合里是否真的还有更旧的订单（恰好等于上限时不误报）
+    probe_q: Dict[str, Any] = {"_id": {"$gt": last_id}} if last_id is not None else {}
+    async for _extra in col.find(probe_q).sort("_id", 1).limit(1):
+        raise OrderScanTruncated(
+            f"成交订单超过安全扫描上限 {max_scan} 条，已中止合成收益曲线"
+            "（避免用被截断的账本算出错误净值）"
+        )
+
+
 async def load_filled_orders(
     db: Any,
     end: str,
@@ -107,15 +163,15 @@ async def load_filled_orders(
     只纳入真实成交：fills 明细里 filled_volume>0 的每一笔，或没有 fills 但顶层
     filled_volume>0 的一笔（用顶层 filled_price）。未成交/撤单/拒单（filled_volume=0
     且无 fills）一律跳过。未来日期（> today）的成交不参与。日期字段不统一，
-    在 Python 端归一，查询不坐下推条件以兼容历史文档。
+    在 Python 端归一，按 _id 键集分批读取（``_iter_order_batches``）以兼容历史文档
+    同时避免全表一次性载入。
 
     db 是 motor 异步库（生产）或测试 FakeDB，cursor 统一用 ``async for`` 遍历。
     """
     day_limit = (today or end)[:10]
     out: List[Dict[str, Any]] = []
     try:
-        cursor = db[COL_ORDERS].find({})
-        async for doc in cursor:
+        async for doc in _iter_order_batches(db[COL_ORDERS]):
             code = normalize_weight_code(
                 doc.get("stock_code") or doc.get("code") or doc.get("broker_code")
             )
@@ -146,6 +202,9 @@ async def load_filled_orders(
             for rec in used:
                 if rec["day"] and rec["day"] <= day_limit:
                     out.append(rec)
+    except OrderScanTruncated:
+        # 订单量超上限：必须让调用方看到，不能伪装成「无成交」或残缺账单
+        raise
     except Exception as e:
         logger.error("成交订单读取失败: %s", e)
         return []
@@ -570,7 +629,15 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
     end = today
 
     # 先读实际成交流水（不按 start 截断，先拿到首笔成交日再定区间起点）
-    fills = await load_filled_orders(db, end, today=today)
+    try:
+        fills = await load_filled_orders(db, end, today=today)
+    except OrderScanTruncated as e:
+        logger.error("收益曲线合成中止：%s", e)
+        return {
+            "available": False, "range": key, "start": None, "end": today,
+            "error": str(e), "series": [], "actual_points": [],
+            "metrics": {"trading_days": 0},
+        }
     if not fills:
         return {
             "available": False, "range": key, "start": None, "end": today,

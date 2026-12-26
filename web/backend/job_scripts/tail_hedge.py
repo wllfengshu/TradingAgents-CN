@@ -2,9 +2,9 @@
 
 买单同样走 submit_order，跌停不买由执行层统一拦截。
 
-生产链路：已并入 ``intraday_0930`` 的 14:55 最后一拍（原 14:56 独立任务不再是
+生产链路：已并入 ``intraday_0930`` 的 14:55~14:59 盘尾避险窗口拍（原 14:56 独立任务不再是
 常驻调度），每天至多成功/正常跳过收口一次，见 ``should_run_tail_hedge`` 的
-done_day 守卫。本模块只提供纯 async 执行体，executor 由调用方传入——盘中任务
+done_day 守卫；error 时窗口内下一分钟拍重试。本模块只提供纯 async 执行体，executor 由调用方传入——盘中任务
 自己已经 poll 过券商回报并跑完当拍风控，这里不要再 poll、不要再开独立 DB 会话。
 手工调试入口在 ``tail_1456.py``。
 """
@@ -16,6 +16,7 @@ from datetime import datetime, time as time_obj
 from typing import Any, Dict, List, Optional
 
 from ._base import (
+    _now,
     _rows_from_docs,
     classify_submit,
     gate_cancels_before_next_action,
@@ -27,12 +28,12 @@ logger = logging.getLogger(__name__)
 
 
 def should_run_tail_hedge(now: datetime, *, done_day: str) -> bool:
-    """当天盘中最后一拍（14:55）且尚未跑过盘尾避险。
+    """当天盘尾避险窗口（14:55~15:00）内且尚未跑过盘尾避险。
 
-    盘中任务最后一拍是 14:55；给出 14:55~15:00 窗口是为了容忍调度延迟
-    （poll_seconds）与手动「立即跑」，同时避免收盘后误触发真实下单。
-    done_day 由调用方在成功 / no_orders 正常收口后写入；error 时不收口，
-    窗口内下拍仍可重试（但 14:55 已是盘中最后一拍，实际当日无下拍）。
+    盘中任务在 14:55~14:59 每分钟有一拍（调度按分钟轮询），窗口留到 15:00 前
+    是为了容忍调度延迟（poll_seconds）与手动「立即跑」，同时避免收盘后误触发
+    真实下单。done_day 由调用方在成功 / no_orders 正常收口后写入；error 时不
+    收口，窗口内 14:56~14:59 的下一拍继续重试（撤单/买国债都幂等）。
     """
     day = now.strftime("%Y-%m-%d")
     if done_day == day:
@@ -131,7 +132,7 @@ async def run_tail_hedge_async(
     from zstock.common.entity.order_entity import Order
     from zstock.common.utils.common_utils import buy_shares, normalize_code
 
-    now = now or datetime.now()
+    now = now or _now()
     day = now.strftime("%Y-%m-%d")
     result: Dict[str, Any] = {
         "task": "tail", "trade_date": day, "status": "error",

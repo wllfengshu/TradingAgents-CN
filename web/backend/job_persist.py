@@ -91,7 +91,7 @@ async def upsert_job(job: Any) -> None:
 async def prune_scheduled_jobs(kind: str, keep: int, *, scan_limit: int = 500) -> List[str]:
     """同一 kind 的定时执行记录只保留最近 ``keep`` 条，返回被删除的 job id。
 
-    盘中任务 09:30~14:55 每分钟一拍，一天 200+ 条；若不裁剪，页面「异步任务」
+    盘中任务 09:15~14:59 每分钟一拍，一天 200+ 条；若不裁剪，页面「异步任务」
     列表（默认取最近 N 条）会被心跳淹没，8:00/9:15 这种定点任务的记录反而
     看不见——正是「任务怎么没运行」错觉的成因。只裁 ``params.trigger ==
     "scheduled"`` 的记录，「立即跑」和其他异步任务不受影响。
