@@ -139,7 +139,7 @@ async def test_session_sells_on_profit_giveback_and_buys_back_at_close(
         if now == datetime(2024, 1, 2, 10, 0):
             return {code: px * 1.08}
         if now == datetime(2024, 1, 2, 10, 5):
-            return {code: px * 1.03}
+            return {code: px * 1.02}
         return {code: px}
 
     out = await OrderSessionRunner(pipe).run(

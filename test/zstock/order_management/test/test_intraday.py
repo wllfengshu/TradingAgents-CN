@@ -27,12 +27,13 @@ def test_classify_profit_sell_scenario_bands():
 
 def test_profit_protection_sells_all_after_giveback():
     """2026-12-08 起日内只保留浮盈保护：先涨够激活线（不卖），再从峰值回撤够
-    给回线才卖。000001 成本 10.0，默认阈值激活 5%/给回 4%。"""
+    给回线才卖。2026-12-26 起默认阈值激活 5%/给回 5%。000001 成本 10.0，
+    先涨到 10.6 武装，再回撤到 10.05（给回 5.19%）触发。"""
     book = _book()
     first = book.on_prices(datetime(2026, 11, 20, 10, 0), {"000001": 10.6})
     assert first == []
     assert book.lots["000001"].profit_on
-    second = book.on_prices(datetime(2026, 11, 20, 10, 5), {"000001": 10.15})
+    second = book.on_prices(datetime(2026, 11, 20, 10, 5), {"000001": 10.05})
     assert len(second) == 1
     assert second[0]["action"] == "sell"
     assert second[0]["code"] == "000001"
@@ -54,7 +55,7 @@ def test_t1_locked_shares_are_not_sold():
     book = _book()
     book.on_prices(datetime(2026, 11, 20, 10, 0), {"000001": 10.6})
     book.lots["000001"].can_use = 0
-    actions = book.on_prices(datetime(2026, 11, 20, 10, 5), {"000001": 10.15})
+    actions = book.on_prices(datetime(2026, 11, 20, 10, 5), {"000001": 10.05})
     assert actions == []
 
 
@@ -73,17 +74,17 @@ def test_industry_and_bond_use_their_own_rows():
     assert actions[0]["reason"] == "盈利回撤"
 
 
-def test_bond_profit_protection_is_tighter_than_stock():
-    """511260 激活线 1.5%，比股票默认激活线 5% 低得多：同样涨 2%，国债已经武装
-    浮盈保护，股票还没到激活线。"""
+def test_bond_is_excluded_from_profit_protection():
+    """2026-12-26 起国债四只 enabled=false，不参与浮盈保护：511260 涨 2% 不武装，
+    之后回撤 3% 也不卖；同价股票同样在 5% 阈值下不武装。"""
     book = _book()
+    assert risk_row_for("511260", book.rows).enabled is False
+    assert risk_row_for("000001", book.rows).enabled is True
     book.on_prices(datetime(2026, 11, 20, 10, 0), {"511260": 102.0, "000001": 10.2})
-    assert book.lots["511260"].profit_on
+    assert not book.lots["511260"].profit_on
     assert not book.lots["000001"].profit_on
     actions = book.on_prices(datetime(2026, 11, 20, 10, 5), {"511260": 99.9, "000001": 10.1})
-    codes_sold = {a["code"] for a in actions}
-    assert "511260" in codes_sold
-    assert "000001" not in codes_sold
+    assert [a["code"] for a in actions] == []
 
 
 def test_close_buys_back_only_names_the_strategy_wanted():
@@ -96,7 +97,7 @@ def test_close_buys_back_only_names_the_strategy_wanted():
     book.lots["511260"].profit_peak = 103.0
     book.on_prices(
         datetime(2026, 11, 20, 10, 0),
-        {"000001": 10.5, "511260": 100.8},
+        {"000001": 10.4, "511260": 100.8},
     )
     actions = book.tick(
         datetime(2026, 11, 20, 14, 50),
@@ -156,5 +157,5 @@ def test_same_five_minute_slot_does_not_sell_twice():
     book.lots["000001"].profit_on = True
     book.lots["000001"].profit_peak = 11.0
     now = datetime(2026, 11, 20, 10, 1)
-    assert book.on_prices(now, {"000001": 10.5})
-    assert book.on_prices(datetime(2026, 11, 20, 10, 3), {"000001": 10.5}) == []
+    assert book.on_prices(now, {"000001": 10.4})
+    assert book.on_prices(datetime(2026, 11, 20, 10, 3), {"000001": 10.4}) == []

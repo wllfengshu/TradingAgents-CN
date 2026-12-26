@@ -15,6 +15,9 @@ intraday_backtest / intraday_grid）都复用这套类。
 
 T+1 当天买入的份额卖不掉，也不记回补。T+0 当天买入的可以卖。
 行业 ETF、国债、黄金按代码各有一行。表里没有的代码用股票默认值。
+行内 `enabled`（默认 true）为 false 时代码完全跳过浮盈保护（2026-12-26 起国债
+四只 511260/511010/511090/511520 置 enabled=false：国债是低波底仓，日内这点
+小浮盈回撤卖出再买回只有来回成本，设计上不需要日内保护）。
 
 2026-12-08 之前这里还有"持仓回撤"（比峰值跌 position_dd 就卖）和"日内回撤"
 （比今天开盘跌 intraday_dd 就卖）两个无差别止损，用 intraday_backtest.py 实测
@@ -63,12 +66,19 @@ class RiskRow:
     profit_dd: float
     limit_pct: float
     code: str = ""
+    enabled: bool = True
 
 
 @dataclass
 class RiskTable:
     default: RiskRow
     codes: Dict[str, RiskRow]
+
+
+def _as_enabled(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
 
 
 def _row_from(item: dict, code: str = "") -> RiskRow:
@@ -79,6 +89,7 @@ def _row_from(item: dict, code: str = "") -> RiskRow:
         profit_dd=float(item["profit_dd"]),
         limit_pct=float(item["limit_pct"]),
         code=normalize_code(code) if code else "",
+        enabled=_as_enabled(item.get("enabled", True)),
     )
 
 
@@ -250,6 +261,8 @@ class IntradayBook:
                 continue
             px = float(px)
             row = risk_row_for(code, self.rows)
+            if not row.enabled:
+                continue
             was_on = lot.profit_on
             peak_before = float(lot.profit_peak or 0.0)
             reason = self._exit_reason(lot, px, row)
@@ -422,6 +435,8 @@ class IntradayBook:
         它们在震荡里反复触发、尾盘又买回来，买回价平均比卖出价还贵，纯粹是来回
         交手续费，没有保护作用，所以整个删掉，只留这里的浮盈保护。
         """
+        if not getattr(row, "enabled", True):
+            return None
         if lot.cost <= 0 or lot.volume <= 0:
             return None
         pnl_pct = (price - lot.cost) / lot.cost

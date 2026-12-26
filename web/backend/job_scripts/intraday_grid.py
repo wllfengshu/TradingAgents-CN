@@ -55,6 +55,7 @@ _BOND_NAMES = {
 }
 
 # 国债、黄金固定用 strategy_params.json 里已经定下的值，不扫。
+# 2026-12-26 起国债不参与浮盈保护（enabled=False），网格也按同样口径关掉。
 _BOND_FIXED = {"profit_activate_pct": 0.015, "profit_dd": 0.02}
 _GOLD_FIXED = {"profit_activate_pct": 0.03, "profit_dd": 0.03}
 
@@ -71,7 +72,7 @@ _FIELDS = [
 ]
 
 
-def _row(name: str, settle: str, activate: float, pdd: float, code: str = "") -> RiskRow:
+def _row(name: str, settle: str, activate: float, pdd: float, code: str = "", enabled: bool = True) -> RiskRow:
     return RiskRow(
         name=name,
         settle=settle,
@@ -79,6 +80,7 @@ def _row(name: str, settle: str, activate: float, pdd: float, code: str = "") ->
         profit_dd=float(pdd),
         limit_pct=0.10,
         code=code,
+        enabled=enabled,
     )
 
 
@@ -87,7 +89,7 @@ def make_table(activate: float, pdd: float) -> RiskTable:
     for code in INDUSTRY_ETFS:
         codes[code] = _row(_ETF_NAMES.get(code, code), "T1", activate, pdd, code)
     for code, name in _BOND_NAMES.items():
-        codes[code] = _row(name, "T0", _BOND_FIXED["profit_activate_pct"], _BOND_FIXED["profit_dd"], code)
+        codes[code] = _row(name, "T0", _BOND_FIXED["profit_activate_pct"], _BOND_FIXED["profit_dd"], code, enabled=False)
     codes[GOLD] = _row("黄金", "T0", _GOLD_FIXED["profit_activate_pct"], _GOLD_FIXED["profit_dd"], GOLD)
     return RiskTable(default=_row("股票", "T1", activate, pdd), codes=codes)
 
