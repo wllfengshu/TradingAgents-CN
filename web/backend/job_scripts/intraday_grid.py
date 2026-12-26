@@ -3,7 +3,7 @@
 2026-12-08 起日内规则只剩浮盈保护（删掉了"持仓回撤"/"日内回撤"两个无差别止损，
 intraday_backtest.py 的 A/B 证明它们净拖累收益、不防回撤）。这里只扫两个参数：
 股票/行业 ETF 的 profit_activate_pct（浮盈多少开始武装）和 profit_dd（武装后
-从峰值回撤多少就卖）。国债、黄金固定用 strategy_params.json 里的值，不扫。
+从峰值回撤多少就卖）。国债、黄金固定用 web/backend/config/intraday_risk.json 里的值，不扫。
 
 结果写到项目根 output/intraday_grid/。每组跑完就追加 results.csv。
 这是样本内搜索，不能把夏普最高的一行直接当成参数。
@@ -54,7 +54,7 @@ _BOND_NAMES = {
     POLICY: "政金债",
 }
 
-# 国债、黄金固定用 strategy_params.json 里已经定下的值，不扫。
+# 国债、黄金固定用 web/backend/config/intraday_risk.json 里已经定下的值，不扫。
 # 2026-12-26 起国债不参与浮盈保护（enabled=False），网格也按同样口径关掉。
 _BOND_FIXED = {"profit_activate_pct": 0.015, "profit_dd": 0.02}
 _GOLD_FIXED = {"profit_activate_pct": 0.03, "profit_dd": 0.03}

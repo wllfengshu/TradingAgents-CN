@@ -189,8 +189,6 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "bond_fallback": str(br.get("bond_fallback") or "511010"),
         "bond30_code": str(br.get("bond30_code") or "511090"),
         "gold_code": str(br.get("gold_code") or "518880"),
-        "bank_code": str(br.get("bank_code") or "512800"),
-        "policy_code": str(br.get("policy_code") or "511520"),
         "index_code": str(br.get("index_code") or "399300"),
         "industry_etfs": tuple(str(x) for x in industry),
         "mom_window": int(br.get("mom_window", 20)),
@@ -387,13 +385,6 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
                 )
             ),
             "fill_open_slots": bool(tov.get("fill_open_slots", False)),
-            "fee_free_codes": tuple(
-                str(c)
-                for c in (
-                    tov.get("fee_free_codes")
-                    or ["511260", "511010", "511090", "511520", "518880"]
-                )
-            ),
         },
         "exit_rules": {
             "hard_stop_loss_pct": float(exit_rules.get("hard_stop_loss_pct", -0.08)),
@@ -413,7 +404,6 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
         "market_factors": _copy_section(params, "market_factors"),
         "adaptive_rebalance": _copy_section(params, "adaptive_rebalance"),
         "book_regime": _copy_section(params, "book_regime"),
-        "intraday_risk": _copy_section(params, "intraday_risk"),
     }
 
 

@@ -37,9 +37,11 @@ T+1 当天买入的份额卖不掉，也不记回补。T+0 当天买入的可以
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, time as time_obj
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -47,8 +49,11 @@ logger = logging.getLogger(__name__)
 # 日志前缀，便于在 trading_intraday 里 rg INTRADAY_PROFIT 做统计
 _INTRADAY_PROFIT_LOG_TAG = "INTRADAY_PROFIT"
 
-from zstock.common.config.strategy_config import load_strategy_params
 from zstock.common.utils.common_utils import normalize_code
+
+# 2026-12-26（1.38.7）：浮盈保护参数属于 web 层日内风控，配置从 zstock 的
+# strategy_params.json 迁到这里，zstock 策略配置不再含任何日内参数。
+_RISK_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "intraday_risk.json"
 
 _OPEN = time_obj(9, 30)
 _LUNCH_START = time_obj(11, 30)
@@ -94,8 +99,16 @@ def _row_from(item: dict, code: str = "") -> RiskRow:
 
 
 def load_risk_table(params: Optional[dict] = None) -> RiskTable:
-    src = params if params is not None else load_strategy_params()
-    block = (src or {}).get("intraday_risk") or {}
+    """读取 web 层自己的浮盈保护表（web/backend/config/intraday_risk.json）。
+
+    params 显式传入时用于测试注入：兼容直接传 {"default":..., "codes":...}，
+    也兼容旧格式（整份含 "intraday_risk" 段的 dict）。
+    """
+    if params is None:
+        with open(_RISK_CONFIG_PATH, "r", encoding="utf-8") as f:
+            block = json.load(f) or {}
+    else:
+        block = (params or {}).get("intraday_risk") or params or {}
     default_raw = block.get("default")
     if not default_raw:
         raise KeyError("intraday_risk 缺少股票默认值 default")

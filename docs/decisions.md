@@ -1680,3 +1680,53 @@ D1 相对 r1 的分腿差（切片）：2024 股票 +0.02 / ETF +2.02 / 低波 -
 - 验证：JSON 合法且读回正确（股票 0.05/0.05；ETF 10 只 0.04/0.04 enabled=true；国债 4 只 enabled=false；黄金 0.03/0.03）；两文件 py_compile 通过；合成冒烟（成本 10.0 股→10.5 武装、9.97 卖；512880 1.04 武装、0.99 卖；511260 +2% 不武装、-1% 不卖；518880 3.10 武装、2.94 卖）。同步更新了依赖旧阈值的 4 个测试文件价格/用例（test_intraday.py、test_intraday_sim.py、test_order_session.py；test_intraday_backtest_sim_grid.py 无需改）；按用户纪律未跑 UT。
 - 回滚：股票 `default.profit_dd` 改回 0.04；国债四只去掉 `"enabled": false`（或设 true）即回 1.38.5 行为；`intraday_book.enabled` 缺省 true 兼容旧配置。
 - 风险提示：这是明知回测变差约 7pp 仍按用户偏好（统一 5%/5%）执行的改动；其余策略（日线 1.38.5→1.38.6 除版本号/description/intraday_risk 外无变化）不受影响。
+
+---
+
+### 2026-12-26 1.38.7：按用户要求清理策略参数（死键 / 关闭段 / 免佣键 / 日内段迁 web）
+- 起因：用户要求列全部参数、删掉无用和有风险的——点名 `industry_min_hold_days`（ETF 最短持有天数）拍脑袋、`turnover_control.fee_free_codes`（免佣名单）不该出现在股票策略配置里（“策略是独立的，不应该考虑策略外的事情”）、`intraday_risk`（盘中浮盈保护）属 web 层日内逻辑不该在 zstock（“web 层里的 job 会控制日内”）。
+- 删除 / 迁出（均为零读取、关闭或默认段，删除不改数字）：
+  - `book_regime`：`bank_code`、`policy_code`（只被拷进 runtime 字典、无任何消费者）；`industry_exit_below_ma20`、`industry_exit_below_ma20_confirm_days`、`industry_cluster_cap_enabled`、`industry_cluster_max_per_group`、`industry_etf_clusters`（关闭）、`rebalance_every_days`（自适应段关闭时无意义）。
+  - `volatility_brake`：`_legacy_start_percentile`、`_legacy_max_percentile`。
+  - 整段：`adaptive_rebalance`（enabled=false，恒等 `backtest.rebalance_freq`）、`factor_decay`（enabled=false）。
+  - `turnover_control.fee_free_codes`：策略配置不再暴露免佣名单（不可调）。
+  - `market_factors.trend_release`：three_color 下无消费者。**保留** `confirm_days=1`（`pipeline.py` 仍用 `confirm_days*4` 算 M1 文档回读窗口）；`min_hold_days=0` / `fill_open_slots=false` 是“值为关”的键，保留。
+  - 整段 `intraday_risk` 迁出 zstock → 新文件 `web/backend/config/intraday_risk.json`（version 1.38.7，内容与 1.38.6 原段逐项一致：default 股票 5%/5%，10 只行业 ETF 4%/4%，黄金 518880 3%/3%，国债 4 只 enabled=false）。`web/backend/job_scripts/intraday_book.py::load_risk_table(params=None)` 读该文件（显式传 `params` 时兼容旧 `{"intraday_risk": {...}}` 与 `{"default","codes"}` 两种格式）；`intraday_grid.py` 注释同步。
+- 免佣的经过与最终契约：第一版把 `TurnoverController` / `backtester.py::_apply_hard_stops` 的免佣分支也一并删了 → 2024–2026 年化 23.45%→21.07%、成本 11.40%→16.96%（毛利 1.046151 不变，差额全是费用）。用户指出“债券和黄金是免手续费的”，随后明确“免佣名单没啥问题，是他不应该在股票策略”。**修复：免佣是账务事实，改为固定常量** `zstock/common/book_codes.py::FEE_FREE_CODES = {511260, 511010, 511090, 511520, 518880}`，`TurnoverController.is_fee_free()` 直接引用；`pipeline.py` 不再传 `fee_free_codes`、不再支持动态覆盖；`backtester._apply_hard_stops` 恢复 `tc.is_fee_free(code)` 免佣分支；`test_turnover_controller.py` 恢复原两免佣断言。
+- 代码：`zstock/common/config/strategy_params.json`（version 1.38.7 + 清理与注释）、`strategy_config.py`（`get_book_regime_config` 删 bank/policy 两行；`build_runtime_config` 删 `fee_free_codes` 派生与 `intraday_risk` 拷贝）、`pipeline.py`、`turnover_controller.py`、`backtester.py`、`book_codes.py`、`web/backend/job_scripts/{intraday_book.py,intraday_grid.py}`、新增 `web/backend/config/intraday_risk.json`；测试同步 `test_turnover_controller.py`、`test_adaptive_rebalance.py`（改断言生产配置不含这些键、用本地 cfg 测函数）、`test_industry_budget_decoupled.py`（黄灯 ETF 期望 0.4 / 低波 0.6，1.38.5 k1 遗留）。
+- 验证：受影响模块 UT 72 passed / 2 skipped；JSON 合法、py_compile 通过。全量 UT 有一次在并发高负载下 `test/web/test/test_trading_isolation_fixes.py::test_warm_trading_calendar_paths` 偶发失败，单独与整文件复跑均通过（待空闲时全量复跑确认）。
+- 回测一致性验证（1.38.7 与 1.38.6 逐位一致 → 只删配置无副作用）：
+  | 口径 | 年化 | 累计 | MDD | 夏普 | 成本占收益比 |
+  |---|---|---|---|---|---|
+  | 2024-01-02~2026-12-22 | 23.4523% | 82.5688% | -11.7284% | 1.5019 | 11.3983%（gross 1.046151 一致） |
+  | 2020-01-02~2026-12-22 | 12.7097% | 123.0848% | -18.4422% | 0.9758 | 23.5216%（gross 1.822548 一致） |
+  - 逐年独立（每年净值 1.0 重置）：2020 +30.36%/-13.62%；2021 -2.01%/-9.99%；2022 -2.93%/-7.01%；2023 -3.28%/-9.78%；2024 +16.52%/-11.73%；2025 +25.28%/-6.83%；2026 +25.70%/-7.74%（不完整年 235 日）。
+  - 滚动 1 年（2020–2026 连续曲线每 20 交易日起切 250 日，共 72 窗口）：平均 13.07%、中位数 6.10%、最差 -8.60%、最好 67.22%、正收益占比 63.9%、年化≥10% 占比 41.7%、窗口 MDD 中位 -9.37%/最差 -13.62%、100% 窗口回撤浅于 -20%、夏普中位 0.552。
+- 回滚：按 1.38.6 恢复上述文件并删除 `web/backend/config/intraday_risk.json`（回到 `intraday_risk` 在 `strategy_params.json`、`fee_free_codes` 为配置键的状态）。
+
+### 2026-12-26 1.38.8：P0 待验证参数 11 组单变量回测；波动率刹车分位阈值 0.5/0.7→0.4/0.6（采纳），其余 10 组不采纳
+- 背景与来源核查：用户问“P0 里因子权重是之前网格搜索出来的，还要不要测？”——核实：`grid_search_real.py` 搜索空间只含 `final_score.weights`（sector/dragon/coop 残差）等，**不含** `active_factors` 逐因子权重；`active_factors.dragon` 的 0.5556/0.4444 是 2026-12-08 commit `b661de34` 删除 `f42_drawdown_resilience` 后把原手设 0.25:0.20 除以 0.45 归一化的结果；`active_factors.sector` 5 权重无任何来源记录（手设，动量组 f21+f28=0.50 / 拥挤风险组 f30+f23+f24=0.50）。
+- 纪律（事先定好，用户强调“要高原不要孤峰、注意过拟合”）：只跑 P0 共 11 组单变量；2024-01-02~2026-12-22、1.38.7 + 单点覆盖（`_run_one`，不写生产配置）；筛选线 年化 ≥ +0.5pp 或（年化持平）MDD 改善 ≥ 0.5pp 且夏普/Calmar 不降；不因“11 组里最好看”而采纳；过关者必须二轮（更靠里的邻域判平台 + 2020–2026 连续 + 逐年独立 + 滚动 1 年）。产出 `output/p0_exp_2024_2026/`、`output/p0_round2/`。
+- 结果（2024–2026，基线 23.45% / MDD -11.73% / 夏普 1.502 / Calmar 2.000 / 成本 11.40%）：
+  | 实验 | 年化 | Δ年化 | MDD | 夏普 | Calmar | 成本 | 判定 |
+  |---|---|---|---|---|---|---|---|
+  | p0_d2 刹车分位 0.4/0.6 | 24.55% | +1.09 | -11.30% | 1.655 | 2.17 | 10.52% | **采纳（1.38.8）** |
+  | p0_e3 min_hold 2→3 | 24.48% | +1.03 | -11.94% | 1.597 | 2.05 | 11.27% | 不采纳（噪声） |
+  | p0_d3 刹车系数 1.0/0.9/0.7 | 23.93% | +0.48 | -11.64% | 1.434 | 2.06 | 12.66% | 不采纳（夏普降、成本升） |
+  | p0_e1 min_hold 2→0 | 23.85% | +0.40 | -12.22% | 1.532 | 1.95 | 12.03% | 不采纳 |
+  | p0_a2 final_score 0.45/0.30/0.25 | 23.71% | +0.26 | -11.73% | 1.506 | 2.02 | 11.35% | 不采纳（噪声） |
+  | p0_d1 刹车分位 0.6/0.8 | 23.51% | +0.06 | -11.13% | 1.459 | 2.11 | 12.04% | 不采纳 |
+  | p0_b1 dragon 0.5/0.5 等权 | 23.17% | -0.29 | -10.12% | 1.517 | 2.29 | 11.40% | 进二轮 → 否决 |
+  | p0_e2 min_hold 2→1 | 23.15% | -0.30 | -12.40% | 1.489 | 1.87 | 11.74% | 不采纳 |
+  | p0_c1 sector 组内等权 | 21.83% | -1.62 | -12.43% | 1.394 | 1.76 | 11.97% | 不采纳 |
+  | p0_a1 final_score 0.35/0.35/0.30 | 20.24% | -3.21 | -12.43% | 1.316 | 1.63 | 11.33% | 不采纳 |
+  | p0_c2 sector 全等权 0.2×5 | 17.16% | -6.29 | -13.19% | 1.149 | 1.30 | 11.41% | 不采纳 |
+- 解读：① `final_score.weights`：左降 5pp 即 -3.21pp、右升 5pp 仅 +0.26pp（MDD 不变）→ 基线在平台偏左边缘（右侧平地、左侧陡坡），不改；② `sector` 5 权重：等权化越彻底跌越多（-1.62 → -6.29pp）且 MDD 同向恶化 → 权重承载真信息，原值不动；③ `industry_min_hold_days` 0/1/2/3 = 23.85/23.15/23.45/24.48 之字形无单调、三个改动的 MDD 均更差 → 噪声主导，维持 2；④ 波动率刹车：0.5/0.7 与 0.6/0.8 同在 23.5 台阶，0.4/0.6=24.55 与靠里的 0.35/0.55=24.54 同值（d5），再往里 0.3/0.5 崩到 20.91（d4）→ 内点平台（宽约 0.35~0.40，两侧有台阶/陡崖），非孤峰；⑤ `dragon` 等权初看 MDD -1.61pp，但二轮 2020–2026 连续 11.75% vs 12.71%、夏普 0.918 vs 0.976，逐年 2020 19.63% vs 30.36%（-10.73pp）、2026 -3.91pp → 否决（因子权重微小改动经离散选股放大为路径噪声，“等权简化”不成立）。
+- 采纳 d2（`p0r2_d2_vb_cut40_60`）的二轮证据：
+  - 2024–2026：年化 24.55%（+1.09pp）、MDD -11.30% vs -11.73%、夏普 1.655 vs 1.502、Calmar 2.17 vs 2.00、成本 10.52% vs 11.40%。
+  - 2020–2026 连续：年化 13.22% vs 12.71%、累计 129.90% vs 123.08%、MDD -16.12% vs -18.44%、夏普 1.069 vs 0.976、Calmar 0.820 vs 0.689、成本 21.80% vs 23.52%。
+  - 逐年独立 Δ 年化：2020 -1.02、2021 +0.24、2022 +1.27、2023 +0.97、2024 +2.37、2025 -0.68、2026 -1.26（4 改善 3 小幅回吐；样本外 2020–2023 四年合计 +1.46pp、3/4 年改善，三个负年份亏损均收窄）。
+  - 滚动 1 年（72 窗口）：平均 13.57% vs 13.07%、中位 7.92% vs 6.10%、正收益 65.3% vs 63.9%、≥10% 45.8% vs 41.7%、最差 -7.91% vs -8.60%、窗口 MDD 中位 -9.12% vs -9.37% / 最差 -11.35% vs -13.62%、夏普中位 0.734 vs 0.552、100% 窗口回撤浅于 -20%。
+- 改动：`strategy_params.json` version **1.38.8**，`book_regime.volatility_brake.regime_low_max` 0.5→0.4、`regime_high_min` 0.7→0.6（其余不变：三档系数 1.0/0.8/0.5、`confirm_days=5`、`vol_window=20`、`lookback_days=252`）；`description` 与 `volatility_brake._comment` 同步记录证据。只改配置无代码改动。
+- 回滚：两个阈值改回 0.5 / 0.7、version 改回 1.38.7 即完全回到 1.38.7 行为（1.38.7 的清理与免佣常量不受影响）。
+- 保留风险：d2 增益集中在 2021–2024，2025/2026 各小幅回吐；平台仅两个相邻评估点（0.35/0.55、0.40/0.60），0.30/0.50 为陡崖；若用户更保守，可仅回滚这两个阈值。

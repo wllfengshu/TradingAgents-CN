@@ -238,7 +238,6 @@ class StrategyPipeline(SignalFunnelMixin):
                 stamp_tax=float(tov.get("stamp_tax", 0.0005)),
                 slippage_bps_per_side=float(tov.get("slippage_bps_per_side", 0.0)),
                 fill_open_slots=bool(tov.get("fill_open_slots", False)),
-                fee_free_codes=tov.get("fee_free_codes"),
             )
         self._turnover_controller = turnover_controller
         self._pipeline_result: Dict[str, Any] = {}
@@ -283,11 +282,6 @@ class StrategyPipeline(SignalFunnelMixin):
             if "slippage_bps_per_side" in tov:
                 tc.slippage_bps_per_side = float(tov["slippage_bps_per_side"])
                 tc.slippage_rate = tc.slippage_bps_per_side / 10000.0
-            if "fee_free_codes" in tov:
-                tc.fee_free_codes = {
-                    str(c).zfill(6) if str(c).isdigit() else str(c)
-                    for c in (tov.get("fee_free_codes") or [])
-                }
             if "min_hold_days" in tov:
                 try:
                     tc.min_hold_days = max(0, int(tov["min_hold_days"] or 0))

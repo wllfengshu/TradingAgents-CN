@@ -125,6 +125,7 @@ async def test_industry_room_no_longer_widens_when_stock_sleeve_is_empty():
     low_vol_weight = float(
         holdings.loc[holdings["code"].astype(str) == "511260", "weight"].sum()
     )
-    # 无空仓放大旁路：ETF 按统一公式分得 0.8，剩余 0.2 自然落给低波
-    assert etf_weight == pytest.approx(0.8, abs=1e-6)
-    assert low_vol_weight == pytest.approx(0.2, abs=1e-6)
+    # 无空仓放大旁路：ETF 按统一公式分得 0.8；1.38.5 起黄灯存量 ETF 再乘
+    # yellow_etf_scale=0.5 → 0.4，释放的 0.4 给低波（补满 0.2 后由低波拿满 0.6）
+    assert etf_weight == pytest.approx(0.4, abs=1e-6)
+    assert low_vol_weight == pytest.approx(0.6, abs=1e-6)

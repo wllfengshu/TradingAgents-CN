@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "宏观两维：灯=开仓闸门（绿灯全开；黄灯A：股不新开，且既有股票/行业ETF 目标权重×0.5、其余给低波；红灯清股清ETF），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。盘中浮盈保护（5分钟）：股票 5%/5%、行业ETF 4%/4%、黄金 3%/3%，国债不参与。",
-  "version": "1.38.6",
+  "description": "宏观两维：灯=开仓闸门（绿灯全开；黄灯：股票不新开，且既有股票/行业ETF 目标权重×0.5、其余给低波；红灯清股清ETF），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。1.38.7：日内浮盈保护已迁至 web 层（web/backend/config/intraday_risk.json），策略层不再含日内参数；换手成本中债/金免佣改为成本模型内部固定规则（不再是策略配置键）。1.38.8：波动率刹车分位阈值 0.5/0.7→0.4/0.6（P0 单变量回测，2024–2026/2020–2026/逐年/滚动 1 年全面改善；0.35/0.55 同值成平台、0.3/0.5 崩，非孤峰）。",
+  "version": "1.38.8",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
@@ -23,42 +23,12 @@
     "_comment_industry_min_hold_days": "2026-12-12 新增：行业ETF最短持有天数（日历日）。之前没有任何机制保证最短持有——用2024/2025两年真实持仓核实过，73笔持有期低于10个交易日的仓位里，21%是门槛仍通过、纯粹被排名挤出前top_n+rank_buffer名额（0天保护），其余79%属于动量/相对强度门槛失败但宽限期（industry_exit_confirm_days）也常被排名提前截断。用户确认先设为2天。",
     "industry_min_hold_days": 2,
     "_comment_sub_strategy_boundary": "2026-12-23 分层收敛：外层'灯 + 波动率刹车'唯一决定开仓与整体缩仓，内层子策略（股票/ETF/低波）只做标的选择与内部相对权重，外部组合到 100%。已删除 ETF 子策略内部的 vol_target（组合波动缩仓）、industry_min_positive_mom + industry_narrow_max_weight（广度收缩）、以及内部重复的 cap_weights 单只封顶；单只 ETF 上限仍由外层 fit_industry_beside_stocks(per_code_cap=max_weight) 唯一施加。",
-    "_comment_industry_exit_below_ma20": "2026-12-18 曾开持有侧MA20出场；逐年回测2022/2025各少约4.5pp收益，用户偏收益故关。代码仍在，改true可灰度。",
-    "industry_exit_below_ma20": false,
-    "industry_exit_below_ma20_confirm_days": 2,
-    "_comment_industry_cluster_cap": "2026-12-18 曾开主题簇≤2；与MA20出场同属减回撤包，收益导向关闭。industry_etf_clusters 保留供日后开。",
-    "industry_cluster_cap_enabled": false,
-    "industry_cluster_max_per_group": 2,
-    "industry_etf_clusters": {
-      "finance": [
-        "512880",
-        "512800"
-      ],
-      "consumer_health": [
-        "159928",
-        "512010"
-      ],
-      "cycle": [
-        "515220",
-        "512400",
-        "561360",
-        "561170"
-      ],
-      "growth": [
-        "512480",
-        "512660"
-      ]
-    },
     "min_utilization": 0.9,
     "rebalance_band": 0.1,
-    "_comment_rebalance_every_days": "0 = 不覆盖调仓节奏，交给 backtest.rebalance_freq（当前 1，即每日）。>0 时才表示固定每 N 个交易日调仓，此时 rebalance_freq 与 adaptive_rebalance 都会失效。",
-    "rebalance_every_days": 0,
     "bond_code": "511260",
     "bond_fallback": "511010",
     "bond30_code": "511090",
     "gold_code": "518880",
-    "bank_code": "512800",
-    "policy_code": "511520",
     "index_code": "399300",
     "_comment_industry_etfs": "2026-12-13（用户确认）：标普500（513500）移出轮动池，银行（512800）重新加入——银行现在走和另外9只标的一样的'动量>0且跑赢指数'主动判断，不再是低波那边被动的双均线防御选项。用户已知并接受的取舍：标普500当时专门选它是因为样本外相关系数只有0.01~0.07，是池内最干净的分散标的；银行是A股内部标的，和池子里其它成分受同样的流动性/利率等宏观因素驱动，相关性大概率明显高于标普500，这次交换会让池子分散性变差，不是技术上的改进。",
     "industry_etfs": [
@@ -89,17 +59,15 @@
     "min_history": 60,
     "_comment_drawdown_brake_removed": "2026-12-12 删除：drawdown_brake（账户净值相对120日高点回撤12%~20%线性让仓给低波）按用户要求整段移除——用户明确不要根据账户自己的盈亏历史做仓位判断，只靠每个标的自己管好自己（个股硬止损/移动止盈、ETF/黄金/银行各自的止损）。pipeline.py 对应的 _note_drawdown_scale 方法和 self._account_navs 状态已一并删除。",
     "volatility_brake": {
-      "_comment": "2026-12-10 新增，2026-12-12 按用户要求打开：灯色只看趋势（沪深300相对120日均线），完全没有波动率输入——价格还在均线上方（绿灯，equity_budget 给满仓预算）时，哪怕波动率已经异常放大也不会提前降仓。这里按沪深300近 vol_window 日年化波动相对自己过去 lookback_days 天的历史分位，分位到 start_percentile 开始线性缩风险仓，到 max_percentile 缩到 0。看的是沪深300指数自己的波动率，不是账户的盈亏，符合用户“不依赖账户自身表现”的要求，所以保留并启用。诚实说明：这组阈值（0.70/0.90分位）仍然没有跑过回测专门验证过——打开是用户的明确指示，不是先补验证再默认开，这和仓库里其它参数“先验证再上线”的一贯做法不一致，是用户知情接受的例外，上线后需要观察实际触发频率和效果。",
+      "_comment": "沪深300自身近 vol_window 日年化波动相对自己过去 lookback_days 天的历史分位，分三档缩股票+ETF整体仓位：分位≤regime_low_max 低波档×low_regime_scale、分位≥regime_high_min 高波档×high_regime_scale、其余常态×normal_regime_scale。2026-12-26 曾专门回测 confirm_days（1/2/3/5/10）确认 5 日最优。2026-12-26（1.38.8，P0）分位阈值 0.5/0.7→0.4/0.6：2024–2026 年化 24.55% vs 23.45%、MDD -11.30% vs -11.73%、夏普 1.655 vs 1.502；2020–2026 年化 13.22% vs 12.71%、MDD -16.12% vs -18.44%；逐年 2021/22/23/24 改善、2020/25/26 小幅回吐（-1.02/-0.68/-1.26pp）；滚动 1 年中位数 7.92% vs 6.10%、最差 -7.91% vs -8.60%、≥10% 窗口 45.8% vs 41.7%。邻域：0.35/0.55 同值 24.54%（平台），0.3/0.5 跌到 20.91%（山下），0.6/0.8 23.51%/0.5/0.7 23.45%（另一级台阶）→ 平台非孤峰。三档系数 1.0/0.8/0.5 未改（平坦化 1.0/0.9/0.7 年化 +0.48pp 但夏普降、成本升 1.26pp，不采纳）。",
       "enabled": true,
       "vol_window": 20,
       "lookback_days": 252,
-      "regime_low_max": 0.5,
-      "regime_high_min": 0.7,
+      "regime_low_max": 0.4,
+      "regime_high_min": 0.6,
       "high_regime_scale": 0.5,
       "confirm_days": 5,
       "_comment_confirm": "与 market_factors.confirm_days 同规则：离开当前波动档位连续 N 个交易日指向新档位才切换。",
-      "_legacy_start_percentile": 0.7,
-      "_legacy_max_percentile": 0.9,
       "low_regime_scale": 1.0,
       "normal_regime_scale": 0.8,
       "_comment_scales": "低波档/常态/高波对应股票+ETF整体缩放系数（见 design_macro_regime_v2.md）"
@@ -116,22 +84,7 @@
     "stamp_tax": 0.0005,
     "slippage_bps_per_side": 10
   },
-  "_comment_adaptive_rebalance_disabled": "2026-12-14 关闭：这里原来 enabled=true 且 default/min/max/by_regime/by_market_grade 全是 10，实际效果是恒定 10 日。用户确认生产按日评估（rebalance_freq=1），不需要按 regime/灯色拉长间隔，保留整套配置只作为以后要恢复自适应时的模板，enabled=false 时 target_freq 恒等于 rebalance_freq。",
-  "adaptive_rebalance": {
-    "enabled": false,
-    "default_freq": 10,
-    "min_freq": 10,
-    "max_freq": 10,
-    "use_min_freq": true,
-    "by_market_grade": {
-      "green": 10,
-      "yellow": 10,
-      "red": 10
-    }
-  },
-  "factor_decay": {
-    "enabled": false
-  },
+  "_comment_removed_20261226": "1.38.7 按用户要求清理：adaptive_rebalance 整段（本来 enabled=false 恒等于 rebalance_freq）、factor_decay（enabled=false）已删除，代码对缺失段按关闭处理。",
   "sector_layer": {
     "top_sectors": 4,
     "gates": [
@@ -174,17 +127,10 @@
     "max_weight_per_stock": 0.1
   },
   "turnover_control": {
-    "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效。buffer_threshold 从 0.25 调到 0.10：在 2024/2025/2026 三年（不是只在单一年份上调参，避免过拟合）分别测过 0/0.10/0.25，0.25 在 2025 这种快速轮动市场里挡掉太多合理换仓（毛收益从 19.71% 掉到 13.87%，回撤/成本几乎没变），0 在 2026 又明显最差；0.10 是三年里唯一没有在任何一年明显垫底的，按“跨周期稳健”而不是“单年最优”选的。min_hold_days 暂维持 0，是否抬高留给后续单独验证。",
+    "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效。buffer_threshold 从 0.25 调到 0.10：在 2024/2025/2026 三年（不是只在单一年份上调参，避免过拟合）分别测过 0/0.10/0.25，0.25 在 2025 这种快速轮动市场里挡掉太多合理换仓（毛收益从 19.71% 掉到 13.87%，回撤/成本几乎没变），0 在 2026 又明显最差；0.10 是三年里唯一没有在任何一年明显垫底的，按“跨周期稳健”而不是“单年最优”选的。min_hold_days 暂维持 0，是否抬高留给后续单独验证。2026-12-26 删除 fee_free_codes 配置键：免佣名单不应出现在策略参数里（不可调）。债/金（固收+黄金ETF）免佣是账务事实，保留在成本模型内部常量 FEE_FREE_CODES，回测数字不变。",
     "buffer_threshold": 0.1,
     "min_hold_days": 0,
-    "fill_open_slots": false,
-    "fee_free_codes": [
-      "511260",
-      "511010",
-      "511090",
-      "511520",
-      "518880"
-    ]
+    "fill_open_slots": false
   },
   "exit_rules": {
     "hard_stop_loss_pct": -0.08,
@@ -208,7 +154,6 @@
     "ma_window": 120,
     "trend_band": 0.03,
     "trend_band_green": 0.0,
-    "trend_release": 0.0,
     "confirm_days": 1,
     "light_mode": "three_color"
   },
@@ -282,142 +227,7 @@
     ]
   },
   "_comment_portfolio_optimization_removed": "2026-12-12 删除：这个段原来只有 fill_weights_to_position_scale:true 一个键，核实过全代码库零读取（build_runtime_config 对应的派生段也已经整段删除，详见 strategy_config.py 的注释）。单只股票上限的唯一真实来源是 portfolio.max_weight_per_stock。",
-  "intraday_risk": {
-    "_comment": "2026-12-08 起只做浮盈保护：浮盈超过 profit_activate_pct 才跟踪当日峰值，回撤 profit_dd 就卖。删掉了之前的 position_dd/intraday_dd 无差别止损（回测证明净拖累收益、不防回撤）。阈值按百分比不按金额，不随账户规模变化。2026-12-26（1.38.6）：股票改为 5%/5%（用户拍板，尽管 2025-01~2026-11 5分钟回放 a5 显示给回线 4%→5% 会少约 7.4pp、夏普 1.27→1.10，记录在 docs/decisions.md，可用 default.profit_dd 改回 0.04 回滚）；行业ETF保持 4%/4%、黄金 3%/3%；国债四只加 enabled=false 不参与（国债是低波底仓，日内小浮盈回撤卖出再买回只有来回成本）。",
-    "default": {
-      "name": "股票",
-      "settle": "T1",
-      "profit_activate_pct": 0.05,
-      "profit_dd": 0.05,
-      "limit_pct": 0.1
-    },
-    "codes": [
-      {
-        "code": "159928",
-        "name": "消费",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "512010",
-        "name": "医药",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "512880",
-        "name": "证券",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "512660",
-        "name": "军工",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "512400",
-        "name": "有色",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "512800",
-        "name": "银行",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "512480",
-        "name": "半导体",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "515220",
-        "name": "煤炭",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "561170",
-        "name": "绿色电力",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "561360",
-        "name": "石油",
-        "settle": "T1",
-        "profit_activate_pct": 0.04,
-        "profit_dd": 0.04,
-        "limit_pct": 0.1
-      },
-      {
-        "code": "511260",
-        "name": "十年国债",
-        "settle": "T0",
-        "profit_activate_pct": 0.015,
-        "profit_dd": 0.02,
-        "limit_pct": 0.1,
-        "enabled": false
-      },
-      {
-        "code": "511010",
-        "name": "五年国债",
-        "settle": "T0",
-        "profit_activate_pct": 0.015,
-        "profit_dd": 0.02,
-        "limit_pct": 0.1,
-        "enabled": false
-      },
-      {
-        "code": "511090",
-        "name": "三十年国债",
-        "settle": "T0",
-        "profit_activate_pct": 0.015,
-        "profit_dd": 0.02,
-        "limit_pct": 0.1,
-        "enabled": false
-      },
-      {
-        "code": "511520",
-        "name": "政金债",
-        "settle": "T0",
-        "profit_activate_pct": 0.015,
-        "profit_dd": 0.02,
-        "limit_pct": 0.1,
-        "enabled": false
-      },
-      {
-        "code": "518880",
-        "name": "黄金",
-        "settle": "T0",
-        "profit_activate_pct": 0.03,
-        "profit_dd": 0.03,
-        "limit_pct": 0.1
-      }
-    ]
-  },
+  "_comment_intraday_moved": "1.38.7：盘中浮盈保护是 web 层日内逻辑，配置已迁到 web/backend/config/intraday_risk.json（股票 5%/5%、行业ETF 4%/4%、黄金 3%/3%、国债四只 enabled=false），zstock 策略配置不再保留任何日内参数。",
   "premarket_review": {
     "_comment": "盘前体检（zstock/monitor_management）：2026-12-17 起 AI 分析完成即推企微（与 risk_alert_threshold 无关，字段保留兼容）；news_limit 财经快讯条数；log_lookback_hours 未指定 log_date 时的日志窗口；schedule_time 默认 08:00。",
     "risk_alert_threshold": "medium",

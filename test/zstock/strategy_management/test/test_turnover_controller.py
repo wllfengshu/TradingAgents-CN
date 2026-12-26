@@ -133,7 +133,7 @@ def test_normalize_only_downscales():
 
 
 def test_estimate_costs_and_positions(real_signals, strategy_params):
-    ctrl = TurnoverController(fee_rate=0.0015, stamp_tax=0.0005, fee_free_codes=())
+    ctrl = TurnoverController(fee_rate=0.0015, stamp_tax=0.0005)
     new_h = _optimize(real_signals, strategy_params)
     costs = ctrl.estimate_trading_costs(None, new_h, total_capital=1e7)
     buy_w = float(new_h["weight"].astype(float).sum())
@@ -147,6 +147,8 @@ def test_estimate_costs_and_positions(real_signals, strategy_params):
 
 
 def test_fee_free_bond_and_gold_zero_cost():
+    """债/金免佣是账务事实（固定常量 FEE_FREE_CODES）：2026-12-26 起策略配置
+    不再暴露 fee_free_codes 键，但成本模型内部仍对国债/政金债/黄金免佣。"""
     ctrl = TurnoverController(fee_rate=0.0015, stamp_tax=0.0005)
     bond = pd.DataFrame([{"code": "511260", "weight": 1.0}])
     gold = pd.DataFrame([{"code": "518880", "weight": 0.3}, {"code": "511520", "weight": 0.7}])

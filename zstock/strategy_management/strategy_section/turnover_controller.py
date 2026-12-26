@@ -1,7 +1,7 @@
 """换手与交易成本。只对截面个股生效——行业 ETF 轮动和低波都不走这里。
 
 新持仓要明显优于当前最弱的持仓才换入。未满最短持有天数的，不能因为调仓卖掉。
-另按佣金和印花税估算换手成本。国债、政金债、黄金免佣。
+另按佣金和印花税估算换手成本。国债、政金债、黄金按账务事实免佣——这是成本模型的固定规则（zstock/common/book_codes.py 的 FEE_FREE_CODES 常量），不是策略参数，不开放配置。
 
 2026-12-10 修复：此前生产配置 fill_open_slots=True + min_hold_days=0 的组合让
 上面两条规则都变成死代码——open_slots 恒等于新增候选数，直接全收，分数门槛从未
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Dict, Iterable, Optional, Sequence, Set
+from typing import Dict, Optional, Sequence, Set
 
 import numpy as np
 import pandas as pd
@@ -70,7 +70,6 @@ class TurnoverController:
         fill_open_slots: bool = False,
         trading_calendar: Optional[Sequence[str]] = None,
         stamp_tax: float = 0.0005,
-        fee_free_codes: Optional[Iterable[str]] = None,
         etf_fee_rate: Optional[float] = None,
         slippage_bps_per_side: float = 0.0,
     ):
@@ -89,16 +88,11 @@ class TurnoverController:
         self.trading_calendar: Optional[Set[str]] = (
             {str(d)[:10] for d in trading_calendar} if trading_calendar else None
         )
-        self.fee_free_codes: Set[str] = {
-            str(c).zfill(6) if str(c).isdigit() else str(c)
-            for c in (fee_free_codes if fee_free_codes is not None else FEE_FREE_CODES)
-        }
         logger.info(
             f"✅ TurnoverController 初始化完成: buffer={buffer_threshold} "
             f"fee={fee_rate} etf_fee={self.etf_fee_rate} stamp={self.stamp_tax} "
             f"slippage_bps={self.slippage_bps_per_side} "
-            f"min_hold={self.min_hold_days} fill_open_slots={self.fill_open_slots} "
-            f"fee_free={len(self.fee_free_codes)}"
+            f"min_hold={self.min_hold_days} fill_open_slots={self.fill_open_slots}"
         )
 
     def set_trading_calendar(self, dates: Optional[Sequence[str]]) -> None:
@@ -319,7 +313,9 @@ class TurnoverController:
         return s.zfill(6) if s.isdigit() else s
 
     def is_fee_free(self, code: object) -> bool:
-        return self._norm_code(code) in self.fee_free_codes
+        """债/金免佣是账务事实（固定常量），策略配置不参与、也不可覆盖。"""
+        return self._norm_code(code) in FEE_FREE_CODES
+
 
     def estimate_trading_costs(
         self,
@@ -330,13 +326,13 @@ class TurnoverController:
         """估算换手成本。
 
         turnover = 0.5 * Σ|Δw|（单边换手口径）；
-        成本按标的分别计：fee_free_codes（债基/黄金等）买卖均为 0；
+        成本按标的分别计：国债/政金债/黄金（FEE_FREE_CODES 常量）买卖均为 0；
         股票 = 买入权重 * fee_rate + 卖出权重 * (fee_rate + stamp_tax)；
         ETF（is_equity_etf）= 买入权重 * etf_fee_rate + 卖出权重 * etf_fee_rate
         （ETF 不收印花税，且 2026-12-12 起用独立于股票的 etf_fee_rate，不再
         共用同一个费率）。
         滑点：每条有成交的腿（买或卖）额外 + |Δw| * slippage_rate，全资产统一
-        （含 fee_free 债/金），与佣金独立叠加；slippage_rate = slippage_bps_per_side/10000。
+        （含债/金），与佣金独立叠加；slippage_rate = slippage_bps_per_side/10000。
 
         2026-12-12 新增 `sleeve_breakdown`：同一笔 merged 遍历里，按
         `sleeve_combine.sleeve_of` 把 turnover/cost_pct 再分到

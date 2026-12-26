@@ -1,0 +1,137 @@
+{
+  "_comment": "盘中浮盈保护（web 层日内风控，2026-12-26 1.38.7 从 zstock/common/config/strategy_params.json 迁出）。只做浮盈保护：成本浮盈超过 profit_activate_pct（武装线）才跟踪当日峰值，从峰值回撤 profit_dd（给回线）就卖可卖份额。阈值按百分比不按金额。行内 enabled=false 时代码完全跳过该代码（2026-12-26 起国债四只 511260/511010/511090/511520 置 enabled=false：国债是低波底仓，日内小浮盈回撤卖出再买回只有来回成本，设计上不需要日内保护）。股票 5%/5%（用户拍板，2025-01~2026-11 5分钟回放给回线 4%→5% 约少 7.4pp，记录在 docs/decisions.md，回滚把 default.profit_dd 改回 0.04）；行业ETF 4%/4%；黄金 3%/3%。settle=T+1 表示当天买入不可卖，T+0 可卖；limit_pct 为涨跌停幅度。",
+  "version": "1.38.7",
+  "default": {
+    "name": "股票",
+    "settle": "T1",
+    "profit_activate_pct": 0.05,
+    "profit_dd": 0.05,
+    "limit_pct": 0.1
+  },
+  "codes": [
+    {
+      "code": "159928",
+      "name": "消费",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "512010",
+      "name": "医药",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "512880",
+      "name": "证券",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "512660",
+      "name": "军工",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "512400",
+      "name": "有色",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "512800",
+      "name": "银行",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "512480",
+      "name": "半导体",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "515220",
+      "name": "煤炭",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "561170",
+      "name": "绿色电力",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "561360",
+      "name": "石油",
+      "settle": "T1",
+      "profit_activate_pct": 0.04,
+      "profit_dd": 0.04,
+      "limit_pct": 0.1
+    },
+    {
+      "code": "511260",
+      "name": "十年国债",
+      "settle": "T0",
+      "profit_activate_pct": 0.015,
+      "profit_dd": 0.02,
+      "limit_pct": 0.1,
+      "enabled": false
+    },
+    {
+      "code": "511010",
+      "name": "五年国债",
+      "settle": "T0",
+      "profit_activate_pct": 0.015,
+      "profit_dd": 0.02,
+      "limit_pct": 0.1,
+      "enabled": false
+    },
+    {
+      "code": "511090",
+      "name": "三十年国债",
+      "settle": "T0",
+      "profit_activate_pct": 0.015,
+      "profit_dd": 0.02,
+      "limit_pct": 0.1,
+      "enabled": false
+    },
+    {
+      "code": "511520",
+      "name": "政金债",
+      "settle": "T0",
+      "profit_activate_pct": 0.015,
+      "profit_dd": 0.02,
+      "limit_pct": 0.1,
+      "enabled": false
+    },
+    {
+      "code": "518880",
+      "name": "黄金",
+      "settle": "T0",
+      "profit_activate_pct": 0.03,
+      "profit_dd": 0.03,
+      "limit_pct": 0.1
+    }
+  ]
+}

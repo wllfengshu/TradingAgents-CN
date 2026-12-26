@@ -45,8 +45,7 @@ POLICY = "511520"  # 政金债 ETF
 # 2026-12-13：银行（512800）重新加入行业 ETF 轮动池（见上面 INDUSTRY_ETFS
 # 的改动说明），不再是"退出轮动池、只留在低波"的特殊标的，但仍单独保留这个
 # 常量——strategy_low/allocation.py 的双均线判断已经不再读它，低波 sleeve
-# 里也不会再出现它，这里留着是因为其它地方（intraday_risk 配置、历史研究
-# 脚本）还按名字引用它。
+# 里也不会再出现它，这里留着是因为历史研究脚本还按名字引用它。
 BANK = "512800"
 INDEX_CODE = "399300"
 # 指数全集（不能当个股交易）。2026-12-15：此前只有 INDEX_CODE 被当作指数，
@@ -61,7 +60,9 @@ MARKET_INDEXES: tuple[str, ...] = (
     "899050",     # 北证50
 )
 PARK_BONDS = frozenset({BOND, BOND_FALLBACK})
-# 场内债基/黄金：回测按免佣金、免印花税（实盘常见零佣或极低摩擦）
+# 场内债基/黄金：免佣是账务事实（固定常量，成本模型内部直接引用）。2026-12-26
+# （1.38.7）起 strategy_params.json 不再暴露 fee_free_codes 配置键，策略层不可
+# 修改、也不作为策略参数；同时用于 T+0 回转判定（T0_CODES）。
 FEE_FREE_CODES: frozenset[str] = frozenset(
     {BOND, BOND_FALLBACK, BOND30, GOLD, POLICY}
 )
