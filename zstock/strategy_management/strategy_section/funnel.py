@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-from zstock.common.utils.common_utils import select_top_k
+from zstock.common.utils.common_utils import normalize_code, ohlcv_asof, select_top_k
 from zstock.factor_management.factors_dragon import DragonFactors
 from zstock.factor_management.factors_force import ForceFactors
 from zstock.factor_management.factors_sector import SectorFactors
@@ -190,6 +191,8 @@ class SignalFunnelMixin:
                     )
                 )
         all_candidates = signal_schema.dedupe_candidates_by_code(all_candidates)
+        if source == "precomputed":
+            await self._fill_stock_return_5d(td, all_candidates)
         if hasattr(self, "_remember_dragon_fields"):
             self._remember_dragon_fields(
                 td,
@@ -285,6 +288,31 @@ class SignalFunnelMixin:
                 "stop": "ok",
             },
         }
+
+    async def _fill_stock_return_5d(self, trade_date: str, candidates: List[Dict]) -> None:
+        """预计算龙头表没有 stock_return_5d，按候选现查日线补上。
+
+        口径与现场路径相同（DragonFactors.nd_returns，要求当日有 K 线）。
+        不补的话合力层的量价背离否决在预计算路径永远不触发，和现场不一致。
+        """
+        qs = getattr(self, "_query_service", None)
+        codes = [str(c["code"]) for c in candidates if c.get("code")]
+        if qs is None or not codes or not hasattr(qs, "get_ohlcv_batch"):
+            return
+        start = (
+            datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=40)
+        ).strftime("%Y-%m-%d")
+        frames = await qs.get_ohlcv_batch(codes, start, trade_date[:10])
+        exact = {}
+        for code, frame in DragonFactors.sorted_ohlcv_map(frames or {}).items():
+            bars = ohlcv_asof(frame, trade_date, require_exact=True)
+            if bars is not None:
+                exact[normalize_code(str(code))] = bars
+        returns = DragonFactors.nd_returns(exact, list(exact), 5)
+        for cand in candidates:
+            value = returns.get(normalize_code(str(cand.get("code"))))
+            if value is not None:
+                cand["stock_return_5d"] = float(value)
 
     async def _load_sector_raw(
         self,

@@ -310,6 +310,17 @@ def is_limit_down(
     return math.isfinite(lim) and px <= lim + 1e-6
 
 
+def raw_price(price: float, adj_factor=None) -> float:
+    """前复权价 → 当时真实成交价（到 0.001）。因子缺失时按未复权处理。"""
+    try:
+        factor = float(adj_factor)
+    except (TypeError, ValueError):
+        factor = 1.0
+    if not math.isfinite(factor) or factor <= 0:
+        factor = 1.0
+    return round(float(price) / factor, 3)
+
+
 def is_equity_etf(code: str) -> bool:
     """场内 ETF（股票/跨境/商品等）。买卖有佣金，没有股票印花税。"""
     c = normalize_code(code)

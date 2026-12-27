@@ -29,6 +29,9 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from zstock.common.utils.common_utils import normalize_code
+from zstock.data_management.stores import order_store
+
 from .orders import OrderGenerator, TradeSettlement
 from .broker import XtQuantExecutor
 from .timing import ExecutionStrategy
@@ -385,6 +388,36 @@ class OrderManagementPipeline:
                     "results": {"reconciliation": reconcile_result},
                 }
 
+            covered_count = 0
+            if self._submit_to_broker:
+                try:
+                    day_docs = await order_store.orders_on_day(
+                        self._order_generator.trade_date
+                    )
+                except Exception as exc:
+                    return {
+                        "status": "failed",
+                        "error": f"无法读取当天已有委托，拒绝下单以免重复: {exc}",
+                        "statistics": {
+                            "target_positions": len(target_positions),
+                            "orders_generated": len(orders),
+                            "orders_submitted": 0,
+                        },
+                    }
+                orders, covered_count = self._order_generator.resolve_repeat_orders(
+                    orders,
+                    day_docs,
+                    position_map={
+                        normalize_code(str(p["code"])): {
+                            "volume": int(p.get("volume") or 0),
+                            "can_use_volume": int(
+                                p.get("can_use_volume", p.get("volume")) or 0
+                            ),
+                        }
+                        for p in broker_positions
+                    },
+                    target_map=_volume_map(target_lots),
+                )
             results["orders"] = orders
             # 补跑/回放：订单以 created 落库并带「未报单」标记，供订单列表/盘后对账
             # 识别；真实链路不传 extra_fields，文档字段与改动前完全一致。
@@ -468,7 +501,7 @@ class OrderManagementPipeline:
                 strategy=current_strategy,
             )
             submitted_count = int(exec_report.get("submitted", 0))
-            reused_count = int(exec_report.get("reused", 0))
+            reused_count = int(exec_report.get("reused", 0)) + covered_count
             deferred_count = int(exec_report.get("deferred", 0))
             failed_count = int(exec_report.get("failed", 0))
             results["submitted_count"] = submitted_count

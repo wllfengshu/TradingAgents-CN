@@ -40,6 +40,7 @@ OHLCV_COLUMNS: Sequence[str] = (
     "float_share",
     "suspend_flag",
     "name",
+    "adj_factor",
 )
 
 # get_ohlcv_batch 的默认投影（与旧 _OHLCV_PROJECTION 字段集一致）
@@ -55,6 +56,7 @@ OHLCV_BATCH_COLUMNS: Sequence[str] = (
     "pct_chg",
     "pre_close",
     "turnover_rate",
+    "adj_factor",
 )
 
 CAPITAL_FLOW_COLUMNS: Sequence[str] = (
@@ -584,6 +586,7 @@ def _ohlcv_record_row(rec: Dict[str, Any]) -> Optional[tuple]:
         _num(rec.get("float_share")),
         _int(susp),
         _txt(rec.get("name")),
+        _num(rec.get("adj_factor")),
     )
 
 
@@ -600,6 +603,28 @@ def upsert_ohlcv_records_sync(records: Sequence[Dict[str, Any]], *, batch_size: 
         batch_size=batch_size,
     )
     return len(rows)
+
+
+def last_adj_factor_before_sync(
+    codes: Sequence[str], before: str
+) -> Dict[str, Dict[str, Any]]:
+    """每只代码 before 之前最后一根日线的 adj_factor，及库里最早日线日期。"""
+    rows = fetch_all(
+        "SELECT c.code, l.adj_factor, f.first_day FROM unnest(%s::text[]) AS c(code) "
+        "CROSS JOIN LATERAL (SELECT adj_factor FROM ohlcv o WHERE o.code = c.code "
+        "  AND o.period = 'D' AND o.trade_date < %s::date ORDER BY o.trade_date DESC LIMIT 1) l "
+        "CROSS JOIN LATERAL (SELECT min(o.trade_date) AS first_day FROM ohlcv o "
+        "  WHERE o.code = c.code AND o.period = 'D') f",
+        (list(codes), before),
+    )
+    return {
+        str(r["code"]): {"adj_factor": r["adj_factor"], "first_day": _day10(r["first_day"])}
+        for r in rows
+    }
+
+
+async def last_adj_factor_before(codes: Sequence[str], before: str) -> Dict[str, Dict[str, Any]]:
+    return await run_sync(last_adj_factor_before_sync, codes, before)
 
 
 def count_ohlcv_day_sync(

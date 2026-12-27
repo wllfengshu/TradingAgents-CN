@@ -231,7 +231,14 @@ def _load_bars(
         parts.append(part)
     if not parts:
         return pd.DataFrame()
-    return pd.concat(parts, ignore_index=True)
+    before = {
+        str(part["code"].iloc[0]): float(part.attrs.get("factor_before", 1.0)) for part in parts
+    }
+    for part in parts:
+        part.attrs = {}
+    out = pd.concat(parts, ignore_index=True)
+    out.attrs["factor_before"] = before
+    return out
 
 
 def _load_index_bars_akshare(idx_code: str, start: str, end: str) -> pd.DataFrame:
@@ -316,6 +323,44 @@ async def _write_ohlcv_df(
     for batch_start in range(0, n, persist_batch):
         await _persist_ohlcv(df.iloc[batch_start : batch_start + persist_batch], db_period)
     return n
+
+
+async def _rewrite_rebased_history(
+    factor_before: Dict[str, float], start: str, end: str
+) -> int:
+    """区间内有除权的代码，把区间之前的历史也按新基准重写，返回重写只数。
+
+    只写同步窗口会让窗口之前的历史停在旧基准上，除权日前后出现假跳空。
+    adj_factor 为 NULL 的是旧口径历史：窗口内有除权才重写，其余留给全量重建。
+    """
+    from zstock.data_management.stores import market_store
+
+    if not factor_before:
+        return 0
+    stored = await market_store.last_adj_factor_before(list(factor_before), start)
+    rewritten = 0
+    for code, expected in factor_before.items():
+        info = stored.get(code)
+        if not info or not info.get("first_day"):
+            continue
+        have = info.get("adj_factor")
+        if abs((1.0 if have is None else float(have)) / expected - 1.0) <= 1e-6:
+            continue
+        df = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(
+                None, functools.partial(_load_bars, [code], info["first_day"], end)
+            ),
+            timeout=STOCKDB_BATCH_TIMEOUT_SECONDS,
+        )
+        if df is None or df.empty:
+            raise RuntimeError(f"{code} 除权后历史重写失败：stockdb 无数据")
+        await _write_ohlcv_df(
+            df, [code], PERSIST_BATCH_SIZE, db_period="D", enrich_turnover=True
+        )
+        rewritten += 1
+    if rewritten:
+        logger.info("  ✓ 除权后重写历史 %s 只", rewritten)
+    return rewritten
 
 
 async def _verify_end_day_bars(end: str) -> None:
@@ -421,6 +466,14 @@ async def _sync_one_freq(
                 db_period=db_period,
                 enrich_turnover=enrich,
             )
+            if db_period == "D" and df_all is not None:
+                try:
+                    await _rewrite_rebased_history(
+                        dict(df_all.attrs.get("factor_before") or {}), ws, we
+                    )
+                except Exception as e:
+                    failed_batches += 1
+                    logger.error("  除权历史重写失败 %s~%s 批 %s: %s", ws, we, bi, e)
             total_ohlcv += n
             logger.info("  ✓ 本批 %s 行  累计 %s", n, total_ohlcv)
             del df_all

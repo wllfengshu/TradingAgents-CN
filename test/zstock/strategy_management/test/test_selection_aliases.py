@@ -90,7 +90,7 @@ def test_dragon_alias_and_compose_missing_map():
         gate_mode="off",
     )
     assert len(kept) == 1 and kept[0]["code"] == "Z"
-    # 缺文档 + inflow → 跳过门禁并保留（避免预计算系统性少票）
+    # 缺文档 + inflow → 无法验证资金门禁，不买入
     kept_missing = score_and_compose_final(
         candidates=[{"code": "Z", "sector_code": "S", "dragon_score": 80}],
         top_sectors=[("S", 1.0)],
@@ -99,4 +99,4 @@ def test_dragon_alias_and_compose_missing_map():
         m4_threshold=0.01,
         min_sustained_days=1,
     )
-    assert len(kept_missing) == 1 and kept_missing[0]["code"] == "Z"
+    assert kept_missing == []

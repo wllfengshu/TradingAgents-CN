@@ -6,6 +6,7 @@
 """
 
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -595,6 +596,106 @@ class OrderGenerator:
             return {o.order_id: o.to_dict() for o in orders}
         logger.error(f"❌ 未知的导出格式: {format}")
         return None
+
+    # 已报出但未终结的状态：剩余量仍可能成交，补单时必须先扣掉
+    _INFLIGHT_STATUSES = frozenset(
+        {"submitting", "pending", "partial_filled", "pending_cancel", "cancel_failed"}
+    )
+
+    @classmethod
+    def resolve_repeat_orders(
+        cls,
+        orders: List[Order],
+        existing_docs: List[Dict],
+        position_map: Optional[Dict[str, Dict[str, int]]] = None,
+        target_map: Optional[Dict[str, int]] = None,
+    ) -> tuple:
+        """同一天同代码同方向再次下单时，区分「重复触发」和「真的还要再下一笔」。
+
+        order_id 只含 日期-代码-方向，第二笔会命中第一笔的幂等守卫被跳过，还会
+        被计成 reused（视为成功）。这里按当天已有的同族订单（父单、TWAP 子单
+        ``_B{i}``、补单 ``-R{n}``）判断：
+
+        - 没有同族记录，或都还是 created：原 order_id 不变（正常首次/重试）。
+        - 有在途委托：只补「需要量 − 在途剩余量」；已被在途覆盖的不再下单，
+          计入返回的 covered。
+        - 前一笔已成交：持仓已经反映它，剩余差额是新需求，换新序号下单。
+        - 最近一笔被拒/被撤且没有在途：沿用它的 order_id，由 submit_order 明确
+          返回失败，不自动重发（当天是否重挂由调用方决定）。
+
+        新序号形如 ``20260101-600000-R2-S``：仍以日期开头、以方向结尾（盘中
+        补买按 ``-B`` 结尾识别买单），且由已有记录推出，并发触发会得到同一个 id，
+        仍受数据库抢占保护。
+
+        返回 (要提交的订单, 已被在途委托覆盖的订单数)。
+        """
+        position_map = position_map or {}
+        target_map = target_map or {}
+        out: List[Order] = []
+        covered = 0
+        for order in orders:
+            day, code, side = order.order_id.split("-")[:3]
+            pattern = re.compile(
+                rf"^{re.escape(day)}-{re.escape(code)}(?:-R(\d+))?-{re.escape(side)}(?:_B\d+)?$"
+            )
+            family: List[tuple] = []
+            for doc in existing_docs or []:
+                hit = pattern.match(str(doc.get("order_id") or ""))
+                if hit:
+                    family.append((int(hit.group(1) or 1), doc))
+            sent = [(seq, d) for seq, d in family if str(d.get("status") or "") != "created"]
+            if not sent:
+                out.append(order)
+                continue
+
+            inflight = 0
+            for _seq, doc in sent:
+                if str(doc.get("status") or "") in cls._INFLIGHT_STATUSES:
+                    inflight += max(
+                        0,
+                        int(doc.get("volume") or 0) - int(doc.get("filled_volume") or 0),
+                    )
+            latest = max(seq for seq, _d in sent)
+            if inflight <= 0:
+                latest_statuses = {str(d.get("status") or "") for s, d in sent if s == latest}
+                if latest_statuses & {"rejected", "cancelled"}:
+                    order.order_id = cls._sequenced_order_id(day, code, side, latest)
+                    out.append(order)
+                    continue
+
+            need = int(order.volume)
+            pos = position_map.get(code) or {}
+            if order.direction == "sell" and pos:
+                # 卖单数量已被 can_use（扣掉在途冻结）封顶，要用持仓差额还原真实需求
+                need = max(need, int(pos.get("volume", 0)) - int(target_map.get(code, 0)))
+            extra = need - inflight
+            if order.direction == "sell":
+                volume = sell_shares(
+                    code, extra, int(pos.get("volume", order.volume)),
+                    int(pos.get("can_use_volume", order.volume)),
+                )
+            else:
+                volume = buy_shares(code, min(extra, int(order.volume)))
+            if volume <= 0:
+                covered += 1
+                logger.info(
+                    "订单 %s 已被当天在途委托覆盖（需要 %s，在途 %s），不重复下单",
+                    order.order_id, need, inflight,
+                )
+                continue
+            old_id = order.order_id
+            order.order_id = cls._sequenced_order_id(day, code, side, latest + 1)
+            order.volume = volume
+            logger.info(
+                "当天 %s 已有委托，按剩余差额追加新订单 %s x%s（在途 %s）",
+                old_id, order.order_id, volume, inflight,
+            )
+            out.append(order)
+        return out, covered
+
+    @staticmethod
+    def _sequenced_order_id(day: str, code: str, side: str, seq: int) -> str:
+        return f"{day}-{code}-{side}" if seq <= 1 else f"{day}-{code}-R{seq}-{side}"
 
     @staticmethod
     async def persist_orders(

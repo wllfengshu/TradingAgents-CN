@@ -404,11 +404,15 @@ def score_and_compose_final(
         code = c.get("code")
         if not code:
             continue
-        # 预计算 map 缺票：保留候选并跳过门禁（避免静默系统性少票）；有文档才过 M4。
+        # 缺合力文档 = 无法验证资金门禁，按没通过处理（不能悄悄放行去新买）；
+        # 只有门禁本来就关闭时才保留。
         if force_docs_map is not None:
             if code not in force_docs_map:
                 missing_force += 1
-                passed.append(dict(c))
+                if str(gate_mode or "").strip().lower() in ("off", "skip", "none"):
+                    passed.append(dict(c))
+                else:
+                    failed.append(dict(c))
                 continue
             fd = force_docs_map[code]
         else:
@@ -425,7 +429,7 @@ def score_and_compose_final(
             failed.append(row)
     if missing_force:
         logger.error(
-            "M4 预计算缺文档 %d/%d 只候选（已保留并跳过门禁；请补齐 force 预计算）",
+            "M4 预计算缺文档 %d/%d 只候选（门禁开启时不买入；请补齐 force 预计算）",
             missing_force,
             len(candidates),
         )

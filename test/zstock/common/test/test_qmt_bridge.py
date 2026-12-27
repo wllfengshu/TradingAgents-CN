@@ -143,14 +143,16 @@ class _Sdk:
 
     def get_data(self, code, start, end, frequency, fq, as_df):
         assert frequency == "1d"
-        assert fq == "qfq"
+        assert fq == "none"  # 复权在本地按除权日折算
         assert as_df is False
         return {
             "600000": [{"date": "20260105", "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 100}],
             "000001": [{"trade_date": "2026-01-05", "close": 12}],
         }
 
-    def get(self, resource, code, day):
+    def get(self, resource, code, day=None):
+        if resource == "复权":
+            return _RdCall([])
         # 2026-12-11 修复：之前这个 fixture 只有 get_money_flow(...) 这个
         # 整段区间批量接口，和生产实际调用的 rd.get("资金流", code, day)
         # （单日单代码）完全不是同一个方法，这条测试从没真正跑过生产路径

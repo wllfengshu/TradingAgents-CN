@@ -32,6 +32,7 @@ from zstock.common.config.strategy_config import (
 from zstock.common.utils.common_utils import (
     get_index_ohlcv_df,
     normalize_code,
+    raw_price,
     normalize_date,
 )
 from zstock.data_management.query_service import get_data_query_service
@@ -588,29 +589,56 @@ class StrategyPipeline(SignalFunnelMixin):
         from pathlib import Path
 
         file = Path(path)
-        if not file.exists():
+        backup = file.with_name(file.name + ".bak")
+        if not file.exists() and not backup.exists():
+            return  # 第一次运行，没有历史状态
+        for candidate in (file, backup):
+            if not candidate.exists():
+                continue
+            try:
+                state = json.loads(candidate.read_text(encoding="utf-8"))
+                if not isinstance(state, dict):
+                    raise ValueError("状态文件内容不是 JSON 对象")
+            except (OSError, ValueError) as exc:
+                logger.error("运行状态读取失败 %s: %s", candidate, exc)
+                continue
+            if candidate is backup:
+                logger.error("主状态文件不可用，已改用上一份备份 %s", backup)
+            self.load_runtime_state(state)
             return
-        try:
-            self.load_runtime_state(json.loads(file.read_text(encoding="utf-8")))
-        except (OSError, ValueError) as exc:
-            logger.error("运行状态读取失败 %s: %s", path, exc)
+        # 用空状态继续会把所有持仓当成今天刚买入，止损基准和买入日全部重置
+        raise RuntimeError(
+            f"运行状态文件及备份都无法读取，拒绝用空状态继续: {path}"
+        )
 
     def _save_runtime_file(self) -> None:
         path = self._runtime_state_path
         if not path:
             return
         import json
+        import os
+        import shutil
         from pathlib import Path
 
         file = Path(path)
+        tmp = file.with_name(file.name + ".tmp")
         try:
             file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(
-                json.dumps(self.export_runtime_state(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.export_runtime_state(), fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if file.exists():
+                try:
+                    json.loads(file.read_text(encoding="utf-8"))
+                except ValueError:
+                    pass  # 主文件已损坏，不能拿它覆盖好的备份
+                else:
+                    shutil.copy2(file, file.with_name(file.name + ".bak"))
+            os.replace(tmp, file)  # 原子替换，中途崩溃不会留下半截文件
         except OSError as exc:
             logger.error("运行状态写入失败 %s: %s", path, exc)
+            raise RuntimeError(f"运行状态写入失败，下一交易日的止损基准会丢失: {path}") from exc
 
     @staticmethod
     def _etf_min_hold_protected(
@@ -1196,19 +1224,23 @@ class StrategyPipeline(SignalFunnelMixin):
         try:
             batch = await self._query_service.get_ohlcv_batch(codes, start, trade_date[:10])
         except Exception as exc:
-            logger.error("报价检查失败，保留原信号: %s", exc)
-            return signals
+            # 查不到行情就无法验证价格和流动性，当天不新买；已有持仓不受影响。
+            logger.error("报价检查失败，当天不新买任何股票: %s", exc)
+            batch = {}
         bad = set()
         illiquid = set()
         for code, frame in (batch or {}).items():
             if frame is None or getattr(frame, "empty", True) or "close" not in frame.columns:
+                bad.add(normalize_code(str(code)))
                 continue
             bar = last_bar_asof(frame, trade_date)
             if bar is None:
+                bad.add(normalize_code(str(code)))
                 continue
             try:
                 close = float(bar.get("close"))
             except (TypeError, ValueError):
+                bad.add(normalize_code(str(code)))
                 continue
             opened = close
             try:
@@ -1216,6 +1248,8 @@ class StrategyPipeline(SignalFunnelMixin):
             except (TypeError, ValueError):
                 opened = close
             floor = self._min_stock_price()
+            # 最低价门槛看当时真实股价，不看前复权价
+            close = raw_price(close, bar.get("adj_factor"))
             if close != close or close < floor or (opened == opened and opened < 0):
                 bad.add(normalize_code(str(code)))
                 continue
@@ -1225,9 +1259,8 @@ class StrategyPipeline(SignalFunnelMixin):
                 if len(recent) < liquidity_window or (sum(recent) / len(recent)) < liquidity_floor:
                     illiquid.add(normalize_code(str(code)))
         # 这批里取不到任何行情的代码（batch 没返回），和报价缺失同样不能悄悄放行。
-        missing_quote = {c for c in codes if c not in (batch or {})}
-        if liquidity_floor is not None:
-            illiquid |= {c for c in missing_quote if c not in bad}
+        returned = {normalize_code(str(c)) for c in (batch or {})}
+        bad |= {c for c in codes if c not in returned}
         if not bad and not illiquid:
             return signals
         if bad:

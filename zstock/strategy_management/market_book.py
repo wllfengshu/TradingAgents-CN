@@ -631,8 +631,10 @@ class MarketBook:
 
 # ── Book 行情输入（数据库 → 判定用序列）────────────────────────────────────────
 
-# 120 日均线需要大约 170 个交易日，按日历多留一段假期。
-_LOOKBACK_CALENDAR_DAYS = max(MIN_HISTORY + 80, 400)
+# 波动率刹车要 20 日波动 × 252 日分位，再加档位确认期的状态收敛。400 个日历日不够：
+# 2020–2026 里有 64 天与全历史算出的档位不同；600 天起完全一致，这里留余量。
+# 回测预热（backtester.run_real_data）用同一个常量。
+BOOK_LOOKBACK_CALENDAR_DAYS = 1000
 
 
 @dataclass(frozen=True)
@@ -764,7 +766,7 @@ def compose_book_inputs(
 async def load_book_market_inputs(
     trade_date: str,
     *,
-    lookback_calendar_days: int = _LOOKBACK_CALENDAR_DAYS,
+    lookback_calendar_days: int = BOOK_LOOKBACK_CALENDAR_DAYS,
     include_trade_date: bool = False,
 ) -> BookMarketInputs:
     """从 DataQueryService 加载 Book 所需 OHLCV。

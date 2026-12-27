@@ -326,7 +326,7 @@ class TurnoverController:
         """估算换手成本。
 
         turnover = 0.5 * Σ|Δw|（单边换手口径）；
-        成本按标的分别计：国债/政金债/黄金（FEE_FREE_CODES 常量）买卖均为 0；
+        佣金按标的分别计：国债/政金债/黄金（FEE_FREE_CODES 常量）佣金为 0，滑点照计；
         股票 = 买入权重 * fee_rate + 卖出权重 * (fee_rate + stamp_tax)；
         ETF（is_equity_etf）= 买入权重 * etf_fee_rate + 卖出权重 * etf_fee_rate
         （ETF 不收印花税，且 2026-12-12 起用独立于股票的 etf_fee_rate，不再
@@ -377,24 +377,27 @@ class TurnoverController:
             change = float(row["w_new"] - row["w_old"])
             sleeve = sleeve_breakdown[sleeve_of(code)]
             sleeve["turnover"] += 0.5 * abs(change)
-            if self.is_fee_free(code):
-                continue
+            fee_free = self.is_fee_free(code)
             # 2026-12-12：ETF 用自己的佣金率（etf_fee_rate），不再和股票共用
             # 同一个 fee_rate——两者买卖都不一样。印花税只有股票卖出才收，
             # ETF 不收。
             is_etf = is_equity_etf(code)
             buy_rate = self.etf_fee_rate if is_etf else self.fee_rate
             sell_rate = self.etf_fee_rate if is_etf else self.fee_rate + self.stamp_tax
+            if fee_free:  # 只免佣金，滑点照计
+                buy_rate = sell_rate = 0.0
             slip = 0.0
             if change > 0:
-                charged_buy += change
+                if not fee_free:
+                    charged_buy += change
                 c = change * buy_rate
                 cost_pct += c
                 sleeve["cost_pct"] += c
                 if self.slippage_rate > 0:
                     slip = change * self.slippage_rate
             elif change < 0:
-                charged_sell += -change
+                if not fee_free:
+                    charged_sell += -change
                 c = (-change) * sell_rate
                 cost_pct += c
                 sleeve["cost_pct"] += c

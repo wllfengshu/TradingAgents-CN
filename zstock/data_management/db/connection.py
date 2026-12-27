@@ -44,7 +44,7 @@ def _pool_params() -> Dict[str, Any]:
     password = cfg.get("password")
     if not password:
         raise StorageUnavailableError("缺少 PG_PASSWORD（环境变量或 .env 的 PG_PASSWORD）")
-    return {
+    params = {
         "host": cfg["host"],
         "port": cfg["port"],
         "dbname": cfg["dbname"],
@@ -52,6 +52,13 @@ def _pool_params() -> Dict[str, Any]:
         "password": password,
         "connect_timeout": cfg["connect_timeout"],
     }
+    # 数据重建/验证用：先在独立 schema 里读写，缺的表回落到 public
+    schema = (os.environ.get("PG_SCHEMA") or "").strip()
+    if schema:
+        if not schema.replace("_", "").isalnum():
+            raise ValueError(f"非法 PG_SCHEMA: {schema!r}")
+        params["options"] = f"-c search_path={schema},public"
+    return params
 
 
 def _env_int(name: str, default: int) -> int:

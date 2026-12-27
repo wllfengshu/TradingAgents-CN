@@ -30,8 +30,8 @@ def test_missing_force_doc_gate_off_keeps_candidate():
     assert codes == {"600000", "600001"}
 
 
-def test_missing_force_doc_inflow_keeps_missing_skips_gate():
-    """缺文档保留；有文档但不过 inflow 门禁才剔除。"""
+def test_missing_force_doc_inflow_is_not_bought():
+    """缺文档和不过 inflow 门禁一样剔除，不能因为缺数据就放行。"""
     ranked = score_and_compose_final(
         candidates=[
             {"code": "600000", "sector_code": "S", "dragon_score": 80.0},
@@ -55,7 +55,7 @@ def test_missing_force_doc_inflow_keeps_missing_skips_gate():
     )
     codes = [r["code"] for r in ranked]
     assert "600000" in codes
-    assert "600001" in codes  # 缺文档保留
+    assert "600001" not in codes
     assert "600002" not in codes
 
 

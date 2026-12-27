@@ -159,17 +159,46 @@ class StockDbClient:
                 # 是两条不同接口，这里按代码类型分流，个股路径完全不变。
                 out[code] = _index_bars_frame(sdk, code, start, end, frequency)
                 continue
+            # 一律取原始价。接口自带的 fq="qfq" 会把最近除权日之前的价格统一除以
+            # 「上市以来累计因子」，除权后近期价格直接错一个数量级，不能用。
             raw = sdk.rd.get_data(
                 [code],
                 start=start_c,
                 end=end_c,
                 frequency=frequency,
-                fq=fq,
+                fq="none",
                 as_df=False,
             )
             grouped = _group_bars(raw, [code])
-            out[code] = _bars_frame(code, grouped.get(code) or [])
+            frame = _bars_frame(code, grouped.get(code) or [])
+            if fq == "qfq" and not frame.empty:
+                frame = _apply_ratio_adjustment(
+                    frame, self._adjust_ratios(code, start), daily=frequency == "1d"
+                )
+            out[code] = frame
         return out
+
+    def _adjust_ratios(self, code: str, start: str) -> List[tuple]:
+        """start 起的除权比例 [(YYYY-MM-DD, ratio)]：该日之前的价格乘 ratio。"""
+        sdk = self._require()
+        fetch_from = (
+            datetime.strptime(normalize_date(start), "%Y-%m-%d") - timedelta(days=60)
+        ).strftime("%Y%m%d")
+        raw = sdk.rd.get_data(
+            [code],
+            start=fetch_from,
+            end=datetime.now().strftime("%Y%m%d"),
+            frequency="1d",
+            fq="none",
+            as_df=False,
+        )
+        bars = _group_bars(raw, [code]).get(code) or []
+        events: Dict[str, dict] = {}
+        if callable(getattr(sdk.rd, "get", None)):
+            for item in sdk.rd.get("复权", code).do() or []:
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], dict):
+                    events[str(item[0]).split(":")[-1]] = item[1]
+        return ex_right_ratios(bars, events)
 
     def get_billboard_list(self, start: str, end: str) -> List[dict]:
         """龙虎榜：全市场区间内所有上榜记录（stock_list=None 不限股票）。
@@ -680,6 +709,92 @@ def _as_records(payload) -> List[dict]:
         rows = payload.to_dict(orient="records")
         return [row for row in rows if isinstance(row, dict)]
     return []
+
+
+def ex_right_ratios(bars: Sequence[dict], events: Dict[str, dict]) -> List[tuple]:
+    """由原始日线和除权表算每个除权日的等比复权比例（除权参考价 / 前收）。
+
+    除权日优先用当日官方涨跌幅反推参考价（最准）；基金等没有涨跌幅的用
+    (前收 − 每股派现) / (1 + 送股 + 转增)。除权表不记配股款，不能反过来覆盖涨跌幅。
+    除权表没登记、但涨跌幅与原始价对不上（如配股）的日子也按涨跌幅折算。
+    只用已有 K 线的除权日，公告了还没到的不提前折算。
+    """
+    out: List[tuple] = []
+    prev = 0.0
+    prev_day = ""
+    ordered = sorted(
+        (b for b in bars if isinstance(b, dict) and b.get("date")), key=lambda b: str(b["date"])
+    )
+    pending = sorted(events)
+    for bar in ordered:
+        day = str(bar["date"])[:8]
+        try:
+            close = float(bar.get("close") or 0.0)
+        except (TypeError, ValueError):
+            close = 0.0
+        if close <= 0:
+            continue
+        if prev > 0:
+            formula: Optional[float] = None
+            # 停牌期间除权的，在复牌第一根 K 线上折算
+            for key in pending:
+                if prev_day < key <= day:
+                    ev = events[key]
+                    base = (formula if formula is not None else 1.0) * prev
+                    ref = (base - float(ev.get("div") or 0.0)) / (
+                        1.0 + float(ev.get("give") or 0.0) + float(ev.get("trans") or 0.0)
+                    )
+                    if ref > 0:
+                        formula = ref / prev
+            implied: Optional[float] = None
+            pct = bar.get("pct_chg")
+            if pct is not None and float(pct) > -99.0:
+                implied = close / (1.0 + float(pct) / 100.0) / prev
+            if formula is not None:
+                ratio = implied if implied is not None else formula
+            elif implied is not None and abs(implied - 1.0) > 0.005:
+                ratio = implied
+            else:
+                ratio = 1.0
+            if abs(ratio - 1.0) > 1e-9:
+                out.append((f"{day[:4]}-{day[4:6]}-{day[6:]}", ratio))
+        prev, prev_day = close, day
+    return out
+
+
+def _apply_ratio_adjustment(
+    frame: pd.DataFrame, ratios: Sequence[tuple], *, daily: bool
+) -> pd.DataFrame:
+    """原始价 → 等比前复权价，并给出 adj_factor（入库价 / 原始价）。
+
+    基准是 stockdb 里最新一根 K 线，不是查询区间的末尾，所以分段同步的结果可拼接。
+    attrs["factor_before"]：区间第一根之前的历史应有的 adj_factor，
+    同步层用它判断库里更早的历史要不要重写。
+    """
+    out = frame.sort_values("trade_date").reset_index(drop=True)
+    days = out["trade_date"].astype(str).str[:10]
+    factor = pd.Series(1.0, index=out.index)
+    for day, ratio in ratios:
+        factor[days < day] *= ratio
+    for col in ("open", "high", "low", "close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce") * factor
+    out["adj_factor"] = factor
+    if daily:
+        # 接口的 pre_close 复权基准与 close 不一致，改用自己的前一根收盘
+        out["pre_close"] = out["close"].shift(1)
+        change = (out["close"] / out["pre_close"] - 1.0) * 100.0
+        if "pct_chg" in out.columns:
+            out["pct_chg"] = pd.to_numeric(out["pct_chg"], errors="coerce").fillna(change)
+        else:
+            out["pct_chg"] = change
+    first = days.iloc[0]
+    before = 1.0
+    for day, ratio in ratios:
+        if day >= first:
+            before *= ratio
+    out.attrs["factor_before"] = before
+    return out
 
 
 def _bars_frame(code: str, rows: list) -> pd.DataFrame:
