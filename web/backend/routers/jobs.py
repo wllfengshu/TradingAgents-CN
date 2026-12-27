@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -63,16 +64,82 @@ _TASK_LOG_HINT_RE = re.compile(
 )
 
 
+def _decode_tail(raw: bytes, pos: int) -> List[str]:
+    """把从文件尾部读到的字节块解码成行；块不从文件头开始时丢弃可能被截断的首行。"""
+    if pos > 0:
+        i = 0
+        while i < len(raw) and (raw[i] & 0xC0) == 0x80:
+            i += 1  # 丢掉块边界切开的 UTF-8 续字节，避免首行乱码
+        raw = raw[i:]
+    return raw.decode("utf-8", errors="replace").splitlines()
+
+
+def _tail_lines(path: Path, n: int) -> List[str]:
+    """从文件尾部按块回读最后 ``n`` 行（不整文件读入）。"""
+    if n <= 0:
+        return []
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= 0:
+        return []
+    block = 64 * 1024
+    with path.open("rb") as f:
+        pos = size
+        buf = b""
+        while pos > 0 and buf.count(b"\n") <= n:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + buf
+            lines = _decode_tail(buf, pos)
+    return lines[-n:]
+
+
+def _last_run_tail(path: Path, n: int) -> List[str]:
+    """任务日志：从尾部回读，定位最后一次运行的启动分隔线，返回其后的最后 ``n`` 行。
+
+    同一天多次追加运行会写进同一个文件；整文件没有分隔线时等价于取文件尾部 n 行。
+    """
+    if n <= 0:
+        return []
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size <= 0:
+        return []
+    block = 64 * 1024
+    with path.open("rb") as f:
+        pos = size
+        buf = b""
+        while True:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + buf
+            lines = _decode_tail(buf, pos)
+            # pos > 0 时首行可能是被块边界截断的半行，不能拿来判断/返回
+            first = 1 if pos > 0 else 0
+            for i in range(len(lines) - 1, first - 1, -1):
+                if _is_run_banner(lines[i]):
+                    return lines[i:][-n:]
+            if pos == 0:
+                return lines[-n:]
+
+
 def _read_tail(path: Path, n: int) -> List[str]:
-    text = path.read_text(encoding="utf-8", errors="replace").splitlines()
     if path.parent.name == "web_backend":
+        # 先多取一些尾部行（至少 400 行）再按任务 logger 关键字过滤，避免一次运行
+        # 中间夹着大量非任务日志时把任务行挤出 n 行窗口。
         return [
             ln
-            for ln in text[-max(400, n * 5) :]
+            for ln in _tail_lines(path, max(400, n * 5))
             if _TASK_LOG_HINT_RE.search(ln)
         ][-n:]
     # 任务日志：只看最近一次运行，避免旧错误混入；再取最后 n 行。
-    return _last_run_lines(text)[-n:]
+    return _last_run_tail(path, n)
 
 
 def _newest(paths: List[Path]) -> List[Path]:
@@ -289,9 +356,17 @@ async def abort_job(job_id: str):
         await job_persist.upsert_job(live)
         return _job_to_dict(live)
     doc = await job_persist.mark_job_error(job_id, message="已手动终止")
-    if not doc:
-        raise HTTPException(404, "任务不存在")
-    return doc
+    if doc:
+        return doc
+    # 2026-12-27 修复 P2-11：仓储层只允许把 queued/running 置为 error
+    # （已结束的历史任务原样保留）。这里区分「不存在」与「已结束」，
+    # 避免把一次对成功任务的误点/重试静默当成成功终止。
+    existing = await job_persist.get_job(job_id)
+    if existing:
+        raise HTTPException(
+            409, f"任务已结束（status={existing.get('status')}），无法终止"
+        )
+    raise HTTPException(404, "任务不存在")
 
 
 @router.get("/evals")
@@ -495,11 +570,10 @@ def _tail_trading_logs(log_name: str, n: int = 100) -> List[str]:
     candidates = sorted((logs_dir() / log_name).glob("*.log"), key=lambda p: p.stat().st_mtime)
     if candidates:
         try:
-            lines = candidates[-1].read_text(encoding="utf-8", errors="replace").splitlines()
             # 只显示最近一次运行：同一天多次执行会追加进同一文件，若直接
             # tail n 行，早先失败运行（如桥未启动的 WinError 10061）会混进
             # 刚跑成功的日志里，误让人以为当前任务也失败。
-            out = _last_run_lines(lines)[-n:]
+            out = _last_run_tail(candidates[-1], n)
         except Exception as e:
             logger.warning("读取 %s 日志文件 %s 失败: %s", log_name, candidates[-1].name, e)
             out = []
@@ -608,8 +682,6 @@ def _make_trading_routes(key: str):
                 "job_id": job.id,
             }
         if key == "intraday" and action == "clear_orders":
-            import asyncio
-
             from web.backend.job_scripts.intraday_0930 import clear_today_generated_orders
 
             async def _run_clear(job):
@@ -654,8 +726,6 @@ def _make_trading_routes(key: str):
                 ),
             }
         if key == "intraday" and action == "regenerate_orders":
-            import asyncio
-
             from web.backend.job_scripts import intraday_0930
 
             async def _record_rejected_regenerate(reason: str, extra: Dict[str, Any] | None = None):

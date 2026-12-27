@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from contextvars import ContextVar
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 
 from zstock.common.entity.order_entity import Order
@@ -560,10 +560,15 @@ class XtQuantExecutor:
             commission_snapshot = commissions
             pre_commission_id = entry["commission_id"]
             # 预登记写库失败就不发单：记不下来宁可不报，避免出现「已提交但库里
-            # 查不到」的幽灵委托。
-            await order_store.upsert_order(
+            # 查不到」的幽灵委托。2026-12-27 修复 P0-1：改为行锁内增量合并
+            # （只追加/更新本条委托），不再整包回写 prev 快照的 commissions，
+            # 否则发单前读快照到写库之间 on_trade 追加的旧委托成交会被覆盖。
+            await order_store.merge_submission(
                 order.order_id,
-                {
+                pre_commission_id,
+                commission_patch=entry,
+                new_commission=entry,
+                top_fields={
                     "stock_code": normalize_code(order.stock_code),
                     "broker_code": broker_code,
                     "direction": order.direction,
@@ -571,7 +576,6 @@ class XtQuantExecutor:
                     "price": order.price,
                     "updated_at": pre_iso,
                     "created_at": prev.get("created_at") or pre_iso,
-                    "commissions": commissions,
                 },
             )
 
@@ -607,34 +611,43 @@ class XtQuantExecutor:
                 # 2) 抢占步骤已经把这条记录建好/占住了，这里只是把它推进到 pending。
                 submit_iso = shanghai_now_iso()
                 # 预登记的那条委托推进为已受理：补上 xt_order_id 与提交时间。
+                submitted_entry = None
                 for comm in commissions:
                     if comm.get("commission_id") == pre_commission_id:
                         comm["xt_order_id"] = xt_order_id
                         comm["status"] = "pending"
                         comm["submitted_at"] = submit_iso
+                        submitted_entry = comm
                         break
                 commission_snapshot = commissions
-                await order_store.upsert_order(
+                # 2026-12-27 修复 P0-1：这里原来用 upsert_order 整包回写
+                # status/filled_volume/fills（全部取自发单前的 prev 快照）。
+                # 桥受理与落库之间若 on_trade 已回填成交，整包浅合并会把真实
+                # 成交覆盖回旧值。改为行锁内增量合并：只推进本条委托与受理
+                # 字段，fills/filled_volume/其它委托保持数据库里的最新值；
+                # 状态 only 从 submitting 推进到 pending，不覆盖并发终态。
+                await order_store.merge_submission(
                     order.order_id,
-                    {
+                    pre_commission_id,
+                    commission_patch={
+                        "xt_order_id": xt_order_id,
+                        "status": "pending",
+                        "submitted_at": submit_iso,
+                    },
+                    new_commission=submitted_entry or entry,
+                    top_fields={
                         "xt_order_id": xt_order_id,
                         "stock_code": normalize_code(order.stock_code),
                         "broker_code": broker_code,
                         "direction": order.direction,
                         "volume": order.volume,
                         "price": order.price,
-                        "status": "pending",
                         "submitted_at": submit_iso,
                         "updated_at": submit_iso,
-                        "commissions": commissions,
-                        # 抢占步骤建出来的文档没有订单实体字段；这里补齐（不覆盖
-                        # 已有值），否则订单列表拿不到订单生成时间 / 成交数量 / 成交明细。
                         "created_at": prev.get("created_at") or submit_iso,
-                        "filled_volume": prev.get("filled_volume") or 0,
-                        # 成交台账只在新建时初始化，绝不覆盖已有值：
-                        # 补发重提与回报轮询可能交错，覆盖会丢真实成交。
-                        "fills": prev.get("fills") or [],
                     },
+                    promote_from="submitting",
+                    promote_to="pending",
                 )
                 logger.info(f"✅ 订单提交成功: xt_order_id={xt_order_id}")
                 succeeded_xt_id = xt_order_id
@@ -649,9 +662,11 @@ class XtQuantExecutor:
                     if c.get("commission_id") != pre_commission_id
                 ]
                 commission_snapshot = kept
-                await order_store.update_order(
+                await order_store.merge_submission(
                     order.order_id,
-                    {"commissions": kept, "updated_at": shanghai_now_iso()},
+                    pre_commission_id,
+                    remove_commission=True,
+                    top_fields={"updated_at": shanghai_now_iso()},
                 )
             except Exception:
                 logger.exception("撤回订单 %s 预登记委托记录失败", order.order_id)
@@ -665,24 +680,45 @@ class XtQuantExecutor:
                 # （不可被重新抢占），宁可人工核对也不能重复下单。
                 try:
                     fallback_iso = shanghai_now_iso()
+                    fb_entry = None
                     if commission_snapshot is None:
                         # 主落库异常发生在预登记之前：兜底把这条委托追加到已有
                         # commissions 末尾（不能只写一条覆盖历史委托台账）。
                         latest = await order_store.get_order(order.order_id) or {}
-                        kept = [dict(c) for c in (latest.get("commissions") or [])]
-                        kept.append(_new_commission_entry(
+                        fb_entry = _new_commission_entry(
                             order, succeeded_xt_id,
                             broker_code or self._to_broker_code(order.stock_code),
-                            fallback_iso, len(kept) + 1,
-                        ))
-                        commission_snapshot = kept
-                    await order_store.update_order(order.order_id, {
-                        "xt_order_id": succeeded_xt_id,
-                        "status": "pending",
-                        "submitted_at": fallback_iso,
-                        "updated_at": fallback_iso,
-                        "commissions": commission_snapshot,
-                    })
+                            fallback_iso, len(latest.get("commissions") or []) + 1,
+                        )
+                    else:
+                        for comm in commission_snapshot:
+                            if comm.get("commission_id") == pre_commission_id:
+                                fb_entry = comm
+                                break
+                    if fb_entry is None:
+                        fb_entry = _new_commission_entry(
+                            order, succeeded_xt_id,
+                            broker_code or self._to_broker_code(order.stock_code),
+                            fallback_iso, 1,
+                        )
+                    fb_cid = str(fb_entry.get("commission_id") or pre_commission_id or "")
+                    await order_store.merge_submission(
+                        order.order_id,
+                        fb_cid,
+                        commission_patch={
+                            "xt_order_id": succeeded_xt_id,
+                            "status": "pending",
+                            "submitted_at": fallback_iso,
+                        },
+                        new_commission=fb_entry,
+                        top_fields={
+                            "xt_order_id": succeeded_xt_id,
+                            "submitted_at": fallback_iso,
+                            "updated_at": fallback_iso,
+                        },
+                        promote_from="submitting",
+                        promote_to="pending",
+                    )
                 except Exception:
                     logger.critical(
                         "订单 %s 已被桥受理(broker id=%s)但落库失败，保持 submitting 状态待人工核对",
@@ -695,17 +731,21 @@ class XtQuantExecutor:
                 # 丢掉；订单退回 created 后若下次重试会追加新的 commission，
                 # 旧的这条仍可在订单页委托台账里核对。
                 try:
+                    reason = f"QMT 桥调用异常，提交结果未知：{str(e)[:200]}"
                     for comm in (commission_snapshot or []):
                         if comm.get("commission_id") == pre_commission_id:
                             comm["status"] = "submit_unknown"
-                            comm["rejection_reason"] = (
-                                f"QMT 桥调用异常，提交结果未知：{str(e)[:200]}"
-                            )
+                            comm["rejection_reason"] = reason
                             break
-                    await order_store.update_order(order.order_id, {
-                        "commissions": commission_snapshot,
-                        "updated_at": shanghai_now_iso(),
-                    })
+                    await order_store.merge_submission(
+                        order.order_id,
+                        pre_commission_id,
+                        commission_patch={
+                            "status": "submit_unknown",
+                            "rejection_reason": reason,
+                        },
+                        top_fields={"updated_at": shanghai_now_iso()},
+                    )
                 except Exception:
                     logger.exception(
                         "标记订单 %s 预登记委托为提交结果未知失败", order.order_id
@@ -1344,10 +1384,12 @@ class XtQuantExecutor:
                 trade_updates += 1
 
         queued_timeouts = 0
+        queued_timeout_error = 0
         if orders_query_ok:
             try:
                 queued_timeouts = await self._reconcile_queued_pending(raw_orders or [])
             except Exception:
+                queued_timeout_error = 1
                 logger.exception("核对桥队列号超时订单失败（不影响本轮回报处理）")
 
         if unresolved:
@@ -1368,6 +1410,10 @@ class XtQuantExecutor:
             # 券商委托查询是否成功：单次失败只记日志不抛，但调用方（如清空本地订单
             # 前的在途校验）必须能看见失败，否则会把「没查成」误当成「没有在途委托」。
             "orders_ok": 1 if orders_query_ok else 0,
+            # 队列号超时核对的结果：置为 rejected 的笔数（原先算了但没返回，调用方
+            # 看不到；queued_timeout_error=1 表示核对本身抛异常被吞）。
+            "queued_timeouts": queued_timeouts,
+            "queued_timeout_error": queued_timeout_error,
         }
 
     def get_account_info(self) -> Optional[Dict]:

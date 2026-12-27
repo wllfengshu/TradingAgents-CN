@@ -185,3 +185,98 @@ QMT 桥日志已改为按自然日分文件写入 `D:/GJZQqmt/logs/http_bridge/<
 | `test/web/test/test_job_scripts.py` | 告警文案断言改 `logs\http_bridge\2026-12-18.log` |
 
 回归：`test/zstock/monitor_management` 84 passed；`test/web/test/test_job_scripts.py` 207 passed；全量 `pytest test` 共 1844 例（**1832 passed, 12 skipped, 0 failed**）。全仓已无 `http_bridge.log` / `QMT_BRIDGE_LOG` 引用（历史 premarket 产物与 2026-12-17 旧审查报告除外）。
+
+---
+
+## 第二轮审查（2026-12-27 晚，"再看看还有哪些问题"）
+
+> 方法：`pyflakes zstock web/backend` 全量扫描（去噪后 36 条）+ 定点复现（`.venv` 实跑 `detect_style` / `get_style_detector_config`）+ 通读 `sentiment.py`、`strategy_config.py`、`order_store.py`、`job_store.py`、`job_persist.py`、`signal_service.py`、`routers/jobs.py`、`routers/orders.py`、`broker.py`（submit/on_trade/poll 段）、`performance.py`（净值账本段）、`premarket_review.py`。
+> **状态：仅审查与复现，未修改任何源码（等指示再修）。** 上一轮 **P0-1 仍在**（`broker.py:617-638` 整包 upsert 覆盖并发 fills），未随 P1/P2 一起修。
+
+### P1-5 `sentiment._amount_series` 整个函数丢失，`detect_style` 调用即 NameError（测试假绿掩盖）
+
+**位置**：`zstock/strategy_management/sentiment.py:353-360`（死代码）、`:363-365`（`_style_gap` 调用）、`:446`（`_style_on_frame`）、`:477`（`detect_style`）。
+**机制**：`_amount_series(frame)` 的函数头不见了，函数体被并进 `score_market_sentiment` 的 `return out` 之后（L356-360 永远执行不到）。于是全仓已无 `_amount_series` 定义，`_style_gap` 第 365 行 `series = _amount_series(frame).dropna()` 必然 `NameError`。
+**复现**：`sentiment.detect_style(df130, None)` → `NameError: name '_amount_series' is not defined`（已实跑）。
+**为什么一直没炸 / 测试为什么绿**：① `strategy_params.json` 当前没有 `style_switching`/`style_detector` 键，`pipeline._detect_style` 在 `zstock/strategy_management/pipeline.py:1256` 因开关为假早退返回 `get_neutral_style()`，生产主链路暂未走到；但历史 `strategy_params` 快照与 `output/launch_acceptance_*` 里都是 `style_switching: true`，开关一开或 `pipeline.py:1269` 直接被调即崩。② `test/zstock/strategy_management/test/test_sentiment_more.py:193` 用 `monkeypatch.setattr(s, "_amount_series", lambda ...: pd.Series([100.0]*len(frame)), raising=False)` 把不存在的函数"造"了出来，`raising=False` 吞掉了本该报错的事实。
+**修复方向**：把 L356-360 抽回独立 `def _amount_series(frame)`（放在 `_style_gap` 之前），删掉 `score_market_sentiment` 里的不可达尾巴；测试去掉 `raising=False` 并补一条不 monkeypatch、直接 `detect_style(df)` 的用例（可断言 `regime in {"neutral","momentum","reversal"}`）。
+
+### P1-6 盘前体检读桥日志固定取「自然日前一天」，周一/节后必然误报且漏报上一交易日桥错误
+
+**位置**：`zstock/monitor_management/script/premarket_review.py:379`（`log_day = collectors.calendar_yesterday(now)`）、`:398-400`（`collect_system_health(log_date=log_day, ...)`）、`zstock/monitor_management/collectors.py:294-315`（`bridge = _tail_bridge_errors(None, date_prefix=day)`）、报告文案 `premarket_review.py:208-216`。
+**机制**：桥只在交易日跑、只写交易日当天的 `<YYYY-MM-DD>.log`。周一盘前 `calendar_yesterday(周一) = 周日`，`_resolve_bridge_log("周日")` 找不到文件直接返回 `available=False`；假期后同理。后果两条：① 报告/推送固定打印 `⚠️ QMT 下单桥日志拿不到: 找不到桥日志: D:\GJZQqmt\logs\http_bridge\<周日>.log（桥没开，或路径变了）`；② 真正该看的上一个交易日（周五）桥错误（`ORDER_SUBMIT_FAILED`/`CANCEL_FAILED` 等）一条也读不到。文件开头 L380-382 已经为夜跑日志专门用 `previous_weekday_before(now)` 并写了注释说明「周末不排夜跑，不能用自然日前一天」，桥日志这次漏了同样的处理。旧单文件 `http_bridge.log` 模式下不存在此问题（因为永远读同一个最新文件）——**这是上一轮日志改造引入的回归**。
+**修复方向**：`collect_system_health` 增一个可选 `bridge_log_date`（不传沿用 `log_date` 兼容现有测试），盘前传 `collectors.previous_weekday_before(now)`；或 `_resolve_bridge_log` 在指定日期文件缺失时回退目录内最新一份并在返回里带 `file`/`fallback=True`，文案据此说明「读的是 <实际文件>」。注意不能无条件回退：读的是周五文件时 `events` 里应带上该文件名，避免把旧日期错误当今天报。补周一场景用例。
+
+### P2-10 `strategy_config` 的 `global` 语句漏写 `_style_detector_cfg_cache`，派生配置缓存永不失效
+
+**位置**：`zstock/common/config/strategy_config.py:65`（`global _params_cache, _params_cache_sig, _market_factors_cfg_cache`）、`:85`（`_style_detector_cfg_cache = None`）、`:92-93`（`get_style_detector_config` 命中缓存即 return）。
+**机制**：`load_strategy_params()` 里清派生缓存的赋值因为没在 `global` 声明，写的是局部变量，模块级 `_style_detector_cfg_cache` 从未被清空。而 `get_style_detector_config()` 第 92 行先查缓存、命中就返回，**根本走不到** `load_strategy_params()` 的文件签名校验——`strategy_params.json` 的 `style_detector` 段改了（比如 `short_window 20 → 55`），进程不重启就永远是旧阈值。`get_market_factors_config` 的 `_market_factors_cfg_cache` 在 global 列表里，无此问题（对照组）。
+**复现**：临时参数文件设 `style_detector.short_window=20, base_window=120` → 调 `get_style_detector_config()`；改写为 `55/99` 后再调 → 仍返回 `20/120`（已实跑）。pyflakes 也准确报 `strategy_config.py:85: local variable '_style_detector_cfg_cache' is assigned to but never used`。
+**修复方向**：L65 的 `global` 补上 `_style_detector_cfg_cache`；更稳的做法是两个 `get_*_config` 先调 `load_strategy_params()`（它自带签名检查）再查缓存，把缓存命中前移到签名校验之后。补一条「改文件后第二次调用拿到新值」的用例。
+
+### P2-11 `abort_job` 对历史已完成任务也会把 `ok` 改写成 `error`（SQL 缺状态守卫）
+
+**位置**：`web/backend/routers/jobs.py:285-294`（`live = job_store.request_abort(job_id)` 为假 → `job_persist.mark_job_error(job_id, message="已手动终止")`）、`zstock/data_management/stores/job_store.py:178-185`（`mark_job_error_sync` 的 SQL 只有 `WHERE id = %s`）。
+**机制**：内存里没有该 job（进程重启过 / 历史任务）时，终止接口不判状态直接 `UPDATE jobs SET status='error', message='已手动终止', finished_at=now`。对照同文件 `reap_orphan_jobs_sync`（L164-175）有 `WHERE status IN ('queued','running')` 守卫，`mark_job_error_sync` 漏了。前端 `JobsPage.tsx:1001` 只对 queued/running 显示终止按钮，但 HTTP 接口本身没拦——任何对 `/api/jobs/{id}/abort` 的重试、旧标签页点击、脚本调用都会把一条成功完成的历史任务永久改成失败记录（`finished_at` 也被覆盖成点击时间，日志还在但结论变了）。
+**修复方向**：`mark_job_error_sync` 加 `AND status IN ('queued','running')`，查不到（或状态不是活跃）返回 `None` → 路由侧区分「不存在（404）」与「已结束，无需终止（409/直接返回原记录）」。补「对 ok 任务 abort 不改状态」的用例。
+
+### P2-12 `signal_service._filter_buy` 在「有 `signal_type` 列但零 buy」时返回全量，打高 `buy_count` 并让 `buy_signals` 泄露非 buy 行
+
+**位置**：`web/backend/signal_service.py:433-440`（`if not buy.empty: return buy` 否则落到 `return signals_df`）、受影响处 `:190-193`（`buy_signals`）、`:421-429`（`meta.buy_count`，`top_k` 回退取它）、`:366-367`（回测/API 逐日对比的 `api_buy_count`）。
+**机制**：分支本意大概是「老 schema 没有 `signal_type` 列时不过滤」；但写成「有列且过滤结果非空才过滤」，导致当日没有任何 buy（全是 watch/avoid）时回落到整个 `signals_df` 返回。语义错误：`buy_signals` 把 watch/avoid 当买单信号返回给前端，`meta.buy_count` 虚高为当日全部信号数，逐日对比里 `api_buy_count` 也失真（可能出现"回测 0 买 / API N 买"的假不一致告警）。
+**修复方向**：`if "signal_type" in signals_df.columns: return signals_df[signals_df["signal_type"] == "buy"]`（有列就严格按 buy 过滤，空就返回空 DF）；只有无该列时才整表返回。补「有列零 buy」用例。
+
+### P3 卫生项（pyflakes 去噪后的真实项）
+
+| 位置 | 问题 | 运行影响 |
+| --- | --- | --- |
+| `zstock/common/utils/stockdb_utils.py:980` | 注解用了 `Any`，顶部只 import 了 `Dict, List, Optional, Sequence` | `from __future__ import annotations` 下不炸，加 `Any` 即可 |
+| `zstock/order_management/broker.py:1122,1258` | 注解用了 `Tuple` 未导入 | 同上；import 里补 `Tuple` |
+| `zstock/order_management/broker.py:1346-1349` | `queued_timeouts = await self._reconcile_queued_pending(...)` 赋值后从未使用（返回值也没进 `poll_broker_reports` 的返回 dict） | 调用的副作用（重试超时）生效，但调用方看不到计数；建议并入返回 dict |
+| `zstock/data_management/script/nightly_pipeline.py:349` | `-> "FactorPrecomputeService"` 字符串前向引用，函数内部才 import | 仅 lint |
+| `web/backend/job_scripts/intraday_0930.py:316` | `global _guards` 但函数内只 `setattr` 不改名 | 仅 lint，可删该 global |
+| `web/backend/routers/jobs.py:657` | 函数内重复 `import asyncio`（L611 已有） | 仅 lint |
+| `zstock/factor_management/script/factor_evaluation.py:144` | 重复 import `os`（L24 已有） | 仅 lint |
+
+### 小性能项（不阻塞）
+
+- `web/backend/order_reconciliation.py::reconcile_today_orders` 对当日每笔委托单独 `await order_store.update_order(...)`（每单一连接一次往返），委托多时是 N 次往返；可合并为单次批量或只在字段变化时写。
+- `web/backend/routers/jobs.py::_read_tail` 把整个日志文件 `read_text().splitlines()` 再取尾，日志按天可能很大；可 seek 到尾部固定字节数再切行。
+- `sentiment._style_on_frame`（L444-446）对每根 K 线都 `_style_gap(frame.iloc[:i+1])` 重算整段均量，是 O(n²) 复算；日常一天几十~两百根不算慢，但可改滚动和。与 P1-5 一并改时顺手优化即可。
+
+### 第二轮小结
+
+- **该修**：P1-5（`detect_style` 必崩 + 测试用 `raising=False` 掩盖，属于"看起来有测试其实测了个假的"）、P1-6（上轮日志改造的周一/节后回归，会误报 ⚠️ 且漏报周五桥错误）、P2-10（缓存不失效，改参数不重启进程不生效）、P2-11（历史任务 `ok` 被改成 `error`）、P2-12（零 buy 返回全量）。
+- **仍未处理**：上一轮 **P0-1**（`submit_order` 提交成功后整包 upsert 回写陈旧 `filled_volume/fills/status`，覆盖并发 `on_trade` 成交台账）——本轮未新增改动，仍在。
+- 本轮未改任何文件，未跑回归（纯只读审查 + 两处单脚本复现）。
+
+---
+
+## 第二轮问题修复 + 周末订单数据排查（2026-12-27 晚）
+
+### 修复记录
+
+| 项 | 改动要点 | 涉及文件 |
+|---|---|---|
+| P0-1 | `order_store` 新增 `merge_submission_sync/merge_submission`：单连接 `SELECT ... FOR UPDATE` 锁行后基于**当前** payload 增量合并（状态仅在 `payload.status == promote_from` 时推进；按 `commission_id` 增删改 commissions 条目；`created_at` 仅缺失时写入），`_refresh_columns` 同事务刷新顶层列。`broker.submit_order` 五条写库路径（预登记 / 受理成功 / 桥拒收撤回 / 异常兜底-桥已受理 / 异常-提交结果未知）全部改用 `merge_submission`，不再整包回写 `filled_volume/fills/status`；`poll_broker_reports` 的 `queued_timeouts` 计数并入返回 dict。新增回归 `test_submit_does_not_clobber_concurrent_fills`（桥受理期间并发写入 +80 股，断言提交后 `filled_volume=180` 与 `CONC-2` fill 保留）。 | `zstock/data_management/stores/order_store.py`、`zstock/order_management/broker.py`、`test/store_fakes.py`、`test/zstock/order_management/test/test_poll_broker_reports.py` |
+| P1-5 | `sentiment._amount_series` 恢复为独立函数（优先 `amount`、缺列退回 `volume`、非正数置 NaN），删除 `score_market_sentiment` 不可达死代码；`_style_on_frame` 由每根 K 线重算前缀（O(n²)）改为一次性滚动均值/累计有效计数（O(n)），实跑随机数据比对旧逐前缀结果逐字段一致；测试去掉 `raising=False` 伪造并新增不 monkeypatch 的 `detect_style` 用例（momentum/reversal/volume 回退/无列 neutral）。 | `zstock/strategy_management/sentiment.py`、`test/zstock/strategy_management/test/test_sentiment_more.py` |
+| P1-6 | `collectors.collect_system_health` 新增 `bridge_log_date`（不传沿用 `log_date`）；该日只读 `<bridge_log_date>.log`（不回落其它日期），`web_backend` 日志仍按 `log_date` 或最新；返回 dict 增 `bridge_log_date`。`premarket_review` 传 `bridge_log_date=previous_weekday_before(now)`（周一盘前读上周五桥日志）。 | `zstock/monitor_management/collectors.py`、`zstock/monitor_management/script/premarket_review.py`、`test/zstock/monitor_management/test/test_collectors.py`、`test_premarket_review.py` |
+| P2-10 | `load_strategy_params` 的 `global` 补 `_style_detector_cfg_cache`；`get_style_detector_config`/`get_market_factors_config` 先调 `load_strategy_params()`（触发文件签名校验与派生缓存清理）再查缓存；新增改参数文件后二次调用拿新值的用例。 | `zstock/common/config/strategy_config.py`、`test/zstock/common/test/test_strategy_config.py` |
+| P2-11 | `mark_job_error_sync` SQL 补 `AND status IN ('queued','running')`（返回 `None` 表示不存在或已结束）；`abort_job` 对已结束任务返回 409（不存在 404）；`FakeJobStore` 同步守卫。 | `zstock/data_management/stores/job_store.py`、`web/backend/routers/jobs.py`、`test/store_fakes.py`、`test/web/test/test_routers_jobs.py` |
+| P2-12 | `_filter_buy`：有 `signal_type` 列就严格过滤（零 buy 返回空表，`buy_count=0` 不再虚高、不再泄露 watch/avoid 行）；仅无该列的老 schema 整表回退。 | `web/backend/signal_service.py`、`test/web/test/test_signal_service.py` |
+| P3 卫生 | `stockdb_utils` 补 `Any`；`broker` 补 `Tuple`；`nightly_pipeline` 的 `FactorPrecomputeService` 改 `TYPE_CHECKING` 导入；`intraday_0930.reset_day_guards` 删无用 `global _guards`；`routers/jobs.py` 两处函数内 `import asyncio` 提到模块顶层；`factor_evaluation` 删重复 `import os`、未用 `keep`、未用 `json`；顺带删 `connection.py` 未用 `Tuple`、`order_store.py` 未用 `execute_returning`。 | 见左列文件 |
+| 小性能 | `order_reconciliation.reconcile_today_orders` 由逐单 `update_order` 改一次 `order_store.update_orders`（`jsonb_array_elements` 单条 `UPDATE ... RETURNING` 同事务批量合并 + 刷新顶层列）；`routers/jobs.py` 的 `_read_tail`/`_tail_trading_logs` 改从文件尾按 64KB 块回读（`_tail_lines`/`_last_run_tail`，处理块边界 UTF-8 与截断首行），不再整文件 `read_text().splitlines()`。 | `zstock/data_management/stores/order_store.py`、`test/store_fakes.py`、`web/backend/order_reconciliation.py`、`web/backend/routers/jobs.py` |
+
+### 回归结果
+
+- `pytest test -q --no-header --junitxml=.workbuddy/junit_full_fix2.xml`：**1840 passed, 11 skipped, 0 failed**（上一版 1832 passed / 12 skipped / 1844 例；新增用例后共 1851 例）。
+- `pyflakes zstock web/backend`：73 → 61 条，本轮涉及文件只剩既有未用导入（已顺手清 3 处）；P1-5 / P1-6 / P2-10 / 11 / 12 与 P3 / 性能 / 测试相关的告警全部清零。
+- 全量回归后复核生产库 `zstock.orders`：仍 16 笔、当日 0 笔（测试未再写入生产库）。
+
+### 订单页「今天」（周日 2026-12-27）出现 3 笔订单排查
+
+- **现象**：订单页显示 3 笔 `created_at` 为 2026-12-27 12:28:52 的买单：`20240102-601107-B`（601107 buy 276700@3.613）、`20240102-000060-B`（000060 buy 239600@4.172）、`20240102-603201-B`（603201 buy 65800@15.17562），状态均 `created`、`trade_date=null`、`fills=[]`、`filled_volume=0`、`source=""`，三笔在 0.6ms 内同批写入。
+- **不是交易/调度产生**：当日 web 日志 12:2x 全是 pytest 临时目录输出，`jobs` 表 12:28 无任何记录，调度器未触发；`order_id` 前缀 `20240102` 正是测试夹具截面日 2024-01-02，三只股票就是订单层测试夹具 `score_signals_bundle.json` 的 `target_holdings`。
+- **根因**：根 `test/conftest.py`（强制 `PG_DATABASE=zstock_ut`）到 14:31 才创建；12:28 跑订单层 pytest 时进程仍用 `.env` 默认 `PG_DATABASE=zstock`，且当时测试夹具尚未全部切到 `FakeOrderStore`，用例经真实 `order_store.insert_order_if_absent` 落库，把 3 笔测试订单写进生产库。订单页 `GET /api/orders` 不传 `trade_date` 时按 `created_at` 展示，于是出现在「今天」。
+- **处置**：删除前把 3 行完整 payload 备份到 `.workbuddy/tmp/bogus_orders_20261227.json`，随后 `DELETE FROM orders WHERE order_id = ANY(3 个) AND created_at ∈ [12:28:50, 12:29:00)` 删除 3 行（19 → 16，最新为 12-25 的真实手动单）。
+- **防复发**：① 根 `test/conftest.py` 已强制测试库并禁止 `zstock`；② 新增 `db/connection._pool_params` 护栏：进程带 `PYTEST_CURRENT_TEST` 且 dbname 为 `zstock` 时直接 `RuntimeError` 拒绝连库（即使从子目录跑 pytest 未加载根 conftest 也拦得住）；③ 新增 `test/zstock/data_management/test/test_pg_isolation_guard.py` 3 条用例（pytest 下拒 prod / 放行测试库、非 pytest 进程放行 prod）。

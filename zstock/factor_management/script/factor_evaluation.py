@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 import os
 import sys
@@ -141,7 +140,6 @@ class FactorEvaluation:
         self.decay_max = decay_max
         self.layer = layer
         self.field = field
-        import os
 
         default_workers = max(1, (os.cpu_count() or 8) // 2)
         self.workers = max(1, int(workers)) if workers is not None else default_workers
@@ -360,7 +358,6 @@ class FactorEvaluation:
             if not allowed:
                 out.loc[td] = np.nan
                 continue
-            keep = [c for c in out.columns if c in allowed]
             drop = [c for c in out.columns if c not in allowed]
             if drop:
                 out.loc[td, drop] = np.nan

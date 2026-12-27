@@ -127,6 +127,9 @@ class FakeJobStore:
         doc = self.jobs.get(str(job_id))
         if not doc:
             return None
+        # 与 job_store.mark_job_error_sync 同步：只允许终止活跃任务
+        if str(doc.get("status") or "") not in ("queued", "running"):
+            return None
         doc.update(status="error", message=message, finished_at=now_iso, updated_at=now_iso)
         return self._job_out(doc)
 
@@ -479,6 +482,88 @@ class FakeOrderStore:
     ) -> int:
         return self.update_orders_matching_status_sync(order_ids, expected_status, fields)
 
+    def merge_submission_sync(
+        self,
+        order_id: str,
+        commission_id: str,
+        commission_patch: Optional[Dict[str, Any]] = None,
+        new_commission: Optional[Dict[str, Any]] = None,
+        top_fields: Optional[Dict[str, Any]] = None,
+        promote_from: Optional[str] = None,
+        promote_to: Optional[str] = None,
+        remove_commission: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """行锁内增量合并一次委托提交（与 order_store.merge_submission_sync 同语义）。"""
+        oid = str(order_id)
+        doc = self.orders.get(oid)
+        if doc is None:
+            return None
+        payload = copy.deepcopy(doc)
+        cid = str(commission_id or "")
+        top = dict(top_fields or {})
+        top.pop("status", None)
+        if (
+            promote_from is not None
+            and promote_to is not None
+            and str(payload.get("status") or "") == str(promote_from)
+        ):
+            payload["status"] = promote_to
+        for key, value in top.items():
+            if key == "created_at" and payload.get("created_at"):
+                continue
+            payload[key] = copy.deepcopy(value)
+        commissions = [
+            dict(c) for c in (payload.get("commissions") or []) if isinstance(c, dict)
+        ]
+        idx = next(
+            (i for i, c in enumerate(commissions) if str(c.get("commission_id") or "") == cid),
+            None,
+        )
+        if remove_commission:
+            if idx is not None:
+                commissions.pop(idx)
+        else:
+            if idx is None:
+                entry = dict(new_commission or {})
+                entry["commission_id"] = cid
+                commissions.append(entry)
+                idx = len(commissions) - 1
+            if commission_patch:
+                commissions[idx].update(copy.deepcopy(commission_patch))
+        if commissions or payload.get("commissions") is not None:
+            payload["commissions"] = commissions
+        self.orders[oid] = payload
+        self.update_calls.append(("merge_submission", oid, copy.deepcopy(commission_patch or {})))
+        return self._copy(payload)
+
+    async def merge_submission(
+        self,
+        order_id: str,
+        commission_id: str,
+        commission_patch: Optional[Dict[str, Any]] = None,
+        new_commission: Optional[Dict[str, Any]] = None,
+        top_fields: Optional[Dict[str, Any]] = None,
+        promote_from: Optional[str] = None,
+        promote_to: Optional[str] = None,
+        remove_commission: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        return self.merge_submission_sync(
+            order_id, commission_id, commission_patch, new_commission,
+            top_fields, promote_from, promote_to, remove_commission,
+        )
+
+    def update_orders_sync(self, items) -> int:
+        """批量合并写（同事务单条 UPDATE 的内存等价）：逐个订单合并并记 update_calls。"""
+        n = 0
+        for order_id, fields in items or []:
+            if not fields:
+                continue
+            n += self._merge(order_id, fields)
+        return n
+
+    async def update_orders(self, items) -> int:
+        return self.update_orders_sync(items)
+
     def install(self, monkeypatch) -> "FakeOrderStore":
         _install_attrs(
             monkeypatch,
@@ -496,8 +581,10 @@ class FakeOrderStore:
                 "insert_order_if_absent_sync", "insert_order_if_absent",
                 "upsert_order_sync", "upsert_order",
                 "update_order_sync", "update_order",
+                "update_orders_sync", "update_orders",
                 "update_order_if_status_sync", "update_order_if_status",
                 "update_orders_matching_status_sync", "update_orders_matching_status",
+                "merge_submission_sync", "merge_submission",
             ],
         )
         return self

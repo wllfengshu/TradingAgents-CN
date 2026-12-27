@@ -187,11 +187,13 @@ def test_hold_style_branches(previous, gap, price_ret, expected):
     assert s._hold_style(previous, gap, price_ret, 0.10, -0.10, 0.0, 0.02) == expected
 
 
-def test_style_on_frame_and_detect_style(monkeypatch):
+def test_style_on_frame_and_detect_style():
+    """不再 monkeypatch ``_amount_series``：它必须真实存在（P1-5 回归）。
+
+    旧用例用 ``monkeypatch.setattr(s, "_amount_series", ..., raising=False)``
+    把丢失的函数「造」了出来，掩盖了 detect_style 必抛 NameError 的缺陷。
+    """
     p = _params()
-    monkeypatch.setattr(
-        s, "_amount_series", lambda frame: pd.Series([100.0] * len(frame)), raising=False
-    )
     assert s._style_on_frame(None, p)["regime"] == "neutral"
 
     neutral = pd.DataFrame({"close": [100.0] * 8, "amount": [100.0] * 8})
@@ -214,3 +216,42 @@ def test_style_on_frame_and_detect_style(monkeypatch):
     df = momentum.copy()
     df["trade_date"] = [f"2026-01-{i + 1:02d}" for i in range(8)]
     assert s.detect_style(df, "2026-01-08", params=p)["regime"] in ("momentum", "neutral")
+
+
+def test_style_detector_real_amount_series_momentum_and_reversal():
+    """真实成交额序列 + 小窗口参数：放量上涨=动量、放量下跌=反转（无需任何桩）。"""
+    params = {
+        "style_detector": {
+            "momentum_threshold": 0.10,
+            "reversal_threshold": -0.10,
+            "release": 0.0,
+            "min_observations": 1,
+            "short_window": 3,
+            "base_window": 6,
+            "price_window": 3,
+            "price_band": 0.02,
+            "confirm_days": 1,
+        }
+    }
+    n = 10
+    days = [f"2026-01-{i + 1:02d}" for i in range(n)]
+    amounts = [100.0] * 6 + [200.0] * 4
+    up = pd.DataFrame(
+        {"trade_date": days, "close": [100.0 + i for i in range(n)], "amount": amounts}
+    )
+    out = s.detect_style(up, params=params)
+    assert out["regime"] == "momentum"
+    assert out["volume_gap"] > 0.10
+
+    down = pd.DataFrame(
+        {"trade_date": days, "close": [100.0 - i for i in range(n)], "amount": amounts}
+    )
+    out2 = s.detect_style(down, params=params)
+    assert out2["regime"] == "reversal"
+
+    # 没有 amount 列时退回 volume（_amount_series 的兜底分支）
+    vol = up.drop(columns=["amount"]).assign(volume=amounts)
+    assert s.detect_style(vol, params=params)["regime"] == "momentum"
+    # 两列都没有：看作无成交额数据，中性
+    bare = up[["trade_date", "close"]]
+    assert s.detect_style(bare, params=params)["regime"] == "neutral"

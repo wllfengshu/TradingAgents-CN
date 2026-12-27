@@ -300,7 +300,18 @@ def test_abort_reap_evals_and_get_job(monkeypatch):
         return {"id": jid, "status": "error"} if jid == "j2" else None
 
     monkeypatch.setattr(job_persist, "mark_job_error", _mark)
+
+    async def _get_job(jid):
+        if jid == "j3":
+            return {"id": "j3", "status": "ok"}
+        return None
+
+    monkeypatch.setattr(job_persist, "get_job", _get_job)
     assert asyncio.run(jobs.abort_job("j2"))["status"] == "error"
+    # 已结束的历史任务：仓储层不改状态，路由返回 409 而不是静默成功
+    with pytest.raises(HTTPException) as ei3:
+        asyncio.run(jobs.abort_job("j3"))
+    assert ei3.value.status_code == 409
     with pytest.raises(HTTPException) as ei:
         asyncio.run(jobs.abort_job("missing"))
     assert ei.value.status_code == 404

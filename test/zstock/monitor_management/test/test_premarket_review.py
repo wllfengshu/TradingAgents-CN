@@ -432,6 +432,7 @@ def test_run_collected_reads_nightly_log_by_previous_trading_day(tmp_path, monke
             "nightly_scheduler": {"available": False, "error": "x"},
             "log_date": kwargs.get("log_date"),
             "nightly_log_date": kwargs.get("nightly_log_date"),
+            "bridge_log_date": kwargs.get("bridge_log_date"),
         }
 
     monkeypatch.setattr(collectors, "collect_system_health", _health)
@@ -449,7 +450,11 @@ def test_run_collected_reads_nightly_log_by_previous_trading_day(tmp_path, monke
         {"risk_alert_threshold": "high", "news_limit": 20, "log_lookback_hours": 16},
         datetime(2026, 12, 21, 8, 0), use_llm=False, push=False,
     )
-    assert seen == {"log_date": "2026-12-20", "nightly_log_date": "2026-12-18"}
+    assert seen == {
+        "log_date": "2026-12-20",
+        "nightly_log_date": "2026-12-18",
+        "bridge_log_date": "2026-12-18",
+    }
     text = (tmp_path / "2026-12-21.md").read_text(encoding="utf-8")
     assert "系统日志仅统计自然日 2026-12-20；夜跑日志读执行日 2026-12-18" in text
 

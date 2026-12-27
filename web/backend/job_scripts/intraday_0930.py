@@ -313,7 +313,6 @@ def reset_day_guards(day: Optional[str] = None) -> None:
     「当天已成功过」标记复位，后续拍次才会重新执行对应步骤。
     """
     day = str(day or _now().strftime("%Y-%m-%d"))[:10]
-    global _guards
     _load_guard_state(day)
     for field in _GUARD_FIELDS:
         if str(getattr(_guards, field, "") or "") == day:

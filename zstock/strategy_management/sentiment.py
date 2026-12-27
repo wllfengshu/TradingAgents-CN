@@ -353,6 +353,15 @@ def score_market_sentiment(
     out = score_market_from_closes(closes, params=params)
     out["detail"] = raw
     return out
+
+
+def _amount_series(frame: pd.DataFrame) -> pd.Series:
+    """成交额序列（优先 ``amount``，缺列退回 ``volume``）；非正数视为缺失。
+
+    2026-12-27 修复：这个函数此前丢了函数头（函数体被误并进
+    ``score_market_sentiment`` 的 return 之后成了死代码），导致
+    ``_style_gap`` → ``detect_style`` 一调用就 NameError。
+    """
     column = "amount" if "amount" in frame.columns else ("volume" if "volume" in frame.columns else "")
     if not column:
         return pd.Series(dtype=float)
@@ -436,15 +445,46 @@ def _style_on_frame(frame: pd.DataFrame, params: Optional[Dict[str, Any]]) -> Di
     price_n = int(cfg["price_window"])
     if frame is None or len(frame) == 0:
         return get_neutral_style()
+    # 2026-12-27：原先每根 K 线都对 frame.iloc[:i+1] 调一次 _style_gap/_price_return
+    # 重算整段（O(n²)）。这里改为一次性在「有效成交额 / 有效收盘」序列上做
+    # trailing rolling，再按每个前缀累计到的有效样本数取值——与原逐前缀算法
+    # 完全同口径（NaN 先剔除再取尾窗），只是把重复计算摊平成 O(n)。
+    amt = _amount_series(frame).reset_index(drop=True)
+    amt_valid = amt.dropna().to_numpy(dtype=float)
+    amt_cnt = amt.notna().cumsum().to_numpy()
+    gap_by_count = np.full(len(amt_valid), np.nan)
+    if base_n > 0 and len(amt_valid) >= base_n:
+        amt_s = pd.Series(amt_valid)
+        base_mean = amt_s.rolling(base_n, min_periods=base_n).mean().to_numpy()
+        short_mean = amt_s.rolling(max(1, short_n), min_periods=1).mean().to_numpy()
+        ok = np.isfinite(base_mean) & (base_mean > 0) & np.isfinite(short_mean)
+        gap_by_count[ok] = short_mean[ok] / base_mean[ok] - 1.0
+    if "close" in frame.columns:
+        close_raw = pd.to_numeric(frame["close"], errors="coerce")
+    else:
+        close_raw = pd.Series(dtype=float)
+    close_ok = close_raw.where(close_raw > 0)
+    close_valid = close_ok.dropna().to_numpy(dtype=float)
+    close_cnt = close_ok.notna().cumsum().to_numpy()
+    price_step = max(1, int(price_n))
     state = "neutral"
     count = 0
     last_gap = float("nan")
     last_price = float("nan")
     strength = 0.0
     for i in range(len(frame)):
-        sub = frame.iloc[: i + 1]
-        gap = _style_gap(sub, short_n, base_n)
-        price_ret = _price_return(sub, price_n)
+        k = int(amt_cnt[i]) if i < len(amt_cnt) else 0
+        gap = float(gap_by_count[k - 1]) if 0 < k <= len(gap_by_count) else float("nan")
+        m = int(close_cnt[i]) if i < len(close_cnt) else 0
+        if m > price_step:
+            prev_px = float(close_valid[m - 1 - price_step])
+            price_ret = (
+                float(close_valid[m - 1]) / prev_px - 1.0
+                if prev_px > 0
+                else float("nan")
+            )
+        else:
+            price_ret = float("nan")
         if np.isfinite(price_ret):
             last_price = price_ret
         desired = _hold_style(state, gap, price_ret, hi, lo, release, price_band)

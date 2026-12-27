@@ -176,10 +176,17 @@ def reap_orphan_jobs_sync(keep_ids: Optional[Iterable[str]], message: str, now_i
 
 
 def mark_job_error_sync(job_id: str, message: str, now_iso: str) -> Optional[Dict[str, Any]]:
-    """把单个任务原子置为 error 并返回更新后的记录；不存在返回 None。"""
+    """把单个活跃任务原子置为 error 并返回更新后的记录；不存在或已结束返回 None。
+
+    2026-12-27 修复 P2-11：原 SQL 只有 ``WHERE id = %s``，对历史上已 ok/error
+    的任务调一次 abort 会把成功记录改写成 error（finished_at 也会被覆盖）。
+    加上状态守卫，只允许 queued/running 被终止；已结束的任务原样保留、返回
+    None，由路由层区分「不存在」与「已结束」。
+    """
     row = execute_returning(
         "UPDATE jobs SET status = 'error', message = %s, finished_at = %s, updated_at = %s, "
-        f"{_REAP_WHERE} WHERE id = %s RETURNING id, payload",
+        f"{_REAP_WHERE} WHERE id = %s AND status IN ('queued', 'running') "
+        "RETURNING id, payload",
         (message, now_iso, now_iso, message, now_iso, now_iso, str(job_id)),
     )
     return _job_out(row)

@@ -19,7 +19,7 @@ import os
 import threading
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence
 
 from zstock.data_management.db.config import pg_settings
 from zstock.data_management.db.errors import StorageUnavailableError, translate_error
@@ -33,6 +33,14 @@ _global_pool_lock = threading.Lock()
 
 def _pool_params() -> Dict[str, Any]:
     cfg = pg_settings()
+    # 防呆护栏：pytest 进程（如从子目录起 pytest、根 test/conftest.py 没被加载）
+    # 若仍指向生产库 zstock，直接拒绝连库——2026-12-27 12:28 曾因测试未隔离，
+    # 订单层夹具把 3 笔 2024-01-02 的测试订单写进生产 orders 表并显示在订单页。
+    if os.environ.get("PYTEST_CURRENT_TEST") and str(cfg.get("dbname") or "") == "zstock":
+        raise RuntimeError(
+            "测试进程禁止连接生产库 zstock：请通过仓库根目录运行 pytest，"
+            "让根 test/conftest.py 把 PG_DATABASE 固定为测试库（默认 zstock_ut）"
+        )
     password = cfg.get("password")
     if not password:
         raise StorageUnavailableError("缺少 PG_PASSWORD（环境变量或 .env 的 PG_PASSWORD）")

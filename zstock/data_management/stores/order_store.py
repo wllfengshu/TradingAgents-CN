@@ -25,7 +25,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from zstock.data_management.db.connection import (
     connection,
     execute,
-    execute_returning,
     fetch_all,
     fetch_one,
     fetch_scalar,
@@ -371,6 +370,43 @@ def update_order_sync(order_id: str, fields: Dict[str, Any]) -> int:
             return 1
 
 
+_BULK_UPDATE_SQL = """
+UPDATE orders o SET payload = o.payload || (u.item->'patch')
+FROM jsonb_array_elements(%s::jsonb) AS u(item)
+WHERE o.order_id = u.item->>'order_id'
+RETURNING o.order_id, o.payload
+"""
+
+
+def update_orders_sync(items: Iterable[Tuple[str, Dict[str, Any]]]) -> int:
+    """批量合并写入多笔订单（同一事务、单条 UPDATE）。
+
+    items 为 ``(order_id, fields)`` 序列；等价于逐笔 ``update_order_sync``，
+    但只取一次连接、一次往返，供 18:00 对账这类整日批量回写使用。
+    返回实际命中的订单数（不存在的 order_id 忽略）。
+    """
+    from psycopg.rows import dict_row
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for order_id, fields in items or []:
+        oid = str(order_id or "").strip()
+        if oid and fields:
+            by_id.setdefault(oid, {}).update(fields)
+    if not by_id:
+        return 0
+    payload = _jsonb(
+        [{"order_id": oid, "patch": fields} for oid, fields in by_id.items()]
+    )
+    with connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(_BULK_UPDATE_SQL, (payload,))
+            rows = cur.fetchall() or []
+            for row in rows:
+                merged = _loads(row["payload"]) or {}
+                _refresh_columns(cur, str(row["order_id"]), merged)
+            return len(rows)
+
+
 def update_order_if_status_sync(order_id: str, expected_status: str, fields: Dict[str, Any]) -> int:
     """仅当当前状态等于 expected_status 时合并字段（CAS）。"""
     from psycopg.rows import dict_row
@@ -405,6 +441,97 @@ def update_orders_matching_status_sync(
                 payload = _loads(row["payload"]) or {}
                 _refresh_columns(cur, str(payload.get("order_id") or row["order_id"]), payload)
             return len(rows)
+
+
+_LOCK_ORDER_SQL = "SELECT payload FROM orders WHERE order_id = %s FOR UPDATE"
+_WRITE_PAYLOAD_SQL = "UPDATE orders SET payload = %s::jsonb WHERE order_id = %s"
+
+
+def merge_submission_sync(
+    order_id: str,
+    commission_id: str,
+    commission_patch: Optional[Dict[str, Any]] = None,
+    new_commission: Optional[Dict[str, Any]] = None,
+    top_fields: Optional[Dict[str, Any]] = None,
+    promote_from: Optional[str] = None,
+    promote_to: Optional[str] = None,
+    remove_commission: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """在行锁内把「一次委托提交」的字段增量合并进订单文档（2026-12-27，修 P0-1）。
+
+    为什么不能再用 ``upsert_order``：``ON CONFLICT DO UPDATE SET payload =
+    payload || excluded`` 是整包浅合并，而 ``submit_order`` 手里的
+    commissions/fills/filled_volume 都是**发单前**读的快照；桥受理到落库之间
+    若回报轮询（on_trade）已回填成交，整包回写会把真实成交覆盖回旧值。
+    这里改为单事务 ``SELECT ... FOR UPDATE`` 后基于**当前**文档做增量合并：
+    只动本次 ``commission_id`` 对应的那条委托和受理相关顶层字段，其余
+    （fills / filled_volume / 其它委托的既成事实）原样保留。
+
+    参数：
+    - ``commission_patch``：合并进该条委托的字段；``remove_commission=True``
+      时改为按 ``commission_id`` 删除该条（桥明确拒收时撤回预登记）。
+    - ``new_commission``：该条不在台账里时用于追加的初始文档（正常不会走到，
+      防御历史脏数据）。
+    - ``top_fields``：合并进顶层文档的字段（忽略其中的 ``status``，状态推进只
+      走 ``promote_from``→``promote_to``；``created_at`` 只在文档缺失时写入，
+      不覆盖已有值）。
+    - 返回合并后的完整 payload；订单不存在返回 None。
+    """
+    from psycopg.rows import dict_row
+
+    cid = str(commission_id or "")
+    top = dict(top_fields or {})
+    top.pop("status", None)
+    with connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(_LOCK_ORDER_SQL, (str(order_id),))
+            row = cur.fetchone()
+            if not row:
+                return None
+            payload = _loads(row["payload"]) or {}
+
+            # 状态推进（只从 promote_from 推进，且不覆盖并发写下的其它状态）
+            if promote_from is not None and promote_to is not None:
+                if str(payload.get("status") or "") != str(promote_from):
+                    logger.warning(
+                        "merge_submission: 订单 %s 状态已是 %r（期望 %r），保留现状不推进",
+                        order_id, payload.get("status"), promote_from,
+                    )
+                else:
+                    payload["status"] = promote_to
+
+            for key, value in top.items():
+                if key == "created_at" and payload.get("created_at"):
+                    continue
+                payload[key] = value
+
+            commissions = [
+                dict(c) for c in (payload.get("commissions") or []) if isinstance(c, dict)
+            ]
+            idx = next(
+                (i for i, c in enumerate(commissions) if str(c.get("commission_id") or "") == cid),
+                None,
+            )
+            if remove_commission:
+                if idx is not None:
+                    commissions.pop(idx)
+            else:
+                if idx is None:
+                    entry = dict(new_commission or {})
+                    entry["commission_id"] = cid
+                    commissions.append(entry)
+                else:
+                    entry = commissions[idx]
+                if commission_patch:
+                    entry.update(commission_patch)
+                if idx is None:
+                    commissions[-1] = entry
+            if commissions or payload.get("commissions") is not None:
+                payload["commissions"] = commissions
+
+            cur.execute(_WRITE_PAYLOAD_SQL, (_jsonb(payload), str(order_id)))
+            _refresh_columns(cur, order_id, payload)
+            return payload
 
 
 # ---------------------------------------------------------------- async 包装
@@ -484,6 +611,11 @@ async def update_order(order_id: str, fields: Dict[str, Any]) -> int:
     return await run_sync(update_order_sync, order_id, fields)
 
 
+async def update_orders(items: Iterable[Tuple[str, Dict[str, Any]]]) -> int:
+    """async 包装：批量合并写入多笔订单，见 ``update_orders_sync``。"""
+    return await run_sync(update_orders_sync, list(items or []))
+
+
 async def update_order_if_status(order_id: str, expected_status: str, fields: Dict[str, Any]) -> int:
     return await run_sync(update_order_if_status_sync, order_id, expected_status, fields)
 
@@ -492,3 +624,27 @@ async def update_orders_matching_status(
     order_ids: Iterable[str], expected_status: str, fields: Dict[str, Any]
 ) -> int:
     return await run_sync(update_orders_matching_status_sync, order_ids, expected_status, fields)
+
+
+async def merge_submission(
+    order_id: str,
+    commission_id: str,
+    commission_patch: Optional[Dict[str, Any]] = None,
+    new_commission: Optional[Dict[str, Any]] = None,
+    top_fields: Optional[Dict[str, Any]] = None,
+    promote_from: Optional[str] = None,
+    promote_to: Optional[str] = None,
+    remove_commission: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """async 包装：见 ``merge_submission_sync``。"""
+    return await run_sync(
+        merge_submission_sync,
+        order_id,
+        commission_id,
+        commission_patch,
+        new_commission,
+        top_fields,
+        promote_from,
+        promote_to,
+        remove_commission,
+    )

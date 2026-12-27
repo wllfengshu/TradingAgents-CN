@@ -274,6 +274,7 @@ def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
         "trading_tasks",
         "log_date",
         "nightly_log_date",
+        "bridge_log_date",
     }
 
 
@@ -303,6 +304,36 @@ def test_collect_system_health_uses_separate_nightly_log_date(tmp_path, monkeypa
     assert out["nightly_log_errors"]["available"] is True
     assert out["nightly_log_errors"]["file"] == "2026-12-18.log"
     assert not (nightly_dir / "2026-12-20.log").exists()
+
+
+def test_collect_system_health_uses_separate_bridge_log_date(tmp_path, monkeypatch):
+    """P1-6 回归：周一盘前 log_date=周日，但桥日志按上一交易日（周五）读。"""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "2026-12-18.log").write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-18 09:20:00.000",
+                "event": "ORDER_SUBMIT_FAILED",
+                "error": "周五桥错误",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(collectors, "NIGHTLY_STATE_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(collectors, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(collectors, "WEB_BACKEND_LOG_DIR", tmp_path / "web_backend")
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", bridge_dir)
+
+    out = collectors.collect_system_health(
+        log_date="2026-12-20", bridge_log_date="2026-12-18"
+    )
+    assert out["log_date"] == "2026-12-20"
+    assert out["bridge_log_date"] == "2026-12-18"
+    assert out["qmt_bridge"]["available"] is True
+    assert out["qmt_bridge"]["file"] == "2026-12-18.log"
+    assert any(e.get("error") == "周五桥错误" for e in out["qmt_bridge"]["events"])
 
 
 # ------------------------------------------------------------------- news ----

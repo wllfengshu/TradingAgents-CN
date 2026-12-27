@@ -396,7 +396,12 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
 
     step_start(2, "收集数据·系统状况（健康/夜跑日志 ERROR）", log=logger)
     health = collectors.collect_system_health(
-        log_date=log_day, nightly_log_date=nightly_log_day
+        log_date=log_day,
+        nightly_log_date=nightly_log_day,
+        # 2026-12-27 修复 P1-6：QMT 桥只在交易日写当日文件，周末/节后盘前读
+        # 自然日前一天必然找不到文件（→ 误报「桥没开」且漏掉上一交易日桥错误）。
+        # 与夜跑日志同口径，读上一个工作日（周一盘前=上周五）的桥日志。
+        bridge_log_date=nightly_log_day,
     )
     step_end(2, log=logger, payload=health)
     logger.info("调仓目标收集完成 targets.available=%s", targets.get("available"))

@@ -431,12 +431,17 @@ class StrategySignalService:
 
     @staticmethod
     def _filter_buy(signals_df: pd.DataFrame) -> pd.DataFrame:
+        """只返回买点信号。
+
+        2026-12-27 修复 P2-12：``signal_type`` 列存在时严格按 ``== "buy"``
+        过滤（零 buy 就返回空表），仅在没有该列的老 schema 上才整表回退。
+        原实现「过滤结果非空才返回，否则返回全量」会把 watch/avoid 行当成
+        买单信号，``buy_count`` 虚高成当日全部信号数。
+        """
         if signals_df is None or signals_df.empty:
             return pd.DataFrame()
         if "signal_type" in signals_df.columns:
-            buy = signals_df[signals_df["signal_type"] == "buy"]
-            if not buy.empty:
-                return buy
+            return signals_df[signals_df["signal_type"] == "buy"]
         return signals_df
 
     @staticmethod

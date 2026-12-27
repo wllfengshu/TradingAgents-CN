@@ -195,3 +195,32 @@ def test_resolve_decay_field_overrides(strategy_params):
     payload["factor_decay"] = {"enabled": True, "field_overrides": {}}
     same = sc.resolve_active_factors(payload)
     assert "sector" in same
+
+
+def test_derived_configs_pick_up_param_file_change(tmp_path, monkeypatch, strategy_params):
+    """P2-10 回归：改 strategy_params.json 的 style_detector / market_factors 段后，
+    下一次 get_*_config 必须拿到新值（不需要重启进程，也不靠手工 _clear_cache）。"""
+    import os
+
+    path = tmp_path / "params.json"
+    payload = json.loads(json.dumps(strategy_params))
+    payload["style_detector"] = {"short_window": 20, "base_window": 120}
+    payload["market_factors"] = {"ma_window": 120}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(sc, "_STRATEGY_PARAMS_PATH", path)
+    sc._clear_cache()
+
+    assert sc.get_style_detector_config()["short_window"] == 20
+    assert sc.get_style_detector_config()["base_window"] == 120
+    assert sc.get_market_factors_config()["ma_window"] == 120
+
+    payload["style_detector"] = {"short_window": 55, "base_window": 99}
+    payload["market_factors"]["ma_window"] = 60
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    # 文件系统 mtime 精度可能只有 1s：显式推后 mtime，确保签名变化可被观测
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+
+    assert sc.get_style_detector_config()["short_window"] == 55
+    assert sc.get_style_detector_config()["base_window"] == 99
+    assert sc.get_market_factors_config()["ma_window"] == 60

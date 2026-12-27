@@ -281,40 +281,54 @@ def collect_system_health(
     *,
     log_date: Optional[str] = None,
     nightly_log_date: Optional[str] = None,
+    bridge_log_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """夜跑调度状态 + 错误日志。
 
-    log_date 指定时（盘前：自然日前一天）web/桥日志只保留该自然日的
-    ERROR 行；夜跑日志另按 nightly_log_date 读
-    logs/nightly_pipeline/{nightly_log_date}.log——文件名是夜跑**执行当晚**的日期，
-    与影子账落盘的下一工作日无关。周一盘前应传上一交易日（周五），否则按自然日
-    读周日必然报「文件不存在」。nightly_log_date 不传时沿用 log_date（兼容旧调用）。
-    两者都不传时用 lookback_hours 窗口。
+    log_date 指定时（盘前：自然日前一天）web 日志只保留该自然日的 ERROR 行；
+    夜跑日志另按 nightly_log_date 读 logs/nightly_pipeline/{nightly_log_date}.log
+    ——文件名是夜跑**执行当晚**的日期，与影子账落盘的下一工作日无关，周一盘前
+    应传上一交易日（周五），否则按自然日读周日必然报「文件不存在」。
+    bridge_log_date 同理：QMT 桥只在交易日写 <YYYY-MM-DD>.log，周一/节后盘前
+    若沿用自然日前一天会读不到文件而误报「桥没开」并漏掉上一交易日的桥错误；
+    不传时沿用 log_date（兼容旧调用与单测）。三者都不传时用 lookback_hours 窗口。
     """
     day = str(log_date or "").strip()[:10] if log_date else None
     nightly_day = (
         str(nightly_log_date).strip()[:10]
         if nightly_log_date else day
     )
+    bridge_day = (
+        str(bridge_log_date).strip()[:10]
+        if bridge_log_date else day
+    )
     nightly_scheduler = _read_nightly_scheduler_state()
-    if day:
-        candidates = [
+    cutoff = datetime.now() - timedelta(hours=lookback_hours)
+    if day or bridge_day:
+        nightly_candidates = [
             LOGS_DIR / sub / f"{nightly_day}.log"
             for sub in ("nightly_2000", "nightly_pipeline", "nightly_scheduler")
         ]
-        log_path = next((p for p in candidates if p.is_file()), candidates[0])
+        log_path = next((p for p in nightly_candidates if p.is_file()), nightly_candidates[0])
         anchor = nightly_log_filter_anchor(log_path, nightly_scheduler)
         nightly_log = _tail_errors_in_file(
             log_path, None, max_lines=80, min_time_str=anchor
         )
         if anchor:
             nightly_log["filtered_after"] = anchor
-        web_backend = _tail_errors_in_file(
-            WEB_BACKEND_LOG_DIR / f"{day}.log", None, max_lines=80, date_prefix=day
-        )
-        bridge = _tail_bridge_errors(None, date_prefix=day)
+        if day:
+            web_backend = _tail_errors_in_file(
+                WEB_BACKEND_LOG_DIR / f"{day}.log", None, max_lines=80, date_prefix=day
+            )
+        else:
+            web_backend = _tail_errors_in_latest(WEB_BACKEND_LOG_DIR, "*.log", cutoff)
+        if bridge_day:
+            # 2026-12-27：桥日志按 bridge_log_date（盘前传上一交易日）读，
+            # 不再跟着 log_date=自然日前一天走。
+            bridge = _tail_bridge_errors(None, date_prefix=bridge_day)
+        else:
+            bridge = _tail_bridge_errors(cutoff)
     else:
-        cutoff = datetime.now() - timedelta(hours=lookback_hours)
         nightly_log = _tail_errors_in_latest(_nightly_log_dir(), "*.log", cutoff)
         web_backend = _tail_errors_in_latest(WEB_BACKEND_LOG_DIR, "*.log", cutoff)
         bridge = _tail_bridge_errors(cutoff)
@@ -326,6 +340,7 @@ def collect_system_health(
         "trading_tasks": collect_trading_task_states(),
         "log_date": day,
         "nightly_log_date": nightly_day,
+        "bridge_log_date": bridge_day,
     }
     return out
 

@@ -186,7 +186,9 @@ def test_extract_meta_and_frames_helpers():
     assert StrategySignalService._filter_buy(pd.DataFrame()).empty
     assert len(StrategySignalService._filter_buy(df)) == 1
     no_buy = pd.DataFrame([{"code": "x", "signal_type": "hold"}])
-    assert len(StrategySignalService._filter_buy(no_buy)) == 1
+    # P2-12：有 signal_type 列就严格按 buy 过滤，零 buy 返回空表（不回落全量）
+    assert StrategySignalService._filter_buy(no_buy).empty
+    assert StrategySignalService._extract_signal_meta(no_buy, "d", "s")["buy_count"] == 0
     no_col = pd.DataFrame([{"code": "x"}])
     assert len(StrategySignalService._filter_buy(no_col)) == 1
 

@@ -62,7 +62,7 @@ def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
         with open(p, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    global _params_cache, _params_cache_sig, _market_factors_cfg_cache
+    global _params_cache, _params_cache_sig, _market_factors_cfg_cache, _style_detector_cfg_cache
     sig = _file_sig(_STRATEGY_PARAMS_PATH)
     if _params_cache is not None and sig is not None and sig == _params_cache_sig:
         return _params_cache
@@ -87,12 +87,20 @@ def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
 
 
 def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """派生 M1 风格检测阈值（进程内缓存）。"""
-    global _style_detector_cfg_cache
-    if params is None and _style_detector_cfg_cache is not None:
-        return _style_detector_cfg_cache
+    """派生 M1 风格检测阈值（进程内缓存）。
 
-    src = params if params is not None else load_strategy_params()
+    2026-12-27 修复：缓存命中不能再短路在 ``load_strategy_params()`` 之前——
+    原实现先查缓存直接 return，文件改了签名校验根本没机会跑；另外
+    ``load_strategy_params`` 的 global 之前漏了 ``_style_detector_cfg_cache``，
+    清缓存清的是局部名。现在固定「先校验文件签名（变更时自动清派生缓存），
+    再查缓存」。
+    """
+    global _style_detector_cfg_cache
+    src = params
+    if src is None:
+        src = load_strategy_params()
+        if _style_detector_cfg_cache is not None:
+            return _style_detector_cfg_cache
     cfg = (src or {}).get("style_detector") or {}
     out = {
         "momentum_threshold": float(cfg.get("momentum_threshold", 0.10)),
@@ -128,12 +136,17 @@ def get_neutral_style(
 
 
 def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """派生 M1 均线灯的窗口、带宽与仓位缩放（进程内缓存）。"""
-    global _market_factors_cfg_cache
-    if params is None and _market_factors_cfg_cache is not None:
-        return _market_factors_cfg_cache
+    """派生 M1 均线灯的窗口、带宽与仓位缩放（进程内缓存）。
 
-    src = params if params is not None else load_strategy_params()
+    同 ``get_style_detector_config``：必须先走 ``load_strategy_params()``
+    的文件签名校验，再决定是否命中派生缓存，否则改 json 后不重启进程不生效。
+    """
+    global _market_factors_cfg_cache
+    src = params
+    if src is None:
+        src = load_strategy_params()
+        if _market_factors_cfg_cache is not None:
+            return _market_factors_cfg_cache
     cfg = (src or {}).get("market_factors") or {}
     # 2026-12-12 删除 scale_green/scale_yellow/scale_red：这三个数从未被
     # sleeve_combine.py/pipeline.py 的仓位合成逻辑读取过（只会流进

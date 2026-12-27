@@ -102,6 +102,7 @@ def reconcile_today_orders(
         by_status: Dict[str, int] = {}
         blocks_matched = 0
         exact = 0
+        updates: List[Tuple[str, Dict[str, Any]]] = []
         for doc in docs or []:
             oid = str(doc.get("order_id") or "").strip()
             reason = by_order.get(oid)
@@ -119,8 +120,11 @@ def reconcile_today_orders(
                 "reconcile_trade_date": day,
             }
             if oid:
-                await order_store.update_order(oid, payload)
+                updates.append((oid, payload))
             by_status[status] = by_status.get(status, 0) + 1
+        if updates:
+            # 整日订单一次事务批量回写（原先逐单 update_order，每单一次取连接+提交）
+            await order_store.update_orders(updates)
         return {
             "available": True,
             "trade_date": day,
