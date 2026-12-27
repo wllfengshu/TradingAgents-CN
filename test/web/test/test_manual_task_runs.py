@@ -158,25 +158,18 @@ def test_postmarket_collectors_accept_optional_day(monkeypatch):
         assert "day" in inspect.signature(fn).parameters
 
     monkeypatch.setattr(pm, "run_async_with_isolated_db", lambda factory: asyncio.run(factory()))
-    from zstock.common.utils import db_utils
-    monkeypatch.setattr(db_utils, "get_database", lambda: {"zstock_orders": _FakeOrders()})
+    from test.store_fakes import FakeOrderStore
+
+    orders = FakeOrderStore()
+    orders.orders["20261216-511090-S"] = {
+        "order_id": "20261216-511090-S", "trade_date": "2026-12-16",
+        "stock_code": "511090", "direction": "sell", "status": "pending",
+    }
+    orders.install(monkeypatch)
 
     out = pm.collect_today_orders("2026-12-16")
     assert out["available"] is True and out["total"] == 1
     assert out["items"][0]["order_id"] == "20261216-511090-S"
-
-
-class _FakeOrders:
-    def find(self, query):
-        assert query == {"$or": [
-            {"submitted_at": {"$regex": "^2026-12-16"}},
-            {"created_at": {"$regex": "^2026-12-16"}},
-            {"trade_date": "2026-12-16"},
-        ]}
-        return self
-
-    async def to_list(self, length=None):
-        return [{"order_id": "20261216-511090-S", "status": "pending", "direction": "sell"}]
 
 
 @pytest.mark.asyncio

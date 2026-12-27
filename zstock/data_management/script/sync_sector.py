@@ -1,4 +1,4 @@
-"""同步板块成分：stockdb → MongoDB（zstock_sector，source=stockdb）
+"""同步板块成分：stockdb → PostgreSQL（sector / sector_members，source=stockdb）
 
 数据源：stockdb 本地表 `板块`，通过 StockDbClient.get_sector_rows() 读取（与
 sync_ohlcv / sync_capital_flow 共用同一个 stockdb 连接封装，不另起一套 SDK 初始化）。
@@ -30,7 +30,6 @@ if str(PROJECT_ROOT) not in sys.path:
 
 logger = logging.getLogger(__name__)
 
-COL_SECTOR = "zstock_sector"
 SOURCE = "stockdb"
 FETCH_TIMEOUT_SECONDS = float(60.0)
 
@@ -45,7 +44,7 @@ def _fetch_sector_rows() -> List[Dict[str, Any]]:
 
 
 def _normalize_docs(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """stockdb 板块行 → zstock_sector 文档（字段与现有集合对齐）。"""
+    """stockdb 板块行 → sector 记录（字段与迁移后的旧文档口径对齐）。"""
     from zstock.common.utils.common_utils import normalize_code
 
     # 与现有 zstock_sector 文档一致，使用本地时间（naive datetime）。
@@ -94,11 +93,11 @@ def _abort_checkpoint() -> None:
 
 
 async def sync_sector_from_stockdb() -> Dict[str, Any]:
-    """从 stockdb 拉取全量板块快照并写入 Mongo，返回同步统计。"""
-    from pymongo import UpdateOne
-    from zstock.common.utils import db_utils as db_module
+    """从 stockdb 拉取全量板块快照并写入 PostgreSQL，返回同步统计。"""
+    from zstock.data_management.db.connection import init_storage
+    from zstock.data_management.stores import market_store
 
-    await db_module.db_manager.init_mongodb()
+    init_storage()
     _abort_checkpoint()
 
     rows = await asyncio.wait_for(
@@ -106,35 +105,22 @@ async def sync_sector_from_stockdb() -> Dict[str, Any]:
         timeout=FETCH_TIMEOUT_SECONDS,
     )
     if not rows:
-        raise RuntimeError("stockdb 板块表为空，未写入 MongoDB")
+        raise RuntimeError("stockdb 板块表为空，未写入 PostgreSQL")
 
     docs = _normalize_docs(rows)
     if not docs:
-        raise RuntimeError("stockdb 板块数据中没有有效的 code/name，未写入 MongoDB")
+        raise RuntimeError("stockdb 板块数据中没有有效的 code/name，未写入 PostgreSQL")
 
-    db = db_module.get_database()
-    ops = [
-        UpdateOne(
-            {"sector_code": doc["sector_code"], "source": SOURCE},
-            {"$set": doc},
-            upsert=True,
-        )
-        for doc in docs
-    ]
-    result = await db[COL_SECTOR].bulk_write(ops, ordered=False)
-
-    # 只清理 source=stockdb 的过期快照，绝不动 xtquant 文档。
-    codes = [doc["sector_code"] for doc in docs]
-    deleted = await db[COL_SECTOR].delete_many(
-        {"source": SOURCE, "sector_code": {"$nin": codes}}
-    )
+    # 单事务：upsert 本源板块 + 清理本源过期板块（级联删成员）+ 本源成员重建；
+    # 只动 source=stockdb，绝不影响 xtquant 的板块与成员。
+    replaced = await market_store.replace_sector_source(SOURCE, docs)
 
     categories = dict(Counter(doc["category"] for doc in docs))
     summary = {
         "source": SOURCE,
         "total": len(docs),
-        "written": int(result.upserted_count + result.modified_count),
-        "deleted_stale": int(deleted.deleted_count),
+        "written": int(replaced["written"]),
+        "deleted_stale": int(replaced["deleted_stale"]),
         "stocks": sum(len(doc["stocks"]) for doc in docs),
         "categories": categories,
         "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -152,7 +138,7 @@ async def sync_sector_from_stockdb() -> Dict[str, Any]:
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="同步 zstock_sector（stockdb 板块快照 → MongoDB，source=stockdb）"
+        description="同步 sector / sector_members（stockdb 板块快照 → PostgreSQL，source=stockdb）"
     )
     parser.parse_known_args(argv)
     return argparse.Namespace()
@@ -172,9 +158,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         return 0
     finally:
         try:
-            from zstock.common.utils import db_utils as db_module
+            from zstock.data_management.db.connection import close_storage
 
-            await db_module.db_manager.close_connections()
+            close_storage()
         except Exception:
             pass
 

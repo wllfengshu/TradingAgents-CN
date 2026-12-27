@@ -327,57 +327,39 @@ def test_reset_day_guards_and_load_empty_day(tmp_path, monkeypatch):
 
 
 def test_count_generated_orders_today_uses_today_when_no_day(monkeypatch):
+    from test.store_fakes import FakeOrderStore
     from web.backend.job_scripts import intraday_0930 as it
-    import zstock.data_management.shadow_store as ss
-    import web.backend.routers.orders as orders_router
 
-    seen = []
-
-    class _Coll:
-        def count_documents(self, clause):
-            seen.append(clause)
-            return 3
-
-    class _DB:
-        def __getitem__(self, name):
-            assert name == "zstock_orders"
-            return _Coll()
+    orders = FakeOrderStore()
+    orders.orders["o1"] = {"order_id": "o1", "trade_date": "2026-12-25", "status": "pending"}
+    orders.orders["o2"] = {"order_id": "o2", "trade_date": "2026-12-25", "status": "filled"}
+    orders.orders["o3"] = {"order_id": "o3", "trade_date": "2026-12-24", "status": "filled"}
+    orders.install(monkeypatch)
 
     monkeypatch.setattr(it, "_load_env", lambda: None)
     monkeypatch.setattr(it, "_now", lambda: datetime(2026, 12, 25, 9, 20))
-    monkeypatch.setattr(ss, "get_sync_database", lambda: _DB())
-    monkeypatch.setattr(orders_router, "order_date_clause", lambda day: {"day": day})
-    assert it.count_generated_orders_today() == 3
-    assert seen == [{"day": "2026-12-25"}]
+    assert it.count_generated_orders_today() == 2
+    # 显式传日：按同一口径统计指定自然日
+    assert it.count_generated_orders_today("2026-12-24") == 1
 
 
 def test_clear_today_generated_orders_success_path(tmp_path, monkeypatch):
+    from test.shadow_store_fake import FakeShadowStore
+    from test.store_fakes import FakeOrderStore
     from web.backend.job_scripts import intraday_0930 as it
-    import zstock.data_management.shadow_store as ss
-    import web.backend.routers.orders as orders_router
 
-    class _Del:
-        def __init__(self, n):
-            self.deleted_count = n
+    orders = FakeOrderStore()
+    orders.orders["o1"] = {"order_id": "o1", "trade_date": "2026-12-25", "status": "pending"}
+    orders.orders["o2"] = {"order_id": "o2", "trade_date": "2026-12-25", "status": "filled"}
+    orders.orders["o3"] = {"order_id": "o3", "trade_date": "2026-12-24", "status": "filled"}
+    orders.install(monkeypatch)
 
-    class _Coll:
-        def __init__(self, n):
-            self.n = n
-            self.clauses = []
-
-        def delete_many(self, clause):
-            self.clauses.append(clause)
-            return _Del(self.n)
-
-    orders_coll, receipts_coll = _Coll(2), _Coll(3)
-
-    class _DB:
-        def __getitem__(self, name):
-            if name == "zstock_orders":
-                return orders_coll
-            if name == "zstock_shadow_receipts":
-                return receipts_coll
-            raise AssertionError(f"unexpected collection {name}")
+    shadow = FakeShadowStore()
+    shadow.receipts["2026-12-25"] = {"snapshot_date": "2026-12-25"}
+    shadow.receipts["2026-12-24"] = {"snapshot_date": "2026-12-24", "execution_date": "2026-12-25"}
+    shadow.receipts["2026-12-23"] = {"snapshot_date": "2026-12-23", "payload": {"execution_date": "2026-12-25"}}
+    shadow.receipts["2026-12-20"] = {"snapshot_date": "2026-12-20"}
+    shadow.install(monkeypatch)
 
     monkeypatch.setattr(it, "_load_env", lambda: None)
     monkeypatch.setattr(it, "assert_no_active_broker_orders", lambda day: None)
@@ -385,19 +367,14 @@ def test_clear_today_generated_orders_success_path(tmp_path, monkeypatch):
     monkeypatch.setattr(it, "_guards", it._IntradayDayGuards())
     monkeypatch.setattr(it, "_intraday_book", object())
     monkeypatch.setattr(it, "_intraday_book_day", "2026-12-25")
-    monkeypatch.setattr(ss, "get_sync_database", lambda: _DB())
-    monkeypatch.setattr(orders_router, "order_date_clause", lambda day: {"day": day})
 
     out = it.clear_today_generated_orders("2026-12-25")
     assert out == {
         "ok": True, "trade_date": "2026-12-25",
         "orders_removed": 2, "receipts_removed": 3, "guards_reset": True,
     }
-    assert orders_coll.clauses == [{"day": "2026-12-25"}]
-    assert receipts_coll.clauses[0]["$or"] == [
-        {"_id": "2026-12-25"}, {"snapshot_date": "2026-12-25"},
-        {"execution_date": "2026-12-25"},
-    ]
+    assert sorted(orders.orders) == ["o3"]
+    assert sorted(shadow.receipts) == ["2026-12-20"]
     # 当天进程内账本一并清掉
     assert it._intraday_book is None and it._intraday_book_day == ""
     # 成功路径也必须释放盘中执行锁

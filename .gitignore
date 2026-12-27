@@ -21,7 +21,6 @@ __pycache__/
 .env.local
 .env.*.local
 .env.db
-.env.mongodb*
 frontend/dist
 frontend/node_modules
 frontend/.env*
@@ -224,10 +223,7 @@ scripts/windows-installer/nsis/*.exe
 scripts/windows-installer/nsis/*.zip
 
 # Temporary test scripts
-test_mongodb_connection.py
-test_mongodb_fix.py
 verify_database_fix.py
-setup_mongodb_user.py
 
 # Local service scripts
 start_local_services.bat
@@ -254,7 +250,6 @@ scripts/deployment/stage_local_vendors.ps1
 
 # Temporary scripts
 scripts/test_time_serialization.py
-scripts/create_mongodb_admin.py
 /config
 /.claude
 /.github
@@ -290,7 +285,6 @@ zstock/monitor_management/script/output/**/scheduler_state.json
 zstock/strategy_management/script/output/runtime_state.json
 web/backend/job_scripts/output/**/scheduler_state.json
 /.tmp_list_all_orders.py
-/.tmp_mongo_orders_audit_cleanup.py
 /.tmp_query_orders.py
 /.tmp_cleanup_zombie_orders.py
 /.tmp_clear_all_orders.py

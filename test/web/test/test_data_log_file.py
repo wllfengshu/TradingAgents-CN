@@ -167,21 +167,16 @@ async def test_trigger_passes_end_as_log_trade_date(monkeypatch):
 # 「区间夜间计算任务（无预计算）」：逐交易日跑夜跑 + 跳过因子预计算
 # ---------------------------------------------------------------------------
 
-class _FakeOHLCVDB:
-    """只需 distinct('trade_date', ...) 返回集合。"""
+def _patch_trade_dates(monkeypatch, days, captured=None):
+    """把区间交易日来源换成本地列表（不再走真实行情库）。"""
+    from zstock.data_management.stores import market_store
 
-    def __init__(self, days):
-        self._days = days
-        self.query = None
+    async def _fake_trade_dates(start, end, period="D"):
+        if captured is not None:
+            captured.update(start=start, end=end, period=period)
+        return list(days)
 
-    async def distinct(self, field, query):
-        assert field == "trade_date"
-        self.query = query
-        return list(self._days)
-
-    def __getitem__(self, name):
-        assert name == data_mod.COL_OHLCV
-        return self
+    monkeypatch.setattr(market_store, "trade_dates", _fake_trade_dates)
 
 
 @pytest.mark.asyncio
@@ -198,126 +193,10 @@ async def test_nightly_range_runs_each_trade_day_with_skip_factors(monkeypatch):
 
     monkeypatch.setattr(np, "run_nightly", _fake_run_nightly)
 
-    db = _FakeOHLCVDB(["2026-12-17", "2026-12-15", "2026-12-16"])  # 故意乱序
-    out = await data_mod.run_nightly_range_no_precompute(
-        "2026-12-15", "2026-12-18", sync_days=15, factor_days=5, lookback=120, db=db
-    )
-
-    assert out["ok"] is True and out["skip_precompute"] is True
-    assert out["trade_days"] == 3 and out["succeeded"] == 3 and out["failed_days"] == []
-    assert calls == [
-        ("2026-12-15", "2026-12-15", True, 120),
-        ("2026-12-16", "2026-12-16", True, 120),
-        ("2026-12-17", "2026-12-17", True, 120),
-    ]
-    # 区间过滤条件传到行情库
-    assert db.query["trade_date"] == {"$gte": "2026-12-15", "$lte": "2026-12-18"}
-
-
-@pytest.mark.asyncio
-async def test_nightly_range_continues_after_failed_day(monkeypatch):
-    """某一天失败只记进 failed_days 并继续下一天，最终 ok=False。"""
-    import zstock.data_management.script.nightly_pipeline as np
-
-    async def _fake_run_nightly(args):
-        if args.end == "2026-12-16":
-            args.errors = ["ohlcv: 缺当天数据"]
-            return 1
-        return 0
-
-    monkeypatch.setattr(np, "run_nightly", _fake_run_nightly)
-    db = _FakeOHLCVDB(["2026-12-15", "2026-12-16", "2026-12-17"])
-    out = await data_mod.run_nightly_range_no_precompute(
-        "2026-12-15", "2026-12-17", db=db
-    )
-
-    assert out["ok"] is False
-    assert out["succeeded"] == 2
-    assert out["failed_days"] == [
-        {"trade_date": "2026-12-16", "errors": "ohlcv: 缺当天数据"}
-    ]
-
-
-@pytest.mark.asyncio
-async def test_nightly_range_no_trade_days_raises():
-    """区间内无交易日行情要明确报错，不能静默跑 0 天冒充成功。"""
-    db = _FakeOHLCVDB([])
-    with pytest.raises(RuntimeError, match="没有交易日行情"):
-        await data_mod.run_nightly_range_no_precompute(
-            "2026-12-20", "2026-12-21", db=db
-        )
-
-
-@pytest.mark.asyncio
-async def test_trigger_nightly_wires_range_no_precompute(monkeypatch):
-    """trigger_sync 的 nightly 分派必须走新的逐日函数，并把用户选的 start/end 透传。"""
     captured = {}
-
-    async def _fake_range(start, end, **kwargs):
-        captured.update(start=start, end=end, kwargs=kwargs)
-        return {"ok": True, "trade_days": 2}
-
-    monkeypatch.setattr(data_mod, "run_nightly_range_no_precompute", _fake_range)
-
-    async def _fake_attach(job, action, dispatch, *, trade_date=None):
-        return await dispatch(job)
-
-    async def _fake_run(kind, fn, **kwargs):
-        await fn(_FakeJob())
-        return SimpleNamespace(id="j1", status="done")
-
-    monkeypatch.setattr(data_mod, "_attach_log_and_run", _fake_attach)
-    monkeypatch.setattr(data_mod.job_store, "run", _fake_run)
-
-    out = await data_mod.trigger_sync(
-        data_mod.TriggerBody(action="nightly", start="2026-12-15", end="2026-12-17")
-    )
-    assert out["status"] == "done"
-    assert captured["start"] == "2026-12-15"
-    assert captured["end"] == "2026-12-17"
-    assert captured["kwargs"]["sync_days"] == 15
-    # 日志回调可用于逐日进度，必须是可调用的
-    assert callable(captured["kwargs"]["log"])
-
-
-# ---------------------------------------------------------------------------
-# 「区间夜间计算任务（无预计算）」：逐交易日跑夜跑 + 跳过因子预计算
-# ---------------------------------------------------------------------------
-
-class _FakeOHLCVDB:
-    """只需 distinct('trade_date', ...) 返回集合。"""
-
-    def __init__(self, days):
-        self._days = days
-        self.query = None
-
-    async def distinct(self, field, query):
-        assert field == "trade_date"
-        self.query = query
-        return list(self._days)
-
-    def __getitem__(self, name):
-        assert name == data_mod.COL_OHLCV
-        return self
-
-
-@pytest.mark.asyncio
-async def test_nightly_range_runs_each_trade_day_with_skip_factors(monkeypatch):
-    """区间内每个交易日各跑一遍夜跑，每天 start=end=当日且带 --skip-factors；
-    其余参数（sync-days/factor-days/lookback）照常透传。"""
-    import zstock.data_management.script.nightly_pipeline as np
-
-    calls = []
-
-    async def _fake_run_nightly(args):
-        calls.append((args.start, args.end, args.skip_factors, args.lookback))
-        return 0
-
-    monkeypatch.setattr(np, "run_nightly", _fake_run_nightly)
-
-    db = _FakeOHLCVDB(["2026-12-17", "2026-12-15", "2026-12-16"])  # 故意乱序
+    _patch_trade_dates(monkeypatch, ["2026-12-15", "2026-12-16", "2026-12-17"], captured)
     out = await data_mod.run_nightly_range_no_precompute(
-        "2026-12-15", "2026-12-18", sync_days=15, factor_days=5, lookback=120, db=db
+        "2026-12-15", "2026-12-18", sync_days=15, factor_days=5, lookback=120
     )
 
     assert out["ok"] is True and out["skip_precompute"] is True
@@ -327,8 +206,8 @@ async def test_nightly_range_runs_each_trade_day_with_skip_factors(monkeypatch):
         ("2026-12-16", "2026-12-16", True, 120),
         ("2026-12-17", "2026-12-17", True, 120),
     ]
-    # 区间过滤条件传到行情库
-    assert db.query["trade_date"] == {"$gte": "2026-12-15", "$lte": "2026-12-18"}
+    # 交易日查询覆盖用户选的区间、取日线周期
+    assert captured == {"start": "2026-12-15", "end": "2026-12-18", "period": "D"}
 
 
 @pytest.mark.asyncio
@@ -343,10 +222,8 @@ async def test_nightly_range_continues_after_failed_day(monkeypatch):
         return 0
 
     monkeypatch.setattr(np, "run_nightly", _fake_run_nightly)
-    db = _FakeOHLCVDB(["2026-12-15", "2026-12-16", "2026-12-17"])
-    out = await data_mod.run_nightly_range_no_precompute(
-        "2026-12-15", "2026-12-17", db=db
-    )
+    _patch_trade_dates(monkeypatch, ["2026-12-15", "2026-12-16", "2026-12-17"])
+    out = await data_mod.run_nightly_range_no_precompute("2026-12-15", "2026-12-17")
 
     assert out["ok"] is False
     assert out["succeeded"] == 2
@@ -356,13 +233,11 @@ async def test_nightly_range_continues_after_failed_day(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_nightly_range_no_trade_days_raises():
+async def test_nightly_range_no_trade_days_raises(monkeypatch):
     """区间内无交易日行情要明确报错，不能静默跑 0 天冒充成功。"""
-    db = _FakeOHLCVDB([])
+    _patch_trade_dates(monkeypatch, [])
     with pytest.raises(RuntimeError, match="没有交易日行情"):
-        await data_mod.run_nightly_range_no_precompute(
-            "2026-12-20", "2026-12-21", db=db
-        )
+        await data_mod.run_nightly_range_no_precompute("2026-12-20", "2026-12-21")
 
 
 @pytest.mark.asyncio

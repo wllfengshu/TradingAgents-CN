@@ -1,8 +1,9 @@
 """
-清理 zstock_fundamental_pershare 重复：同一 (code, ann_date) 只留一条。
+检查/清理 fundamental_pershare 重复：同一 (code, ann_date) 只留一条。
 
-保留规则：字段更全优先，其次 _id 更大（更晚写入）。
-清理后确保唯一索引 (code, ann_date)。
+PG 表已以 (code, ann_date) 为主键，正常情况下不会有重复；本脚本用于体检与
+历史异常兜底：发现重复组时按「字段更全优先，其次 ctid 更大（更晚写入）」保留，
+删除其余，并确保唯一索引 code_ann_date_unique 存在。
 
 用法：
   python -m zstock.data_management.script.dedupe_fundamental_pershare
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,17 +22,38 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+TABLE = "fundamental_pershare"
 
-def _richness(doc: Dict[str, Any]) -> int:
-    skip = {"_id", "code", "ann_date"}
+# 除主键外的业务列（用于「字段更全优先」比较）
+_VALUE_COLUMNS = ("bps", "eps", "roe", "rev_growth", "profit_growth", "debt_ratio", "gross_margin")
+
+
+def _richness(row: Dict[str, Any]) -> int:
     n = 0
-    for k, v in doc.items():
-        if k in skip:
-            continue
+    for k in _VALUE_COLUMNS:
+        v = row.get(k)
         if v is None or v == "":
             continue
         n += 1
     return n
+
+
+def _count_dup_groups() -> int:
+    from zstock.data_management.db.connection import fetch_one
+
+    row = fetch_one(
+        f"SELECT count(*) AS n FROM (SELECT code, ann_date FROM {TABLE} "
+        "GROUP BY code, ann_date HAVING count(*) > 1) s"
+    )
+    return int((row or {}).get("n") or 0)
+
+
+def _ensure_unique_index() -> None:
+    from zstock.data_management.db.connection import execute
+
+    execute(
+        f"CREATE UNIQUE INDEX IF NOT EXISTS code_ann_date_unique ON {TABLE} (code, ann_date)"
+    )
 
 
 async def main_async(argv: Optional[List[str]] = None) -> int:
@@ -39,100 +62,94 @@ async def main_async(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     from zstock.common.logging_setup import setup_logging
-    from zstock.common.utils.db_utils import close_zstock_database, get_database, init_zstock_database
-    from zstock.data_management.query_service import COL_FUNDAMENTAL_PERSHARE
 
     setup_logging("dedupe_fundamental_pershare", stamped=False)
-    import logging
-
     log = logging.getLogger("dedupe_fundamental_pershare")
 
-    await init_zstock_database()
-    db = get_database()
-    col = db[COL_FUNDAMENTAL_PERSHARE]
+    from zstock.data_management.db.connection import (
+        close_storage,
+        execute,
+        fetch_all,
+        fetch_one,
+        init_storage,
+    )
+    from zstock.data_management.db.session import transaction
 
-    pipe = [
-        {
-            "$group": {
-                "_id": {"code": "$code", "ann_date": "$ann_date"},
-                "n": {"$sum": 1},
-                "ids": {"$push": "$_id"},
-            }
-        },
-        {"$match": {"n": {"$gt": 1}}},
-    ]
-    groups = await col.aggregate(pipe, allowDiskUse=True).to_list(None)
-    log.info("重复组数: %s", len(groups))
-    if not groups:
-        # 仍确保索引
-        if not args.dry_run:
-            await col.create_index(
-                [("code", 1), ("ann_date", 1)],
-                unique=True,
-                name="code_ann_date_unique",
-            )
-            log.info("已确保唯一索引 code_ann_date_unique")
-        await close_zstock_database()
-        return 0
-
-    delete_ids: List[Any] = []
-    for g in groups:
-        ids = g.get("ids") or []
-        docs = await col.find({"_id": {"$in": ids}}).to_list(None)
-        if len(docs) <= 1:
-            continue
-        docs.sort(key=lambda d: (_richness(d), str(d.get("_id"))), reverse=True)
-        keep = docs[0]["_id"]
-        for d in docs[1:]:
-            delete_ids.append(d["_id"])
-        if len(delete_ids) <= 5 or len(groups) < 5:
-            log.info(
-                "keep %s code=%s ann=%s richness=%s drop=%s",
-                keep,
-                g["_id"].get("code"),
-                g["_id"].get("ann_date"),
-                _richness(docs[0]),
-                len(docs) - 1,
-            )
-
-    log.info("将删除重复文档: %s", len(delete_ids))
-    if args.dry_run:
-        log.info("dry-run，不写入")
-        await close_zstock_database()
-        return 0
-
-    deleted = 0
-    batch = 2000
-    for i in range(0, len(delete_ids), batch):
-        chunk = delete_ids[i : i + batch]
-        res = await col.delete_many({"_id": {"$in": chunk}})
-        deleted += int(res.deleted_count or 0)
-        log.info("  已删 %s / %s", deleted, len(delete_ids))
-
-    # 再建唯一索引（若已有冲突会失败）
+    await asyncio.to_thread(init_storage)
     try:
-        await col.create_index(
-            [("code", 1), ("ann_date", 1)],
-            unique=True,
-            name="code_ann_date_unique",
+        groups = await asyncio.to_thread(
+            fetch_all,
+            f"SELECT code, ann_date, count(*) AS n FROM {TABLE} "
+            "GROUP BY code, ann_date HAVING count(*) > 1",
         )
-        log.info("已创建唯一索引 code_ann_date_unique")
-    except Exception as e:
-        log.error("创建唯一索引失败: %s", e)
-        await close_zstock_database()
-        return 1
+        log.info("重复组数: %s", len(groups))
+        if not groups:
+            if not args.dry_run:
+                await asyncio.to_thread(_ensure_unique_index)
+                log.info("已确保唯一索引 code_ann_date_unique")
+            return 0
 
-    left = await col.aggregate(
-        [
-            {"$group": {"_id": {"code": "$code", "ann_date": "$ann_date"}, "n": {"$sum": 1}}},
-            {"$match": {"n": {"$gt": 1}}},
-            {"$count": "n"},
-        ],
-        allowDiskUse=True,
-    ).to_list(1)
-    log.info("清理后剩余重复组: %s  当前文档数≈%s", (left[0]["n"] if left else 0), await col.estimated_document_count())
-    await close_zstock_database()
-    return 0
+        cols = ", ".join(("code", "ann_date") + _VALUE_COLUMNS)
+        to_delete: List[Dict[str, Any]] = []
+        for g in groups:
+            rows = await asyncio.to_thread(
+                fetch_all,
+                f"SELECT ctid::text AS rid, {cols} FROM {TABLE} WHERE code = %s AND ann_date = %s",
+                (g["code"], g["ann_date"]),
+            )
+            if len(rows) <= 1:
+                continue
+            rows.sort(key=lambda r: (_richness(r), r["rid"]), reverse=True)
+            keep = rows[0]
+            for r in rows[1:]:
+                to_delete.append({"code": g["code"], "ann_date": g["ann_date"], "rid": r["rid"]})
+            if len(to_delete) <= 5 or len(groups) < 5:
+                log.info(
+                    "keep ctid=%s code=%s ann=%s richness=%s drop=%s",
+                    keep["rid"],
+                    g["code"],
+                    g["ann_date"],
+                    _richness(keep),
+                    len(rows) - 1,
+                )
+
+        log.info("将删除重复行: %s", len(to_delete))
+        if args.dry_run:
+            log.info("dry-run，不写入")
+            return 0
+
+        deleted = 0
+        batch = 2000
+        for i in range(0, len(to_delete), batch):
+            chunk = to_delete[i : i + batch]
+            with transaction() as conn:
+                with conn.cursor() as cur:
+                    for item in chunk:
+                        cur.execute(
+                            f"DELETE FROM {TABLE} WHERE code = %s AND ann_date = %s AND ctid = %s::tid",
+                            (item["code"], item["ann_date"], item["rid"]),
+                        )
+                        deleted += int(cur.rowcount or 0)
+            log.info("  已删 %s / %s", deleted, len(to_delete))
+
+        # 再建唯一索引（若仍有重复会失败）
+        try:
+            await asyncio.to_thread(_ensure_unique_index)
+            log.info("已确保唯一索引 code_ann_date_unique")
+        except Exception as e:  # noqa: BLE001
+            log.error("创建唯一索引失败: %s", e)
+            return 1
+
+        left = await asyncio.to_thread(_count_dup_groups)
+        total = await asyncio.to_thread(fetch_one, f"SELECT count(*) AS n FROM {TABLE}")
+        log.info(
+            "清理后剩余重复组: %s  当前行数≈%s",
+            left,
+            int((total or {}).get("n") or 0),
+        )
+        return 0
+    finally:
+        await asyncio.to_thread(close_storage)
 
 
 def main() -> int:

@@ -158,6 +158,20 @@ def test_rank_score_weights_fields():
     assert score.iloc[0] == pytest.approx(0.45 * (1 / 3) + 0.35 * 1.0 + 0.20 * (2 / 3))
 
 
+# ---------------------------------------------------------------- rankic_live_fields
+
+
+def test_rank_score_weights_fields():
+    frame = pd.DataFrame({
+        "f21_rps_20d": [1.0, 2.0, 3.0],
+        "f28_consistency": [3.0, 2.0, 1.0],
+        "f30_sector_concentration": [2.0, 3.0, 1.0],
+    })
+    score = rlf._rank_score(frame)
+    assert len(score) == 3
+    assert score.iloc[0] == pytest.approx(0.45 * (1 / 3) + 0.35 * 1.0 + 0.20 * (2 / 3))
+
+
 class _Cursor:
     def __init__(self, rows):
         self.rows = list(rows)
@@ -187,46 +201,62 @@ class _RankCol:
 @pytest.mark.asyncio
 async def test_rankic_main_generates_diagnostics(monkeypatch, capsys):
     import zstock.common.utils.db_utils as db_utils
-    from zstock.data_management import query_service as qs_mod
+    from test.store_fakes import FakeFactorStore
+    from zstock.data_management.stores import factor_store
 
     days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08", "2024-01-09",
             "2024-01-10", "2024-01-11", "2024-01-12", "2024-01-15", "2024-01-16", "2024-01-17",
             "2024-01-18", "2024-01-19", "2024-01-22", "2024-01-23", "2024-01-24", "2024-01-25",
             "2024-01-26", "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
             "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08"]
-    sector_docs = [
+    factor = FakeFactorStore()
+    factor.factor_sectors.extend(
         {"trade_date": d, "sector_code": f"S{i:02d}", "f21_rps_20d": float(i),
          "f28_consistency": float(10 - i), "f30_sector_concentration": float(i % 5)}
         for d in days for i in range(10)
-    ]
-    dragon_docs = [
-        {"trade_date": d, "sector_code": "S00", "code": f"6000{i:02d}",
-         "f31b_rps_percentile": float(i), "f35_bollinger_trend": float(i % 3)}
-        for d in days for i in range(10)
-    ]
-    force_docs = [
-        {"trade_date": d, "code": f"6000{i:02d}", "fcoop8_main_flow_trend_5d": float(i),
-         "fcoop7_super_large_net_ratio": float(i % 4), "fcoop1_main_net_ratio": float(i % 5),
-         "fcoop6_main_force_aggression": float(i % 3), "fcoop5_main_flow_acceleration": float(i % 6)}
-        for d in days for i in range(10)
-    ]
-    col = _RankCol(days, sector_docs, dragon_docs, force_docs)
-    db = {"zstock_factor_sector": col, "zstock_factor_dragon": col, "zstock_factor_force": col}
+    )
+    factor.factor_dragons.extend(
+        {"trade_date": d, "sector_code": f"S{i:02d}", "code": f"6000{j:02d}",
+         "f31b_rps_percentile": float(j) + i * 0.01, "f35_bollinger_trend": float((j + i) % 3)}
+        for d in days for i in range(10) for j in range(10)
+    )
+    factor.factor_forces.extend(
+        {"trade_date": d, "code": f"6000{j:02d}", "fcoop8_main_flow_trend_5d": float(j),
+         "fcoop7_super_large_net_ratio": float(j % 4), "fcoop1_main_net_ratio": float(j % 5),
+         "fcoop6_main_force_aggression": float(j % 3), "fcoop5_main_flow_acceleration": float(j % 6)}
+        for d in days for j in range(10)
+    )
+    factor.install(monkeypatch)
+
+    async def _factor_trade_dates(table, start, end):
+        assert table == "factor_sector"
+        return [d for d in days if str(start) <= d <= str(end)]
+
+    monkeypatch.setattr(factor_store, "factor_trade_dates", _factor_trade_dates)
+
     px = {
-        f"6000{i:02d}": pd.DataFrame({
+        f"6000{j:02d}": pd.DataFrame({
             "trade_date": days,
-            "close": [100.0 + i + k * (1.0 + i * 0.1) for k in range(len(days))],
+            "close": [100.0 + j + k * (1.0 + j * 0.1) for k in range(len(days))],
         })
-        for i in range(10)
+        for j in range(10)
     }
 
     async def _noop():
         return None
 
-    monkeypatch.setattr(db_utils, "init_zstock_database", _noop)
-    monkeypatch.setattr(db_utils, "close_zstock_database", _noop)
-    monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: SimpleNamespace(db=db, get_ohlcv_batch=lambda *a, **k: asyncio.sleep(0, result=px)))
-    monkeypatch.setattr(rlf, "get_data_query_service", lambda: SimpleNamespace(db=db, get_ohlcv_batch=lambda *a, **k: asyncio.sleep(0, result=px)))
+    async def _get_batch(codes, start, end, **kwargs):
+        return px
+
+    # rankic_live_fields 在模块顶层 from ... import init/close_zstock_database，
+    # 必须 patch 脚本模块内已绑定的名字（patch db_utils 对已绑定引用无效）。
+    monkeypatch.setattr(rlf, "init_zstock_database", _noop)
+    monkeypatch.setattr(rlf, "close_zstock_database", _noop)
+    monkeypatch.setattr(
+        rlf,
+        "get_data_query_service",
+        lambda: SimpleNamespace(get_ohlcv_batch=_get_batch),
+    )
 
     await rlf.main()
     out = capsys.readouterr().out

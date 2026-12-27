@@ -154,12 +154,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ source }),
     }),
-  mongoStatus: () => request<MongoStatus>('/api/mongo/status'),
-  mongoCollections: () => request<{ items: MongoCollection[] }>('/api/mongo/collections'),
-  mongoCollectionMeta: (name: string) =>
-    request<MongoCollection>(`/api/mongo/collections/${encodeURIComponent(name)}/meta`),
-  mongoQuery: (q: {
-    collection: string
+  dbStatus: () => request<DbStatus>('/api/db/status'),
+  dbTables: () => request<{ items: DbTable[] }>('/api/db/tables'),
+  dbTableMeta: (name: string) =>
+    request<DbTable>(`/api/db/tables/${encodeURIComponent(name)}/meta`),
+  dbQuery: (q: {
+    table: string
     code?: string
     start?: string
     end?: string
@@ -168,14 +168,14 @@ export const api = {
     page_size?: number
   }) => {
     const params = new URLSearchParams()
-    params.set('collection', q.collection)
+    params.set('table', q.table)
     if (q.code) params.set('code', q.code)
     if (q.start) params.set('start', q.start)
     if (q.end) params.set('end', q.end)
     if (q.filter) params.set('filter', q.filter)
     params.set('page', String(q.page || 1))
     params.set('page_size', String(q.page_size || 10))
-    return request<MongoQueryResult>(`/api/mongo/query?${params.toString()}`)
+    return request<DbQueryResult>(`/api/db/query?${params.toString()}`)
   },
   shadowSnapshots: () => request<ShadowSnapshotResult>('/api/trade/shadow'),
   // 18:00 盘后复盘落库的组合级对账结论：按交易日历史可查。
@@ -555,21 +555,23 @@ export type SourceStatus = {
   checked_at?: string | null
 }
 
-export type MongoStatus = {
+export type DbStatus = {
   ok: boolean
   host: string
   port: number
   database: string
   message: string
+  version?: string | null
+  server_time?: string | null
 }
 
-export type MongoCollection = {
+export type DbTable = {
   name: string
   count?: number
   latest_trade_date?: string | null
 }
 
-export type MongoQueryResult = {
+export type DbQueryResult = {
   items: Record<string, unknown>[]
   page: number
   page_size: number

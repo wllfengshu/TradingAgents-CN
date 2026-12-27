@@ -64,13 +64,12 @@ def test_evaluate_signal_freshness(
 
 
 def test_latest_market_trade_date_logs_exception(monkeypatch, caplog):
-    from zstock.data_management import shadow_store
+    from zstock.data_management.stores import market_store
 
-    class _BrokenDB:
-        def __getitem__(self, name):
-            raise RuntimeError("跨 event loop 的旧错误")
+    def _broken(*a, **k):
+        raise RuntimeError("跨 event loop 的旧错误")
 
-    monkeypatch.setattr(shadow_store, "_db_override", _BrokenDB())
+    monkeypatch.setattr(market_store, "latest_trade_date_sync", _broken)
     with caplog.at_level("WARNING", logger="zstock.monitor_management.premarket_rules"):
         assert asyncio.run(rules.latest_market_trade_date()) == ""
     assert "查询全市场最新行情日失败" in caplog.text
@@ -128,30 +127,21 @@ def test_latest_market_trade_date_bounds_query_to_before(monkeypatch):
     最新行情日必须按 before 截断到执行日开盘前可得的行情，否则
     signal_trade_date 必然被判过旧。实时运行（不传 before）口径不变。
     """
-    from zstock.data_management import shadow_store
+    from zstock.data_management.stores import market_store
 
-    captured = {}
+    calls = []
 
-    class FakeCollection:
-        def find_one(self, query, projection=None, sort=None):
-            captured.update(query=query, projection=projection, sort=sort)
-            return {"trade_date": "2026-12-17"}
+    def _latest(period="D", before=None):
+        calls.append((period, before))
+        return "2026-12-17"
 
-    class FakeDB:
-        def __getitem__(self, key):
-            captured["collection"] = key
-            return FakeCollection()
-
-    monkeypatch.setattr(shadow_store, "_db_override", FakeDB())
+    monkeypatch.setattr(market_store, "latest_trade_date_sync", _latest)
 
     assert asyncio.run(rules.latest_market_trade_date(before="2026-12-18")) == "2026-12-17"
-    assert captured["collection"] == "zstock_ohlcv"
-    assert captured["query"] == {"period": "D", "trade_date": {"$lt": "2026-12-18"}}
-    assert captured["sort"] == [("trade_date", -1)]
-    assert captured["projection"] == {"trade_date": 1}
+    assert calls[-1] == ("D", "2026-12-18")
 
     assert asyncio.run(rules.latest_market_trade_date()) == "2026-12-17"
-    assert captured["query"] == {"period": "D"}
+    assert calls[-1] == ("D", None)
 
 
 def test_evaluate_passes_market_day_before_for_backfill(monkeypatch):

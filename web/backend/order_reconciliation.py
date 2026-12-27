@@ -1,4 +1,4 @@
-"""18:00 盘后「订单级」对账：把复盘结论回写 zstock_orders。
+"""18:00 盘后「订单级」对账：把复盘结论回写 orders 表。
 
 postmarket_1800 只负责只读地汇总订单，本模块负责把订单级结论写回订单文档：
 
@@ -18,8 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from web.backend.job_scripts._base import run_async_with_isolated_db
 from web.backend.limit_order_audit import load_limit_blocks
 from zstock.common.utils.common_utils import shanghai_now_iso
-
-COL_ORDERS = "zstock_orders"
+from zstock.data_management.stores import order_store
 
 _FAILED = {"failed", "rejected", "error"}
 _OPEN = {"created", "submitting", "submitted", "pending", "partial", "partial_filled"}
@@ -98,11 +97,7 @@ def reconcile_today_orders(
     by_order, by_code_side = block_reason_maps(rows)
 
     async def _run() -> Dict[str, Any]:
-        from zstock.common.utils.db_utils import get_database
-        from web.backend.routers.orders import order_date_clause
-
-        db = get_database()
-        docs = await db[COL_ORDERS].find(order_date_clause(day)).to_list(length=None)
+        docs = await order_store.orders_on_day(day)
         now_iso = shanghai_now_iso()
         by_status: Dict[str, int] = {}
         blocks_matched = 0
@@ -123,8 +118,8 @@ def reconcile_today_orders(
                 "reconciled_at": now_iso,
                 "reconcile_trade_date": day,
             }
-            key = {"order_id": oid} if oid else {"_id": doc.get("_id")}
-            await db[COL_ORDERS].update_one(key, {"$set": payload})
+            if oid:
+                await order_store.update_order(oid, payload)
             by_status[status] = by_status.get(status, 0) + 1
         return {
             "available": True,

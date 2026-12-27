@@ -674,9 +674,7 @@ class RealGridSearchOptimizer:
 def _init_worker_pool(ohlcv_cache_path: str, scoring_method: str) -> None:
     global _POOL_OHLCV, _POOL_SCORING_METHOD
 
-    # 子进程独立连接池：限制 min/max，避免 N×workers 打满 MongoDB
-    os.environ.setdefault("MONGO_MIN_CONNECTIONS", "2")
-    os.environ.setdefault("MONGO_MAX_CONNECTIONS", "8")
+    # 子进程按需建自己的 PG 连接池（每进程默认 1~16，可用 PG_POOL_MIN/MAX 限制）
     with open(ohlcv_cache_path, "rb") as f:
         _POOL_OHLCV = pickle.load(f)
     _POOL_SCORING_METHOD = scoring_method
@@ -684,18 +682,12 @@ def _init_worker_pool(ohlcv_cache_path: str, scoring_method: str) -> None:
 
 
 def _reset_worker_singletons() -> None:
-    """子进程内重置 DB / 查询服务单例，避免 Motor 绑定已关闭 event loop。"""
-    from zstock.common.utils import db_utils as db_module
-    from zstock.common.utils.db_utils import db_manager
-
-    db_manager.mongo_client = None
-    db_manager.mongo_db = None
-    db_module.mongo_client = None
-    db_module.mongo_db = None
-
+    """子进程内重置查询服务单例与 PG 连接池，避免复用父进程继承的连接。"""
     import zstock.data_management.query_service as qs_mod
+    from zstock.data_management.db.connection import reset_pool_for_tests
 
-    qs_mod._data_query_service = None
+    qs_mod.DataQueryService.reset_instance()
+    reset_pool_for_tests()
 
 
 def _run_combination_worker(job: Dict[str, Any]) -> Dict[str, Any]:
@@ -833,7 +825,7 @@ async def async_main(args: argparse.Namespace) -> int:
     try:
         await init_zstock_database()
     except Exception as e:
-        logger.error(f"MongoDB 初始化失败: {e}")
+        logger.error(f"PostgreSQL 初始化失败: {e}")
         raise
     try:
         ohlcv = await load_ohlcv(args.start, args.end)
@@ -901,7 +893,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=4,
-        help="进程池并发数（多组参数并行回测），默认 4；配合因子预加载缓存控制 Mongo 压力",
+        help="进程池并发数（多组参数并行回测），默认 4；配合因子预加载缓存控制数据库压力",
     )
     p.add_argument("--output", default=None, help="结果目录")
     p.add_argument(

@@ -1,6 +1,7 @@
-"""sync_sector：stockdb 板块快照同步到 Mongo（source=stockdb）的离线单测。
+"""sync_sector：stockdb 板块快照同步到 PostgreSQL（source=stockdb）的离线单测。
 
-覆盖归一化、去重、upsert/过期清理（绝不动 xtquant 文档）、异常路径与 CLI main。
+覆盖归一化、去重、replace_sector_source 只替换 stockdb 源（绝不动 xtquant 文档）、
+异常路径与 CLI main。
 """
 
 from __future__ import annotations
@@ -10,50 +11,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from test.store_fakes import FakeMarketStore
 from zstock.data_management.script import sync_sector as ss
 
 
-class _FakeCol:
-    def __init__(self, docs=None):
-        self.docs = list(docs or [])
-
-    async def insert_many(self, docs):
-        self.docs.extend(dict(d) for d in docs)
-        return SimpleNamespace(inserted_ids=list(range(len(docs))))
-
-    async def bulk_write(self, ops, ordered=False):
-        added = 0
-        for op in ops:
-            filt = op._filter
-            patch = op._doc["$set"]
-            found = False
-            for d in self.docs:
-                if all(d.get(k) == v for k, v in filt.items()):
-                    d.update(patch)
-                    found = True
-                    break
-            if not found:
-                self.docs.append(dict(filt, **patch))
-                added += 1
-        return SimpleNamespace(upserted_count=added, modified_count=len(ops) - added)
-
-    async def delete_many(self, query):
-        keep = []
-        for d in self.docs:
-            if d.get("source") == query["source"] and d.get("sector_code") not in query["sector_code"]["$nin"]:
-                continue
-            keep.append(d)
-        removed = len(self.docs) - len(keep)
-        self.docs = keep
-        return SimpleNamespace(deleted_count=removed)
-
-
-class _FakeDB:
-    def __init__(self):
-        self._cols = {}
-
-    def __getitem__(self, name):
-        return self._cols.setdefault(name, _FakeCol())
+def _stub_storage(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.init_storage", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.close_storage", lambda *a, **k: None
+    )
 
 
 def _rows():
@@ -99,23 +67,14 @@ def test_normalize_docs_dedups_and_normalizes_symbols():
 
 @pytest.mark.asyncio
 async def test_sync_sector_from_stockdb_upserts_only_stockdb_and_prunes_stale(monkeypatch):
-    db = _FakeDB()
-    await db["zstock_sector"].insert_many(
-        [
-            {"sector_code": "SW2电力", "source": "xtquant", "stocks": ["OLD"]},
-            {"sector_code": "STALE_CODE", "source": "stockdb", "stocks": ["X"]},
-        ]
-    )
+    _stub_storage(monkeypatch)
+    store = FakeMarketStore().install(monkeypatch)
+    store.sectors = [
+        {"sector_code": "SW2电力", "source": "xtquant", "stocks": ["OLD"]},
+        {"sector_code": "STALE_CODE", "source": "stockdb", "stocks": ["X"]},
+    ]
     monkeypatch.setattr(ss, "_fetch_sector_rows", lambda: _rows())
     monkeypatch.setattr(ss, "_abort_checkpoint", lambda: None)
-
-    import zstock.common.utils.db_utils as db_module
-
-    async def _init():
-        return None
-
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _init)
-    monkeypatch.setattr(db_module, "get_database", lambda: db)
 
     summary = await ss.sync_sector_from_stockdb()
     assert summary["source"] == "stockdb"
@@ -125,44 +84,43 @@ async def test_sync_sector_from_stockdb_upserts_only_stockdb_and_prunes_stale(mo
     assert summary["stocks"] == 3
     assert summary["categories"] == {"申万二级": 2}
 
-    docs = db["zstock_sector"].docs
+    docs = store.sectors
     assert len(docs) == 3  # 1 xtquant + 2 stockdb
     assert any(d["source"] == "xtquant" and d["stocks"] == ["OLD"] for d in docs)
     assert not any(d["sector_code"] == "STALE_CODE" for d in docs)
-    assert any(d["sector_code"] == "SW2电力" and d["source"] == "stockdb" for d in docs)
+    power = next(d for d in docs if d["sector_code"] == "SW2电力" and d["source"] == "stockdb")
+    assert set(power["stocks"]) == {"600011", "000061"}
+    sec = next(d for d in docs if d["sector_code"] == "SW2证券" and d["source"] == "stockdb")
+    assert sec["stocks"] == ["600030"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rows,message", [([], "板块表为空"), ([{"code": "", "name": ""}], "没有有效的 code/name")])
 async def test_sync_sector_from_stockdb_rejects_empty_source(monkeypatch, rows, message):
+    _stub_storage(monkeypatch)
+    store = FakeMarketStore().install(monkeypatch)
     monkeypatch.setattr(ss, "_fetch_sector_rows", lambda: rows)
     monkeypatch.setattr(ss, "_abort_checkpoint", lambda: None)
 
-    import zstock.common.utils.db_utils as db_module
-
-    async def _init():
-        return None
-
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _init)
-    monkeypatch.setattr(db_module, "get_database", lambda: _FakeDB())
-
     with pytest.raises(RuntimeError, match=message):
         await ss.sync_sector_from_stockdb()
+    assert store.sectors == []
 
 
 @pytest.mark.asyncio
 async def test_main_closes_connections_even_on_failure(monkeypatch):
     import zstock.common.logging_setup as ls
-    import zstock.common.utils.db_utils as db_module
 
     monkeypatch.setattr(ls, "setup_logging", lambda *a, **k: None)
     monkeypatch.setattr(ss, "_parse_args", lambda argv=None: SimpleNamespace())
     closed = []
 
-    async def _close():
+    def _close():
         closed.append(True)
 
-    monkeypatch.setattr(db_module.db_manager, "close_connections", _close)
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.close_storage", _close
+    )
 
     async def _boom():
         raise RuntimeError("sync failed")
@@ -183,15 +141,16 @@ async def test_main_closes_connections_even_on_failure(monkeypatch):
 @pytest.mark.asyncio
 async def test_main_swallows_close_error(monkeypatch):
     import zstock.common.logging_setup as ls
-    import zstock.common.utils.db_utils as db_module
 
     monkeypatch.setattr(ls, "setup_logging", lambda *a, **k: None)
     monkeypatch.setattr(ss, "_parse_args", lambda argv=None: SimpleNamespace())
 
-    async def _close_boom():
+    def _close_boom():
         raise RuntimeError("close failed")
 
-    monkeypatch.setattr(db_module.db_manager, "close_connections", _close_boom)
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.close_storage", _close_boom
+    )
 
     async def _ok():
         return {"total": 1}

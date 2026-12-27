@@ -11,42 +11,6 @@ import pytest
 from zstock.factor_management.script import build_conditional_universe_and_eval as bc
 
 
-class _Cursor:
-    def __init__(self, rows):
-        self.rows = list(rows)
-
-    async def to_list(self, n=None):
-        return self.rows[:n] if n else self.rows
-
-
-class _Col:
-    def __init__(self, rows=None, distinct_values=None):
-        self.rows = rows or []
-        self.distinct_values = distinct_values or []
-
-    async def distinct(self, field, query=None):
-        return list(self.distinct_values)
-
-    def find(self, query, projection=None):
-        td = (query or {}).get("trade_date")
-        if td:
-            return _Cursor([d for d in self.rows if d.get("trade_date") == td])
-        return _Cursor(self.rows)
-
-
-class _DB:
-    def __init__(self, stock_info=None, sector=None, dragon=None):
-        sector = sector or []
-        self.cols = {
-            "zstock_stock_info": _Col(stock_info),
-            "zstock_factor_sector": _Col(sector, distinct_values=sorted({d["trade_date"] for d in sector})),
-            "zstock_factor_dragon": _Col(dragon),
-        }
-
-    def __getitem__(self, name):
-        return self.cols.setdefault(name, _Col())
-
-
 def test_weighted_minmax_combine_positive_and_negative():
     values = {
         "a": {"S1": 10.0, "S2": 20.0},
@@ -109,46 +73,60 @@ def test_apply_main_board_nonst_filters_listing_and_delisting():
 
 
 @pytest.mark.asyncio
-async def test_fetch_stock_info_map_skips_missing_code():
-    db = _DB(stock_info=[{"code": "600000", "name": "A"}, {"name": "NO_CODE"}])
-    assert await bc._fetch_stock_info_map(db) == {"600000": {"code": "600000", "name": "A"}}
+async def test_fetch_stock_info_map_skips_missing_code(monkeypatch):
+    from test.store_fakes import FakeMarketStore
+
+    market = FakeMarketStore()
+    market.stock_info_rows.extend([
+        {"code": "600000", "name": "A"},
+        {"name": "NO_CODE"},
+    ])
+    market.install(monkeypatch)
+    assert await bc._fetch_stock_info_map() == {"600000": {"code": "600000", "name": "A"}}
 
 
 @pytest.mark.asyncio
 async def test_build_universe_by_date_skips_empty_days(monkeypatch):
-    from zstock.data_management import query_service as qs_mod
+    from test.store_fakes import FakeFactorStore, FakeMarketStore
+    from zstock.data_management.stores import factor_store
 
-    sector = [
+    market = FakeMarketStore()
+    market.stock_info_rows.extend([
+        {"code": "600000", "name": "浦发银行", "list_date": "19991110"},
+    ])
+    market.install(monkeypatch)
+
+    factor = FakeFactorStore()
+    factor.factor_sectors.extend([
         {"trade_date": "2025-01-02", "sector_code": "S1", "f21_rps_20d": 10.0,
          "f28_consistency": 1.0, "f30_sector_concentration": 1.0},
         {"trade_date": "2025-01-02", "sector_code": "S2", "f21_rps_20d": 1.0,
          "f28_consistency": 0.0, "f30_sector_concentration": 5.0},
         {"trade_date": "2025-01-03"},  # 空板块文档
-    ]
-    dragon = [
+    ])
+    factor.factor_dragons.extend([
         {"trade_date": "2025-01-02", "sector_code": "S1", "code": "600000"},
         {"trade_date": "2025-01-02", "sector_code": "S1", "code": "300750"},
-    ]
-    db = _DB(
-        stock_info=[{"code": "600000", "name": "浦发银行", "list_date": "19991110"}],
-        sector=sector,
-        dragon=dragon,
-    )
-    monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: type("QS", (), {"db": db})())
+    ])
+    factor.install(monkeypatch)
+
+    async def _factor_trade_dates(kind, start, end):
+        assert kind == "factor_sector"
+        return ["2025-01-02", "2025-01-03"]
+
+    monkeypatch.setattr(factor_store, "factor_trade_dates", _factor_trade_dates)
     out = await bc.build_universe_by_date("2025-01-01", "2025-01-31", top_n=1)
     assert out == {"2025-01-02": {"600000"}}
 
 
 @pytest.mark.asyncio
 async def test_main_async_guards_empty_universe_and_forwards_args(monkeypatch):
-    import zstock.common.utils.db_utils as db_module
+    from zstock.data_management.db import connection as db_conn
     from zstock.factor_management.script import factor_evaluation as fe
 
-    async def _noop():
-        return None
-
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _noop)
-    monkeypatch.setattr(db_module.db_manager, "close_connections", _noop)
+    lifecycle = []
+    monkeypatch.setattr(db_conn, "init_storage", lambda: lifecycle.append("init"))
+    monkeypatch.setattr(db_conn, "close_storage", lambda: lifecycle.append("close"))
     monkeypatch.setattr(bc, "build_universe_by_date", lambda *a, **k: asyncio.sleep(0, result={}))
     args = argparse.Namespace(
         start="2025-01-01", end="2025-12-31", top_n=3, years="2025,2026",
@@ -156,6 +134,7 @@ async def test_main_async_guards_empty_universe_and_forwards_args(monkeypatch):
         workers=None, year_parallel=2,
     )
     assert await bc._main_async(args) == 1
+    assert lifecycle == ["init", "close"]
 
     monkeypatch.setattr(
         bc, "build_universe_by_date",
@@ -171,6 +150,7 @@ async def test_main_async_guards_empty_universe_and_forwards_args(monkeypatch):
     assert captured["years"] == [2025, 2026]
     assert captured["universe_by_date"] == {"2025-01-02": {"600000"}}
     assert captured["decay_max"] == 0
+    assert lifecycle == ["init", "close", "init", "close"]
 
 
 def test_main_parses_args(monkeypatch):

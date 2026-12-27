@@ -18,7 +18,7 @@
 
 入口：
 - Backtester.run() — 注入 ohlcv_provider / signal_provider 的编程接口
-- Backtester.run_real_data() — 从 MongoDB 拉 OHLCV + 可选预计算因子
+- Backtester.run_real_data() — 从 PostgreSQL 拉 OHLCV + 可选预计算因子
 - Backtester.run_cli() — CLI（python -m zstock.strategy_management.script.backtester）
 
 返回：
@@ -461,7 +461,7 @@ class Backtester:
         ohlcv_batch_size: Optional[int] = None,
     ) -> BacktestResult:
         """
-        真实数据回测：从 MongoDB 加载 OHLCV，可选预计算因子，运行回测并保存图表/CSV。
+        真实数据回测：从 PostgreSQL 加载 OHLCV，可选预计算因子，运行回测并保存图表/CSV。
 
         调用方需已 init_zstock_database()；run_cli() 会自动管理数据库生命周期。
         """
@@ -990,7 +990,7 @@ class Backtester:
             if do_rebalance:
                 precomputed_signals = None
                 if use_precomputed_factors and self.signal_pipeline:
-                    # ── 快速路径：从 MongoDB 读预计算信号 ──
+                    # ── 快速路径：从 PostgreSQL 读预计算信号 ──
                     # 缺日（节假日/未预计算）跳过再平衡，继续持有，不中断整段回测
                     try:
                         precomputed_signals = await self.signal_pipeline.score_signals(td)

@@ -1,0 +1,36 @@
+{
+  "experiment": "p0_c1_sector_group_eq",
+  "note": "板块层 5 因子权重组内等权：动量组 0.25/0.25、拥挤风险组 1/6×3（保留 50:50 组间结构）",
+  "baseline_version": "1.38.7",
+  "override": {
+    "active_factors": {
+      "sector": [
+        {
+          "field": "f21_rps_20d",
+          "weight": 0.25,
+          "polarity": "positive"
+        },
+        {
+          "field": "f28_consistency",
+          "weight": 0.25,
+          "polarity": "positive"
+        },
+        {
+          "field": "f30_sector_concentration",
+          "weight": 0.1667,
+          "polarity": "negative"
+        },
+        {
+          "field": "f23_limit_up_density",
+          "weight": 0.1667,
+          "polarity": "negative"
+        },
+        {
+          "field": "f24_max_consecutive",
+          "weight": 0.1667,
+          "polarity": "negative"
+        }
+      ]
+    }
+  }
+}

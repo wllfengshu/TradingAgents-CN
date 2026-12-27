@@ -103,33 +103,18 @@ def collect_task_states(day: Optional[str] = None) -> Dict[str, Any]:
 
 
 def collect_today_orders(day: Optional[str] = None) -> Dict[str, Any]:
-    """从 Mongo 拉目标交易日的委托，按状态、方向、代码汇总。
+    """从 orders 表拉目标交易日的委托，按状态、方向、代码汇总。
 
     day 为「按结束日期手动执行」传入的交易日；不传仍按今天（定时/立即跑路径）。
-    Web 进程内由「立即跑」触发时，job_store 已在主循环开了 Motor client；
-    直接复用 db_manager.mongo_db 会报 "attached to a different loop"。
-    和其它交易任务一样走隔离会话：在独立事件循环里开临时连接，
-    用 get_database() 取当前会话注入的库（Motor Database 不能做布尔判断）。
+    和其它交易任务一样走隔离会话（独立事件循环里的 PG 连接池）。
     """
-    from zstock.order_management.orders import ORDER_COLLECTION_NAME
+    from zstock.data_management.stores import order_store
 
     target_day = day or _now().strftime("%Y-%m-%d")
     out: Dict[str, Any] = {"available": False, "total": 0, "by_status": {},
                            "by_direction": {}, "bond_bought": 0, "items": [], "error": None}
     try:
-        async def _query():
-            from zstock.common.utils.db_utils import get_database
-
-            docs = await get_database()[ORDER_COLLECTION_NAME].find(
-                {"$or": [
-                    {"submitted_at": {"$regex": f"^{target_day}"}},
-                    {"created_at": {"$regex": f"^{target_day}"}},
-                    {"trade_date": target_day},
-                ]}
-            ).to_list(length=None)
-            return docs or []
-
-        docs = run_async_with_isolated_db(_query)
+        docs = run_async_with_isolated_db(lambda: order_store.orders_on_day(target_day))
         by_status: Dict[str, int] = {}
         by_direction: Dict[str, int] = {}
         items: List[Dict[str, Any]] = []
@@ -200,7 +185,7 @@ def collect_shadow_snapshot(day: Optional[str] = None) -> Dict[str, Any]:
         ],
         "error": raw.get("error"),
     }
-    # 与早盘/盘中相同：从 MongoDB 读当天影子账快照；拿不到是硬错误——上游 20:00
+    # 与早盘/盘中相同：从 PostgreSQL 读当天影子账快照；拿不到是硬错误——上游 20:00
     # 夜跑没产出当天快照，早盘/盘中任务都因此停摆，复盘必须把它记成 error，
     # 不能只留一条 WARNING 却让任务状态仍显示 ok。报告/告警照常产出，
     # 因为「暴露这个问题」正是复盘的价值，不在采集阶段直接抛异常停摆。
@@ -373,11 +358,11 @@ def start_stockdb_service() -> Dict[str, Any]:
 
 
 def sync_stockdb_data(day: Optional[str] = None) -> Dict[str, Any]:
-    """盘后复盘最后一步：更新 stockdb 本地行情 + 同步日线/资金流到 MongoDB。
+    """盘后复盘最后一步：更新 stockdb 本地行情 + 同步日线/资金流到 PostgreSQL。
 
     三步都复用 20:00 夜跑的实现（run_stockdb_update_sync / run_ohlcv_sync_sync /
     run_capital_flow_sync_sync），不写第二份同步逻辑。只更新本地库不够——影子账
-    收益曲线/最大回撤读的是 MongoDB 的 zstock_ohlcv，必须再跑夜跑第三步「同步日线 OHLCV」；
+    收益曲线/最大回撤读的是 ohlcv 表，必须再跑夜跑第三步「同步日线 OHLCV」；
     夜跑第四步「同步资金流」同步当日资金流。
     失败只记 ERROR 与状态栏，不覆盖复盘报告与对账结论
     （20:00 夜跑还会再跑一次并做硬失败判定）。
@@ -394,9 +379,9 @@ def sync_stockdb_data(day: Optional[str] = None) -> Dict[str, Any]:
         update_out = run_stockdb_update_sync(target_day)
         logger.info("盘后复盘 stockdb 本地库更新完成: %s", update_out)
         ohlcv_out = run_ohlcv_sync_sync(target_day, target_day)
-        logger.info("盘后复盘当日日线入库 MongoDB 完成: %s", ohlcv_out)
+        logger.info("盘后复盘当日日线入库 PostgreSQL 完成: %s", ohlcv_out)
         flow_out = run_capital_flow_sync_sync(target_day, target_day)
-        logger.info("盘后复盘当日资金流入库 MongoDB 完成: %s 条", flow_out)
+        logger.info("盘后复盘当日资金流入库 PostgreSQL 完成: %s 条", flow_out)
         return {
             "available": True,
             "ok": True,
@@ -681,7 +666,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
         result["stockdb_service"] = {"ok": False, "error": str(e)[:300]}
         log_step(6, "启动 stockdb 本地服务", result["stockdb_service"])
 
-    # 第七步：更新 stockdb 本地行情 + 同步当日日线与资金流到 MongoDB（复用 20:00 夜跑）。
+    # 第七步：更新 stockdb 本地行情 + 同步当日日线与资金流到 PostgreSQL（复用 20:00 夜跑）。
     if not block_stockdb_sync:
         stockdb_update = sync_stockdb_data(day)
         result["stockdb_update"] = stockdb_update

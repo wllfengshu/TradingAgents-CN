@@ -38,4 +38,4 @@ E:\TradingAgents-CN\.venv\Scripts\python.exe -m zstock.strategy_management.scrip
 E:\TradingAgents-CN\.venv\Scripts\python.exe -m uvicorn web.backend.main:app --reload
 ```
 
-虚拟环境必须用 `E:\TradingAgents-CN\.venv\Scripts\python.exe`（系统 Python 缺 `fastapi`、`xtquant`、`pymongo` 等依赖，回测/实盘都会失败）。
+虚拟环境必须用 `E:\TradingAgents-CN\.venv\Scripts\python.exe`（系统 Python 缺 `fastapi`、`xtquant` 等依赖，回测/实盘都会失败）。

@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 # 统一由 zstock.common.logging_setup.output_dir 派生到项目根 output/，
 # web 与 zstock 两侧不再各写一份路径。
 OUTPUT_ROOT = output_dir()
-# 影子账快照 / 调仓回执已迁 MongoDB（zstock.data_management.shadow_store），
+# 影子账快照 / 调仓回执走 shadow_store（PG 表 shadow_snapshots / shadow_receipts），
 # 2026-12-19 起不再落 shadow/ 与 rebalance/ 下的 JSON 文件。
 # 盘前体检 / 夜跑的 state 也统一进 output/（与旧 zstock 调度器、前端、复盘同源）。
 PREMARKET_STATE_PATH = output_dir("premarket") / "scheduler_state.json"
@@ -198,30 +198,25 @@ def _next_weekday(hour: int, minute: int, after: Optional[datetime] = None) -> d
 
 
 def _load_env() -> None:
-    """QMT / Mongo / AI / 企微的凭据都在 .env 里，这条链路不连库时不会自动加载。"""
+    """QMT / PG / AI / 企微的凭据都在 .env 里，这条链路不连库时不会自动加载。"""
     from zstock.common.utils.db_utils import _load_project_env
 
     _load_project_env()
 
 
 def run_async_with_isolated_db(coro_factory: Callable[[], Awaitable[Any]]) -> Any:
-    """在新建事件循环里跑 job 协程，并为这个循环单独开 Mongo 会话。
+    """在新建事件循环里跑 job 协程，并为这个调用链单独开隔离连接池。
 
     JobScheduler 把同步 executor 放进线程池，job 脚本内部再 ``asyncio.run``
-    开自己的循环。如果从 Web「立即跑」进来，外层 job_store 已经用 ContextVar
-    注入了属于外层循环的 Mongo client，内层循环直接复用就会报
-    ``attached to a different loop``（2026-12-16 早盘订单落库就是这个错）。
-    这里先清空外层 override，再在内层循环里建自己的隔离会话。
+    开自己的循环。隔离会话（``db.connection.isolated_storage_session``，基于
+    ContextVar）保证内层循环只用属于本调用链的临时连接池，不与其他线程/循环
+    争用进程级池。
     """
-    from zstock.common.utils.db_utils import _db_override, isolated_mongo_session
+    from zstock.data_management.db.connection import isolated_storage_session
 
     async def _runner() -> Any:
-        outer = _db_override.set(None)
-        try:
-            async with isolated_mongo_session(max_pool=8, min_pool=1):
-                return await coro_factory()
-        finally:
-            _db_override.reset(outer)
+        async with isolated_storage_session(max_size=8):
+            return await coro_factory()
 
     return asyncio.run(_runner())
 
@@ -360,7 +355,7 @@ def load_shadow_for_calendar_day(
     *,
     require_non_empty_holdings: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[str]]:
-    """按自然日从 MongoDB 读影子账快照，校验 trade_date 字段与要求日期一致。
+    """按自然日从 shadow_snapshots 表读影子账快照，校验 trade_date 字段与要求日期一致。
 
     与 09:15 早盘同一规则。成功返回 (snapshot, None)；失败返回 ({}, 错误说明)。
     require_non_empty_holdings=True 时，持仓列表为空也算失败（早盘下单用）。
@@ -373,7 +368,7 @@ def load_shadow_for_calendar_day(
     snapshot = load_shadow_payload_for_date(required_day)
     if not snapshot:
         return {}, (
-            f"MongoDB 里缺少当天（{required_day}）的影子账快照"
+            f"数据库里缺少当天（{required_day}）的影子账快照"
         )
     snapshot_date = str(snapshot.get("trade_date") or "").strip()[:10]
     if not snapshot_date:
@@ -390,7 +385,7 @@ def load_shadow_for_calendar_day(
 
 
 def _latest_shadow_snapshot() -> Dict[str, Any]:
-    """从 MongoDB 读最新一份影子账快照（历史兼容，新任务请用 load_shadow_for_calendar_day）。
+    """读最新一份影子账快照（历史兼容，新任务请用 load_shadow_for_calendar_day）。
 
     读不到返回空 dict。
     """
@@ -398,7 +393,7 @@ def _latest_shadow_snapshot() -> Dict[str, Any]:
 
     payload = shadow_store.latest_snapshot()
     if not payload:
-        logger.error("影子账（MongoDB）里没有快照")
+        logger.error("影子账（shadow_snapshots 表）里没有快照")
         return {}
     # 早盘/盘中/午盘/盘尾都从这里取目标；成功读取必须显式落到日志，
     # 否则「影子账目标来自哪份快照、几个标的」在执行日志里完全看不到。
@@ -1002,11 +997,10 @@ class JobScheduler:
         与「立即跑」必须完全同一条执行路径：
         - claim() 先占位：孤立任务排队等并发名额期间也挡住「立即跑」并发触发
           （两边都靠 running 互斥，否则同一天可以同时下一遍单）。
-        - isolated=True：和手动触发一样在隔离线程 + 独立事件循环 + 临时 Mongo
-          会话里跑 ``_execute``。之前这里是 isolated=False，定时任务跑在
-          uvicorn 主循环和全局 db_manager 上：夜跑收尾的
-          ``db_manager.close_connections()`` 只会在隔离会话里被跳过，
-          20:00 定时跑完就会把 Web 后端共用的全局 Mongo 连接一起关掉，
+        - isolated=True：和手动触发一样在隔离线程 + 独立事件循环 + 独立 PG
+          连接池里跑 ``_execute``。之前这里是 isolated=False，定时任务跑在
+          uvicorn 主循环和全局连接池上：夜跑收尾会关闭连接层，隔离会话才跳过，
+          20:00 定时跑完就会把 Web 后端共用的全局连接池一起关掉，
           而「立即跑」没有这个问题——两条路径行为不一致。
         """
         from web.backend.job_store import job_store

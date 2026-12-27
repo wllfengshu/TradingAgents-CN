@@ -1,6 +1,6 @@
 """工作台行情：上证/深证/创业板/沪深300 + 国际金价。
 
-仅供 web 层使用；不进入 strategy / factor。优先 akshare，失败回退 Mongo OHLCV。
+仅供 web 层使用；不进入 strategy / factor。优先 akshare，失败回退 ohlcv 表。
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 _CACHE: Dict[str, Any] = {"ts": 0.0, "payload": None}
 _CACHE_TTL_SEC = 60.0
 
-# 首页指数：统一用纯数字代码；新浪现货带 sh/sz 前缀，Mongo 用 6 位码。
+# 首页指数：统一用纯数字代码；新浪现货带 sh/sz 前缀，库内行情用 6 位码。
 _INDEX_SPECS: Tuple[Tuple[str, str, str], ...] = (
     # code, 展示名, 新浪代码
     ("000001", "上证指数", "sh000001"),
@@ -164,8 +164,8 @@ def _fetch_sge_gold() -> Dict[str, Any]:
     )
 
 
-async def _mongo_index_fallback(code: str, name: str) -> Dict[str, Any]:
-    """从 Mongo 日线取最近两根，估涨跌幅。"""
+async def _ohlcv_index_fallback(code: str, name: str) -> Dict[str, Any]:
+    """从 ohlcv 日线取最近两根，估涨跌幅（akshare 不可用时兜底）。"""
     try:
         from zstock.data_management.query_service import get_data_query_service
 
@@ -190,12 +190,12 @@ async def _mongo_index_fallback(code: str, name: str) -> Dict[str, Any]:
                 code=code,
                 name=name,
                 price=None,
-                message="Mongo 无日线",
-                source="mongo",
+                message="库内无日线",
+                source="ohlcv",
             )
         closes = [float(x) for x in df["close"].tolist() if x is not None]
         if not closes:
-            return _quote(code=code, name=name, price=None, message="Mongo close 空", source="mongo")
+            return _quote(code=code, name=name, price=None, message="库内收盘价为空", source="ohlcv")
         price = closes[-1]
         change_pct = None
         if len(closes) >= 2 and closes[-2]:
@@ -210,8 +210,8 @@ async def _mongo_index_fallback(code: str, name: str) -> Dict[str, Any]:
             change_pct=change_pct,
             currency="CNY",
             asof=asof,
-            source="mongo:ohlcv",
-            message="akshare 失败，已回退 Mongo",
+            source="ohlcv",
+            message="akshare 失败，已回退库内日线",
         )
     except Exception as e:
         return _quote(
@@ -219,7 +219,7 @@ async def _mongo_index_fallback(code: str, name: str) -> Dict[str, Any]:
             name=name,
             price=None,
             message=str(e)[:120],
-            source="mongo",
+            source="ohlcv",
         )
 
 
@@ -276,7 +276,7 @@ def _sync_live_bundle() -> Dict[str, Any]:
 
 
 async def get_market_bundle(*, force: bool = False) -> Dict[str, Any]:
-    """带短缓存的行情包；指数全空时用 Mongo 回退补齐。"""
+    """带短缓存的行情包；指数全空时用库内日线回退补齐。"""
     now = time.time()
     cached = _CACHE.get("payload")
     if (
@@ -316,16 +316,16 @@ async def get_market_bundle(*, force: bool = False) -> Dict[str, Any]:
             "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
 
-    # 指数价全空 → Mongo 回退
+    # 指数价全空 → 库内日线回退
     quotes = list(bundle.get("quotes") or [])
-    need_mongo = [
+    need_fallback = [
         q
         for q in quotes
         if q.get("code") in {c for c, _, _ in _INDEX_SPECS} and q.get("price") is None
     ]
-    if need_mongo:
+    if need_fallback:
         filled = await asyncio.gather(
-            *[_mongo_index_fallback(str(q["code"]), str(q["name"])) for q in need_mongo]
+            *[_ohlcv_index_fallback(str(q["code"]), str(q["name"])) for q in need_fallback]
         )
         by_code = {f["code"]: f for f in filled}
         quotes = [by_code.get(str(q["code"]), q) if q.get("price") is None and str(q.get("code")) in by_code else q for q in quotes]

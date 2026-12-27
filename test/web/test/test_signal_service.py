@@ -258,26 +258,20 @@ def test_get_daily_signals(monkeypatch):
 
 
 def test_market_day_and_shadow_targets(monkeypatch):
-    import zstock.common.utils.db_utils as db_utils
+    from test.store_fakes import FakeMarketStore
 
-    class _Col:
-        def __init__(self, doc):
-            self.doc = doc
-
-        async def find_one(self, q, proj=None, sort=None):
-            return self.doc
-
-    class _DB:
-        def __init__(self, doc):
-            self.doc = doc
-
-        def __getitem__(self, name):
-            return _Col(self.doc)
-
-    monkeypatch.setattr(db_utils, "get_database", lambda: _DB({"trade_date": "2026-12-20 00:00:00"}))
+    market = FakeMarketStore()
+    market.ohlcv.append({"code": "399300", "period": "D", "trade_date": "2026-12-20", "close": 3990.0})
+    market.install(monkeypatch)
     s = _svc()
     assert asyncio.run(s._latest_market_day()) == "2026-12-20"
-    monkeypatch.setattr(db_utils, "get_database", lambda: _DB(None))
+
+    from zstock.data_management.stores import market_store
+
+    async def _empty(_period="D", before=None):
+        return ""
+
+    monkeypatch.setattr(market_store, "latest_trade_date", _empty)
     assert asyncio.run(s._latest_market_day()) == ""
 
     from web.backend.job_scripts import _base

@@ -9,7 +9,7 @@
   python -m zstock.strategy_management.script.run_night_backtests --suite night --workers 2
   python -m zstock.strategy_management.script.run_night_backtests --suite xs_bull --only base_2025,coop05_2025
 
-约束：Mongo 友好（默认 2 进程并行，单回测 OHLCV 子查询并发压到 4）。
+约束：数据库友好（默认 2 进程并行，单回测 OHLCV 子查询并发压到 4）。
 """
 from __future__ import annotations
 
@@ -420,7 +420,7 @@ def _exposure_stats(hold: pd.DataFrame, curve: pd.DataFrame) -> Dict[str, float]
 async def _run_one_async(
     suite: Suite, exp: Dict[str, Any], output_root: str, log: logging.Logger
 ) -> Dict[str, Any]:
-    """同一 event loop 内：连库 → 回测 → 关库（避免 asyncio.run 二次关闭 Mongo）。"""
+    """同一 event loop 内：连库 → 回测 → 关库（避免 asyncio.run 二次关闭连接池）。"""
     from zstock.common.utils.db_utils import close_zstock_database, init_zstock_database
     from zstock.strategy_management.pipeline import StrategyPipeline
     from zstock.strategy_management.script.backtester import Backtester
@@ -517,7 +517,7 @@ async def _run_one_async(
 def _run_one(suite_key: str, exp: Dict[str, Any], output_root: str) -> Dict[str, Any]:
     """子进程入口：跑单组回测并返回摘要。"""
     os.environ["PYTHONPATH"] = str(PROJECT_ROOT)
-    # 压低单进程 Mongo 查询并发，避免双进程打满
+    # 压低单进程数据库查询并发，避免双进程打满
     os.environ.setdefault("ZSTOCK_OHLCV_CONCURRENCY", "4")
     os.environ.setdefault("ZSTOCK_OHLCV_BATCH", "60")
 
@@ -539,7 +539,7 @@ def _run_one(suite_key: str, exp: Dict[str, Any], output_root: str) -> Dict[str,
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="过夜对照回测（book / night / xs_bull 三套实验共用一个跑法）")
     parser.add_argument("--suite", required=True, choices=sorted(SUITES), help="跑哪一组实验")
-    parser.add_argument("--workers", type=int, default=None, help="并行进程数，默认按套件给的护 Mongo 默认值")
+    parser.add_argument("--workers", type=int, default=None, help="并行进程数，默认按套件给的保护默认值")
     parser.add_argument("--only", default="", help="只跑这些 id，逗号分隔")
     args = parser.parse_args(argv)
 
@@ -574,7 +574,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     logger.info("[%s] %s启动 n=%s workers=%s → %s", suite.key, suite.description, len(exps), workers, out_root)
     results: List[Dict[str, Any]] = []
-    # ProcessPool：每进程独立 Mongo 连接；workers 受套件上限约束
+    # ProcessPool：每进程独立数据库连接池；workers 受套件上限约束
     with ProcessPoolExecutor(max_workers=workers) as pool:
         futs = {
             pool.submit(_run_one, suite.key, exp, str(out_root)): exp["id"]

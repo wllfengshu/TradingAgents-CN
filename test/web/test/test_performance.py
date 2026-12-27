@@ -1,7 +1,8 @@
 """订单页收益曲线 UT：实际成交订单成本法净值、区间裁剪、回撤、实盘点与 API。
 
-Mongo 用内存 FakeDB 顶掉，不碰真实库、不碰策略逻辑。2026-12-19 按用户要求
-把收益口径从「影子账目标持仓」改为「实际成交订单成本法」。
+2026-12-27 起存储层迁到 PostgreSQL：仓储函数层注入内存 Fake
+（FakeMarketStore / FakeOrderStore / FakeShadowStore），不连真实库、
+不碰策略逻辑。收益口径是「实际成交订单成本法」。
 """
 from __future__ import annotations
 
@@ -13,65 +14,75 @@ from web.backend import performance as perf
 from web.backend.routers import performance as router
 
 
-class _Cursor:
-    def __init__(self, docs, query=None):
-        self.docs = [dict(d) for d in docs if _matches(d, query or {})]
+# ---- 内存仓储注入 -----------------------------------------------------------
+@pytest.fixture
+def market(monkeypatch):
+    from test.store_fakes import FakeMarketStore
 
-    def sort(self, key=None, direction=1, *args, **kwargs):
-        if args and isinstance(args[0], str):
-            key, direction = args[0], args[1] if len(args) > 1 else 1
-        if key:
-            self.docs.sort(key=lambda d: str(d.get(key) or ""), reverse=direction == -1)
-        return self
-
-    def limit(self, n):
-        self.docs = self.docs[:n]
-        return self
-
-    def __iter__(self):  # 真实 pymongo cursor 同时支持同步/异步迭代
-        return iter(self.docs)
-
-    async def to_list(self, length=None):
-        return [dict(d) for d in self.docs]
-
-    def __aiter__(self):
-        async def gen():
-            for d in self.docs:
-                yield d
-        return gen()
+    store = FakeMarketStore()
+    store.install(monkeypatch)
+    return store
 
 
-class _Collection:
-    def __init__(self, docs=None):
-        self.docs = [dict(d) for d in (docs or [])]
-        self.queries = []
+@pytest.fixture
+def orders(monkeypatch):
+    from test.store_fakes import FakeOrderStore
 
-    def find(self, query=None, projection=None):
-        self.queries.append(query or {})
-        return _Cursor(self.docs, query)
-
-
-class _DB:
-    def __init__(self, **collections):
-        self.cols = {name: _Collection(docs) for name, docs in collections.items()}
-
-    def __getitem__(self, name):
-        return self.cols.setdefault(name, _Collection())
+    store = FakeOrderStore()
+    store.install(monkeypatch)
+    return store
 
 
-def _matches(doc, query):
-    for key, cond in query.items():
-        val = doc.get(key)
-        if isinstance(cond, dict):
-            if "$in" in cond and val not in cond["$in"]:
-                return False
-            if "$gte" in cond and not (val is not None and str(val) >= str(cond["$gte"])):
-                return False
-            if "$lte" in cond and not (val is not None and str(val) <= str(cond["$lte"])):
-                return False
-        elif val != cond:
-            return False
-    return True
+@pytest.fixture
+def shadow(monkeypatch):
+    from test.shadow_store_fake import install_fake_shadow_store
+
+    return install_fake_shadow_store(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _offline_defaults(monkeypatch):
+    """默认不连真实库：实盘对照点为空、交易日历为空（用例可再覆盖）。"""
+    from zstock.data_management.stores import factor_store, recon_store
+
+    async def _no_points():
+        return []
+
+    async def _no_calendar(start, end):
+        return []
+
+    monkeypatch.setattr(recon_store, "all_reconciliations", _no_points)
+    monkeypatch.setattr(factor_store, "market_trade_dates", _no_calendar)
+
+
+def _set_actual(monkeypatch, rows):
+    """注入日结对账（实盘对照点）；与仓储同口径按 trade_date 升序返回。"""
+    from zstock.data_management.stores import recon_store
+
+    ordered = sorted(rows, key=lambda r: str(r.get("trade_date") or ""))
+
+    async def _all():
+        return [dict(r) for r in ordered]
+
+    monkeypatch.setattr(recon_store, "all_reconciliations", _all)
+
+
+def _set_calendar(monkeypatch, days):
+    from zstock.data_management.stores import factor_store
+
+    ordered = list(days)
+
+    async def _cal(start, end):
+        return [d for d in ordered if start <= d <= end]
+
+    monkeypatch.setattr(factor_store, "market_trade_dates", _cal)
+
+
+def _seed_orders(store, docs):
+    for doc in docs:
+        oid = doc.get("order_id")
+        assert oid, f"测试订单缺少 order_id: {doc}"
+        store.orders[oid] = dict(doc)
 
 
 def _row(day, code, close, pct=0.0, period="D"):
@@ -106,7 +117,7 @@ def _sell(day, code, vol, px, oid=None, **extra):
     return doc
 
 
-# ---- 代码归一化 / 日线读取（保留） -------------------------------------------
+# ---- 代码归一化 / 日线读取 ---------------------------------------------------
 def test_normalize_weight_code():
     assert perf.normalize_weight_code("600519.SH") == "600519"
     assert perf.normalize_weight_code("1234") == "001234"
@@ -120,27 +131,27 @@ def test_pct_change_units_and_fallback():
     assert perf._pct_change({}) is None
 
 
-def test_load_daily_returns_filters_intraday_and_groups(ohlcv_docs):
-    db = _DB(zstock_ohlcv=ohlcv_docs)
-    out = asyncio.run(perf.load_daily_returns(db, "2026-12-03", "2026-12-05", ["511090"]))
+def test_load_daily_returns_filters_intraday_and_groups(market, ohlcv_docs):
+    market.ohlcv.extend(ohlcv_docs)
+    out = asyncio.run(perf.load_daily_returns("2026-12-03", "2026-12-05", ["511090"]))
     assert sorted(out) == ["2026-12-03", "2026-12-04", "2026-12-05"]
     assert out["2026-12-03"]["511090"] == pytest.approx(0.01)
     assert "511090" in out["2026-12-05"] and len(out["2026-12-05"]) == 1
-    q = db["zstock_ohlcv"].queries[0]
-    assert q["period"] == "D" and "$in" in q["code"] and "$gte" in q["trade_date"]
-    assert asyncio.run(perf.load_daily_returns(db, "2026-12-03", "2026-12-05", [])) == {}
+    assert asyncio.run(perf.load_daily_returns("2026-12-03", "2026-12-05", [])) == {}
 
 
-def test_load_daily_close_filters_intraday(ohlcv_docs):
-    db = _DB(zstock_ohlcv=ohlcv_docs)
-    out = asyncio.run(perf.load_daily_close(db, "2026-12-03", "2026-12-05", ["511090"]))
+def test_load_daily_close_filters_intraday(market, ohlcv_docs):
+    market.ohlcv.extend(ohlcv_docs)
+    out = asyncio.run(perf.load_daily_close("2026-12-03", "2026-12-05", ["511090"]))
     assert sorted(out) == ["2026-12-03", "2026-12-04", "2026-12-05"]
     assert out["2026-12-04"]["511090"] == 11.0
+    # 分钟线被日线周期过滤掉，不覆盖收盘价
+    assert out["2026-12-05"]["511090"] == 10.0
 
 
 # ---- 成交流水读取 ------------------------------------------------------------
-def test_load_filled_orders_only_real_fills():
-    db = _DB(zstock_orders=[
+def test_load_filled_orders_only_real_fills(orders):
+    _seed_orders(orders, [
         _buy("2026-12-03", "511090", 100, 10.0),          # 顶层成交字段
         {"order_id": "20261203-511260-B", "stock_code": "511260.SH", "direction": "buy",
          "volume": 500, "filled_volume": 0, "status": "created", "trade_date": "2026-12-03"},
@@ -148,13 +159,13 @@ def test_load_filled_orders_only_real_fills():
          "status": "rejected", "trade_date": "2026-12-03"},
         _buy("2026-12-21", "511090", 10, 10.0),           # 未来成交，不参与
     ])
-    out = asyncio.run(perf.load_filled_orders(db, "2026-12-18", today="2026-12-18"))
+    out = asyncio.run(perf.load_filled_orders("2026-12-18", today="2026-12-18"))
     assert len(out) == 1
     assert out[0]["code"] == "511090" and out[0]["volume"] == 100 and out[0]["day"] == "2026-12-03"
 
 
-def test_load_filled_orders_expands_fills_and_normalizes_code():
-    db = _DB(zstock_orders=[{
+def test_load_filled_orders_expands_fills_and_normalizes_code(orders):
+    _seed_orders(orders, [{
         "order_id": "20261203-511090-B", "stock_code": "511090.SH", "direction": "buy",
         "status": "filled", "trade_date": "2026-12-03",
         "fills": [
@@ -162,72 +173,41 @@ def test_load_filled_orders_expands_fills_and_normalizes_code():
             {"filled_volume": 40, "filled_price": 10.1, "trade_time": "2026-12-03T11:00:00+08:00"},
         ],
     }])
-    out = asyncio.run(perf.load_filled_orders(db, "2026-12-18", today="2026-12-18"))
+    out = asyncio.run(perf.load_filled_orders("2026-12-18", today="2026-12-18"))
     assert len(out) == 2
     assert all(r["code"] == "511090" for r in out)
     assert sorted(r["volume"] for r in out) == [40, 60]
     assert all(r["day"] == "2026-12-03" for r in out)
 
 
-def test_load_filled_orders_falls_back_to_order_id_date():
-    db = _DB(zstock_orders=[{
+def test_load_filled_orders_falls_back_to_order_id_date(orders):
+    _seed_orders(orders, [{
         "order_id": "20261203-511090-B", "stock_code": "511090", "direction": "buy",
         "filled_volume": 100, "filled_price": 10.0, "status": "filled",
         # 无 trade_date / created_at，靠 order_id 前缀取交易日
     }])
-    out = asyncio.run(perf.load_filled_orders(db, "2026-12-18", today="2026-12-18"))
+    out = asyncio.run(perf.load_filled_orders("2026-12-18", today="2026-12-18"))
     assert len(out) == 1 and out[0]["day"] == "2026-12-03"
 
 
-def test_iter_order_batches_pages_by_id_without_duplicates():
-    """订单按 _id 键集分批读取：不重复、不漏读；超上限时显式报错而不是静默截断。"""
-    docs = [{"_id": i, "trade_date": "2026-12-03"} for i in range(1, 8)]
+def test_iter_order_batches_limits_and_raises_over_cap(orders):
+    """订单经 order_store.all_orders 一次带 limit 读取；超上限显式报错而不是静默截断。"""
+    for i in range(1, 8):
+        orders.orders[f"o{i}"] = {"order_id": f"o{i}", "trade_date": "2026-12-03"}
 
-    class _BatchCursor:
-        def __init__(self, rows):
-            self.docs = rows
+    async def _collect(**kwargs):
+        return [d async for d in perf._iter_order_batches(**kwargs)]
 
-        def sort(self, key, direction=1):
-            assert key == "_id" and direction == 1
-            self.docs.sort(key=lambda d: d["_id"], reverse=direction == -1)
-            return self
+    out = asyncio.run(_collect(max_scan=100))
+    assert [d["order_id"] for d in out] == [f"o{i}" for i in range(1, 8)]
 
-        def limit(self, n):
-            self.docs = self.docs[:n]
-            return self
-
-        def __aiter__(self):
-            async def gen():
-                for d in self.docs:
-                    yield d
-            return gen()
-
-    class _BatchCol:
-        def __init__(self):
-            self.queries = []
-
-        def find(self, q=None):
-            self.queries.append(q or {})
-            gt = (q or {}).get("_id", {}).get("$gt")
-            return _BatchCursor([d for d in docs if gt is None or d["_id"] > gt])
-
-    async def _collect(col, **kwargs):
-        return [d async for d in perf._iter_order_batches(col, **kwargs)]
-
-    col = _BatchCol()
-    out = asyncio.run(_collect(col, batch_size=3, max_scan=100))
-    assert [d["_id"] for d in out] == list(range(1, 8))
-    assert col.queries == [{}, {"_id": {"$gt": 3}}, {"_id": {"$gt": 6}}]
-
-    # 恰好等于上限：探针确认没有更多文档，不误报截断
-    col3 = _BatchCol()
-    exact = asyncio.run(_collect(col3, batch_size=3, max_scan=7))
-    assert [d["_id"] for d in exact] == list(range(1, 8))
+    # 恰好等于上限：没有更多文档，不误报截断
+    exact = asyncio.run(_collect(max_scan=7))
+    assert len(exact) == 7
 
     # 超过上限：显式抛错，绝不静默返回「只剩最旧几条」的残缺账单
-    col2 = _BatchCol()
     with pytest.raises(perf.OrderScanTruncated) as ei:
-        asyncio.run(_collect(col2, batch_size=2, max_scan=4))
+        asyncio.run(_collect(max_scan=4))
     assert "4" in str(ei.value)
 
 
@@ -332,15 +312,15 @@ def test_long_series_gets_annualized():
     assert w["metrics"]["max_drawdown_pct"] == 0.0
 
 
-# ---- 实盘资产对照点（保留） --------------------------------------------------
-def test_load_actual_points_normalizes_and_skips_zero():
-    db = _DB(daily_reconciliation=[
+# ---- 实盘资产对照点 ----------------------------------------------------------
+def test_load_actual_points_normalizes_and_skips_zero(monkeypatch):
+    _set_actual(monkeypatch, [
         {"trade_date": "2026-12-05", "shadow_tracking": {"total_value": 990000.0}},
         {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
         {"trade_date": "2026-12-06", "shadow_tracking": {"total_value": 0}},
         {"trade_date": "2026-12-07", "shadow_tracking": {}},
     ])
-    pts = asyncio.run(perf.load_actual_points(db, "2026-12-01", "2026-12-31"))
+    pts = asyncio.run(perf.load_actual_points("2026-12-01", "2026-12-31"))
     assert [p["date"] for p in pts] == ["2026-12-04", "2026-12-05"]
     assert pts[0]["nav"] == 1.0 and pts[1]["nav"] == pytest.approx(0.99)
     assert pts[0]["total_value"] == 1000000.0
@@ -417,16 +397,14 @@ def fixed_today(monkeypatch):
     monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-05")
 
 
-def test_build_performance_with_real_fills(fixed_today, ohlcv_docs):
-    db = _DB(
-        zstock_ohlcv=ohlcv_docs,
-        zstock_orders=[_buy("2026-12-03", "511090", 100, 10.0)],
-        daily_reconciliation=[
-            {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
-            {"trade_date": "2026-12-06", "shadow_tracking": {"total_value": 1080000.0}},
-        ],
-    )
-    d = asyncio.run(perf.build_performance(db, "1m"))
+def test_build_performance_with_real_fills(fixed_today, market, orders, monkeypatch, ohlcv_docs):
+    market.ohlcv.extend(ohlcv_docs)
+    _seed_orders(orders, [_buy("2026-12-03", "511090", 100, 10.0)])
+    _set_actual(monkeypatch, [
+        {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
+        {"trade_date": "2026-12-06", "shadow_tracking": {"total_value": 1080000.0}},
+    ])
+    d = asyncio.run(perf.build_performance("1m"))
     assert d["available"] is True and d["range"] == "1m"
     assert d["shadow_start"] == "2026-12-03"  # 首笔成交日
     assert d["snapshot_count"] == 1  # 成交笔数
@@ -441,30 +419,32 @@ def test_build_performance_with_real_fills(fixed_today, ohlcv_docs):
     assert [p["date"] for p in d["actual_points"]] == ["2026-12-04"]
 
 
-def test_build_performance_no_fills_is_empty(fixed_today):
-    db = _DB(zstock_orders=[
+def test_build_performance_no_fills_is_empty(fixed_today, orders):
+    _seed_orders(orders, [
         {"order_id": "20261203-511090-B", "stock_code": "511090", "direction": "buy",
          "volume": 100, "filled_volume": 0, "status": "created", "trade_date": "2026-12-03"},
     ])
-    d = asyncio.run(perf.build_performance(db, "all"))
+    d = asyncio.run(perf.build_performance("all"))
     assert d["available"] is False and "成交订单" in d["error"]
     assert d["series"] == [] and d["actual_points"] == []
 
 
-def test_build_performance_unknown_range_falls_back(fixed_today, ohlcv_docs):
-    db = _DB(zstock_ohlcv=ohlcv_docs,
-             zstock_orders=[_buy("2026-12-03", "511090", 100, 10.0)])
-    d = asyncio.run(perf.build_performance(db, "bogus"))
+def test_build_performance_unknown_range_falls_back(fixed_today, market, orders, ohlcv_docs):
+    market.ohlcv.extend(ohlcv_docs)
+    _seed_orders(orders, [_buy("2026-12-03", "511090", 100, 10.0)])
+    d = asyncio.run(perf.build_performance("bogus"))
     assert d["range"] == perf.DEFAULT_RANGE
 
 
 def test_build_performance_db_failure_is_contained(fixed_today, monkeypatch):
-    class Boom:
-        def __getitem__(self, name):
-            raise RuntimeError("mongo down")
+    from zstock.data_management.stores import order_store
 
-    d = asyncio.run(perf.build_performance(Boom(), "3m"))
-    # DB 异常被收敛：读订单失败 → 视为无成交 → 返回空曲线，不抛错打断页面
+    async def _boom(*a, **k):
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(order_store, "all_orders", _boom)
+    d = asyncio.run(perf.build_performance("3m"))
+    # 读订单失败被 load_filled_orders 收敛为「无成交」→ 返回空曲线，不抛错打断页面
     assert d["available"] is False and d["error"]
     assert d["series"] == []
 
@@ -479,7 +459,7 @@ def test_build_performance_quote_read_failure_is_contained(fixed_today, monkeypa
     monkeypatch.setattr(perf, "load_filled_orders",
                         lambda *a, **k: _async_value(fills))
     monkeypatch.setattr(perf, "load_daily_close", _boom)
-    d = asyncio.run(perf.build_performance(_DB(), "3m"))
+    d = asyncio.run(perf.build_performance("3m"))
     assert d["available"] is False and "行情库 down" in d["error"]
     assert d["series"] == [] and d["actual_points"] == []
 
@@ -490,10 +470,10 @@ def _async_value(value):
     return _coro()
 
 
-def test_router_performance_delegates(fixed_today, ohlcv_docs):
-    db = _DB(zstock_ohlcv=ohlcv_docs,
-             zstock_orders=[_buy("2026-12-03", "511090", 100, 10.0)])
-    d = asyncio.run(router.performance("all", db))
+def test_router_performance_delegates(fixed_today, market, orders, ohlcv_docs):
+    market.ohlcv.extend(ohlcv_docs)
+    _seed_orders(orders, [_buy("2026-12-03", "511090", 100, 10.0)])
+    d = asyncio.run(router.performance("all"))
     assert d["range"] == "all" and d["available"] is True
     assert d["shadow_start"] == "2026-12-03"
     assert d["range_clipped"] is False  # all 以首笔成交日为起点
@@ -501,7 +481,7 @@ def test_router_performance_delegates(fixed_today, ohlcv_docs):
 
 # ---- 影子账页收益曲线（目标持仓口径） ---------------------------------------
 def _snap(day, holdings):
-    return {"_id": day, "trade_date": day, "holdings": holdings}
+    return {"trade_date": day, "holdings": holdings}
 
 
 def _shadow_ohlcv():
@@ -515,31 +495,25 @@ def _shadow_ohlcv():
     ]
 
 
-def test_load_shadow_snapshots_filters_future_and_normalizes_codes():
-    db = _DB(zstock_shadow_snapshots=[
-        _snap("2026-12-04", [{"code": "511260.SH", "weight": 0.5},
-                             {"code": "1234", "weight": 0.5}]),
-        _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
-        _snap("2026-12-06", [{"code": "511090", "weight": 1.0}]),  # 未来标签不参与
-    ])
-    out = asyncio.run(perf.load_shadow_snapshots(db, "2026-12-05"))
+def test_load_shadow_snapshots_filters_future_and_normalizes_codes(shadow):
+    shadow.save_snapshot_sync(_snap("2026-12-04", [{"code": "511260.SH", "weight": 0.5},
+                                                   {"code": "1234", "weight": 0.5}]))
+    shadow.save_snapshot_sync(_snap("2026-12-03", [{"code": "511090", "weight": 1.0}]))
+    shadow.save_snapshot_sync(_snap("2026-12-06", [{"code": "511090", "weight": 1.0}]))  # 未来标签不参与
+    out = asyncio.run(perf.load_shadow_snapshots("2026-12-05"))
     assert [s["trade_date"] for s in out] == ["2026-12-03", "2026-12-04"]
     assert out[0]["weights"] == {"511090": 1.0}
     assert out[1]["weights"] == {"001234": 0.5, "511260": 0.5}
 
 
-def test_build_shadow_performance_uses_target_weights(fixed_today):
-    db = _DB(
-        zstock_shadow_snapshots=[
-            _snap("2026-12-03", [{"code": "511090", "weight": 0.5},
-                                 {"code": "511260", "weight": 0.5}]),
-        ],
-        zstock_ohlcv=_shadow_ohlcv(),
-        daily_reconciliation=[
-            {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
-        ],
-    )
-    d = asyncio.run(perf.build_shadow_performance(db, "1m"))
+def test_build_shadow_performance_uses_target_weights(fixed_today, shadow, market, monkeypatch):
+    shadow.save_snapshot_sync(_snap("2026-12-03", [{"code": "511090", "weight": 0.5},
+                                                   {"code": "511260", "weight": 0.5}]))
+    market.ohlcv.extend(_shadow_ohlcv())
+    _set_actual(monkeypatch, [
+        {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
+    ])
+    d = asyncio.run(perf.build_shadow_performance("1m"))
     assert d["available"] is True and d["range"] == "1m"
     assert d["shadow_start"] == "2026-12-03" and d["snapshot_count"] == 1
     assert "影子账目标组合" in d["source"]
@@ -552,69 +526,62 @@ def test_build_shadow_performance_uses_target_weights(fixed_today):
     assert [p["date"] for p in d["chart_series"]] == ["2026-12-03", "2026-12-04", "2026-12-05"]
 
 
-def test_build_shadow_performance_switches_to_latest_snapshot(fixed_today):
+def test_build_shadow_performance_switches_to_latest_snapshot(fixed_today, shadow, market):
     """12-04 换仓到只持 511260，当日收益应按新目标权重算，不沿用旧权重。"""
-    db = _DB(
-        zstock_shadow_snapshots=[
-            _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
-            _snap("2026-12-04", [{"code": "511260", "weight": 1.0}]),
-        ],
-        zstock_ohlcv=_shadow_ohlcv(),
-    )
-    d = asyncio.run(perf.build_shadow_performance(db, "1m"))
+    shadow.save_snapshot_sync(_snap("2026-12-03", [{"code": "511090", "weight": 1.0}]))
+    shadow.save_snapshot_sync(_snap("2026-12-04", [{"code": "511260", "weight": 1.0}]))
+    market.ohlcv.extend(_shadow_ohlcv())
+    d = asyncio.run(perf.build_shadow_performance("1m"))
     assert d["snapshot_count"] == 2
     assert d["metrics"]["total_return_pct"] == pytest.approx(1.0, abs=1e-6)
 
 
-def test_build_shadow_performance_no_snapshot_is_empty(fixed_today):
-    d = asyncio.run(perf.build_shadow_performance(_DB(), "all"))
+def test_build_shadow_performance_no_snapshot_is_empty(fixed_today, shadow):
+    d = asyncio.run(perf.build_shadow_performance("all"))
     assert d["available"] is False and "影子账快照" in d["error"]
     assert d["series"] == [] and d["chart_series"] == []
 
 
-def test_build_shadow_performance_range_clipped(fixed_today):
-    db = _DB(zstock_shadow_snapshots=[
-        _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
-    ], zstock_ohlcv=_shadow_ohlcv())
-    d = asyncio.run(perf.build_shadow_performance(db, "3m"))
+def test_build_shadow_performance_range_clipped(fixed_today, shadow, market):
+    shadow.save_snapshot_sync(_snap("2026-12-03", [{"code": "511090", "weight": 1.0}]))
+    market.ohlcv.extend(_shadow_ohlcv())
+    d = asyncio.run(perf.build_shadow_performance("3m"))
     assert d["range_clipped"] is True and d["start"] == "2026-12-03"
 
 
-def test_build_shadow_performance_db_failure_is_contained(fixed_today):
-    class Boom:
-        def __getitem__(self, name):
-            raise RuntimeError("mongo down")
+def test_build_shadow_performance_db_failure_is_contained(fixed_today, shadow, monkeypatch):
+    from zstock.data_management.stores import shadow_store as shadow_repo
 
-    d = asyncio.run(perf.build_shadow_performance(Boom(), "3m"))
+    async def _boom():
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(shadow_repo, "list_snapshots", _boom)
+    d = asyncio.run(perf.build_shadow_performance("3m"))
+    # 快照读取失败被收敛为「无快照」→ 空曲线，不抛错
     assert d["available"] is False and d["error"]
     assert d["series"] == []
 
 
-def test_router_shadow_performance_delegates(fixed_today):
-    db = _DB(zstock_shadow_snapshots=[
-        _snap("2026-12-03", [{"code": "511090", "weight": 1.0}]),
-    ], zstock_ohlcv=_shadow_ohlcv())
-    d = asyncio.run(router.shadow_performance("all", db))
+def test_router_shadow_performance_delegates(fixed_today, shadow, market):
+    shadow.save_snapshot_sync(_snap("2026-12-03", [{"code": "511090", "weight": 1.0}]))
+    market.ohlcv.extend(_shadow_ohlcv())
+    d = asyncio.run(router.shadow_performance("all"))
     assert d["range"] == "all" and d["available"] is True
     assert d["shadow_start"] == "2026-12-03"
     assert d["range_clipped"] is False
 
 
-def test_build_shadow_performance_today_pending_not_closed(monkeypatch):
+def test_build_shadow_performance_today_pending_not_closed(monkeypatch, shadow, market):
     """今日(2026-12-22 周二)日线未同步时是交易日·数据未就绪，不是休市。"""
     monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-22")
-    db = _DB(
-        zstock_shadow_snapshots=[_snap("2026-12-17", [{"code": "511090", "weight": 1.0}])],
-        zstock_ohlcv=[
-            _row("2026-12-17", "511090", 10.0, 1.0),
-            _row("2026-12-18", "511090", 10.2, 2.0),
-            _row("2026-12-21", "511090", 10.1, -1.0),
-        ],
-        zstock_factor_market=[
-            {"trade_date": d} for d in ("2026-12-17", "2026-12-18", "2026-12-21")
-        ],
-    )
-    d = asyncio.run(perf.build_shadow_performance(db, "1m"))
+    shadow.save_snapshot_sync(_snap("2026-12-17", [{"code": "511090", "weight": 1.0}]))
+    market.ohlcv.extend([
+        _row("2026-12-17", "511090", 10.0, 1.0),
+        _row("2026-12-18", "511090", 10.2, 2.0),
+        _row("2026-12-21", "511090", 10.1, -1.0),
+    ])
+    _set_calendar(monkeypatch, ("2026-12-17", "2026-12-18", "2026-12-21"))
+    d = asyncio.run(perf.build_shadow_performance("1m"))
     by_day = {p["date"]: p for p in d["chart_series"]}
     assert [p["date"] for p in d["series"]] == ["2026-12-17", "2026-12-18", "2026-12-21"]
     assert d["metrics"]["trading_days"] == 3 and d["metrics"]["end"] == "2026-12-21"
@@ -626,21 +593,17 @@ def test_build_shadow_performance_today_pending_not_closed(monkeypatch):
     assert today["return_pct"] == by_day["2026-12-21"]["return_pct"]
 
 
-def test_build_performance_today_pending_not_closed(monkeypatch):
+def test_build_performance_today_pending_not_closed(monkeypatch, market, orders):
     """订单页同样不能把今日未同步日线的工作日标成休市。"""
     monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-22")
-    db = _DB(
-        zstock_orders=[_buy("2026-12-17", "511090", 100, 10.0)],
-        zstock_ohlcv=[
-            _row("2026-12-17", "511090", 10.0, 1.0),
-            _row("2026-12-18", "511090", 10.2, 2.0),
-            _row("2026-12-21", "511090", 10.1, -1.0),
-        ],
-        zstock_factor_market=[
-            {"trade_date": d} for d in ("2026-12-17", "2026-12-18", "2026-12-21")
-        ],
-    )
-    d = asyncio.run(perf.build_performance(db, "1m"))
+    _seed_orders(orders, [_buy("2026-12-17", "511090", 100, 10.0)])
+    market.ohlcv.extend([
+        _row("2026-12-17", "511090", 10.0, 1.0),
+        _row("2026-12-18", "511090", 10.2, 2.0),
+        _row("2026-12-21", "511090", 10.1, -1.0),
+    ])
+    _set_calendar(monkeypatch, ("2026-12-17", "2026-12-18", "2026-12-21"))
+    d = asyncio.run(perf.build_performance("1m"))
     today = d["chart_series"][-1]
     assert today["date"] == "2026-12-22"
     assert today["is_trading"] is True and today["day_type"] == "pending"

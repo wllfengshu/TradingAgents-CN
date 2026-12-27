@@ -207,15 +207,14 @@ async def test_main_async_runs_variants_and_writes_reports(monkeypatch, tmp_path
 
     events = []
 
-    class _DB:
-        async def init_mongodb(self):
-            events.append("init")
+    async def _init():
+        events.append("init")
 
-        async def close_zstock_database(self):
-            events.append("close")
+    async def _close():
+        events.append("close")
 
-    monkeypatch.setattr(db_utils, "db_manager", _DB())
-    monkeypatch.setattr(db_utils, "close_zstock_database", _DB().close_zstock_database)
+    monkeypatch.setattr(db_utils, "init_zstock_database", _init)
+    monkeypatch.setattr(db_utils, "close_zstock_database", _close)
 
     class _FakeBacktester:
         def __init__(self, fee_rate=None, etf_fee_rate=None, initial_capital=0):

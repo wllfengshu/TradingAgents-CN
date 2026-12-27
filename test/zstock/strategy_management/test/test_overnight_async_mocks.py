@@ -14,33 +14,19 @@ from zstock.strategy_management.script import overnight_backtest as ob
 
 @pytest.mark.asyncio
 async def test_preflight_backup_coverage(tmp_path, monkeypatch):
-    class DB:
-        def __init__(self):
-            self.mongo_db = self
+    from zstock.data_management.db import connection as db_conn
 
-        async def command(self, name):
-            return {"ok": 1}
-
-        def __getitem__(self, name):
-            return self
-
-        async def estimated_document_count(self):
-            return 5000
-
-        async def count_documents(self, q):
-            return 10
-
+    monkeypatch.setattr(db_conn, "init_storage", lambda: None)
+    monkeypatch.setattr(db_conn, "fetch_scalar", lambda sql: 5000)
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.db_manager",
-        DB(),
-        raising=False,
+        db_conn,
+        "fetch_one",
+        lambda sql, params=None: {"mkt": 10, "sec": 20, "drg": 30, "frc": 40},
     )
-    import zstock.common.utils.db_utils as db_mod
-
-    monkeypatch.setattr(db_mod, "db_manager", DB())
     info = await ob.preflight_checks()
     assert info["ok"] is True
-    assert info["mongo"] == "ok"
+    assert info["postgresql"] == "ok"
+    assert info["stock_info_count"] == 5000
 
     dst = ob.backup_strategy_params(tmp_path)
     assert dst.is_file()

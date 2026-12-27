@@ -140,7 +140,7 @@ def _load(name):
 
 @pytest.fixture(autouse=True)
 def _isolate_task_report_dir(tmp_path, monkeypatch):
-    """任务报告写进 tmp，并隔离盘后对账落库，避免 UT 污染生产 Mongo。
+    """任务报告写进 tmp，并隔离盘后对账落库，避免 UT 污染生产库。
 
     scheduler 单例的 state_path 在模块导入时就已按 OUTPUT_ROOT 算好，这里
     只影响运行期写报告/读报告的路径，不改 state 文件位置。
@@ -174,22 +174,21 @@ def _isolate_task_report_dir(tmp_path, monkeypatch):
     shadow_rebal = importlib.import_module("web.backend.shadow_rebalance")
     monkeypatch.setattr(shadow_rebal, "reconcile_shadow_rebalance",
                         mock.Mock(return_value={"available": True, "by_code": {}, "by_result": {}}))
-    # 2026-12-19 影子账迁库：早盘回执写 MongoDB，注入内存 FakeDB 避免 UT 污染生产库。
-    from test.shadow_store_fake import FakeShadowDB
-    from zstock.data_management import shadow_store
+    # 影子账快照/回执落 PostgreSQL：替换 stores.shadow_store 为内存仓储，
+    # 既不往测试库表写脏数据，也让各用例互不污染。
+    from test.shadow_store_fake import install_fake_shadow_store
 
-    monkeypatch.setattr(shadow_store, "_db_override", FakeShadowDB())
+    install_fake_shadow_store(monkeypatch)
 
 
 # ---------- 影子账读取：成功时必须在日志里留痕 ----------
 def test_latest_shadow_snapshot_logs_details(monkeypatch, caplog):
     """早盘/盘中任务读影子账后，执行日志要能看到来源、交易日与目标明细。"""
-    from test.shadow_store_fake import FakeShadowDB
+    from test.shadow_store_fake import install_fake_shadow_store
     from zstock.data_management import shadow_store
 
     base = _load("_base")
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
+    db = install_fake_shadow_store(monkeypatch)
     shadow_store.save_snapshot(
         {
             "trade_date": "2026-12-15",
@@ -810,12 +809,11 @@ def test_morning_rebalance_by_code_remaining_branches():
 
 def test_morning_write_rebalance_receipt_branches(monkeypatch):
     """调仓回执：无快照日跳过；正常写入 MongoDB；写入异常只记日志返回 None。"""
-    from test.shadow_store_fake import FakeShadowDB
+    from test.shadow_store_fake import install_fake_shadow_store
     from zstock.data_management import shadow_store
 
     morning = _load("morning_0927")
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
+    db = install_fake_shadow_store(monkeypatch)
 
     assert morning.write_rebalance_receipt(
         "", "2026-12-17", {"status": "success"}, {"511090": "submitted"}
@@ -824,7 +822,7 @@ def test_morning_write_rebalance_receipt_branches(monkeypatch):
         "2026-12-16", "2026-12-17", {"status": "success", "statistics": {"orders_submitted": 1}},
         {"511090": "submitted"},
     )
-    assert ref and "zstock_shadow_receipts/2026-12-16" in ref
+    assert ref == "db://shadow_receipts/2026-12-16"
     receipt = shadow_store.load_receipt("2026-12-16", db=db)
     assert receipt["status"] == "success"
     assert receipt["orders_submitted"] == 1
@@ -1323,40 +1321,29 @@ def test_postmarket_degraded_message_excludes_stale_failures():
 
 
 def test_postmarket_collect_today_orders_uses_isolated_session(monkeypatch, caplog):
-    """查今日委托必须走隔离会话 + get_database()，且不能对 Motor Database 布尔判断。
+    """查今日委托必须走隔离会话 + order_store，且不能对连接池 / 仓储返回值做布尔判空。
 
-    曾用 `db_manager.mongo_db` + `asyncio.run()` 复用主循环的 Motor client，
-    Web 进程内报 "attached to a different loop"；更早还用 `if not db` 判空，
-    Motor 会抛 "Database objects do not implement truth value testing"。
+    历史上这里用 `db_manager.mongo_db` + `asyncio.run()` 复用主循环连接，Web 进程内报
+    "attached to a different loop"；更早还用 `if not db` 判空（Motor 对 bool() 直接抛错）。
+    现在委托台账走 ``order_store.orders_on_day``，仍在隔离会话的独立事件循环里执行。
     """
     import asyncio
 
-    import zstock.common.utils.db_utils as dbu
+    from zstock.data_management.stores import order_store
 
     pm = _load("postmarket_1800")
+    seen_day = []
 
-    class FakeCollection:
-        def find(self, *a, **kw):
-            class Cur:
-                async def to_list(self, length):
-                    return [{
-                        "order_id": "O-TEST-1", "stock_code": "511090", "direction": "buy",
-                        "volume": 100, "price": 124.142, "price_type": "limit",
-                        "status": "rejected", "reject_reason": "测试拒绝原因",
-                    }]
-            return Cur()
+    async def _orders_on_day(day):
+        seen_day.append(day)
+        return [{
+            "order_id": "O-TEST-1", "stock_code": "511090", "direction": "buy",
+            "volume": 100, "price": 124.142, "price_type": "limit",
+            "status": "rejected", "reject_reason": "测试拒绝原因",
+        }]
 
-    class FakeDatabase:
-        """模拟 Motor Database：对 bool() 抛异常，只能用 is None 判断。"""
-
-        def __bool__(self):
-            raise AssertionError("不能对 Motor Database 做布尔判断")
-
-        def __getitem__(self, key):
-            return FakeCollection()
-
-    monkeypatch.setattr(dbu, "get_database", lambda: FakeDatabase())
-    # 模拟隔离会话：在自己的事件循环里跑协程，不连真实 Mongo
+    monkeypatch.setattr(order_store, "orders_on_day", _orders_on_day)
+    # 模拟隔离会话：在自己的事件循环里跑协程，不连真实 PG
     monkeypatch.setattr(pm, "run_async_with_isolated_db",
                         lambda coro_factory: asyncio.run(coro_factory()))
 
@@ -1365,6 +1352,7 @@ def test_postmarket_collect_today_orders_uses_isolated_session(monkeypatch, capl
     assert out["available"] is True
     assert out["total"] == 1
     assert out["error"] is None
+    assert len(seen_day) == 1 and len(seen_day[0]) == 10
     # 逐笔明细必须留下来并打进日志，不能只剩按状态/方向的汇总数字
     assert out["items"][0]["order_id"] == "O-TEST-1"
     assert out["items"][0]["reject_reason"] == "测试拒绝原因"
@@ -1510,37 +1498,36 @@ async def test_rewritten_execute_sets_log_isolation(
 
 
 def test_job_async_loop_gets_fresh_db_session(monkeypatch):
-    """job 内部 asyncio.run 不能复用外层循环注入的 Mongo client。"""
+    """job 内部 asyncio.run 必须用隔离连接池，不能沿用外层 ContextVar 注入的池。"""
     from web.backend.job_scripts import _base
-    from zstock.common.utils import db_utils
+    from zstock.data_management.db import connection as conn
 
     outer = object()
-    outer_token = db_utils._db_override.set(outer)
+    outer_token = conn._pool_override.set(outer)
     seen = {}
 
     class _DummySession:
         async def __aenter__(self):
-            seen["outer_cleared"] = db_utils._db_override.get() is None
-            self.token = db_utils._db_override.set("inner-db")
+            self.token = conn._pool_override.set("inner-pool")
             return self
 
         async def __aexit__(self, *args):
-            db_utils._db_override.reset(self.token)
+            conn._pool_override.reset(self.token)
             return False
 
-    monkeypatch.setattr(db_utils, "isolated_mongo_session", lambda **k: _DummySession())
+    monkeypatch.setattr(conn, "isolated_storage_session", lambda **k: _DummySession())
 
     async def _coro():
-        seen["inside"] = db_utils._db_override.get()
+        seen["inside"] = conn._pool_override.get()
         return 42
 
     try:
         assert _base.run_async_with_isolated_db(_coro) == 42
+        assert conn._pool_override.get() is outer  # 外层上下文不受影响
     finally:
-        db_utils._db_override.reset(outer_token)
+        conn._pool_override.reset(outer_token)
 
-    assert seen["outer_cleared"] is True
-    assert seen["inside"] == "inner-db"
+    assert seen["inside"] == "inner-pool"
 
 
 @pytest.mark.asyncio
@@ -1556,7 +1543,7 @@ async def test_isolated_jobs_allow_two_concurrent(monkeypatch):
             return False
 
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.isolated_mongo_session",
+        "zstock.data_management.db.connection.isolated_storage_session",
         lambda *a, **k: _DummySession(),
     )
 
@@ -1672,7 +1659,7 @@ async def test_scheduled_trigger_creates_job_record(monkeypatch, tmp_path):
         return None
 
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.isolated_mongo_session",
+        "zstock.data_management.db.connection.isolated_storage_session",
         lambda *a, **k: _DummySession(),
     )
     monkeypatch.setattr(JobStore, "_persist", staticmethod(_no_persist))
@@ -1734,7 +1721,7 @@ async def test_scheduled_trigger_marks_error(monkeypatch, tmp_path):
         return None
 
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.isolated_mongo_session",
+        "zstock.data_management.db.connection.isolated_storage_session",
         lambda *a, **k: _DummySession(),
     )
     monkeypatch.setattr(JobStore, "_persist", staticmethod(_no_persist))
@@ -1790,53 +1777,29 @@ async def test_loop_uses_scheduled_record(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_prune_scheduled_jobs_keeps_recent(monkeypatch):
-    """定时记录按 kind 只保留最近 N 条，Mongo 与内存字典一起清。"""
-    from web.backend import job_persist
+    """定时记录按 kind 只保留最近 N 条，库里和内存字典一起清。"""
+    from test.store_fakes import FakeJobStore
     from web.backend.job_store import JobStore
 
-    docs = [{"_id": f"id{i}"} for i in range(5)]
-    deleted = []
-
-    class FakeCursor:
-        def __init__(self, rows):
-            self.rows = rows
-
-        def sort(self, *a):
-            return self
-
-        def skip(self, n):
-            self.rows = self.rows[n:]
-            return self
-
-        def limit(self, n):
-            self.rows = self.rows[:n]
-            return self
-
-        async def to_list(self, n):
-            return self.rows[:n]
-
-    class FakeCol:
-        def find(self, query, projection):
-            return FakeCursor(list(docs))
-
-        async def delete_many(self, query):
-            deleted.append(query)
-
-    class FakeDB:
-        def __getitem__(self, name):
-            return FakeCol()
-
-    monkeypatch.setattr(job_persist, "get_database", lambda: FakeDB())
+    fake = FakeJobStore().install(monkeypatch)
     store = JobStore()
     for i in range(5):
+        jid = f"id{i}"
+        fake.jobs[jid] = {
+            "id": jid, "kind": "scheduler:trading/intraday", "status": "ok",
+            "created_at": f"2026-12-18T0{i}:00:00+00:00",
+            "params": {"trigger": "scheduled"},
+        }
         job = store.create("scheduler:trading/intraday", params={"trigger": "scheduled"})
-        store._jobs.pop(job.id, None)  # 换成与 FakeCursor 对齐的固定 id
-        job.id = f"id{i}"
-        store._jobs[f"id{i}"] = job
+        store._jobs.pop(job.id, None)  # 换成与内存仓储对齐的固定 id
+        job.id = jid
+        store._jobs[jid] = job
 
     await store._prune_scheduled("scheduler:trading/intraday", keep=2)
-    assert deleted == [{"_id": {"$in": ["id2", "id3", "id4"]}}]
-    assert set(store._jobs) == {"id0", "id1"}
+    # created_at 倒序：id4 id3 保留，id2 id1 id0 被裁
+    assert fake.deleted_batches == [["id2", "id1", "id0"]]
+    assert set(fake.jobs) == {"id3", "id4"}
+    assert set(store._jobs) == {"id3", "id4"}
 
 
 # ---------- 9:30 首拍核对 9:15 委托是否进柜台 ----------
@@ -2033,16 +1996,22 @@ async def test_morning_deferred_buys_submit_uses_twap(monkeypatch):
 
 
 # ---------- 补发买单模块分支覆盖（整链路覆盖率补强） ----------
-class _FakeDBForDeferred:
+from test.store_fakes import FakeOrderStore
+
+
+class _FakeDBForDeferred(FakeOrderStore):
+    """补发买单用例的内存订单库（仓储语义 FakeOrderStore）。
+
+    构造参数 ``{order_id: 文档字段}``；通过 ``.install(monkeypatch)`` 挂到
+    ``zstock.data_management.stores.order_store`` 上，记录 ``update_calls``。
+    """
+
     def __init__(self, docs=None):
-        self.docs = docs or {}
-        self.updates = []
-
-    async def query_one(self, coll, query):
-        return self.docs.get(str(query.get("order_id") or ""))
-
-    async def update_one(self, coll, query, update):
-        self.updates.append((dict(query), update))
+        super().__init__()
+        for oid, doc in (docs or {}).items():
+            body = dict(doc or {})
+            body.setdefault("order_id", oid)
+            self.orders[str(oid)] = body
 
 
 class _FakeExecForDeferred:
@@ -2110,32 +2079,48 @@ def test_deferred_buy_load_weights_branches(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_deferred_buy_reset_and_bump_db_paths():
+async def test_deferred_buy_reset_and_bump_db_paths(monkeypatch):
     from web.backend.job_scripts import morning_deferred_buys as mdb
+    from zstock.data_management.stores import order_store
 
-    # reset：空 oid / _db 异常 / 文档不存在
+    # reset：空 oid / 读库异常 / 文档不存在
     assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "") is False
-    bad = _FakeExecForDeferred(db_error=RuntimeError("no db"))
-    assert await mdb.reset_deferred_buy_for_resubmit(bad, "oid") is False
-    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "oid") is False
-    # reset：已 created / 状态不可重置 / 正常重置
-    db = _FakeDBForDeferred({"oid": {"status": "created"}})
-    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(db), "oid") is True
-    db = _FakeDBForDeferred({"oid": {"status": "filled"}})
-    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(db), "oid") is False
-    db = _FakeDBForDeferred({"oid": {"status": "failed", "xt_order_id": "xt-1",
-                                     "claimed_at": "x"}})
-    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(db), "oid") is True
-    assert db.updates[-1][1]["$set"]["status"] == "created"
+    db = _FakeDBForDeferred().install(monkeypatch)
 
-    # bump：空 oid / 文档不存在 / 次数转换异常 / 硬失败 / DB 异常
+    async def _read_boom(oid):
+        raise RuntimeError("no db")
+
+    monkeypatch.setattr(order_store, "get_order", _read_boom)
+    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "oid") is False
+    monkeypatch.setattr(order_store, "get_order", db.get_order)
+    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "oid") is False
+
+    # reset：已 created / 状态不可重置 / 正常重置
+    db.orders["oid"] = {"order_id": "oid", "status": "created"}
+    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "oid") is True
+    db.orders["oid"] = {"order_id": "oid", "status": "filled"}
+    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "oid") is False
+    db.orders["oid"] = {"order_id": "oid", "status": "failed", "xt_order_id": "xt-1",
+                        "claimed_at": "x"}
+    assert await mdb.reset_deferred_buy_for_resubmit(_FakeExecForDeferred(), "oid") is True
+    patch = db.update_calls[-1][2]
+    assert patch["status"] == "created" and patch["xt_order_id"] is None
+    assert db.orders["oid"]["status"] == "created"
+
+    # bump：空 oid / 文档不存在 / 次数转换异常 / 硬失败各自独立 +1 / 读库异常
+    db.orders.clear()
     await mdb._bump_deferred_attempt(_FakeExecForDeferred(), "")
     await mdb._bump_deferred_attempt(_FakeExecForDeferred(), "oid")
-    db = _FakeDBForDeferred({"oid": {"deferred_attempts": "bad"}})
-    await mdb._bump_deferred_attempt(_FakeExecForDeferred(db), "oid", failed=True)
-    assert db.updates[-1][1]["$set"]["deferred_attempts"] == 1
-    assert db.updates[-1][1]["$set"]["last_hard_failure"] == 1
-    await mdb._bump_deferred_attempt(bad, "oid")
+    db.orders["oid"] = {"order_id": "oid", "deferred_attempts": "bad"}
+    await mdb._bump_deferred_attempt(_FakeExecForDeferred(), "oid", failed=True)
+    patch = db.update_calls[-1][2]
+    assert patch["deferred_attempts"] == 1
+    assert patch["last_hard_failure"] == 1
+    await mdb._bump_deferred_attempt(_FakeExecForDeferred(), "oid", failed=True)
+    patch2 = db.update_calls[-1][2]
+    assert patch2["deferred_attempts"] == 2 and patch2["last_hard_failure"] == 2
+    monkeypatch.setattr(order_store, "get_order", _read_boom)
+    await mdb._bump_deferred_attempt(_FakeExecForDeferred(), "oid")
 
 
 @pytest.mark.asyncio
@@ -2248,13 +2233,15 @@ async def test_deferred_buy_execution_branches(monkeypatch):
     # failed>0 → error（无成功）；failure_details 含 code → 累计次数（硬失败措辞）
     _use(report={"submitted": 0, "reused": 0, "deferred": 0, "failed": 1,
                  "failure_details": ["600000 未提交/拒绝"]})
-    db = _FakeDBForDeferred({"20261217-600000-B": {"deferred_attempts": 0}})
+    db = _FakeDBForDeferred(
+        {"20261217-600000-B": {"deferred_attempts": 0}}
+    ).install(monkeypatch)
     out = await mdb.submit_deferred_morning_buys(
         _FakeExecForDeferred(db, orders=pending), "2026-12-17",
         now=datetime(2026, 12, 17, 10, 0),
     )
     assert out["status"] == "error" and out["failed"] == 1
-    assert db.updates[-1][1]["$set"].get("last_hard_failure") == 1
+    assert db.update_calls[-1][2].get("last_hard_failure") == 1
 
     # deferred>0 → partial
     _use(report={"submitted": 0, "reused": 0, "deferred": 2, "failed": 0})
@@ -3809,36 +3796,23 @@ async def test_latest_market_day_excludes_execution_day_for_backfill(monkeypatch
     新鲜度校验只能比"执行日开盘前可得的最新行情日"（严格早于执行日），
     否则 signal_trade_date 必然被判成过旧，早盘报单整批被拒、当日无订单。
     """
-    import zstock.common.utils.db_utils as dbu
+    from zstock.data_management.stores import market_store
 
     morning = _load("morning_0927")
-    captured = {}
+    calls = []
 
-    class FakeCollection:
-        async def find_one(self, query, projection=None, sort=None):
-            captured["query"] = query
-            captured["sort"] = sort
-            captured["projection"] = projection
-            return {"trade_date": "2026-12-17"}
+    async def _latest(period="D", before=None):
+        calls.append({"period": period, "before": before})
+        return "2026-12-17"
 
-    class FakeDB:
-        def __getitem__(self, key):
-            captured["collection"] = key
-            return FakeCollection()
-
-    monkeypatch.setattr(dbu, "get_database", lambda: FakeDB())
+    monkeypatch.setattr(market_store, "latest_trade_date", _latest)
 
     assert await morning._latest_market_day("2026-12-18") == "2026-12-17"
-    assert captured["collection"] == "zstock_ohlcv"
-    assert captured["query"] == {
-        "period": "D", "trade_date": {"$lt": "2026-12-18"}
-    }
-    assert captured["sort"] == [("trade_date", -1)]
-    assert captured["projection"] == {"trade_date": 1}
+    assert calls[-1] == {"period": "D", "before": "2026-12-18"}
 
     # 不传 before（实时运行 / CLI）仍是原来的"全库最大行情日"口径。
     assert await morning._latest_market_day() == "2026-12-17"
-    assert captured["query"] == {"period": "D"}
+    assert calls[-1] == {"period": "D", "before": None}
 
 
 @pytest.mark.asyncio
@@ -3846,20 +3820,15 @@ async def test_morning_market_day_scope_only_changes_for_backfill(monkeypatch):
     """定时任务核心不变量：实时路径调用 _latest_market_day 不传 before（原口径）；
     只有补跑（submit_to_broker=False）才传执行日标签。调度器无参调用 run()，
     默认 submit_to_broker=True，行情日新鲜度校验与本次改动前完全一致。"""
-    import zstock.common.utils.db_utils as dbu
+    from zstock.data_management.stores import market_store
 
     morning = _load("morning_0927")
+
+    async def _latest(period="D", before=None):
+        return "2026-12-17"
+
+    monkeypatch.setattr(market_store, "latest_trade_date", _latest)
     calls = []
-
-    class FakeCollection:
-        async def find_one(self, query, projection=None, sort=None):
-            return {"trade_date": "2026-12-17"}
-
-    class FakeDB:
-        def __getitem__(self, key):
-            return FakeCollection()
-
-    monkeypatch.setattr(dbu, "get_database", lambda: FakeDB())
 
     real = morning._latest_market_day
 
@@ -4106,13 +4075,15 @@ async def test_deferred_buy_cash_wait_is_partial_not_hard(monkeypatch):
                     "failure_details": ["511260 买单推迟：第 1 批约需 356k 元，可用现金 8065 元"]}
 
     monkeypatch.setattr(base, "execution_strategy_for_shadow_live", lambda **kw: Strategy())
-    db = _FakeDBForDeferred({"20261221-511260-B": {"deferred_attempts": 0}})
+    db = _FakeDBForDeferred(
+        {"20261221-511260-B": {"deferred_attempts": 0}}
+    ).install(monkeypatch)
     out = await mdb.submit_deferred_morning_buys(
         _FakeExecForDeferred(db, orders=pending), "2026-12-21",
         now=datetime(2026, 12, 21, 10, 16),
     )
     assert out["status"] == "partial" and out["deferred"] == 1
-    patch = db.updates[-1][1]["$set"]
+    patch = db.update_calls[-1][2]
     assert patch.get("deferred_attempts") == 1
     assert "last_hard_failure" not in patch
 
@@ -4282,16 +4253,18 @@ async def test_deferred_submit_resets_failed_parent_before_resubmit(monkeypatch)
                     "failure_details": []}
 
     monkeypatch.setattr(base, "execution_strategy_for_shadow_live", lambda **kw: Strategy())
-    db = _FakeDBForDeferred({"20261221-511260-B": {"status": "failed"}})
+    db = _FakeDBForDeferred(
+        {"20261221-511260-B": {"status": "failed"}}
+    ).install(monkeypatch)
     out = await mdb.submit_deferred_morning_buys(
         _FakeExecForDeferred(db, orders=pending), "2026-12-21",
         now=datetime(2026, 12, 21, 10, 16),
     )
     assert out["status"] == "ok"
+    assert db.orders["20261221-511260-B"]["status"] == "created"
     assert any(
-        (u[1].get("$set") or {}).get("status") == "created"
-        for u in db.updates
-        if u[1].get("$set")
+        fields.get("status") == "created"
+        for _m, _oid, fields in db.update_calls
     )
 
 
@@ -4431,7 +4404,7 @@ async def test_deferred_buy_dead_funding_sell_marks_failed_and_stops(monkeypatch
     mdb._unfunded_alert_day = ""
     db = _FakeDBForDeferred({
         "20261221-511260-B": {"status": "created", "deferred_attempts": 0},
-    })
+    }).install(monkeypatch)
     ex = _FakeExecForDeferred(db, orders=[pending_buy, dead_sell])
     out = await mdb.submit_deferred_morning_buys(
         ex, day, now=datetime(2026, 12, 21, 10, 16)
@@ -4439,7 +4412,7 @@ async def test_deferred_buy_dead_funding_sell_marks_failed_and_stops(monkeypatch
     assert out["status"] == "unresolved"
     assert out["unfunded_order_ids"] == ["20261221-511260-B"]
     assert "20261221-511260-B" in out["exhausted_order_ids"]
-    patch = db.updates[-1][1]["$set"]
+    patch = db.update_calls[-1][2]
     assert patch["status"] == "failed" and patch["funding_failed"] is True
     assert "无在途卖单回款" in patch["rejection_reason"]
     assert patch["deferred_attempts"] == 1
@@ -4557,17 +4530,18 @@ async def test_funding_source_state_live_sell_prevents_buy_marked_failed(monkeyp
     monkeypatch.setattr(mdb, "load_shadow_weights", lambda d: {})
     db = _FakeDBForDeferred({
         "20261221-511260-B": {"status": "created", "deferred_attempts": 0},
-    })
+    }).install(monkeypatch)
     ex = _FakeExecForDeferred(db, orders=[pending_buy, live_sell])
     out = await mdb.submit_deferred_morning_buys(
         ex, day, now=datetime(2026, 12, 21, 10, 16)
     )
     assert out["status"] == "partial"
     assert out["unfunded_order_ids"] == []
-    patch = db.updates[-1][1]["$set"]
+    patch = db.update_calls[-1][2]
     assert "funding_failed" not in patch and patch["deferred_attempts"] == 1
     assert all(
-        (u[1].get("$set") or {}).get("status") != "failed" for u in db.updates
+        (fields or {}).get("status") != "failed"
+        for _m, _oid, fields in db.update_calls
     )
 
 
@@ -4896,19 +4870,19 @@ def test_postmarket_sync_stockdb_data_reuses_nightly_update(monkeypatch):
     assert err3["ok"] is False and "资金流同步失败" in err3["error"]
 
 
-def test_nightly_sync_wrappers_use_isolated_mongo_session():
-    """Web「立即跑」已有外层循环的 Mongo override，同步包装必须开隔离会话。"""
-    from zstock.common.utils import db_utils
+def test_nightly_sync_wrappers_use_isolated_storage_session():
+    """Web「立即跑」外层可能已注入连接池，同步包装必须开隔离会话（ContextVar 覆盖）。"""
+    from zstock.data_management.db import connection as conn
     from zstock.data_management.script import nightly_pipeline as np
 
     sentinel = object()
-    token = db_utils._db_override.set(sentinel)
+    token = conn._pool_override.set(sentinel)
     try:
-        seen = np._run_isolated(lambda: asyncio.sleep(0, result=db_utils.get_database()))
+        seen = np._run_isolated(lambda: asyncio.sleep(0, result=conn.get_pool()))
         assert seen is not sentinel
-        assert db_utils._db_override.get() is sentinel
+        assert conn._pool_override.get() is sentinel
     finally:
-        db_utils._db_override.reset(token)
+        conn._pool_override.reset(token)
 
 
 def test_postmarket_runs_stockdb_sync_as_last_step(tmp_path, monkeypatch, caplog):
@@ -5203,7 +5177,8 @@ async def test_nightly_pipeline_records_failed_steps_and_dependency_gating(
     monkeypatch.setattr(np, "_run_shadow", shadow)
     monkeypatch.setattr("zstock.data_management.script.audit_db_completeness.quick_completeness_check",
                         _ok)
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager.close_connections", _ok)
+    monkeypatch.setattr("zstock.data_management.db.connection.close_storage",
+                        lambda *a, **k: None)
 
     async def _boom(*a, **kw):
         raise RuntimeError(f"{fail_key} 崩了")

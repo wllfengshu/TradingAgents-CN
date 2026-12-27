@@ -38,7 +38,7 @@ from web.backend.routers import (
     factors,
     jobs,
     monitor,
-    mongo_browser,
+    db_browser,
     orders,
     performance,
     reconciliation,
@@ -57,14 +57,14 @@ async def lifespan(app: FastAPI):
     try:
         from zstock.common.utils import db_utils as db_module
 
-        await db_module.db_manager.init_mongodb()
+        await db_module.init_zstock_database()
         from zstock.data_management.strategy_store import ensure_strategy_indexes
 
-        await ensure_strategy_indexes(db_module.db_manager.mongo_db)
+        await ensure_strategy_indexes()
         from web.backend.daily_reconciliation import ensure_daily_reconciliation_indexes
 
-        await ensure_daily_reconciliation_indexes(db_module.db_manager.mongo_db)
-        # 上次进程被杀时，隔离任务不会走 finally，Mongo 里会永久 running
+        await ensure_daily_reconciliation_indexes()
+        # 上次进程被杀时，隔离任务不会走 finally，库里会永久 running
         from web.backend import job_persist
 
         await job_persist.ensure_job_indexes()
@@ -73,7 +73,7 @@ async def lifespan(app: FastAPI):
             logger.error("启动清理幽灵任务 %s", reaped)
     except Exception as e:
         # 允许 API 启动；具体接口在缺库时返回 503
-        logger.error("Mongo 初始化跳过/失败: %s", e)
+        logger.error("PostgreSQL 初始化跳过/失败: %s", e)
     # 4 个定时调度 + 3 个调试 CLI（web.backend.job_scripts）：
     # 08:00 盘前 / 09:15~14:59 盘中（含 9:15 集合竞价报单 + 14:00 撤挂 + 14:55~14:59 盘尾避险窗口）/
     # 18:00 复盘 / 20:00 夜跑；早盘集合竞价/午盘撤挂/盘尾避险保留 CLI，生产并入盘中任务。
@@ -107,9 +107,9 @@ async def lifespan(app: FastAPI):
     try:
         from zstock.common.utils import db_utils as db_module
 
-        await db_module.db_manager.close_connections()
+        await db_module.close_zstock_database()
     except Exception as e:
-        logger.warning("关闭 MongoDB 连接时忽略异常: %s", e)
+        logger.warning("关闭 PostgreSQL 连接时忽略异常: %s", e)
 
 
 app = FastAPI(title="ZStock Web API", version="0.1.0", lifespan=lifespan)
@@ -132,7 +132,7 @@ app.include_router(reconciliation.router)
 app.include_router(shadow.router)
 app.include_router(workbench.router)
 app.include_router(sources.router)
-app.include_router(mongo_browser.router)
+app.include_router(db_browser.router)
 app.include_router(monitor.router)
 
 

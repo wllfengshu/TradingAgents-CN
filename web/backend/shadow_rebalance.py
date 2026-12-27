@@ -20,9 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from web.backend.job_scripts._base import run_async_with_isolated_db
 from zstock.common.utils.common_utils import shanghai_now_iso
-
-COL_ORDERS = "zstock_orders"
-COL_RECEIPTS = "zstock_shadow_receipts"
+from zstock.data_management.stores import order_store, shadow_store as shadow_repo
 
 # 同标的当日多笔订单（补发 / 重挂）时取“最能反映实际结果”的状态。
 _RESULT_RANK: Dict[str, int] = {
@@ -95,26 +93,20 @@ def reconcile_shadow_rebalance(trade_date: str) -> Dict[str, Any]:
     """读当日订单终态 + 早盘回执，生成盘后调仓结果并写回回执表。
 
     在 ``reconcile_today_orders`` 之后调用，确保订单已带 reconcile_status。
-    只 ``$set`` 新增字段，不覆盖早盘 by_code / status / executed_at。
+    只合并新增字段，不覆盖早盘 by_code / status / executed_at。
     """
     day = (trade_date or "").strip()[:10]
     if not day:
         return {"available": False, "trade_date": day, "error": "trade_date 为空"}
 
     async def _run() -> Dict[str, Any]:
-        from zstock.common.utils.db_utils import get_database
-        from web.backend.routers.orders import order_date_clause
-
-        db = get_database()
-        orders = await db[COL_ORDERS].find(order_date_clause(day)).to_list(length=None)
-        receipt = await db[COL_RECEIPTS].find_one({"_id": day}) or {}
+        orders = await order_store.orders_on_day(day)
+        receipt = await shadow_repo.load_receipt(day) or {}
         early_by_code = receipt.get("by_code") if isinstance(receipt.get("by_code"), dict) else {}
         by_code = build_postmarket_by_code(list(orders or []), early_by_code)
         now_iso = shanghai_now_iso()
-        await db[COL_RECEIPTS].update_one(
-            {"_id": day},
-            {"$set": {"postmarket_by_code": by_code, "postmarket_at": now_iso}},
-            upsert=True,
+        await shadow_repo.patch_receipt(
+            day, {"postmarket_by_code": by_code, "postmarket_at": now_iso}
         )
         by_result: Dict[str, int] = {}
         for v in by_code.values():

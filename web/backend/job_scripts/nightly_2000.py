@@ -1,6 +1,6 @@
 """20:00 夜间计算任务：每天定点跑全市场同步 / 因子预计算 / 影子账等六步流水线。
 
-日志：logs/nightly_2000/<执行当晚日期>.log。影子账：MongoDB zstock_shadow_snapshots（trade_date 为下一工作日）
+日志：logs/nightly_2000/<执行当晚日期>.log。影子账：shadow_snapshots 表（trade_date 为下一工作日）
 （按最新行情日算策略，见 nightly_pipeline._run_shadow）。
 
 执行体调用 nightly_pipeline.run_nightly；调度器行为与旧 nightly_scheduler.py
@@ -211,9 +211,9 @@ class NightlyScheduler(JobScheduler):
     async def run_now(self, *, background: bool = False) -> Dict[str, Any]:
         """background=True：提交后台任务立刻返回（Web「立即跑夜跑」）。
 
-        后台执行必须走隔离线程 + 独立事件循环 + 临时 Mongo 会话：夜跑收尾会
-        调 ``db_manager.close_connections()``，只有处于隔离会话时才 no-op；
-        若直接在 uvicorn 主循环里跑会把 Web 后端共用的全局 Mongo 连接关掉。
+        后台执行必须走隔离线程 + 独立事件循环 + 独立 PG 连接池：夜跑收尾会
+        调连接层关闭接口，只有处于隔离会话时才 no-op；
+        若直接在 uvicorn 主循环里跑会把 Web 后端共用的全局连接池关掉。
         """
         if self.running or self._other_process_running():
             return {**self.status(), "message": "夜跑已在执行中", "accepted": False}

@@ -113,42 +113,36 @@ def test_run_nightly_range_no_precompute(monkeypatch):
     _fake_mod(monkeypatch, "zstock.data_management.script.nightly_pipeline",
               _parse_args=_parse_args, run_nightly=_run_nightly)
 
-    class _Col:
-        def __init__(self, days):
-            self.days = days
+    from zstock.data_management.stores import market_store
 
-        async def distinct(self, key, q):
-            return self.days
+    days_box = {"days": []}
 
-    class _DB:
-        def __init__(self, days):
-            self.days = days
+    async def _fake_trade_dates(start, end, period="D"):
+        return list(days_box["days"])
 
-        def __getitem__(self, name):
-            return _Col(self.days)
+    monkeypatch.setattr(market_store, "trade_dates", _fake_trade_dates)
 
     # 无交易日
     with pytest.raises(RuntimeError, match="没有交易日行情"):
-        asyncio.run(data.run_nightly_range_no_precompute("2026-12-01", "2026-12-05", db=_DB([])))
+        asyncio.run(data.run_nightly_range_no_precompute("2026-12-01", "2026-12-05"))
 
     logs = []
-    db = _DB(["2026-12-18", "2026-12-17"])
+    days_box["days"] = ["2026-12-18", "2026-12-17"]
     codes["2026-12-18"] = 0
     codes["2026-12-17"] = 1
     out = asyncio.run(data.run_nightly_range_no_precompute(
-        "2026-12-17", "2026-12-18", db=db, log=logs.append))
+        "2026-12-17", "2026-12-18", log=logs.append))
     assert out["ok"] is False and out["trade_days"] == 2 and out["succeeded"] == 1
     assert out["failed_days"] == [{"trade_date": "2026-12-17", "errors": "step fail"}]
     assert any("夜跑完成" in x for x in logs) and any("夜跑失败" in x for x in logs)
 
     # 退出码非 0 且无 errors 明细
     codes["2026-12-17"] = 2
-    out2 = asyncio.run(data.run_nightly_range_no_precompute("2026-12-17", "2026-12-18", db=db))
+    out2 = asyncio.run(data.run_nightly_range_no_precompute("2026-12-17", "2026-12-18"))
     assert out2["failed_days"][0]["errors"] == "退出码 2"
 
-    # db=None 走 get_database
-    import zstock.common.utils.db_utils as db_utils
-    monkeypatch.setattr(db_utils, "get_database", lambda: _DB(["2026-12-18"]))
+    # 单日区间全部成功
+    days_box["days"] = ["2026-12-18"]
     codes["2026-12-18"] = 0
     out3 = asyncio.run(data.run_nightly_range_no_precompute("2026-12-18", "2026-12-18"))
     assert out3["ok"] is True
@@ -257,39 +251,25 @@ def test_detector_artifacts(monkeypatch, tmp_path):
 
 
 def test_collection_stats(monkeypatch):
-    class _Col:
-        def __init__(self, mode):
-            self.mode = mode
+    """表健康列表：把全量监控表名单透传给 system_store.table_stats 并原样返回。"""
+    seen = {}
 
-        async def estimated_document_count(self):
-            if self.mode == "raise_est":
-                raise RuntimeError("est")
-            return 2
+    async def _fake_table_stats(names):
+        seen["names"] = list(names)
+        return [
+            {"collection": n, "count": 2 if i == 0 else 0,
+             "latest_trade_date": "2026-12-20" if i == 0 else None}
+            for i, n in enumerate(names)
+        ]
 
-        async def count_documents(self, q):
-            return 4
-
-        async def find_one(self, *a, **k):
-            if self.mode == "raise_one":
-                raise RuntimeError("one")
-            return {"trade_date": "2026-12-20"} if self.mode in ("ok", "raise_est") else None
-
-    class _DB:
-        def __getitem__(self, name):
-            if name == data._WATCH[0]:
-                return _Col("raise_est")
-            if name == data._WATCH[1]:
-                return _Col("raise_one")
-            if name == data._WATCH[2]:
-                return _Col("none")
-            return _Col("ok")
-
-    out = asyncio.run(data.collection_stats(db=_DB()))
-    by = {r["collection"]: r for r in out["items"]}
+    monkeypatch.setattr(data.system_store, "table_stats", _fake_table_stats)
+    out = asyncio.run(data.table_stats())
+    assert seen["names"] == list(data._WATCH)
     assert len(out["items"]) == len(data._WATCH)
-    assert by[data._WATCH[0]]["count"] == 4 and by[data._WATCH[0]]["latest_trade_date"] == "2026-12-20"
+    by = {r["collection"]: r for r in out["items"]}
+    assert by[data._WATCH[0]]["count"] == 2
+    assert by[data._WATCH[0]]["latest_trade_date"] == "2026-12-20"
     assert by[data._WATCH[1]]["latest_trade_date"] is None
-    assert by[data._WATCH[2]]["latest_trade_date"] is None
 
 
 def _setup_trigger(monkeypatch, tmp_path):

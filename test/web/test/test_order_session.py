@@ -91,6 +91,14 @@ def fake_db():
     return FakeDB()
 
 
+@pytest.fixture(autouse=True)
+def _offline_order_store(monkeypatch):
+    """订单落库/抢占走内存 FakeOrderStore，禁止 UT 触碰真实 PG orders 表。"""
+    from test.store_fakes import FakeOrderStore
+
+    return FakeOrderStore().install(monkeypatch)
+
+
 @pytest.fixture(scope="session")
 def initial_capital(_params):
     return float(_params["backtest"]["initial_capital"])

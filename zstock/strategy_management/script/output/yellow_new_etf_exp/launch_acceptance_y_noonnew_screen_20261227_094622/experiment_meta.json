@@ -1,0 +1,10 @@
+{
+  "experiment": "y_noonnew_screen",
+  "note": "黄灯时行业ETF不允许新开，只保留已持有且仍被选中的（权重沿用 ETF 选码目标、不重新归一，空出份额给低波）",
+  "baseline_version": "1.38.8",
+  "override": {
+    "book_regime": {
+      "yellow_no_new_etf": true
+    }
+  }
+}

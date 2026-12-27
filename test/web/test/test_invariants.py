@@ -197,73 +197,61 @@ async def test_warm_calendar_does_not_stack_threads(monkeypatch):
             thread.join(timeout=1.0)
 
 
-class _ScanCursor:
-    def __init__(self, rows):
-        self.rows = rows
+class _OrderStoreStub:
+    """订单仓储异步接口桩：``count_all_orders`` / ``all_orders`` 两条路径可分别注入。"""
 
-    def sort(self, key, direction=1):
-        self.rows = sorted(self.rows, key=lambda d: d["_id"], reverse=direction == -1)
-        return self
-
-    def limit(self, n):
-        self.rows = self.rows[:n]
-        return self
-
-    def __aiter__(self):
-        async def _gen():
-            for row in self.rows:
-                yield row
-        return _gen()
-
-
-class _ScanCol:
-    def __init__(self, docs, reported_total=None):
+    def __init__(self, docs, reported_total=None, count_error=None, scan_error=None):
         self.docs = list(docs)
         self.reported_total = len(self.docs) if reported_total is None else reported_total
+        self.count_error = count_error
+        self.scan_error = scan_error
 
-    async def count_documents(self, query):
+    async def count_all_orders(self):
+        if self.count_error is not None:
+            raise self.count_error
         return self.reported_total
 
-    def find(self, query=None):
-        gt = ((query or {}).get("_id") or {}).get("$gt")
-        return _ScanCursor([d for d in self.docs if gt is None or d["_id"] > gt])
+    async def all_orders(self):
+        if self.scan_error is not None:
+            raise self.scan_error
+        return [dict(d) for d in self.docs]
 
 
-class _ScanDB:
-    def __init__(self, col):
-        self.col = col
+def _install_order_store(monkeypatch, stub):
+    from zstock.data_management.stores import order_store
 
-    def __getitem__(self, name):
-        return self.col
+    monkeypatch.setattr(order_store, "count_all_orders", stub.count_all_orders)
+    monkeypatch.setattr(order_store, "all_orders", stub.all_orders)
 
 
-def test_order_scan_integrity_ok_when_counts_match():
-    col = _ScanCol([{"_id": i} for i in range(1, 8)])
-    out = asyncio.run(recon.check_order_scan_integrity(_ScanDB(col)))
+def test_order_scan_integrity_ok_when_counts_match(monkeypatch):
+    _install_order_store(monkeypatch, _OrderStoreStub([{"order_id": f"o{i}"} for i in range(1, 8)]))
+    out = asyncio.run(recon.check_order_scan_integrity())
     assert out == {"ok": True, "total": 7, "scanned": 7, "error": None}
 
 
-def test_order_scan_integrity_flags_count_mismatch():
+def test_order_scan_integrity_flags_count_mismatch(monkeypatch):
     """全量计数比实际扫到的多：说明分页静默漏读了订单，自检必须失败。"""
-    col = _ScanCol([{"_id": i} for i in range(1, 5)], reported_total=6)
-    out = asyncio.run(recon.check_order_scan_integrity(_ScanDB(col)))
+    _install_order_store(
+        monkeypatch,
+        _OrderStoreStub([{"order_id": f"o{i}"} for i in range(1, 5)], reported_total=6),
+    )
+    out = asyncio.run(recon.check_order_scan_integrity())
     assert out["ok"] is False and out["total"] == 6 and out["scanned"] == 4
     assert "6" in out["error"] and "4" in out["error"]
 
 
-def test_order_scan_integrity_flags_truncation():
+def test_order_scan_integrity_flags_truncation(monkeypatch):
     """超过扫描上限：不允许把截断后的账本当作完整数据。"""
-    col = _ScanCol([{"_id": i} for i in range(1, 8)])
-    out = asyncio.run(recon.check_order_scan_integrity(_ScanDB(col), max_scan=4))
-    assert out["ok"] is False and out["scanned"] == 4 and "上限" in out["error"]
+    _install_order_store(monkeypatch, _OrderStoreStub([{"order_id": f"o{i}"} for i in range(1, 8)]))
+    out = asyncio.run(recon.check_order_scan_integrity(max_scan=4))
+    assert out["ok"] is False and out["scanned"] == 7 and "上限" in out["error"]
 
 
-def test_order_scan_integrity_flags_count_failure():
-    class _BoomCol(_ScanCol):
-        async def count_documents(self, query):
-            raise RuntimeError("mongo down")
-
-    out = asyncio.run(
-        recon.check_order_scan_integrity(_ScanDB(_BoomCol([{"_id": 1}])))
+def test_order_scan_integrity_flags_count_failure(monkeypatch):
+    _install_order_store(
+        monkeypatch,
+        _OrderStoreStub([{"order_id": "o1"}], count_error=RuntimeError("pg down")),
     )
+    out = asyncio.run(recon.check_order_scan_integrity())
     assert out["ok"] is False and "全量计数失败" in out["error"]

@@ -18,10 +18,11 @@ from zstock.common.utils.common_utils import (
     shanghai_now_iso,
 )
 from zstock.common.entity.order_entity import Order
+from zstock.data_management.stores import order_store
 
 logger = logging.getLogger(__name__)
 
-ORDER_COLLECTION_NAME = "zstock_orders"
+ORDER_COLLECTION_NAME = "orders"
 
 
 class OrderGenerator:
@@ -612,11 +613,6 @@ class OrderGenerator:
         """
         if not orders:
             return True
-        db = database_service
-        if db is None:
-            from zstock.data_management.query_service import get_data_query_service
-
-            db = get_data_query_service()
         try:
             for o in orders:
                 doc = o.to_dict()
@@ -624,12 +620,7 @@ class OrderGenerator:
                 doc["status"] = "created"
                 if extra_fields:
                     doc.update(extra_fields)
-                await db.update_one(
-                    ORDER_COLLECTION_NAME,
-                    {"order_id": doc["order_id"]},
-                    {"$setOnInsert": doc},
-                    upsert=True,
-                )
+                await order_store.insert_order_if_absent(doc["order_id"], doc)
             return True
         except Exception as e:
             logger.error(f"❌ 订单落库失败: {e}")
@@ -650,22 +641,15 @@ class OrderGenerator:
         """
         if not orders:
             return
-        db = database_service
-        if db is None:
-            from zstock.data_management.query_service import get_data_query_service
-
-            db = get_data_query_service()
         order_ids = [o.order_id for o in orders]
         try:
-            await db.update_many(
-                ORDER_COLLECTION_NAME,
-                {"order_id": {"$in": order_ids}, "status": "created"},
+            await order_store.update_orders_matching_status(
+                order_ids,
+                "created",
                 {
-                    "$set": {
-                        "status": "rejected",
-                        "reject_reason": reason,
-                        "updated_at": shanghai_now_iso(),
-                    }
+                    "status": "rejected",
+                    "reject_reason": reason,
+                    "updated_at": shanghai_now_iso(),
                 },
             )
         except Exception as e:

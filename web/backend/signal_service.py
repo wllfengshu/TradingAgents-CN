@@ -237,17 +237,14 @@ class StrategySignalService:
         return payload
 
     async def _latest_market_day(self) -> str:
-        from zstock.common.utils.db_utils import get_database
+        from zstock.data_management.stores import market_store
 
-        doc = await get_database()["zstock_ohlcv"].find_one(
-            {"period": "D"}, {"trade_date": 1}, sort=[("trade_date", -1)]
-        )
-        return str(doc.get("trade_date") or "")[:10] if doc else ""
+        return await market_store.latest_trade_date("D")
 
     async def _targets_from_shadow_snapshot(
         self, trade_date: str
     ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-        """与 09:15 早盘一致：从 MongoDB 读影子账快照，拒绝缺档/空目标/旧 signal。"""
+        """与 09:15 早盘一致：从 PostgreSQL 读影子账快照，拒绝缺档/空目标/旧 signal。"""
         from web.backend.job_scripts._base import load_shadow_for_calendar_day
 
         day = str(trade_date or "").strip()[:10]

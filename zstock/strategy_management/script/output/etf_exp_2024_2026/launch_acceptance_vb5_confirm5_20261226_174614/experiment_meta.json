@@ -1,0 +1,6 @@
+{
+  "experiment": "vb5_confirm5",
+  "note": "基线复跑：波动率刹车 confirm_days=5（生产 1.38.5）",
+  "baseline_version": "1.38.5",
+  "override": {}
+}

@@ -77,7 +77,7 @@ def normalize_code(symbol: str) -> str:
     return normalized
 
 def normalize_date(date_str: str) -> str:
-    """统一为 MongoDB / zstock 存储与查询用的日期格式：YYYY-MM-DD。
+    """统一为存储与查询用的日期格式：YYYY-MM-DD。
 
     接受 YYYYMMDD / YYYY-MM-DD / YYYY/MM/DD。
     """
@@ -87,7 +87,7 @@ def normalize_date(date_str: str) -> str:
     return date_str
 
 def to_yyyymmdd(date_str: str) -> str:
-    """转为外部 API 常用的紧凑日期 YYYYMMDD（不用于 MongoDB 落库）。"""
+    """转为外部 API 常用的紧凑日期 YYYYMMDD（不用于库内落库）。"""
     return (date_str or "").replace("-", "").replace("/", "").strip()[:8]
 
 def is_main_board(code: str) -> bool:

@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.21830702710739458,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.12430781688320469,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7580016705074564,
+    "total_return_gross": 0.9815451270970816,
+    "annualized_return": 0.21830702710739458,
+    "annualized_vol": 0.14968239098522906,
+    "sharpe": 1.3942125327735055,
+    "sortino": 1.8656057658066432,
+    "calmar": 1.7561810076071747,
+    "max_drawdown": -0.12430781688320469,
+    "max_drawdown_duration": 188.0,
+    "downside_vol": 0.11186128884892153,
+    "win_rate": 0.5583333333333333,
+    "profit_loss_ratio": 1.0414483845315836,
+    "best_day": 0.07083189941837564,
+    "worst_day": -0.05115778381399472,
+    "avg_turnover": 0.11223853369872633,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.11967767007256455
+  },
+  "generated_at": "2026-12-26T22:53:44",
+  "experiment": "p0_c1_sector_group_eq",
+  "experiment_note": "板块层 5 因子权重组内等权：动量组 0.25/0.25、拥挤风险组 1/6×3（保留 50:50 组间结构）",
+  "baseline_version": "1.38.7"
+}

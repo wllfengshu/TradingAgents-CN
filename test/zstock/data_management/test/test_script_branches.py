@@ -7,7 +7,7 @@ import asyncio
 import pandas as pd
 import pytest
 
-from test.zstock.data_management.test.conftest import FakeMongoDB
+from test.store_fakes import FakeMarketStore
 from zstock.data_management.query_service import PERIOD_L2_DAILY
 
 
@@ -181,26 +181,19 @@ async def test_persist_capital_flow_empty_and_error(monkeypatch):
 
     assert await scf._persist_capital_flow_bulk(pd.DataFrame()) == 0
 
-    class BoomDB:
-        def __getitem__(self, name):
-            raise RuntimeError("mongo boom")
+    FakeMarketStore().install(monkeypatch)
 
-    class BoomMgr:
-        async def init_mongodb(self):
-            return None
+    async def _boom(*_a, **_k):
+        raise RuntimeError("pg boom")
 
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.db_manager",
-        BoomMgr(),
-    )
-    monkeypatch.setattr(
-        "zstock.common.utils.db_utils.get_database",
-        lambda: BoomDB(),
+        "zstock.data_management.stores.market_store.upsert_capital_flow_records",
+        _boom,
     )
     df = pd.DataFrame(
         [{"code": "000060", "trade_date": "2024-01-02", "main_net": 1.0, "period": PERIOD_L2_DAILY}]
     )
-    with pytest.raises(RuntimeError, match="mongo boom"):
+    with pytest.raises(RuntimeError, match="pg boom"):
         await scf._persist_capital_flow_bulk(df)
 
 
@@ -211,15 +204,17 @@ async def test_capital_flow_main(monkeypatch):
     async def fake_sync(start, end, **kwargs):
         return 3
 
-    async def fake_close():
-        return None
+    closed = []
+
+    def fake_close():
+        closed.append(True)
 
     monkeypatch.setattr(scf, "sync_capital_flow_range", fake_sync)
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.db_manager.close_connections",
-        fake_close,
+        "zstock.data_management.db.connection.close_storage", fake_close
     )
     assert await scf.main(["--start", "2024-01-01", "--end", "2024-01-02"]) == 0
+    assert closed == [True]
 
 
 def test_enrich_turnover_with_float_volume(stock_ohlcv_docs):
@@ -244,27 +239,18 @@ def test_enrich_turnover_with_float_volume(stock_ohlcv_docs):
 async def test_persist_ohlcv_and_empty(monkeypatch, stock_ohlcv_docs):
     from zstock.data_management.script import sync_ohlcv as so
 
-    fake = FakeMongoDB()
-
-    class Mgr:
-        mongo_db = fake
-        # 2026-12-11 修复：get_database() 现在先检查
-        # db_manager.mongo_client is None 来判断"真的已经连上"（防止用一个
-        # mongo_db 已设但 client 其实没连的半初始化 db_manager），这个假
-        # Mgr 之前完全没有 mongo_client 这个属性，访问直接 AttributeError，
-        # 不是预期的 RuntimeError("未初始化")。随便给个非 None 的占位值
-        # 模拟"已连接"状态——这里要测的是 _persist_ohlcv 本身的写入逻辑，
-        # 不是连接检查这一步。
-        mongo_client = object()
-
-        async def init_mongodb(self):
-            self.mongo_db = fake
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", Mgr())
+    store = FakeMarketStore().install(monkeypatch)
     await so._persist_ohlcv(pd.DataFrame(), "D")
+    assert store.ohlcv == []
     sample = pd.DataFrame([d for d in stock_ohlcv_docs if d["code"] == "603201"][:2])
     await so._persist_ohlcv(sample, "D")
-    assert await fake["zstock_ohlcv"].count_documents({"code": "603201"}) >= 1
+    rows = [r for r in store.ohlcv if r.get("code") == "603201"]
+    assert len(rows) >= 1
+    assert all(r.get("period") == "D" for r in rows)
+    # 重复写入是 upsert（按 code+trade_date+period 覆盖，不新增行）
+    n1 = len(store.ohlcv)
+    await so._persist_ohlcv(sample, "D")
+    assert len(store.ohlcv) == n1
 
 
 
@@ -343,36 +329,16 @@ async def test_nightly_data_update_step(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_nightly_shadow_fails_when_index_lags_stock_day(monkeypatch, caplog):
     """指数落后全市场交易日时必须记失败，不能让整条夜跑仍报 ok。"""
     from zstock.data_management.script import nightly_pipeline as np
 
-    class _FakeCollection:
-        def __init__(self):
-            self.responses = [
-                {"trade_date": "2026-12-15", "source": "akshare"},
-                {"trade_date": "2026-12-16"},
-            ]
-
-        async def find_one(self, *args, **kwargs):
-            return self.responses.pop(0)
-
-    class _FakeDB(dict):
-        def __init__(self):
-            super().__init__()
-            self.collections = {}
-
-        def __getitem__(self, key):
-            if key not in self.collections:
-                self.collections[key] = _FakeCollection()
-            return self.collections[key]
-
-    class _FakeQueryService:
-        db = _FakeDB()
-
-    async def _fake_init_db():
-        return None
+    store = FakeMarketStore().install(monkeypatch)
+    # 沪深300 最新只到 12-15，全市场个股日线已到 12-16
+    store.ohlcv = [
+        {"code": "399300", "period": "D", "trade_date": "2026-12-15", "close": 1.0},
+        {"code": "603201", "period": "D", "trade_date": "2026-12-16", "close": 1.0},
+    ]
 
     written = []
 
@@ -380,13 +346,6 @@ async def test_nightly_shadow_fails_when_index_lags_stock_day(monkeypatch, caplo
         written.append(day)
         return {"trade_date": day, "holdings": []}
 
-    monkeypatch.setattr(
-        "zstock.common.utils.db_utils.init_zstock_database", _fake_init_db
-    )
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.get_data_query_service",
-        lambda: _FakeQueryService(),
-    )
     monkeypatch.setattr(
         "zstock.strategy_management.live_target.write_shadow_snapshot", _fake_write
     )
@@ -405,36 +364,18 @@ async def test_nightly_shadow_fails_when_index_lags_stock_day(monkeypatch, caplo
 async def test_nightly_shadow_backfill_uses_end_to_cap_index_day(monkeypatch):
     """补跑历史结束日：沪深300行情日必须按 end 截断，不能取库里最新。
 
-    2026-12-19 事故：结束日 12-11，但沪深300查询没加 $lte，取到库里最新
+    2026-12-19 事故：结束日 12-11，但沪深300查询没加 <= end，取到库里最新
     12-18，影子账标签日被推成 12-21，与结束日完全脱节。
     """
     from zstock.data_management.script import nightly_pipeline as np
 
-    seen_queries = []
-
-    class _FakeCollection:
-        async def find_one(self, query, *args, **kwargs):
-            seen_queries.append(query)
-            if query.get("code") == "399300":
-                # 模拟库里已有到 12-18 的行情；按 end 截断应取到 12-11。
-                cap = (query.get("trade_date") or {}).get("$lte")
-                return {"trade_date": cap or "2026-12-18", "source": None}
-            # 全市场最新交易日查询
-            cap = (query.get("trade_date") or {}).get("$lte")
-            return {"trade_date": cap or "2026-12-18"}
-
-    class _FakeDB(dict):
-        def __init__(self):
-            super().__init__()
-            self.collections = {}
-
-        def __getitem__(self, key):
-            if key not in self.collections:
-                self.collections[key] = _FakeCollection()
-            return self.collections[key]
-
-    class _FakeQueryService:
-        db = _FakeDB()
+    store = FakeMarketStore().install(monkeypatch)
+    # 库里已有到 12-18 的行情；按 end=12-11 截断应取到 12-11
+    store.ohlcv = [
+        {"code": "399300", "period": "D", "trade_date": "2026-12-11", "close": 1.0},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-18", "close": 1.0},
+        {"code": "603201", "period": "D", "trade_date": "2026-12-18", "close": 1.0},
+    ]
 
     captured = {}
 
@@ -444,28 +385,16 @@ async def test_nightly_shadow_backfill_uses_end_to_cap_index_day(monkeypatch):
         return {"trade_date": snapshot_trade_date or day, "holdings": []}
 
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.init_zstock_database", lambda: _async_none()
-    )
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.get_data_query_service",
-        lambda: _FakeQueryService(),
-    )
-    monkeypatch.setattr(
         "zstock.strategy_management.live_target.write_shadow_snapshot", _fake_write
     )
 
     await np._run_shadow("2026-12-11")
 
-    # 第一个查询（沪深300）必须带 $lte=结束日
-    assert seen_queries[0]["trade_date"] == {"$lte": "2026-12-11"}
     # 行情日取结束日 12-11，不是库里最新的 12-18
     assert captured["day"] == "2026-12-11"
     # 标签日 = 12-11 的下一工作日（12-11 是周五 → 12-14 周一）
     assert captured["label"] == "2026-12-14"
 
-
-async def _async_none():
-    return None
 
 @pytest.mark.asyncio
 async def test_nightly_overall_fails_when_shadow_is_stale(monkeypatch, tmp_path):

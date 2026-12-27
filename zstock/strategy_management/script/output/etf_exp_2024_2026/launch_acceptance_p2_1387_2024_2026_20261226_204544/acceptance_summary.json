@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.21069721675471786,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.12349884560485469,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7268094293968026,
+    "total_return_gross": 1.0461508492754787,
+    "annualized_return": 0.21069721675471786,
+    "annualized_vol": 0.14777692745655657,
+    "sharpe": 1.367687842542606,
+    "sortino": 1.9461556038988028,
+    "calmar": 1.7060662852579365,
+    "max_drawdown": -0.12349884560485469,
+    "max_drawdown_duration": 189.0,
+    "downside_vol": 0.10385228533922647,
+    "win_rate": 0.5430555555555555,
+    "profit_loss_ratio": 1.1034398364462183,
+    "best_day": 0.07768827148644442,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.10775114877667069,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.16963922000354875
+  },
+  "generated_at": "2026-12-26T21:17:08",
+  "experiment": "p2_1387_2024_2026",
+  "experiment_note": "生产 1.38.7 清理后基线（删死键/关闭段/免佣名单，浮盈保护迁 web），2024-01-02~2026-12-22",
+  "baseline_version": "1.38.7"
+}

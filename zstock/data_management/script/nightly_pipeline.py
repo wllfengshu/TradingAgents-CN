@@ -1,12 +1,12 @@
 """
-每晚生产流水线：stockdb 同步行情/资金流 → 全市场因子预计算写入 MongoDB。
+每晚生产流水线：stockdb 同步行情/资金流 → 全市场因子预计算写入 PostgreSQL。
 
 步骤：
   0. (准备) stockdb 数据更新（数据更新.exe → 本地库；--skip-data-update 可跳过）
-  1. sync_ohlcv          （stockdb → zstock_ohlcv）
-  2. sync_capital_flow   （stockdb → zstock_capital_flow, period=L2_daily）
-  3. sync_lhb            （stockdb → zstock_lhb；失败不阻断后续步骤，见下）
-  4. precompute_factors  （写入 zstock_factor_*）
+  1. sync_ohlcv          （stockdb → ohlcv）
+  2. sync_capital_flow   （stockdb → capital_flow, period=L2_daily）
+  3. sync_lhb            （stockdb → lhb；失败不阻断后续步骤，见下）
+  4. precompute_factors  （写入 factor_market/factor_sector/factor_dragon/factor_force）
   5. shadow              （按最新行情日算目标；日志按执行当晚日期；影子 JSON 为下一工作日，不下单）
   6. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
 
@@ -61,10 +61,10 @@ _CALENDAR_CHECK_TIMEOUT_SECONDS = 5.0
 _STEP_DEFS: Dict[str, tuple] = {
     "service": (1, "启动 stockdb 本地服务"),
     "data_update": (2, "更新 stockdb 本地行情（数据更新.exe）"),
-    "ohlcv": (3, "同步日线 OHLCV（stockdb → Mongo）"),
-    "capital_flow": (4, "同步资金流（stockdb → Mongo）"),
-    "lhb": (5, "同步龙虎榜（stockdb → Mongo）"),
-    "factors": (6, "预计算因子（写入 Mongo）"),
+    "ohlcv": (3, "同步日线 OHLCV（stockdb → PostgreSQL）"),
+    "capital_flow": (4, "同步资金流（stockdb → PostgreSQL）"),
+    "lhb": (5, "同步龙虎榜（stockdb → PostgreSQL）"),
+    "factors": (6, "预计算因子（写入 PostgreSQL）"),
     "shadow": (7, "写影子账（shadow/{下一工作日}.json）"),
     "completeness": (8, "完整性抽查（最近 10 天全市场日线覆盖率）"),
 }
@@ -276,24 +276,21 @@ async def _run_stockdb_update(day: Optional[str] = None) -> Dict[str, Any]:
 
 
 def _run_isolated(coro_factory: Callable[[], Awaitable[Any]]) -> Any:
-    """在独立事件循环 + 隔离 Mongo 会话里跑夜跑的同步协程。
+    """在独立事件循环 + 隔离 PG 连接池会话里跑夜跑的同步协程。
 
-    Web「立即跑」从 FastAPI 主循环/线程池进来时，外层 job_store 已用 ContextVar
-    注入属于主循环的 Mongo client；直接 asyncio.run 会导致内层循环报
-    ``Future attached to a different loop``，且 sync_ohlcv.main 收尾的
-    close_connections() 会误关主循环共享的全局连接。这里与
+    Web「立即跑」从 FastAPI 主循环/线程池进来时，外层可能已用 ContextVar 注入
+    了属于主循环的连接池；内层再 asyncio.run 开新事件循环时，psycopg 的异步
+    任务/后台线程若共用外层池会串事件循环，且 sync_ohlcv.main 收尾的
+    close_storage() 会误关外层共享的全局池。这里与
     web/backend/job_scripts/_base.py 的 run_async_with_isolated_db 同口径：
-    先清掉外层 override，再开临时会话，跑完只关临时客户端。
+    在 isolated_storage_session 内把 ContextVar 覆盖成临时池，跑完只关临时池，
+    不碰外层全局池。
     """
-    from zstock.common.utils.db_utils import _db_override, isolated_mongo_session
+    from zstock.data_management.db.connection import isolated_storage_session
 
     async def _runner() -> Any:
-        outer = _db_override.set(None)
-        try:
-            async with isolated_mongo_session(max_pool=8, min_pool=1):
-                return await coro_factory()
-        finally:
-            _db_override.reset(outer)
+        async with isolated_storage_session(max_size=8):
+            return await coro_factory()
 
     return asyncio.run(_runner())
 
@@ -324,7 +321,7 @@ def run_ohlcv_sync_sync(start: str, end: str) -> Dict[str, Any]:
     """同步入口：供 18:00 盘后复盘复用夜跑的第三步「同步日线 OHLCV」。
 
     只开事件循环调用夜跑同一份 _run_ohlcv_sync；本地 D:\\stockdb 更新后还
-    必须把日线导入 MongoDB，影子账收益曲线/最大回撤读的才是当日新数据。
+    必须把日线导入 PostgreSQL（ohlcv 表），影子账收益曲线/最大回撤读的才是当日新数据。
     """
     return _run_isolated(lambda: _run_ohlcv_sync(start, end))
 
@@ -379,15 +376,9 @@ def _nightly_precompute_service() -> "FactorPrecomputeService":
 
 
 async def _run_precompute(start: str, end: str, lookback: int) -> Dict[str, Any]:
-    from zstock.common.utils import db_utils as db_module
-    from zstock.data_management.query_service import get_data_query_service
+    from zstock.data_management.db.connection import init_storage
 
-    await db_module.db_manager.init_mongodb()
-    try:
-        await get_data_query_service().ensure_indexes()
-    except Exception as e:
-        logger.error("索引创建失败（非致命）: %s", e)
-
+    init_storage()
     service = _nightly_precompute_service()
     return await service.precompute_date_range(start, end, lookback_days=lookback)
 
@@ -419,39 +410,23 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
     """同步和因子都成功后，按库里最新的沪深300交易日写影子账。"""
-    from zstock.common.utils.db_utils import init_zstock_database
-    from zstock.data_management.query_service import get_data_query_service
+    from zstock.data_management.stores import market_store
     from zstock.strategy_management.live_target import write_shadow_snapshot
 
-    await init_zstock_database()
-    db = get_data_query_service().db
     # 补跑历史结束日时必须用 end 截断行情日：库里的行情基础数据不在清库范围，
     # 常常比指定结束日新（如结束日 12-11、库里已到 12-18）。若这里不按 end 取，
     # 影子账会拿库里最新的行情算，生成与结束日完全脱节的标签日（12-11 → 12-21）。
-    # 实时定时任务 end=当天，库里最新也=当天，加不加 $lte 结果一致，不受影响。
-    index_query: Dict[str, Any] = {"code": "399300", "period": "D"}
-    if end:
-        index_query["trade_date"] = {"$lte": end}
-    doc = await db["zstock_ohlcv"].find_one(
-        index_query,
-        sort=[("trade_date", -1)],
-    )
-    if not doc or not doc.get("trade_date"):
+    # 实时定时任务 end=当天，库里最新也=当天，加不加截断结果一致，不受影响。
+    day = await market_store.latest_trade_date_on_or_before(end, "D", "399300")
+    if not day:
         raise RuntimeError("没有沪深300日线，不能写影子账")
-    day = str(doc["trade_date"])[:10]
-    logger.info("影子账交易日 %s source=%s end=%s", day, doc.get("source") or "行情", end or "无")
+    logger.info("影子账交易日 %s source=ohlcv end=%s", day, end or "无")
 
     # 2026-12-16 事故：股票日线已到 12-16，但 stock_sdk 缺 normalize_code，
     # 399300 走 akshare 降级时当天指数还没更新，影子账就退回 12-15。上层日志
     # 仍报"已写入"，看起来像没产出，实际是沿用了旧快照。这里显式对比全市场
     # 最新交易日，落后时给出可操作的告警。
-    query: Dict[str, Any] = {"period": "D"}
-    if end:
-        query["trade_date"] = {"$lte": end}
-    stock_doc = await db["zstock_ohlcv"].find_one(
-        query, {"trade_date": 1}, sort=[("trade_date", -1)]
-    )
-    stock_day = str(stock_doc["trade_date"])[:10] if stock_doc else ""
+    stock_day = await market_store.latest_trade_date_on_or_before(end, "D")
     stale = bool(stock_day and day < stock_day)
     if stale:
         logger.error(
@@ -732,9 +707,9 @@ async def _run_nightly_body(args: argparse.Namespace) -> int:
     args.failed_steps = list(summary["failed_steps"])
 
     try:
-        from zstock.common.utils import db_utils as db_module
+        from zstock.data_management.db.connection import close_storage
 
-        await db_module.db_manager.close_connections()
+        close_storage()
     except Exception:
         pass
 

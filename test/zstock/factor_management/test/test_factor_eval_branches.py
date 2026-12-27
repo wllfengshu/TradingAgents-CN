@@ -151,7 +151,13 @@ async def test_run_checks_abort_before_each_job(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_eval_one_no_data_and_jobs(tmp_path):
+async def test_eval_one_no_data_and_jobs(tmp_path, monkeypatch):
+    from zstock.data_management.stores import factor_store
+
+    async def _no_rows(*a, **k):
+        return []
+
+    monkeypatch.setattr(factor_store, "factor_panel_rows", _no_rows)
     pipe = FactorEvaluation(
         start_date="2024-01-02",
         end_date="2024-01-03",
@@ -162,11 +168,6 @@ async def test_eval_one_no_data_and_jobs(tmp_path):
         field="f32_amount",
     )
 
-    class EmptyDB:
-        async def query(self, *a, **k):
-            return []
-
-    pipe.db = EmptyDB()
     out = await pipe._eval_one("dragon", "f32_amount")
     assert out.get("error") == "no_data" or out.get("Grade") == "N/A"
     assert pipe._get_jobs() == [("dragon", "f32_amount")]

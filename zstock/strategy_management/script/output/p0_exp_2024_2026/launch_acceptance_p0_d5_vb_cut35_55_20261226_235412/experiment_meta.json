@@ -1,0 +1,13 @@
+{
+  "experiment": "p0_d5_vb_cut35_55",
+  "note": "波动率刹车分位 0.5/0.7 -> 0.35/0.55（d2 与 0.3/0.5 之间的中间点）",
+  "baseline_version": "1.38.7",
+  "override": {
+    "book_regime": {
+      "volatility_brake": {
+        "regime_low_max": 0.35,
+        "regime_high_min": 0.55
+      }
+    }
+  }
+}

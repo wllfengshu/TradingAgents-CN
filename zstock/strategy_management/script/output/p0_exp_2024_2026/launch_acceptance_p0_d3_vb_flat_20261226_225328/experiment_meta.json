@@ -1,0 +1,13 @@
+{
+  "experiment": "p0_d3_vb_flat",
+  "note": "波动率刹车三档系数 1.0/0.8/0.5 -> 1.0/0.9/0.7（平坦化、更温和）",
+  "baseline_version": "1.38.7",
+  "override": {
+    "book_regime": {
+      "volatility_brake": {
+        "normal_regime_scale": 0.9,
+        "high_regime_scale": 0.7
+      }
+    }
+  }
+}

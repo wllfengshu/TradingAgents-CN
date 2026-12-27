@@ -2,7 +2,7 @@
 隔夜策略回测（完整版）：预计算 → 因子测评 → 多段回测 → 双 IS 网格 → 基准对比 → 汇总
 
 默认完整流水线（约 8~14 小时，视机器与数据量）：
-  0.  预检 MongoDB / 备份 strategy_params / 写 logs/overnight_backtest_*.log
+  0.  预检 PostgreSQL / 备份 strategy_params / 写 logs/overnight_backtest_*.log
   1.  （可选）预计算因子 2024-01-01 ~ 今日
   2.  因子覆盖审计 + 全量 IC 测评（2024 / 2025 / 2026 YTD）
   3.  一次性加载 OHLCV
@@ -433,18 +433,18 @@ def _count_steps(args: argparse.Namespace, periods: Dict[str, str]) -> int:
 
 
 async def preflight_checks() -> Dict[str, Any]:
-    from zstock.common.utils.db_utils import db_manager
+    from zstock.data_management.db.connection import fetch_scalar, init_storage
 
     info: Dict[str, Any] = {"ok": True, "issues": []}
     try:
-        await db_manager.mongo_db.command("ping")
-        info["mongo"] = "ok"
+        await asyncio.to_thread(init_storage)
+        info["postgresql"] = "ok"
     except Exception as e:
         info["ok"] = False
-        info["issues"].append(f"MongoDB ping 失败: {e}")
+        info["issues"].append(f"PostgreSQL 连接失败: {e}")
 
     try:
-        n = await db_manager.mongo_db["zstock_stock_info"].estimated_document_count()
+        n = int(await asyncio.to_thread(fetch_scalar, "SELECT count(*) FROM stock_info") or 0)
         info["stock_info_count"] = n
         if n < 1000:
             info["issues"].append(f"stock_info 仅 {n} 条，可能未同步")
@@ -462,7 +462,7 @@ async def preflight_checks() -> Dict[str, Any]:
         for msg in info["issues"]:
             logger.error("预检: %s", msg)
     else:
-        logger.info("预检通过: MongoDB + stock_info + strategy_params")
+        logger.info("预检通过: PostgreSQL + stock_info + strategy_params")
     return info
 
 
@@ -476,13 +476,20 @@ def backup_strategy_params(output_dir: Path) -> Path:
 
 
 async def check_factor_coverage(start: str, end: str) -> Dict[str, Any]:
-    from zstock.common.utils.db_utils import db_manager
+    from zstock.data_management.db.connection import fetch_one
 
-    db = db_manager.mongo_db
-    mkt = await db["zstock_factor_market"].count_documents({"trade_date": {"$gte": start, "$lte": end}})
-    sec = await db["zstock_factor_sector"].count_documents({"trade_date": {"$gte": start, "$lte": end}})
-    drg = await db["zstock_factor_dragon"].count_documents({"trade_date": {"$gte": start, "$lte": end}})
-    frc = await db["zstock_factor_force"].count_documents({"trade_date": {"$gte": start, "$lte": end}})
+    row = await asyncio.to_thread(
+        fetch_one,
+        "SELECT (SELECT count(*) FROM factor_market WHERE trade_date BETWEEN %s::date AND %s::date) AS mkt, "
+        "(SELECT count(*) FROM factor_sector WHERE trade_date BETWEEN %s::date AND %s::date) AS sec, "
+        "(SELECT count(*) FROM factor_dragon WHERE trade_date BETWEEN %s::date AND %s::date) AS drg, "
+        "(SELECT count(*) FROM factor_force  WHERE trade_date BETWEEN %s::date AND %s::date) AS frc",
+        (start, end, start, end, start, end, start, end),
+    ) or {}
+    mkt = int(row.get("mkt") or 0)
+    sec = int(row.get("sec") or 0)
+    drg = int(row.get("drg") or 0)
+    frc = int(row.get("frc") or 0)
     info = {"start": start, "end": end, "market_days": mkt, "sector_docs": sec, "dragon_docs": drg, "force_docs": frc}
     logger.info("因子覆盖 %s~%s: M1=%d M2=%d M3=%d M4=%d", start, end, mkt, sec, drg, frc)
     if mkt == 0:
@@ -515,9 +522,7 @@ async def run_precompute(
     start: str, end: str, lookback: int, *, workers: Optional[int], load_workers: Optional[int], query_workers: Optional[int], resource_fraction: float,
 ) -> Dict[str, int]:
     from zstock.factor_management.script.precompute_factors import FactorPrecomputeService
-    from zstock.data_management.query_service import get_data_query_service
 
-    await get_data_query_service().ensure_indexes()
     svc = FactorPrecomputeService(
         compute_workers=workers,
         load_workers=load_workers,
@@ -898,8 +903,7 @@ async def async_main(args: argparse.Namespace) -> int:
         await init_zstock_database()
     except Exception as e:
         logger.error("init_zstock_database 失败: %s", e)
-        from zstock.common.utils.db_utils import db_manager
-        await db_manager.init_mongodb()
+        raise
 
     try:
         # ── 0. 预检 + 备份 ──

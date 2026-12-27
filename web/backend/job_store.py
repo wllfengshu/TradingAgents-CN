@@ -2,12 +2,12 @@
 
 重任务（回测 / 因子测评等）用 isolated=True：在独立线程里跑新的事件循环，
 避免阻塞 uvicorn 主循环。隔离线程通过 ContextVar 注入小连接池，
-不改动全局 db_manager，避免主循环拿到跨 event-loop 的 Motor 客户端。
+不改动全局连接池，避免跨事件循环/跨线程复用。
 
 隔离任务全局最多并发 2 个（``_isolated_slots``）：申请不到名额期间保持
 ``queued``，拿到名额后才标 ``running``，避免列表里多个「假 running」。
 每个隔离任务自带小连接池（max_pool=8），2 个并发合计 16 个连接，仍在全局
-Mongo 连接池上限（默认 60）之内。
+PG 连接池上限（PG_POOL_MAX，默认 16）之内。
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ check_job_aborted = job_context.check_job_aborted
 logger = logging.getLogger(__name__)
 
 # 隔离任务并发名额：最多 2 个同时跑，再多排队。
-# 用 BoundedSemaphore 而不是 Lock：每个隔离任务独立开 Mongo 会话（max_pool=8），
+# 用 BoundedSemaphore 而不是 Lock：每个隔离任务独立开 PG 连接池（max_size=8），
 # 2 路并发的连接数可控，同时避免所有重任务互相阻塞近十分钟。
 ISOLATED_MAX_CONCURRENCY = 2
 _isolated_slots = threading.BoundedSemaphore(ISOLATED_MAX_CONCURRENCY)
@@ -170,7 +170,7 @@ class JobStore:
 
         默认 ``wait=False``：create_task 后立即返回（Web 路由的「立即跑」）。
         ``wait=True``：直接 await runner，返回时 job 已收口（status / result /
-        finished_at 都已写回 Mongo）。定时调度循环用这个模式——它本来就是
+        finished_at 都已写回 jobs 表）。定时调度循环用这个模式——它本来就是
         「到点执行一次、跑完才进下一拍」的串行语义，同步等待既能复用同一套
         zstock_jobs 执行记录，也避免 create_task 抢跑导致 next_run 重复触发。
         """
@@ -275,7 +275,7 @@ class JobStore:
         await self._persist(job)
 
     async def _prune_scheduled(self, kind: str, keep: int = SCHEDULED_KEEP) -> None:
-        """裁剪旧的定时记录；Mongo 和进程内字典一起清，避免合并列表时复活。"""
+        """裁剪旧的定时记录；库里和进程内字典一起清，避免合并列表时复活。"""
         try:
             from web.backend import job_persist
 
@@ -345,14 +345,14 @@ class JobStore:
         job: Job,
         coro_factory: Callable[[Job], Awaitable[Any]],
     ) -> Any:
-        """在隔离循环里用临时连接跑任务，不碰全局 Motor 客户端。"""
-        from zstock.common.utils.db_utils import isolated_mongo_session
+        """在隔离循环里用临时连接池跑任务，不占用进程级连接池。"""
+        from zstock.data_management.db.connection import isolated_storage_session
 
         token = job_context.set_current_job_id(job.id)
         try:
             ensure_job_log_handler()
             job_store.raise_if_aborted(job.id)
-            async with isolated_mongo_session(max_pool=8, min_pool=1):
+            async with isolated_storage_session(max_size=8):
                 job_store.raise_if_aborted(job.id)
                 await JobStore._persist(job)
                 return await coro_factory(job)

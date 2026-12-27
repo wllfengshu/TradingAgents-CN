@@ -1,5 +1,5 @@
 """
-同步 OHLCV：stockdb → MongoDB（zstock_ohlcv）
+同步 OHLCV：stockdb → PostgreSQL（ohlcv 表）
 
 支持周期：
   1d  日线   → period=D
@@ -46,7 +46,7 @@ INDEX_CODES = [
 ]
 DEFAULT_START = "2025-01-01"
 
-# OHLCV 落库批量大小（每次 bulk_write 的最大文档数）
+# OHLCV 落库批量大小（每次 upsert 的最大行数）
 PERSIST_BATCH_SIZE = 5000
 
 # 全市场日线同步要求目标交易日至少落库多少只个股（正常约 5500 只，阈值保守取 1000，
@@ -58,11 +58,11 @@ MIN_REQUIRED_END_DAY_STOCKS = 1000
 # 期挂起整条同步流水线（见 _sync_one_freq 里的说明）。
 STOCKDB_BATCH_TIMEOUT_SECONDS = float(os.environ.get("STOCKDB_BATCH_TIMEOUT_SECONDS", "120"))
 
-# freq → stockdb frequency / Mongo period / 默认批与窗口
+# freq → stockdb frequency / 落库 period / 默认批与窗口
 FREQ_SPEC: Dict[str, Dict[str, object]] = {
     "1d": {
         "stockdb": "1d",
-        "mongo_period": "D",
+        "db_period": "D",
         "code_batch": 80,
         "window": "year",
         "year_step": 2,
@@ -72,7 +72,7 @@ FREQ_SPEC: Dict[str, Dict[str, object]] = {
     },
     "5m": {
         "stockdb": "5m",
-        "mongo_period": "5m",
+        "db_period": "5m",
         "code_batch": 40,
         "window": "day",
         "year_step": 0,
@@ -82,7 +82,7 @@ FREQ_SPEC: Dict[str, Dict[str, object]] = {
     },
     "1m": {
         "stockdb": "1m",
-        "mongo_period": "1m",
+        "db_period": "1m",
         "code_batch": 20,
         "window": "day",
         "year_step": 0,
@@ -106,25 +106,24 @@ def _parse_freqs(raw: str) -> List[str]:
 
 
 async def _persist_ohlcv(df: pd.DataFrame, period: str) -> None:
+    """批量 upsert 到 ohlcv 表（主键 code+trade_date+period）。
+
+    连接池由 db.connection 按 ContextVar 取：Web 隔离任务在 isolated_storage_session
+    内写入的是该会话独立池，普通脚本写进程级池，不需要调用方区分。
+    """
     if df is None or df.empty:
         return
-    from pymongo import UpdateOne
-    from zstock.common.utils import db_utils as db_module
-    from zstock.data_management.query_service import COL_OHLCV
+    from zstock.data_management.stores import market_store
 
-    # 隔离任务必须用 get_database()（ContextVar），不能碰主循环 mongo_db
-    await db_module.db_manager.init_mongodb()
-    db = db_module.get_database()
-
-    ops = []
+    records: List[Dict[str, object]] = []
     for record in df.to_dict(orient="records"):
         code = record.get("code")
         td = record.get("trade_date")
         if not code or not td:
             continue
-        # numpy 类型转原生，便于 Mongo 序列化
         clean = {}
         for k, v in record.items():
+            # numpy 标量转原生（PG 驱动不认 numpy 类型；即使不转，仓储层 _num 也会兜底）
             if hasattr(v, "item"):
                 try:
                     v = v.item()
@@ -132,16 +131,10 @@ async def _persist_ohlcv(df: pd.DataFrame, period: str) -> None:
                     pass
             clean[k] = v
         clean["period"] = period
-        ops.append(
-            UpdateOne(
-                {"code": code, "trade_date": td, "period": period},
-                {"$set": clean},
-                upsert=True,
-            )
-        )
-    if ops:
-        await db[COL_OHLCV].bulk_write(ops, ordered=False)
-        logger.info("落库 %s(%s): %s 条", COL_OHLCV, period, len(ops))
+        records.append(clean)
+    if records:
+        n = await market_store.upsert_ohlcv_records(records)
+        logger.info("落库 ohlcv(%s): %s 条", period, n)
 
 
 def _enrich_turnover_rate(df: pd.DataFrame, codes: List[str]) -> pd.DataFrame:
@@ -250,7 +243,7 @@ def _load_index_bars_akshare(idx_code: str, start: str, end: str) -> pd.DataFram
 
 def _parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="同步 zstock_ohlcv（stockdb → MongoDB），支持 1d / 5m / 1m"
+        description="同步 ohlcv 表（stockdb → PostgreSQL），支持 1d / 5m / 1m"
     )
     parser.add_argument(
         "--freq",
@@ -312,7 +305,7 @@ async def _write_ohlcv_df(
     codes: List[str],
     persist_batch: int,
     *,
-    mongo_period: str,
+    db_period: str,
     enrich_turnover: bool,
 ) -> int:
     if df is None or df.empty:
@@ -321,7 +314,7 @@ async def _write_ohlcv_df(
         df = _enrich_turnover_rate(df, codes)
     n = len(df)
     for batch_start in range(0, n, persist_batch):
-        await _persist_ohlcv(df.iloc[batch_start : batch_start + persist_batch], mongo_period)
+        await _persist_ohlcv(df.iloc[batch_start : batch_start + persist_batch], db_period)
     return n
 
 
@@ -333,17 +326,11 @@ async def _verify_end_day_bars(end: str) -> None:
     收益曲线因缺当日个股涨跌幅只能沿用前一日。先查入库数量，足量（补跑历史日/
     同日重复执行）直接放行；不足时仅交易日判失败，休市日与日历不可用时保守跳过。
     """
-    from zstock.common.utils import db_utils as db_module
     from zstock.common.utils.common_utils import trading_day_status_async
-    from zstock.data_management.query_service import COL_OHLCV
+    from zstock.data_management.stores import market_store
 
-    db = db_module.get_database()
-    n = await db[COL_OHLCV].count_documents({
-        "trade_date": end,
-        "period": "D",
-        "code": {"$nin": [c for c, _ in INDEX_CODES]},
-    })
-    # 补跑历史日/同日重复执行时 Mongo 已有足量日线，先查数据直接放行，
+    n = await market_store.count_ohlcv_day(end, "D", exclude_codes=[c for c, _ in INDEX_CODES])
+    # 补跑历史日/同日重复执行时库里已有足量日线，先查数据直接放行，
     # 不依赖交易日历接口；只有数据不足时才需确认是不是交易日。
     if n >= MIN_REQUIRED_END_DAY_STOCKS:
         return
@@ -370,14 +357,14 @@ async def _sync_one_freq(
 ) -> Tuple[int, int, int]:
     spec = FREQ_SPEC[freq]
     stockdb_freq = str(spec["stockdb"])
-    mongo_period = str(spec["mongo_period"])
+    db_period = str(spec["db_period"])
     enrich = bool(spec["enrich_turnover"])
 
     n_code_batches = (len(all_codes) + code_batch - 1) // code_batch if all_codes else 0
     logger.info(
         "ohlcv[%s->%s] -- %s 只  %s~%s  窗口 %s x 批 %s（每批 %s）",
         stockdb_freq,
-        mongo_period,
+        db_period,
         len(all_codes),
         start,
         end,
@@ -431,7 +418,7 @@ async def _sync_one_freq(
                 df_all,
                 chunk,
                 PERSIST_BATCH_SIZE,
-                mongo_period=mongo_period,
+                db_period=db_period,
                 enrich_turnover=enrich,
             )
             total_ohlcv += n
@@ -482,7 +469,7 @@ async def _sync_one_freq(
             n = len(df_idx)
             for batch_start in range(0, n, PERSIST_BATCH_SIZE):
                 batch_df = df_idx.iloc[batch_start : batch_start + PERSIST_BATCH_SIZE]
-                await _persist_ohlcv(batch_df, mongo_period)
+                await _persist_ohlcv(batch_df, db_period)
             total_index += n
             logger.info("  ✓ %s(%s): %s 行", idx_name, idx_code, n)
         logger.info("  ✓ 指数 ohlcv 共写入 %s 行，缺失 %s 个", total_index, len(failed_index))
@@ -520,15 +507,14 @@ async def main(argv: List[str] | None = None):
     pause = max(0.0, float(args.sleep))
     newest_first = bool(args.newest_first)
 
-    from zstock.common.utils import db_utils as db_module
+    from zstock.data_management.db.connection import close_storage, init_storage
 
-    await db_module.db_manager.init_mongodb()
-    logger.info("MongoDB 已连接")
+    init_storage()
+    logger.info("PostgreSQL 已连接")
 
     from zstock.data_management.query_service import DataQueryService
 
     qs = DataQueryService()
-    await qs.ensure_indexes()
 
     t0 = datetime.now()
     from zstock.common.book_codes import INDEX_CODE, book_ohlcv_codes
@@ -617,7 +603,7 @@ async def main(argv: List[str] | None = None):
     logger.info("  失败批次   : %s", grand_fail)
     logger.info("=" * 50)
 
-    await db_module.db_manager.close_connections()
+    close_storage()
 
     if grand_fail > 0:
         # 调用方（nightly_pipeline.py）必须能分清"今天确实没有新数据"和"同步

@@ -56,13 +56,29 @@ def test_ic_series_on_tiny_real_panel(tmp_path, stock_ohlcv_by_code):
 
 
 @pytest.mark.asyncio
-async def test_load_factor_and_price_panels(factor_raw, stock_ohlcv_by_code, tmp_path):
-    from zstock.data_management.query_service import COL_FACTOR_DRAGON
-    from test.zstock.data_management.test.conftest import FakeDatabaseService
+async def test_load_factor_and_price_panels(factor_raw, stock_ohlcv_by_code, tmp_path, monkeypatch):
+    from zstock.data_management.stores import factor_store
     from zstock.factor_management.script.factor_evaluation import (
         _invert_fields_from_registry,
         build_parser,
     )
+
+    dragons = list(factor_raw.get("dragons") or [])[:20]
+    sectors = list(factor_raw.get("sectors") or [])[:20]
+
+    async def _factor_panel_rows(table, field, start_date, end_date, code_column="code"):
+        source = {"factor_dragon": dragons, "factor_sector": sectors}.get(table) or []
+        out = []
+        for d in source:
+            day = str(d.get("trade_date", ""))[:10]
+            if not (str(start_date) <= day <= str(end_date)):
+                continue
+            if d.get(field) is None or code_column not in d:
+                continue
+            out.append(d)
+        return out
+
+    monkeypatch.setattr(factor_store, "factor_panel_rows", _factor_panel_rows)
 
     pipe = FactorEvaluation(
         start_date="2024-01-02",
@@ -71,9 +87,7 @@ async def test_load_factor_and_price_panels(factor_raw, stock_ohlcv_by_code, tmp
         plot=False,
         output_dir=str(tmp_path),
     )
-    dragons = list(factor_raw.get("dragons") or [])[:20]
-    pipe.db = FakeDatabaseService({COL_FACTOR_DRAGON: dragons})
-    panel = await pipe.load_stock_factor_panel(COL_FACTOR_DRAGON, "f32_amount")
+    panel = await pipe.load_stock_factor_panel("factor_dragon", "f32_amount")
     assert not panel.empty
     sector_panel = await pipe.load_sector_factor_panel("f21_rps_10d")
     assert isinstance(sector_panel, pd.DataFrame)

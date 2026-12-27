@@ -16,7 +16,6 @@ from web.backend import factor_catalog, stock_names
 from web.backend.routers import (
     backtests,
     factors,
-    mongo_browser,
     monitor,
     shadow,
     sources,
@@ -164,45 +163,6 @@ def test_factors_router_catalog(monkeypatch):
     assert out["items"] == [{"field": "x"}] and out["by_layer"] == {"sector": [1]}
 
 
-# ---------------- deps.get_db ----------------
-def test_deps_get_db_paths(monkeypatch):
-    from web.backend import deps
-    from zstock.common.utils import db_utils
-
-    class _Mgr:
-        mongo_db = None
-
-        async def init_mongodb(self):
-            return None
-
-    mgr = _Mgr()
-    monkeypatch.setattr(db_utils, "db_manager", mgr)
-
-    async def _fail():
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(mgr, "init_mongodb", _fail)
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(deps.get_db())
-    assert ei.value.status_code == 503 and "boom" in ei.value.detail
-
-    async def _still_none():
-        return None
-
-    monkeypatch.setattr(mgr, "init_mongodb", _still_none)
-    with pytest.raises(HTTPException) as ei2:
-        asyncio.run(deps.get_db())
-    assert ei2.value.status_code == 503 and "未初始化" in ei2.value.detail
-
-    sentinel = object()
-
-    async def _ok():
-        mgr.mongo_db = sentinel
-
-    monkeypatch.setattr(mgr, "init_mongodb", _ok)
-    assert asyncio.run(deps.get_db()) is sentinel
-
-
 # ---------------- stock_names ----------------
 def test_stock_names_core_helpers():
     assert stock_names._code_key("sh.600000") == "000001" or stock_names._code_key("600000") == "600000"
@@ -218,67 +178,46 @@ def test_stock_names_core_helpers():
     assert stock_names._lookup_spot_name({}, "600000") == ""
 
 
-def test_stock_names_resolve_paths():
+def test_stock_names_resolve_paths(monkeypatch):
     async def _run():
+        from test.store_fakes import FakeMarketStore
+        import zstock.common.utils.akshare_utils as ak_utils
+        from zstock.data_management.stores import market_store
+
         # 空输入
         assert await stock_names.resolve_stock_names(None, []) == {}
-        # 已知表 + Mongo stock_info + ohlcv.name + akshare 兜底
-        docs_info = [{"code": "600000", "name": "浦发银行"}]
-        docs_ohlcv = [{"code": "000002", "name": "万科A"}, {"code": "000002", "name": "重复"}]
 
-        class _Cur:
-            def __init__(self, docs):
-                self.docs = docs
+        store = FakeMarketStore()
+        store.stock_info_rows.append({"code": "600000", "name": "浦发银行"})
+        store.ohlcv.append({"code": "000002", "name": "万科A",
+                            "trade_date": "2026-12-18", "period": "D"})
+        store.install(monkeypatch)
 
-            def sort(self, *a):
-                return self
-
-            def __aiter__(self):
-                async def gen():
-                    for d in self.docs:
-                        yield d
-                return gen()
-
-        class _Col:
-            def __init__(self, docs=None, err=False):
-                self.docs = docs or []
-                self.err = err
-
-            def find(self, q, proj=None):
-                if self.err:
-                    raise RuntimeError("mongo fail")
-                return _Cur(self.docs)
-
-        class _DB:
-            def __init__(self, info_err=False, ohlcv_err=False):
-                self.info = _Col(docs_info, info_err)
-                self.ohlcv = _Col(docs_ohlcv, ohlcv_err)
-
-            def __getitem__(self, name):
-                return self.info if name == "zstock_stock_info" else self.ohlcv
-
-        # 先挡掉真实网络兜底，避免用例依赖外网（外网可用时会返回真实名称）
-        import zstock.common.utils.akshare_utils as ak_utils
+        # 先挡掉真实网络兜底，避免用例依赖外网
         orig_build = ak_utils._build_name_cache
         orig_get = ak_utils._get_ak
         try:
             ak_utils._build_name_cache = lambda ak: {}
-            out = await stock_names.resolve_stock_names(_DB(), ["511090", "600000", "000002", "000003"])
+            out = await stock_names.resolve_stock_names(None, ["511090", "600000", "000002", "000003"])
             assert out["511090"] == "30年国债 ETF"
             assert out["600000"] == "浦发银行"
             assert out["000002"] == "万科A"
             assert out["000003"] == "000003"
 
-            # Mongo 两个查询都抛错 → 只走 akshare 兜底
+            # 库查询抛错 → 只走 akshare 兜底
+            async def _boom(codes):
+                raise RuntimeError("pg down")
+
+            monkeypatch.setattr(market_store, "stock_names", _boom)
             ak_utils._get_ak = lambda: object()
             ak_utils._build_name_cache = lambda ak: {"000003": "国农科技"}
-            out2 = await stock_names.resolve_stock_names(_DB(True, True), ["000003"])
+            out2 = await stock_names.resolve_stock_names(None, ["000003"])
             assert out2["000003"] == "国农科技"
             # akshare 也失败 → 保留原代码
-            def _boom(ak):
+            def _broken(ak):
                 raise RuntimeError("ak fail")
-            ak_utils._build_name_cache = _boom
-            out3 = await stock_names.resolve_stock_names(_DB(True, True), ["000004"])
+            ak_utils._build_name_cache = _broken
+            out3 = await stock_names.resolve_stock_names(None, ["000004"])
             assert out3["000004"] == "000004"
         finally:
             ak_utils._build_name_cache = orig_build
@@ -291,58 +230,53 @@ def test_stock_names_resolve_paths():
 def test_backtests_router(monkeypatch):
     store = backtests.store
 
-    async def _list(db, strategy_id=None):
+    async def _list(strategy_id=None):
         return [{"id": "b1", "strategy_id": strategy_id}]
 
-    async def _get(db, bid):
-        return {"id": bid} if bid == "b1" else None
+    async def _get(backtest_id=""):
+        return {"id": backtest_id} if backtest_id == "b1" else None
 
     monkeypatch.setattr(store, "list_backtests", _list)
     monkeypatch.setattr(store, "get_backtest", _get)
-    out = asyncio.run(backtests.list_backtests(strategy_id="s1", db=_DB()))
+    out = asyncio.run(backtests.list_backtests(strategy_id="s1"))
     assert out["items"][0]["strategy_id"] == "s1"
-    assert asyncio.run(backtests.get_backtest("b1", db=_DB())) == {"id": "b1"}
+    assert asyncio.run(backtests.get_backtest("b1")) == {"id": "b1"}
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(backtests.get_backtest("missing", db=_DB()))
+        asyncio.run(backtests.get_backtest("missing"))
     assert ei.value.status_code == 404
 
 
 # ---------------- workbench ----------------
-def test_workbench_col_health_and_headlines(monkeypatch):
-    db = _DB(ok_col=[{"trade_date": "2026-12-20"}], bad=[{"trade_date": "2026-12-19"}])
-    db["ok_col"].find_one_result = {"trade_date": "2026-12-20"}
-    db["bad"].estimated_raises = True
-    db["bad"].find_one_result = {"trade_date": "2026-12-19"}
-    h1 = asyncio.run(workbench._col_health(db, "ok_col"))
-    assert h1["count"] == 1 and h1["latest_trade_date"] == "2026-12-20"
-    h2 = asyncio.run(workbench._col_health(db, "bad"))
-    assert h2["count"] == 1 and h2["latest_trade_date"] == "2026-12-19"
-    db["boom"] = _Col()
-    db["boom"].find_one_raises = True
-    h3 = asyncio.run(workbench._col_health(db, "boom"))
-    assert h3["latest_trade_date"] is None
-
-
 def test_workbench_summary_paths(monkeypatch):
-    from web.backend.routers import jobs as jobs_router
     from web.backend.job_store import Job
 
-    db = _DB(zstock_ohlcv=[{"trade_date": "2026-12-20"}])
-    db["zstock_ohlcv"].find_one_result = {"trade_date": "2026-12-20"}
+    state = {"ohlcv": "2026-12-20", "factor_market": None}
 
-    async def _ensure(db):
+    async def _table_stats(names):
+        items = []
+        for n in names:
+            latest = state.get(n)
+            items.append({"collection": n, "count": 1 if latest else 0,
+                          "latest_trade_date": latest})
+        return items
+
+    async def _ensure():
         return None
 
-    async def _list_strategies(db, limit=3):
+    async def _list_strategies(limit=3):
         return [{"id": "s1"}]
 
-    async def _list_backtests(db, limit=3):
+    async def _list_backtests(limit=3):
         return [{"id": "b1"}]
+
+    async def _order_count():
+        return 0
 
     monkeypatch.setattr(workbench.store, "ensure_strategy_indexes", _ensure)
     monkeypatch.setattr(workbench.store, "list_strategies", _list_strategies)
     monkeypatch.setattr(workbench.store, "list_backtests", _list_backtests)
-    monkeypatch.setattr(workbench, "_KEY_COLS", ["zstock_ohlcv"])
+    monkeypatch.setattr(workbench.system_store, "table_stats", _table_stats)
+    monkeypatch.setattr(workbench.order_store, "count_all_orders", _order_count)
 
     async def _nightly():
         return {"exists": True, "status": "ok", "next_run": "2026-12-21 20:00:00", "last_run": "2026-12-21 20:00:00"}
@@ -358,8 +292,9 @@ def test_workbench_summary_paths(monkeypatch):
     monkeypatch.setattr(workbench, "get_market_bundle", _bundle)
     job = Job(id="j1", kind="backtest", status="running", message="run", created_at="2026-12-21T00:00:00")
     job2 = Job(id="j2", kind="x", status="ok", message="done", created_at="2026-12-20T00:00:00")
-    monkeypatch.setattr(workbench.job_store, "list", lambda limit=50: [job, job2, Job(id="j3", kind="y", status="queued", created_at="")])
-    out = asyncio.run(workbench.workbench_summary(db=db))
+    job3 = Job(id="j3", kind="y", status="queued", message="q", created_at="")
+    monkeypatch.setattr(workbench.job_store, "list", lambda limit=50: [job, job2, job3])
+    out = asyncio.run(workbench.workbench_summary())
     assert out["headline"] == "上证指数 3000.00 +0.50% · 行情 2026-12-20"
     assert out["ohlcv_latest"] == "2026-12-20"
     assert out["running_jobs"] == 2 and out["order_count"] == 0
@@ -377,23 +312,19 @@ def test_workbench_summary_paths(monkeypatch):
 
     monkeypatch.setattr(workbench, "_nightly_safe", _no_nightly)
     # 有 ohlcv 最新日
-    out2 = asyncio.run(workbench.workbench_summary(db=db))
+    out2 = asyncio.run(workbench.workbench_summary())
     assert out2["headline"] == "行情最新 2026-12-20 · 夜跑未注册"
     # 无行情日期但有夜跑
-    db["zstock_ohlcv"].find_one_result = None
-    db["zstock_ohlcv"].docs = []
+    state["ohlcv"] = None
     monkeypatch.setattr(workbench, "_nightly_safe", _nightly)
-    out3 = asyncio.run(workbench.workbench_summary(db=db))
+    out3 = asyncio.run(workbench.workbench_summary())
     assert out3["headline"] == "夜跑 ok · 行情日期未知"
     monkeypatch.setattr(workbench, "_nightly_safe", _no_nightly)
-    out4 = asyncio.run(workbench.workbench_summary(db=db))
+    out4 = asyncio.run(workbench.workbench_summary())
     assert out4["headline"] == "数据与任务状态待确认"
-    # market 只有 fallback（无 index price）且无 nightly，但有 market_latest（来自 factor_market）
-    monkeypatch.setattr(workbench, "_KEY_COLS", ["zstock_ohlcv", "zstock_factor_market"])
-    fm = db["zstock_factor_market"]
-    fm.find_one_result = {"trade_date": "2026-12-19"}
-    db["zstock_ohlcv"].find_one_result = None
-    out5 = asyncio.run(workbench.workbench_summary(db=db))
+    # ohlcv 为空，但 factor_market 有最新日（兜底）
+    state["factor_market"] = "2026-12-19"
+    out5 = asyncio.run(workbench.workbench_summary())
     assert out5["headline"] == "行情最新 2026-12-19 · 夜跑未注册"
 
 
@@ -551,10 +482,11 @@ def test_sources_meta_and_tests(monkeypatch, tmp_path):
 
 # ---------------- strategies ----------------
 def test_strategies_router_crud_and_backtest(monkeypatch, tmp_path):
-    store = strategies.store
-    db = _DB()
+    from contextlib import contextmanager
 
-    async def _ensure(db):
+    store = strategies.store
+
+    async def _ensure(*a, **kw):
         return None
 
     monkeypatch.setattr(store, "ensure_strategy_indexes", _ensure)
@@ -563,38 +495,41 @@ def test_strategies_router_crud_and_backtest(monkeypatch, tmp_path):
         "active_factors": {"layer": [{"field": "f"}]}, "backtest": {"start_date": "2024-01-01"},
     })
 
-    async def _list(db, **kw):
+    async def _list(*a, **kw):
         return [{"id": "s1"}]
 
-    async def _get(db, sid):
-        if sid == "missing":
+    async def _get(strategy_id="", **kw):
+        if strategy_id == "missing":
             return None
-        return {"id": sid, "name": "n", "params": {
+        return {"id": strategy_id, "name": "n", "params": {
             "backtest": {"start_date": "2024-01-02", "end_date": "2024-06-01",
                          "initial_capital": 0, "fee_rate": 0, "stamp_tax": 0, "rebalance_freq": 5},
         }}
 
     created = []
 
-    async def _create(db, **kw):
+    async def _create(**kw):
         created.append(kw)
         return {"id": "new", **kw}
 
-    async def _update(db, sid, **kw):
-        if sid == "missing":
+    async def _update(strategy_id="", **kw):
+        if strategy_id == "missing":
             return None
-        return {"id": sid, "name": kw.get("name")}
+        return {"id": strategy_id, "name": kw.get("name")}
 
-    async def _delete(db, sid):
-        return sid != "missing"
+    async def _delete(strategy_id=""):
+        return strategy_id != "missing"
 
-    bt_oid = str(ObjectId())
+    bt_oid = "bt-new-1"
 
-    async def _create_bt(db, **kw):
+    async def _create_bt(**kw):
         return {"id": bt_oid, **kw}
 
-    async def _finish_bt(db, bid, **kw):
+    async def _finish_bt(backtest_id="", **kw):
         return None
+
+    async def _attach_bt(backtest_id="", job_id=""):
+        return {"id": backtest_id, "job_id": job_id}
 
     monkeypatch.setattr(store, "count_active_factors",
                         lambda af: sum(len(v) for v in (af or {}).values() if isinstance(v, list)))
@@ -605,42 +540,42 @@ def test_strategies_router_crud_and_backtest(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "delete_strategy", _delete)
     monkeypatch.setattr(store, "create_backtest_record", _create_bt)
     monkeypatch.setattr(store, "finish_backtest_record", _finish_bt)
+    monkeypatch.setattr(store, "attach_backtest_job", _attach_bt)
 
     tpl = asyncio.run(strategies.default_template())
     assert tpl["strategy_name"] == "tpl" and tpl["active_factors"]
-    assert asyncio.run(strategies.list_strategies(db=db))["items"] == [{"id": "s1"}]
+    assert asyncio.run(strategies.list_strategies())["items"] == [{"id": "s1"}]
 
     # 至少一个因子
     with pytest.raises(HTTPException) as ei:
         asyncio.run(strategies.create_strategy(
-            strategies.StrategyCreate(name="x", active_factors={}), db=db))
+            strategies.StrategyCreate(name="x", active_factors={})))
     assert ei.value.status_code == 400
     doc = asyncio.run(strategies.create_strategy(
-        strategies.StrategyCreate(name=" x ", description="d", active_factors={"a": [1]}), db=db))
+        strategies.StrategyCreate(name=" x ", description="d", active_factors={"a": [1]})))
     assert doc["id"] == "new" and created[-1]["name"] == "x"
     # 未传 active_factors 走模板
-    assert asyncio.run(strategies.create_strategy(strategies.StrategyCreate(name="y"), db=db))["id"] == "new"
+    assert asyncio.run(strategies.create_strategy(strategies.StrategyCreate(name="y")))["id"] == "new"
 
-    assert asyncio.run(strategies.get_strategy("s1", db=db))["id"] == "s1"
+    assert asyncio.run(strategies.get_strategy("s1"))["id"] == "s1"
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(strategies.get_strategy("missing", db=db))
+        asyncio.run(strategies.get_strategy("missing"))
     assert ei.value.status_code == 404
 
     with pytest.raises(HTTPException):
-        asyncio.run(strategies.update_strategy("s1", strategies.StrategyUpdate(active_factors={}), db=db))
+        asyncio.run(strategies.update_strategy("s1", strategies.StrategyUpdate(active_factors={})))
     with pytest.raises(HTTPException):
-        asyncio.run(strategies.update_strategy("s1", strategies.StrategyUpdate(params={"active_factors": {}}), db=db))
-    assert asyncio.run(strategies.update_strategy("s1", strategies.StrategyUpdate(name="z"), db=db))["name"] == "z"
+        asyncio.run(strategies.update_strategy("s1", strategies.StrategyUpdate(params={"active_factors": {}})))
+    assert asyncio.run(strategies.update_strategy("s1", strategies.StrategyUpdate(name="z")))["name"] == "z"
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(strategies.update_strategy("missing", strategies.StrategyUpdate(name="z"), db=db))
+        asyncio.run(strategies.update_strategy("missing", strategies.StrategyUpdate(name="z")))
     assert ei.value.status_code == 404
-    assert asyncio.run(strategies.delete_strategy("s1", db=db)) == {"ok": True}
+    assert asyncio.run(strategies.delete_strategy("s1")) == {"ok": True}
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(strategies.delete_strategy("missing", db=db))
+        asyncio.run(strategies.delete_strategy("missing"))
     assert ei.value.status_code == 404
 
     # 日期区间校验
-    assert strategies._parse_backtest_range("2024-01-01", "2023-12-31") if False else True
     with pytest.raises(HTTPException) as ei:
         strategies._parse_backtest_range("bad", "2024-01-01")
     assert ei.value.status_code == 400
@@ -656,11 +591,11 @@ def test_strategies_router_crud_and_backtest(monkeypatch, tmp_path):
 
     # run_backtest：策略不存在
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(strategies.run_backtest("missing", strategies.BacktestRequest(), db=db))
+        asyncio.run(strategies.run_backtest("missing", strategies.BacktestRequest()))
     assert ei.value.status_code == 404
     # 非法 universe_mode
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(strategies.run_backtest("s1", strategies.BacktestRequest(universe_mode="bogus"), db=db))
+        asyncio.run(strategies.run_backtest("s1", strategies.BacktestRequest(universe_mode="bogus")))
     assert ei.value.status_code == 400
 
     # 正常提交：用假 job_store 捕获并执行 _run
@@ -684,12 +619,13 @@ def test_strategies_router_crud_and_backtest(monkeypatch, tmp_path):
     monkeypatch.setattr(strategies.job_store, "run", _fake_run)
     monkeypatch.setattr(strategies.job_store, "log", lambda jid, line: None)
 
-    from zstock.common.logging_setup import attach_file_log as real_attach
-    import zstock.common.logging_setup as ls
+    @contextmanager
+    def _fake_action_log(name, title, *, day=None):
+        yield tmp_path / f"{name}.log"
 
-    monkeypatch.setattr(ls, "attach_file_log", lambda name: tmp_path / f"{name}.log")
+    monkeypatch.setattr("web.backend.action_log.action_log", _fake_action_log)
 
-    # 构造假 Backtester 和 db_utils
+    # 构造假 Backtester
     class _Equity:
         def items(self):
             return [("2024-01-02", 100.0)]
@@ -708,144 +644,22 @@ def test_strategies_router_crud_and_backtest(monkeypatch, tmp_path):
             return _Res()
 
     import zstock.strategy_management.script.backtester as bt_mod
-    import zstock.common.utils.db_utils as db_mod
 
     orig_bt = bt_mod.Backtester
     bt_mod.Backtester = _BT
-    monkeypatch.setattr(db_mod, "get_database", lambda: db)
-    monkeypatch.setattr(db_mod, "db_manager", SimpleNamespace(mongo_db=db, init_mongodb=lambda: None))
-    async def _init():
-        return None
-    # db_module.db_manager.init_mongodb is called -> patch on object
-    import web.backend.routers.strategies as strat_mod
-    # 注入异步 init
-    class _Mgr:
-        mongo_db = db
-        async def init_mongodb(self):
-            return None
-    monkeypatch.setattr(db_mod, "db_manager", _Mgr())
     try:
         out = asyncio.run(strategies.run_backtest("s1", strategies.BacktestRequest(
-            start_date="2024-01-01", end_date="2024-01-10", use_precomputed=True), db=db))
+            start_date="2024-01-01", end_date="2024-01-10", use_precomputed=True)))
         assert out["job_id"] == "j1" and out["backtest_id"] == bt_oid
-        assert captured["error"] if "error" in captured else True
+        assert "error" not in captured
         assert captured["job"].result["metrics"]["total_return"] == 0.1
         # 失败路径
         captured["fail"] = True
         out2 = asyncio.run(strategies.run_backtest("s1", strategies.BacktestRequest(
-            start_date="2024-01-01", end_date="2024-01-10"), db=db))
-        assert isinstance(captured["error"], RuntimeError)
+            start_date="2024-01-01", end_date="2024-01-10")))
+        assert out2["job_id"] == "j1" and isinstance(captured["error"], RuntimeError)
     finally:
         bt_mod.Backtester = orig_bt
-
-
-# ---------------- mongo_browser ----------------
-def test_mongo_browser_clean_and_routes(monkeypatch):
-    now = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
-    oid = ObjectId()
-    val = mongo_browser._clean_value({
-        "_id": oid,
-        "dt": now,
-        "nan": float("nan"),
-        "inf": float("inf"),
-        "nested": [{"x": float("-inf"), "ok": 1}],
-        "num": 1.5,
-        "none": None,
-    })
-    assert val["_id"] == str(oid)
-    assert val["dt"] == now.isoformat()
-    assert val["nan"] is None and val["inf"] is None and val["nested"][0]["x"] is None
-    ser = mongo_browser._serialize({"_id": oid, "x": 1})
-    assert ser["id"] == str(oid) and ser["x"] == 1
-    # isoformat 异常对象
-    class _Bad:
-        def isoformat(self):
-            raise RuntimeError("bad")
-        def __str__(self):
-            return "BAD"
-    assert mongo_browser._clean_value(_Bad()) == "BAD"
-
-    # status: client None / ping 成功 / ping 失败
-    from zstock.common.utils import db_utils
-    db = _DB()
-    monkeypatch.setattr(db_utils.db_manager, "mongo_client", None, raising=False)
-    st = asyncio.run(mongo_browser.mongo_status(db=db))
-    assert st["ok"] is False and "未初始化" in st["message"]
-
-    class _Admin:
-        async def command(self, name):
-            return {"ok": 1}
-
-    class _Client:
-        admin = _Admin()
-
-    monkeypatch.setattr(db_utils.db_manager, "mongo_client", _Client(), raising=False)
-    st2 = asyncio.run(mongo_browser.mongo_status(db=db))
-    assert st2["ok"] is True and st2["message"] == "ping=ok"
-
-    class _ClientBad:
-        class _A:
-            async def command(self, name):
-                raise RuntimeError("ping fail")
-        admin = _A()
-
-    monkeypatch.setattr(db_utils.db_manager, "mongo_client", _ClientBad(), raising=False)
-    assert asyncio.run(mongo_browser.mongo_status(db=db))["message"] == "ping fail"
-
-    # collections
-    out = asyncio.run(mongo_browser.list_collections(db=db))
-    assert out["items"] == [{"name": "ok_col"}]
-
-    # meta
-    meta = asyncio.run(mongo_browser.collection_meta("ok_col", db=db))
-    assert meta["name"] == "ok_col"
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(mongo_browser.collection_meta("nope", db=db))
-    assert ei.value.status_code == 404
-    db["empty"] = _Col()
-    db["empty"].estimated = 0
-    db.collection_names.append("empty")
-    assert asyncio.run(mongo_browser.collection_meta("empty", db=db))["count"] == 0
-    db["err"] = _Col()
-    async def _raise():
-        raise RuntimeError("count fail")
-    db["err"].estimated_document_count = _raise
-    db.collection_names.append("err")
-    assert asyncio.run(mongo_browser.collection_meta("err", db=db))["count"] == 0
-
-    # query
-    db.collection_names = ["ok_col", "system.profile"]
-    docs = [{"_id": oid, "code": "000001", "trade_date": "2026-12-20", "x": float("nan")},
-            {"_id": ObjectId(), "code": "600000", "trade_date": "2026-12-19"}]
-    db["ok_col"].docs = docs
-    q = asyncio.run(mongo_browser.query_collection(
-        collection="ok_col", code="000001", start="2026-01-01", end="2026-12-31",
-        filter='{"code": "000001"}', page=1, page_size=10, db=db))
-    assert q["total_estimate"] == len(docs)
-    assert q["items"][0]["id"] == str(oid) and q["items"][0]["x"] is None
-    assert "code" in q["fields"] and q["page"] == 1
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(mongo_browser.query_collection(collection="nope", db=db))
-    assert ei.value.status_code == 404
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(mongo_browser.query_collection(collection="ok_col", filter="notjson", db=db))
-    assert ei.value.status_code == 400
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(mongo_browser.query_collection(collection="ok_col", filter="[1]", db=db))
-    assert ei.value.status_code == 400
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(mongo_browser.query_collection(
-            collection="ok_col", filter='{"$where": "this.x > 1"}', db=db))
-    assert ei.value.status_code == 400
-    # 无过滤走 estimated，异常时 total=0
-    db["ok_col"].estimated_raises = True
-    q2 = asyncio.run(mongo_browser.query_collection(collection="ok_col", filter=None, page=1, page_size=10, db=db))
-    assert q2["total_estimate"] == 0
-    # 深分页护栏：skip 超过上限直接 400，不把大偏移打到 Mongo
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(mongo_browser.query_collection(
-            collection="ok_col", filter=None, page=1002, page_size=10, db=db))
-    assert ei.value.status_code == 400 and "深分页上限" in ei.value.detail
 
 
 # ---------------- shadow router ----------------
@@ -857,53 +671,28 @@ def test_shadow_router_helpers_and_load(monkeypatch):
     assert shadow._label("", shadow._GRADE_LABEL) == "—"
     assert shadow._label("custom", {}) == "custom"
 
-    # 指数收盘加载：正常 / 类型异常回退 / 异常返回空
-    class _Cur:
-        def __init__(self, rows):
-            self.rows = rows
-        def __iter__(self):
-            return iter(self.rows)
+    # 指数收盘加载：正常 / 异常返回空
+    from test.store_fakes import FakeMarketStore
 
-    import zstock.data_management.shadow_store as ss
-    calls = {"find": 0}
-    class _Coll:
-        def __init__(self, rows, raise_first=False, raise_all=False):
-            self.rows = rows
-            self.raise_first = raise_first
-            self.raise_all = raise_all
-        def find(self, query, proj=None):
-            calls["find"] += 1
-            if self.raise_all:
-                raise RuntimeError("db down")
-            if self.raise_first and proj is not None:
-                raise TypeError("proj")
-            return _Cur(self.rows)
+    store = FakeMarketStore()
+    store.ohlcv.extend([
+        {"code": "399300", "period": "D", "trade_date": "2026-12-19", "close": 3000},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-20", "close": "abc"},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-21", "close": 3010},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-22", "close": 0},
+        {"code": "399300", "period": "D", "trade_date": "", "close": 1},
+    ])
+    store.install(monkeypatch)
+    dates, closes = shadow._load_index_closes()
+    assert dates == ["2026-12-19", "2026-12-21"] and closes == [3000.0, 3010.0]
 
-    class _SDB:
-        def __init__(self, coll):
-            self.c = coll
-        def __getitem__(self, name):
-            return self.c
+    from zstock.data_management.stores import market_store as market_repo
 
-    rows = [
-        {"trade_date": "2026-12-19", "close": 3000},
-        {"trade_date": "2026-12-20", "close": "abc"},
-        {"trade_date": "2026-12-21", "close": 3010},
-        {"trade_date": "2026-12-22", "close": 0},
-        {"trade_date": "", "close": 1},
-        "bad",
-    ]
-    orig = ss.get_sync_database
-    try:
-        ss.get_sync_database = lambda: _SDB(_Coll(rows))
-        dates, closes = shadow._load_index_closes()
-        assert dates == ["2026-12-19", "2026-12-21"] and closes == [3000.0, 3010.0]
-        ss.get_sync_database = lambda: _SDB(_Coll(rows, raise_first=True))
-        assert shadow._load_index_closes() == (["2026-12-19", "2026-12-21"], [3000.0, 3010.0])
-        ss.get_sync_database = lambda: _SDB(_Coll(rows, raise_all=True))
-        assert shadow._load_index_closes() == ([], [])
-    finally:
-        ss.get_sync_database = orig
+    def _break(*a, **k):
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(market_repo, "ohlcv_series_sync", _break)
+    assert shadow._load_index_closes() == ([], [])
 
     # vol path
     assert shadow._build_vol_path([], [], {}) is None

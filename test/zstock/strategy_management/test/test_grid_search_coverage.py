@@ -281,18 +281,16 @@ def test_quiet_clear_write_cache_reset(tmp_path, monkeypatch):
     assert cache.is_file()
     cache.unlink(missing_ok=True)
 
+    from zstock.data_management import query_service as qs_mod
+    from zstock.data_management.db import connection as db_conn
+
+    called = []
     monkeypatch.setattr(
-        "zstock.common.utils.db_utils.db_manager",
-        MagicMock(mongo_client=1, mongo_db=1),
+        qs_mod.DataQueryService, "reset_instance", classmethod(lambda cls: called.append("qs"))
     )
-    import zstock.common.utils.db_utils as db_mod
-
-    monkeypatch.setattr(db_mod, "mongo_client", object(), raising=False)
-    monkeypatch.setattr(db_mod, "mongo_db", object(), raising=False)
-    import zstock.data_management.query_service as qs_mod
-
-    monkeypatch.setattr(qs_mod, "_data_query_service", object(), raising=False)
+    monkeypatch.setattr(db_conn, "reset_pool_for_tests", lambda: called.append("pool"))
     gs._reset_worker_singletons()
+    assert called == ["qs", "pool"]
 
 
 @pytest.mark.asyncio

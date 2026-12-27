@@ -357,7 +357,7 @@ export default function OrdersPage() {
   // 的逻辑，只是轮询间隔、结果字段名（execution / session）和提示文案不同。
   // 2026-12-10 新增：之前这段逻辑各写一份，刷新页面后 execJob/sessionJob
   // 状态清空，之前点的任务结果就看不到了——job 本身在后端一直保留（内存 +
-  // Mongo 落库，GET /api/jobs 能查到），只是前端没有在挂载时去问一下。
+  // PostgreSQL 落库，GET /api/jobs 能查到），只是前端没有在挂载时去问一下。
   // 现在拆成 attachJob，挂载时和点击按钮时都调它，挂载时额外传
   // silentIfTerminal=true：job 如果已经是终态（ok/error），只恢复显示，
   // 不弹"下单完成"这种提示——那个提示应该只在用户点完等着看结果时弹一次，

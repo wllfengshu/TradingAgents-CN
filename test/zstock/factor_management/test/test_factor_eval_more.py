@@ -10,11 +10,12 @@ import pandas as pd
 import pytest
 
 from zstock.factor_management.script.factor_evaluation import FactorEvaluation
-from zstock.data_management.query_service import COL_FACTOR_DRAGON
 
 
 @pytest.mark.asyncio
-async def test_load_eval_bundles_and_prewarm(tmp_path, stock_ohlcv_by_code, factor_raw):
+async def test_load_eval_bundles_and_prewarm(tmp_path, stock_ohlcv_by_code, factor_raw, monkeypatch):
+    from zstock.data_management.stores import factor_store
+
     pipe = FactorEvaluation(
         start_date="2024-01-02",
         end_date="2024-01-16",
@@ -26,15 +27,22 @@ async def test_load_eval_bundles_and_prewarm(tmp_path, stock_ohlcv_by_code, fact
     )
     dragons = list(factor_raw.get("dragons") or [])[:30]
 
-    class DB:
-        async def query(self, *a, **k):
-            return dragons
+    state = {"docs": dragons}
 
-    class EmptyDB:
-        async def query(self, *a, **k):
-            return []
+    async def _factor_panel_rows(table, field, start_date, end_date, code_column="code"):
+        out = []
+        for d in state["docs"]:
+            day = str(d.get("trade_date", ""))[:10]
+            if not (str(start_date) <= day <= str(end_date)):
+                continue
+            if table != "factor_dragon" or d.get(field) is None or code_column not in d:
+                continue
+            out.append(d)
+        return out
 
-    pipe.db = DB()
+    monkeypatch.setattr(factor_store, "factor_panel_rows", _factor_panel_rows)
+
+    pipe.db = object()
 
     class QS:
         async def get_ohlcv_batch(self, codes, start, end, **kwargs):
@@ -52,12 +60,11 @@ async def test_load_eval_bundles_and_prewarm(tmp_path, stock_ohlcv_by_code, fact
     with pytest.raises(ValueError):
         await pipe.load_eval_bundle_stock("unknown", "f32_amount")
 
-    pipe.db = EmptyDB()
+    state["docs"] = []
     empty_f, empty_p = await pipe.load_eval_bundle_stock("dragon", "f32_amount")
     assert empty_f.empty and empty_p == {}
 
     # sector bundle：空因子
-    pipe.db = EmptyDB()
     sf, sp = await pipe.load_eval_bundle_sector("f21_rps_10d")
     assert sf.empty
 

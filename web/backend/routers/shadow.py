@@ -1,6 +1,6 @@
 """影子账户：夜跑算出的目标持仓快照（只读展示）。
 
-2026-12-19 起数据存 MongoDB（zstock_shadow_snapshots / zstock_shadow_receipts），
+数据存 PostgreSQL（shadow_snapshots / shadow_receipts 表），
 由 zstock.data_management.shadow_store 统一读写。夜跑在 T 日晚执行时：按库内最新
 行情日算策略，落库标签 trade_date 为 T 的下一工作日（见 live_target.write_shadow_snapshot
 与 payload.signal_trade_date）。盘前/早盘读「当天」标签快照。
@@ -77,23 +77,16 @@ def _load_index_closes() -> Tuple[List[str], List[float]]:
     2026-12-21 修复：影子账快照里的 market_grade / volatility_regime 是夜跑当时
     写入的，历史快照（尤其迁库前生成的）可能缺 volatility_regime 或仍是旧口径；
     页面直接展示会与「任务与夜跑」手动检测结果不一致。这里按检测脚本同一数据
-    源（zstock_ohlcv 399300 日线）和同一生产函数重算，检测结果与快照值一致时
+    源（ohlcv 表 399300 日线）和同一生产函数重算，检测结果与快照值一致时
     自然一致，字段缺失/过期时也不会退回「常态」。
     """
-    from zstock.data_management.shadow_store import get_sync_database
+    from zstock.data_management.stores import market_store
 
     try:
-        db = get_sync_database()
-        coll = db["zstock_ohlcv"]
-        query = {"code": _INDEX_CODE, "period": "D"}
-        try:
-            cursor = coll.find(query, {"_id": 0, "trade_date": 1, "close": 1})
-        except TypeError:
-            cursor = coll.find(query)
         rows = [
-            r for r in cursor
-            if isinstance(r, dict)
-            and str(r.get("trade_date") or "")
+            r
+            for r in market_store.ohlcv_series_sync(_INDEX_CODE, "D", ("trade_date", "close"))
+            if str(r.get("trade_date") or "")
             and r.get("close") not in (None, "")
         ]
     except Exception as exc:
@@ -190,7 +183,7 @@ def _compute_market_status(
 
 
 def _load_receipt(trade_date: str) -> Optional[Dict[str, Any]]:
-    """从 MongoDB 读某个快照交易日的调仓回执；不存在返回 None。"""
+    """读某个快照交易日的调仓回执（shadow_receipts 表）；不存在返回 None。"""
     from zstock.data_management import shadow_store
 
     payload = shadow_store.load_receipt(trade_date)
@@ -281,13 +274,13 @@ def _load_snapshot(
 
 
 def load_shadow_snapshots() -> Dict[str, Any]:
-    """从 MongoDB 读取全部影子账快照，按交易日倒序（最新在前）。"""
+    """读取全部影子账快照（shadow_snapshots 表），按交易日倒序（最新在前）。"""
     from zstock.data_management import shadow_store
 
     result: Dict[str, Any] = {"available": False, "latest": None, "history": [], "error": None}
     docs = shadow_store.list_snapshots()
     if not docs:
-        result["error"] = "影子账（MongoDB）里没有快照"
+        result["error"] = "影子账里没有快照"
         return result
     try:
         index_dates, index_closes = _load_index_closes()

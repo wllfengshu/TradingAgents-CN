@@ -4,7 +4,7 @@ stockdb 行情与资金流。
 本地库默认 127.0.0.1:7899，SDK 在 D:\\stockdb\\pybao（stock_sdk.py）。
 日线、分钟线走 rd.get_data，一次可传代码列表。
 资金流走本地 rd.get(\"资金流\", code, YYYYMMDD).do()（见 a.123128.xyz 文档「股票资金流向【本地批量】」）。
-本地净额单位是元，这里换算成万元，与现有因子 / Mongo 约定一致。
+本地净额单位是元，这里换算成万元，与现有因子落库约定一致。
 不要用远端 get_money_flow（会打到 8.138.x:12328）。
 
 数据更新不是查询接口。官方客户端是 D:\\stockdb\\数据更新.exe（GUI，v0.3.5）：
@@ -880,7 +880,7 @@ def _num_field(row: dict, *keys: str) -> float:
 
 
 def _local_flow_row(code: str, row: dict) -> dict:
-    """本地 rd.get(\"资金流\") 单条 → Mongo 约定字段（净额万元）。
+    """本地 rd.get(\"资金流\") 单条 → 落库字段约定（净额万元）。
 
     2026-12-11 发现并修复：本地 ``rd.get("资金流", code, day)`` 的真实返回
     里压根没有百分比/占比字段——实测过一次真实返回，只有
@@ -888,7 +888,7 @@ def _local_flow_row(code: str, row: dict) -> dict:
     retail_in/retail_out，没有 main_net_pct/net_pct_main 这类 key。之前这里
     用 ``_num_field(row, "main_net_pct", "net_pct_main")`` 去查一个不存在的
     key，``_num_field`` 永远落到默认值 0.0——main_net_pct/main_net_ratio/
-    xl_net_pct/xl_net_ratio 这四个字段在 Mongo 里从落库那一刻起就是假的 0，
+    xl_net_pct/xl_net_ratio 这四个字段从落库那一刻起就是假的 0，
     用户直接浏览 ``zstock_capital_flow`` 才注意到。
     这四个字段需要用 main_net/turnover 算占比，但 turnover（当日 OHLCV
     成交额）在这一层根本拿不到——它是 sync_capital_flow.py::_frames_to_df

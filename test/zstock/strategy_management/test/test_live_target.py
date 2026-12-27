@@ -2,7 +2,7 @@
 execute_full_pipeline，否则硬止损/移动止盈/换手缓冲这些规则永远不会在
 影子账里触发（见 live_target.py 的说明）。
 
-2026-12-19 迁库：快照存 MongoDB，测试用 shadow_store._db_override 注入内存 FakeDB。
+2026-12-27 起快照落 PostgreSQL：测试在仓储函数层注入内存 FakeShadowStore。
 """
 
 from __future__ import annotations
@@ -12,16 +12,14 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from test.shadow_store_fake import FakeShadowDB
+from test.shadow_store_fake import install_fake_shadow_store
 from zstock.data_management import shadow_store
 from zstock.strategy_management import live_target
 
 
 @pytest.fixture(autouse=True)
 def _isolated_shadow_db(monkeypatch):
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
-    return db
+    return install_fake_shadow_store(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

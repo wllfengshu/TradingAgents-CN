@@ -39,7 +39,7 @@ class SignalFunnelMixin:
 
     # ===================== 主流程（现场 / 预计算共用）=====================
     # 唯一编排：M1 灯色（组合层用）→ 宇宙过滤 → M2 → M3 → M4/M5。
-    # source 只决定 raw 从哪来（OHLCV 现场算 vs Mongo 预计算文档），打分/门禁/TopK 同一套。
+    # source 只决定 raw 从哪来（OHLCV 现场算 vs 库内预计算行），打分/门禁/TopK 同一套。
 
     async def _run_funnel(
         self,

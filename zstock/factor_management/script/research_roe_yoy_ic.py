@@ -80,7 +80,7 @@ def _compute_roe_yoy_by_code(pershare_docs: List[Dict]) -> pd.DataFrame:
                     "roe_yoy": roes[i] - roes[best_j],
                 }
             )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["code", "ann_date", "roe_yoy"])
 
 
 def _build_daily_panel(
@@ -106,12 +106,10 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
     start = f"{year}-01-01"
     end = f"{year}-12-31"
 
+    from zstock.data_management.stores import market_store
+
     logger.info("拉取全市场 roe 历史（截至 %s）", end)
-    pershare_docs = await db.query(
-        "zstock_fundamental_pershare",
-        {"ann_date": {"$lte": end}, "roe": {"$ne": None}},
-        projection={"_id": 0, "code": 1, "ann_date": 1, "roe": 1},
-    )
+    pershare_docs = await market_store.pershare_field_rows("roe", end)
     logger.info("共 %d 条 pershare 记录", len(pershare_docs))
 
     yoy_long = _compute_roe_yoy_by_code(pershare_docs)
@@ -122,11 +120,7 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
         logger.error("%s 年无 ΔROE 数据，跳过", year)
         return pd.Series(dtype=float)
 
-    stock_info = await db.query(
-        "zstock_stock_info",
-        {},
-        projection={"_id": 0, "code": 1, "is_st": 1, "is_mainboard": 1},
-    )
+    stock_info, _ = await db.get_all_stocks()
     valid_codes = {
         d["code"]
         for d in stock_info
@@ -139,17 +133,19 @@ async def _run_year(year: int, db, FactorEvaluation) -> pd.Series:
         logger.error("%s 年可用股票数过少（%d），跳过", year, len(codes))
         return pd.Series(dtype=float)
 
-    ohlcv_docs = await db.query(
-        "zstock_ohlcv",
+    # 交易日按本年度样本股票（过滤 ST/非主板后的 codes）实际有行情的日期取，
+    # 而不是全市场交易日历：样本内最后一段可能已经没有股票在交易，保留全市场
+    # 日历会把空截面日期带进 IC 序列。
+    price_map = await db.get_ohlcv_batch(codes, start, end, period="daily")
+    trade_dates = sorted(
         {
-            "code": {"$in": codes},
-            "trade_date": {"$gte": start, "$lte": end},
-            "period": "D",
-        },
-        projection={"_id": 0, "trade_date": 1},
+            str(t)[:10]
+            for df in (price_map or {}).values()
+            if df is not None and not df.empty and "trade_date" in df.columns
+            for t in df["trade_date"].tolist()
+        }
     )
-    trade_dates = sorted({d["trade_date"] for d in ohlcv_docs})
-    logger.info("%s 年共 %d 个交易日", year, len(trade_dates))
+    logger.info("%s 年共 %d 个交易日（样本股票有行情）", year, len(trade_dates))
     if len(trade_dates) < 30:
         logger.error("%s 年交易日过少，跳过", year)
         return pd.Series(dtype=float)

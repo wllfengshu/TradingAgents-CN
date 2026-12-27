@@ -62,10 +62,6 @@ async def test_async_main_init_fallback(tmp_path, monkeypatch):
     async def _fail_init():
         raise RuntimeError("init fail")
 
-    class DB:
-        async def init_mongodb(self):
-            return None
-
     async def _ok_close():
         return None
 
@@ -73,10 +69,21 @@ async def test_async_main_init_fallback(tmp_path, monkeypatch):
         "zstock.common.utils.db_utils.init_zstock_database",
         _fail_init,
     )
-    import zstock.common.utils.db_utils as db_mod
+    monkeypatch.setattr(
+        "zstock.common.utils.db_utils.close_zstock_database",
+        _ok_close,
+    )
+    # PG 初始化失败直接抛出（不再回退 Mongo）
+    with pytest.raises(RuntimeError, match="init fail"):
+        await ob.async_main(args)
 
-    monkeypatch.setattr(db_mod, "db_manager", DB())
-    monkeypatch.setattr(db_mod, "close_zstock_database", _ok_close)
+    async def _ok_init():
+        return None
+
+    monkeypatch.setattr(
+        "zstock.common.utils.db_utils.init_zstock_database",
+        _ok_init,
+    )
     monkeypatch.setattr(ob, "preflight_checks", AsyncMock(return_value={"ok": True, "issues": []}))
     monkeypatch.setattr(ob, "backup_strategy_params", lambda d: d / "bak.json")
     monkeypatch.setattr(

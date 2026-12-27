@@ -239,9 +239,9 @@ async def run_volatility_detection(
     init_db: bool = True,
 ) -> dict:
     if init_db:
-        from zstock.common.utils import db_utils as db_module
+        from zstock.data_management.db.connection import init_storage
 
-        await db_module.db_manager.init_mongodb()
+        await asyncio.to_thread(init_storage)
 
     if output_dir is None:
         output_dir = Path(__file__).resolve().parent / "output" / datetime.now().strftime("%Y%m%d_%H%M%S")

@@ -10,15 +10,13 @@ from pydantic import BaseModel
 
 from zstock.common.utils.common_utils import normalize_code, shanghai_now_iso, to_shanghai_iso
 
-from web.backend.deps import get_db
 from web.backend.job_store import Job, job_store
 from web.backend.stock_names import resolve_stock_names
+from zstock.data_management.stores import order_store
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
 
 logger = logging.getLogger(__name__)
-
-COL_ORDERS = "zstock_orders"
 
 # 早盘调仓单的 order_id 形如 YYYYMMDD-<code>-<B|S>（TWAP 子单再加 _B<n>）。
 _OID_DATE_RE = re.compile(r"^(\d{8})-")
@@ -42,7 +40,7 @@ def _order_stock_code(doc: Dict[str, Any]) -> str:
 
 
 def _shadow_weights(trade_date: str) -> Dict[str, float]:
-    """从 MongoDB 读影子账快照的 holdings 权重，供订单与影子账对照。"""
+    """读影子账快照的 holdings 权重，供订单与影子账对照。"""
     from zstock.data_management import shadow_store
 
     text = (trade_date or "").strip()[:10]
@@ -267,46 +265,6 @@ def aggregate_order(doc: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def order_date_clause(day: str) -> Dict[str, Any]:
-    """按上海自然日筛订单。
-
-    文档里日期不统一：有的是 trade_date，有的只写在 order_id 前缀，
-    created_at 现在是上海 ISO(+08:00)，[:10] 即上海自然日。改造前落库的
-    created_at 是 UTC ISO(+00:00)，保留一路 UTC 范围兼容历史数据。
-    """
-    text = (day or "").strip()[:10]
-    try:
-        start = datetime.strptime(text, "%Y-%m-%d")
-    except ValueError as e:
-        raise HTTPException(400, "日期需要 YYYY-MM-DD") from e
-    end = start + timedelta(days=1)
-    compact = text.replace("-", "")
-    try:
-        from zoneinfo import ZoneInfo
-
-        cn_tz = ZoneInfo("Asia/Shanghai")
-    except Exception:
-        cn_tz = timezone(timedelta(hours=8))
-    start_utc = start.replace(tzinfo=cn_tz).astimezone(timezone.utc)
-    end_utc = end.replace(tzinfo=cn_tz).astimezone(timezone.utc)
-    return {
-        "$or": [
-            {"trade_date": text},
-            {"order_id": {"$regex": f"^{compact}"}},
-            # 新口径：上海 ISO 的日期前缀范围（字符串同格式可字典序比较）
-            {"created_at": {"$gte": text, "$lt": end.strftime("%Y-%m-%d")}},
-            # 旧口径：历史 UTC ISO 文档
-            {"created_at": {"$gte": start_utc.isoformat(), "$lt": end_utc.isoformat()}},
-        ]
-    }
-
-
-def _and_query(query: Dict[str, Any], clause: Dict[str, Any]) -> Dict[str, Any]:
-    if not query:
-        return clause
-    return {"$and": [query, clause]}
-
-
 @router.get("")
 async def list_orders(
     code: Optional[str] = Query(None),
@@ -315,36 +273,24 @@ async def list_orders(
     trade_date: Optional[str] = Query(None, description="交易日 YYYY-MM-DD"),
     view: str = Query("aggregate", description="aggregate=订单页聚合视图 / raw=原始文档"),
     limit: int = Query(100, ge=1, le=500),
-    db=Depends(get_db),
 ):
-    query: Dict[str, Any] = {}
-    if code:
-        code6 = str(code).zfill(6)
-        query["$or"] = [
-            {"stock_code": code6},
-            {"code": code6},
-            {"broker_code": {"$regex": f"^{code6}"}},
-        ]
-    if status:
-        query["status"] = status
-    if env:
-        env_clause = [
-            {"env": env},
-            {"account_type": env},
-            {"mode": env},
-        ]
-        if "$or" in query:
-            query = {"$and": [{"$or": query["$or"]}, {"$or": env_clause}]}
-        else:
-            query["$or"] = env_clause
     if trade_date and trade_date.strip():
-        query = _and_query(query, order_date_clause(trade_date))
-    cursor = db[COL_ORDERS].find(query).sort([("_id", -1)]).limit(limit)
+        try:
+            datetime.strptime(trade_date.strip()[:10], "%Y-%m-%d")
+        except ValueError as e:
+            raise HTTPException(400, "日期需要 YYYY-MM-DD") from e
+    docs = await order_store.list_orders(
+        status=status or None,
+        code=str(code).zfill(6) if code else None,
+        env=env or None,
+        trade_date=trade_date if trade_date and trade_date.strip() else None,
+        limit=limit,
+    )
     items: List[Dict[str, Any]] = []
-    async for doc in cursor:
-        doc["id"] = str(doc.pop("_id"))
+    for doc in docs:
+        doc["id"] = str(doc.get("order_id") or "")
         items.append(aggregate_order(doc) if view == "aggregate" else doc)
-    name_map = await resolve_stock_names(db, [_order_stock_code(d) for d in items])
+    name_map = await resolve_stock_names(None, [_order_stock_code(d) for d in items])
     for doc in items:
         key = _order_stock_code(doc)
         if key:
@@ -353,12 +299,12 @@ async def list_orders(
 
 
 @router.get("/{order_id}/detail")
-async def order_detail(order_id: str, db=Depends(get_db)):
+async def order_detail(order_id: str):
     """订单的委托 / 成交 1:N 明细（展开行懒加载用；列表聚合视图已内嵌）。"""
-    doc = await db[COL_ORDERS].find_one({"order_id": order_id})
+    doc = await order_store.get_order(order_id)
     if not doc:
         raise HTTPException(404, "订单不存在")
-    doc["id"] = str(doc.pop("_id", ""))
+    doc["id"] = str(doc.get("order_id") or "")
     return aggregate_order(doc)
 
 
@@ -369,7 +315,7 @@ class ExecuteOrdersRequest(BaseModel):
 
 @router.post("/execute")
 async def execute_orders(body: ExecuteOrdersRequest):
-    """从 MongoDB 读当天影子账目标仓 → 真实下单（通过 QMT 桥，与 09:15 早盘一致）。
+    """读当天影子账目标仓 → 真实下单（通过 QMT 桥，与 09:15 早盘一致）。
     这里补上手动触发入口：异步起一个 job，调用方轮询 GET /api/jobs/{job_id} 看结果。
     """
     trade_date = body.trade_date or shanghai_now_iso()[:10]

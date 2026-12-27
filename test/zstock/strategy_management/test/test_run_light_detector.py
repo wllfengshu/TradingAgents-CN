@@ -210,11 +210,12 @@ async def test_run_light_detection_inits_db_and_uses_timestamp_dir(monkeypatch, 
     _patch_qs(monkeypatch, frame)
     called = {"init": 0}
 
-    class _DB:
-        async def init_mongodb(self):
-            called["init"] += 1
+    from zstock.data_management.db import connection as db_conn
 
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", _DB())
+    def _init_storage():
+        called["init"] += 1
+
+    monkeypatch.setattr(db_conn, "init_storage", _init_storage)
     monkeypatch.setattr(rld, "__file__", str(tmp_path / "script" / "run_light_detector.py"))
     payload = await rld.run_light_detection(
         "2024-06-01", "2024-06-10", init_db=True, plot=False

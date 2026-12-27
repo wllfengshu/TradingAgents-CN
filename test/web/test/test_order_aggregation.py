@@ -12,19 +12,17 @@ from web.backend.routers import orders as order_router
 
 @pytest.fixture(autouse=True)
 def _shadow_db(monkeypatch):
-    """2026-12-19 迁库：影子账权重从 MongoDB 读，注入内存 FakeDB。
+    """2026-12-27 迁库：影子账权重从 PostgreSQL 读，注入内存 FakeShadowStore。
 
     提供 2026-12-18 快照（511090 / 511260 各 0.5），供 _shadow_ref 关联测试用。
     """
-    from test.shadow_store_fake import FakeShadowDB
+    from test.shadow_store_fake import install_fake_shadow_store
     from zstock.data_management import shadow_store
 
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
+    db = install_fake_shadow_store(monkeypatch)
     shadow_store.save_snapshot(
         {"trade_date": "2026-12-18",
          "holdings": [{"code": "511090", "weight": 0.5}, {"code": "511260", "weight": 0.5}]},
-        db=db,
     )
     return db
 
@@ -168,7 +166,6 @@ def test_shadow_weights_reflects_db_upsert_immediately(_shadow_db):
     # 覆盖同日快照（upsert），下次读取必须拿到新权重
     shadow_store.save_snapshot(
         {"trade_date": "2026-12-18", "holdings": [{"code": "511090", "weight": 0.9}]},
-        db=_shadow_db,
     )
     assert order_router._shadow_weights("2026-12-18") == {"511090": 0.9}
 
@@ -308,31 +305,6 @@ def test_fill_details_dedup_and_aggregate_bad_numbers(monkeypatch):
     assert rebuilt["batch"] == "" and rebuilt["synthesized"] is True
 
 
-def test_order_date_clause_bad_date_and_zoneinfo_fallback(monkeypatch):
-    from fastapi import HTTPException
-
-    with pytest.raises(HTTPException) as ei:
-        order_router.order_date_clause("not-a-date")
-    assert ei.value.status_code == 400
-
-    import zoneinfo
-
-    def broken_zoneinfo(name):
-        raise RuntimeError("no tzdata")
-
-    monkeypatch.setattr(zoneinfo, "ZoneInfo", broken_zoneinfo)
-    clause = order_router.order_date_clause("2026-12-18")
-    assert clause["$or"][3]["created_at"]["$lt"].startswith("2026-12-18T16:00:00")
-
-
-def test_and_query_branches():
-    clause = {"trade_date": "2026-12-18"}
-    assert order_router._and_query({}, clause) == clause
-    assert order_router._and_query({"status": "filled"}, clause) == {
-        "$and": [{"status": "filled"}, clause]
-    }
-
-
 class _FakeCursor:
     def __init__(self, docs):
         self._docs = docs
@@ -375,35 +347,50 @@ class _FakeOrdersDB:
 
 @pytest.mark.asyncio
 async def test_list_orders_filters_and_raw_view(monkeypatch):
-    db = _FakeOrdersDB([
-        {"_id": 1, "order_id": "20261218-511090-B", "stock_code": "511090",
-         "status": "filled", "env": "sim", "trade_date": "2026-12-18"},
-        {"_id": 2, "order_id": "20261218-600000-S", "stock_code": "600000",
-         "status": "filled", "env": "real", "trade_date": "2026-12-18"},
-    ])
-    monkeypatch.setattr(order_router, "resolve_stock_names", lambda d, codes: _async_return({}))
+    captured = {}
 
-    async def _async_return(v):
-        return v
+    async def _fake_list(**kwargs):
+        captured.update(kwargs)
+        return [
+            {"order_id": "20261218-511090-B", "stock_code": "511090",
+             "status": "filled", "env": "sim", "trade_date": "2026-12-18"},
+            {"order_id": "20261218-600000-S", "stock_code": "600000",
+             "status": "filled", "env": "real", "trade_date": "2026-12-18"},
+        ]
+
+    async def _fake_names(db, codes):
+        return {}
+
+    monkeypatch.setattr(order_router.order_store, "list_orders", _fake_list)
+    monkeypatch.setattr(order_router, "resolve_stock_names", _fake_names)
 
     out = await order_router.list_orders(
         code="511090", status="filled", env="sim", trade_date="2026-12-18",
-        view="raw", limit=10, db=db,
+        view="raw", limit=10,
     )
     assert out["count"] == 2
-    assert out["items"][0]["id"] == "1"
+    assert out["items"][0]["id"] == "20261218-511090-B"
     assert out["items"][0]["stock_name"] == "511090"
-    assert "$and" in db.queries[0]
+    assert captured == {
+        "status": "filled", "code": "511090", "env": "sim",
+        "trade_date": "2026-12-18", "limit": 10,
+    }
 
 
 @pytest.mark.asyncio
 async def test_order_detail_found_and_missing(monkeypatch):
     monkeypatch.setattr(order_router, "_shadow_weights", lambda day: {"511090": 0.5})
-    db = _FakeOrdersDB([{"_id": 1, "order_id": "20261218-511090-B", "stock_code": "511090"}])
-    out = await order_router.order_detail("20261218-511090-B", db=db)
-    assert out["id"] == "1" and out["order_group_key"] == "2026-12-18|511090"
+
+    async def _get(oid):
+        if oid == "20261218-511090-B":
+            return {"order_id": oid, "stock_code": "511090"}
+        return None
+
+    monkeypatch.setattr(order_router.order_store, "get_order", _get)
+    out = await order_router.order_detail("20261218-511090-B")
+    assert out["id"] == "20261218-511090-B" and out["order_group_key"] == "2026-12-18|511090"
     with pytest.raises(HTTPException) as ei:
-        await order_router.order_detail("missing", db=db)
+        await order_router.order_detail("missing")
     assert ei.value.status_code == 404
 
 

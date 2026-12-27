@@ -1,6 +1,6 @@
 """09:15~14:59 盘中任务：每分钟一拍，早盘集合竞价报单 + 日内浮盈保护。
 
-原独立 9:15 早盘任务与 14:56 盘尾任务均已并入本任务；目标仓统一从 MongoDB 读影子账快照。
+原独立 9:15 早盘任务与 14:56 盘尾任务均已并入本任务；目标仓统一从 PostgreSQL 读影子账快照。
 
 每拍按时间分段执行（每天各自的守卫保证至多成功一次，error 时窗口内下一拍重试）：
 - 9:15~9:25 首拍：集合竞价宽价报单（卖报跌停、买报涨停，按开盘价成交；morning_auction.py
@@ -322,15 +322,12 @@ def reset_day_guards(day: Optional[str] = None) -> None:
 
 
 def count_generated_orders_today(day: Optional[str] = None) -> int:
-    """统计 zstock_orders 中属于指定自然日的订单数（与订单页同一日期口径）。"""
+    """统计 orders 表中属于指定自然日的订单数（与订单页同一日期口径）。"""
     day = str(day or _now().strftime("%Y-%m-%d"))[:10]
     _load_env()
-    from web.backend.routers.orders import order_date_clause
-    from zstock.data_management.shadow_store import get_sync_database
-    from zstock.order_management.orders import ORDER_COLLECTION_NAME
+    from zstock.data_management.stores import order_store
 
-    db = get_sync_database()
-    return int(db[ORDER_COLLECTION_NAME].count_documents(order_date_clause(day)))
+    return int(order_store.count_orders_on_day_sync(day))
 
 
 # 券商侧仍可能有效的委托状态（非终态）；终态放在 _base._CANCEL_SETTLED_STATUSES
@@ -430,7 +427,7 @@ def assert_no_active_broker_orders(day: str) -> None:
 def clear_today_generated_orders(day: Optional[str] = None) -> Dict[str, Any]:
     """清空当天本地已生成的订单记录、调仓回执与当日任务守卫。
 
-    只删本地库（zstock_orders / zstock_shadow_receipts）和守卫 JSON；
+    只删本地库（orders / shadow_receipts 表）和守卫 JSON；
     **不会向券商/QMT 撤单**：清空前通过 assert_no_active_broker_orders()
     校验券商侧无在途委托，否则拒绝清空，避免重建委托造成重复报单。
     """
@@ -441,33 +438,25 @@ def clear_today_generated_orders(day: Optional[str] = None) -> Dict[str, Any]:
         # 先加载 .env 再读券商（QMT 桥地址/令牌存放在 .env，与盘中 tick 路径同序）。
         _load_env()
         assert_no_active_broker_orders(day)
-        from web.backend.routers.orders import order_date_clause
-        from zstock.data_management.shadow_store import COL_RECEIPTS, get_sync_database
-        from zstock.order_management.orders import ORDER_COLLECTION_NAME
+        from zstock.data_management.stores import order_store
+        from zstock.data_management.stores import shadow_store as shadow_repo
 
-        db = get_sync_database()
-        order_res = db[ORDER_COLLECTION_NAME].delete_many(order_date_clause(day))
-        receipt_res = db[COL_RECEIPTS].delete_many({
-            "$or": [
-                {"_id": day},
-                {"snapshot_date": day},
-                {"execution_date": day},
-            ]
-        })
+        orders_removed = int(order_store.delete_orders_on_day_sync(day))
+        receipts_removed = int(shadow_repo.delete_receipts_sync(day))
         reset_day_guards(day)
         global _intraday_book, _intraday_book_day
         if _intraday_book_day == day:
             _intraday_book = None
             _intraday_book_day = ""
         logger.warning(
-            "已清空 %s 生成的订单：zstock_orders 删除 %d 笔，调仓回执删除 %d 条，已重置当日守卫",
-            day, int(order_res.deleted_count), int(receipt_res.deleted_count),
+            "已清空 %s 生成的订单：orders 删除 %d 笔，调仓回执删除 %d 条，已重置当日守卫",
+            day, orders_removed, receipts_removed,
         )
         return {
             "ok": True,
             "trade_date": day,
-            "orders_removed": int(order_res.deleted_count),
-            "receipts_removed": int(receipt_res.deleted_count),
+            "orders_removed": orders_removed,
+            "receipts_removed": receipts_removed,
             "guards_reset": True,
         }
     finally:
@@ -832,7 +821,7 @@ async def _run_async(*, now: Optional[datetime] = None,
             _begin_step("9:15 集合竞价报单（并入盘中首拍）")
         if skip_qmt_orders and run_auction:
             # 补跑历史日：照常读影子账 → 生成集合竞价调仓订单 → created 落库（带
-            # qmt_submitted=False/backfill 标记），但绝不向 QMT 桥报单。这样 MongoDB
+            # qmt_submitted=False/backfill 标记），但绝不向 QMT 桥报单。这样数据库
             # 里当天有订单数据，供订单列表 / 18:00 盘后对账 / 影子跟踪使用；真实委托
             # 一步都不做。dry-run 在 pipeline 的 persist 之后收口（见 _base 工厂）。
             logger.info("补跑模式：9:15 集合竞价只生成订单并落库（created），跳过 QMT 真实下单")

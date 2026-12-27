@@ -3,8 +3,16 @@
 
 不重新发明公式——直接复用生产代码 `SectorFactors.f41_sector_turnover_
 crowding`，只是自己按日截断好 market_sector_ohlcv 喂给它，保证和生产
-precompute_factors.py 算出来的值完全一致（已用 2023-01-03 这个真实值做过
-验证，见 verify_only 模式）。
+precompute_factors.py 算出来的值完全一致：
+- 回看窗口取 400 个日历日（与 precompute_factors._preload_range_data 的
+  max(lookback_days, 400) 一致，2026-12-14 起生产口径）；
+- 板块成分股先按生产同一套 `_is_stock_code` 过滤（剔除指数类代码），
+  否则会多算一个非股票成分的成交额，分位数会整体偏移。
+
+验证口径（--verify-only）：必须拿"当前生产口径（400 日窗口）算出来的库值"
+当基准。库里 2023-01-03 ~ 2026-12-11 的 f41 是 2026-12-14 修复前用约 82 个
+交易日窗口算的旧口径，和现在的公式含义不同，不能当 ground truth；默认取
+2026-12-14 之后的最新交易日比对。
 
 f41 本身只需要板块汇总后的 amount（成交额）序列，不需要个股资金流/龙虎榜/
 动量这些重计算，所以这里只拉 OHLCV，一次性聚合好全部板块的 amount 时间
@@ -12,8 +20,10 @@ f41 本身只需要板块汇总后的 amount（成交额）序列，不需要个
 循环，之前测过很慢）快得多。
 
 用法：
-  # 先验证：只对 2023-01-03 这一天算一次，和已存的真实值比对，不写库
+  # 先验证：对 2026-12-14 之后最新一个有库值的交易日算一次，和库值比对，不写库
   python -m zstock.factor_management.script.backfill_f41_crowding --verify-only
+  # 也可显式指定日期（只接受 2026-12-14 及以后，之前是旧窗口口径）
+  python -m zstock.factor_management.script.backfill_f41_crowding --verify-only --verify-date 2026-12-24
 
   # 验证通过后，正式补算并写入 2020-01-01~2022-12-31
   python -m zstock.factor_management.script.backfill_f41_crowding \
@@ -38,7 +48,21 @@ logger = logging.getLogger(__name__)
 
 # 和 precompute_factors.py 的 _preload_range_data 同一个理由：
 # f41 需要 252 日滚动分位数，历史不够就恒为 NaN。
+# 2026-12-14 起生产统一用 max(lookback_days, 400) 个日历日，这里保持一致。
 LOOKBACK_CALENDAR_DAYS = 400
+# 生产从这一天起改用 400 日窗口；此前的库值是旧 ~82 交易日窗口，不能用作验证基准。
+PRODUCTION_WINDOW_FIX_DATE = "2026-12-14"
+
+
+def _sector_stocks_filtered(sector_list) -> Dict[str, List[str]]:
+    """板块 -> 成分股（按生产同一套 _is_stock_code 过滤，剔除指数类代码）。"""
+    from zstock.factor_management.script.precompute_factors import _is_stock_code
+
+    return {
+        s["sector_code"]: [c for c in (s.get("stocks") or []) if c and _is_stock_code(c)]
+        for s in (sector_list or [])
+        if s.get("sector_code")
+    }
 
 
 async def _build_sector_amount_panel(
@@ -94,21 +118,24 @@ def _market_sector_ohlcv_asof(panel: pd.DataFrame, as_of: pd.Timestamp) -> Dict[
     return out
 
 
-async def verify_against_real_value(qs, db, target_date: str) -> bool:
+async def verify_against_real_value(qs, target_date: str) -> bool:
     """只对 target_date 这一天算一次 f41，和数据库里已经存的真实值比对。
 
-    2023-01-03 是 f41 字段第一次出现的日期，这一天的真实值是生产
-    precompute_factors.py 真正跑出来落库的，不是我自己造的——拿它当 ground
-    truth 验证这份独立实现和生产逻辑是否完全一致。
+    只能比对 2026-12-14 及以后的值：那是生产改成 400 日窗口后算出来的，
+    和本脚本的窗口口径一致；更早的库值是旧 ~82 交易日窗口的结果，统计
+    含义不同，必然对不上。
     """
+    if target_date < PRODUCTION_WINDOW_FIX_DATE:
+        logger.error(
+            "验证日 %s 早于 %s：那之前的 f41 是旧窗口（~82 交易日）口径，不能作为基准，"
+            "请用 --verify-date 指定 %s 及以后的交易日",
+            target_date, PRODUCTION_WINDOW_FIX_DATE, PRODUCTION_WINDOW_FIX_DATE,
+        )
+        return False
     from zstock.factor_management.factors_sector import SectorFactors
 
     sector_list, _ = await qs.get_sector_list()
-    sector_stocks = {
-        s["sector_code"]: [c for c in (s.get("stocks") or []) if c]
-        for s in (sector_list or [])
-        if s.get("sector_code")
-    }
+    sector_stocks = _sector_stocks_filtered(sector_list)
 
     window_start = (
         datetime.strptime(target_date, "%Y-%m-%d") - timedelta(days=LOOKBACK_CALENDAR_DAYS)
@@ -119,9 +146,9 @@ async def verify_against_real_value(qs, db, target_date: str) -> bool:
     market_sector_ohlcv = _market_sector_ohlcv_asof(panel, as_of)
     computed = SectorFactors.f41_sector_turnover_crowding(market_sector_ohlcv, window=252)
 
-    real_docs = await db["zstock_factor_sector"].find(
-        {"trade_date": target_date, "f41_sector_turnover_crowding": {"$exists": True}}
-    ).to_list(length=None)
+    from zstock.data_management.stores import factor_store
+
+    real_docs = await factor_store.factor_sector_rows(target_date)
     real_map = {d["sector_code"]: d["f41_sector_turnover_crowding"] for d in real_docs}
 
     common = set(computed) & set(real_map)
@@ -153,28 +180,21 @@ async def verify_against_real_value(qs, db, target_date: str) -> bool:
     return True
 
 
-async def backfill_range(qs, db, start: str, end: str) -> None:
+async def backfill_range(qs, start: str, end: str) -> None:
     from zstock.factor_management.factors_sector import SectorFactors
 
     sector_list, _ = await qs.get_sector_list()
-    sector_stocks = {
-        s["sector_code"]: [c for c in (s.get("stocks") or []) if c]
-        for s in (sector_list or [])
-        if s.get("sector_code")
-    }
+    sector_stocks = _sector_stocks_filtered(sector_list)
 
     window_start = (
         datetime.strptime(start, "%Y-%m-%d") - timedelta(days=LOOKBACK_CALENDAR_DAYS)
     ).strftime("%Y-%m-%d")
     panel = await _build_sector_amount_panel(qs, sector_stocks, window_start, end)
 
-    trade_dates = await db["zstock_factor_sector"].distinct(
-        "trade_date", {"trade_date": {"$gte": start, "$lte": end}}
-    )
-    trade_dates = sorted(trade_dates)
-    logger.info("共 %d 个交易日需要补算", len(trade_dates))
+    from zstock.data_management.stores import factor_store
 
-    from pymongo import UpdateOne
+    trade_dates = await factor_store.factor_trade_dates("factor_sector", start, end)
+    logger.info("共 %d 个交易日需要补算", len(trade_dates))
 
     total_updates = 0
     for idx, td in enumerate(trade_dates, start=1):
@@ -183,18 +203,9 @@ async def backfill_range(qs, db, start: str, end: str) -> None:
         computed = SectorFactors.f41_sector_turnover_crowding(market_sector_ohlcv, window=252)
         if not computed:
             continue
-        ops = [
-            UpdateOne(
-                {"trade_date": td, "sector_code": sc},
-                {"$set": {"f41_sector_turnover_crowding": (
-                    None if (v is None or (isinstance(v, float) and np.isnan(v))) else float(v)
-                )}},
-            )
-            for sc, v in computed.items()
-        ]
-        if ops:
-            result = await db["zstock_factor_sector"].bulk_write(ops, ordered=False)
-            total_updates += result.modified_count
+        total_updates += await factor_store.set_factor_sector_field(
+            td, "f41_sector_turnover_crowding", computed
+        )
         if idx % 20 == 0 or idx == len(trade_dates):
             logger.info("进度 %d/%d（%s），累计更新 %d 条", idx, len(trade_dates), td, total_updates)
 
@@ -204,24 +215,38 @@ async def backfill_range(qs, db, start: str, end: str) -> None:
 async def async_main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify-only", action="store_true")
-    parser.add_argument("--verify-date", default="2023-01-03")
+    parser.add_argument(
+        "--verify-date",
+        default="",
+        help="验证基准日；留空取 %s 之后最新一个有 factor_sector 的交易日" % PRODUCTION_WINDOW_FIX_DATE,
+    )
     parser.add_argument("--start", default="2020-01-01")
     parser.add_argument("--end", default="2022-12-31")
     args = parser.parse_args()
 
     setup_logging("backfill_f41_crowding", console_fmt="%(message)s")
 
-    from zstock.common.utils.db_utils import init_zstock_database, close_zstock_database, get_database
+    from zstock.common.utils.db_utils import init_zstock_database, close_zstock_database
     from zstock.data_management.query_service import get_data_query_service
 
     await init_zstock_database()
     try:
         qs = get_data_query_service()
-        db = get_database()
         if args.verify_only:
-            ok = await verify_against_real_value(qs, db, args.verify_date)
+            verify_date = args.verify_date
+            if not verify_date:
+                from zstock.data_management.stores import factor_store
+
+                dates = await factor_store.factor_trade_dates(
+                    "factor_sector", PRODUCTION_WINDOW_FIX_DATE, "2099-12-31"
+                )
+                if not dates:
+                    logger.error("找不到 %s 之后的 factor_sector 日期，无法验证", PRODUCTION_WINDOW_FIX_DATE)
+                    return 1
+                verify_date = dates[-1]
+            ok = await verify_against_real_value(qs, verify_date)
             return 0 if ok else 1
-        await backfill_range(qs, db, args.start, args.end)
+        await backfill_range(qs, args.start, args.end)
         return 0
     finally:
         await close_zstock_database()

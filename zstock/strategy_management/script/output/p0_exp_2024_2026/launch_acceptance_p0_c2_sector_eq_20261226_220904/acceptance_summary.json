@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.1716140687490515,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1319067295876145,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.5722708616285563,
+    "total_return_gross": 0.7622912749556354,
+    "annualized_return": 0.1716140687490515,
+    "annualized_vol": 0.14723296383809925,
+    "sharpe": 1.1493374308590587,
+    "sortino": 1.583544655421514,
+    "calmar": 1.3010258785550646,
+    "max_drawdown": -0.1319067295876145,
+    "max_drawdown_duration": 173.0,
+    "downside_vol": 0.10686175209274536,
+    "win_rate": 0.5513888888888889,
+    "profit_loss_ratio": 1.0144448533367854,
+    "best_day": 0.06481940349770832,
+    "worst_day": -0.046549617588373726,
+    "avg_turnover": 0.1079412326131429,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.11407347839720319
+  },
+  "generated_at": "2026-12-26T22:53:44",
+  "experiment": "p0_c2_sector_eq",
+  "experiment_note": "板块层 5 因子完全等权 0.2×5",
+  "baseline_version": "1.38.7"
+}

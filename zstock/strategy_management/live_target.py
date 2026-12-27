@@ -48,7 +48,7 @@ def _load_previous_shadow_positions(day: str) -> Optional[pd.DataFrame]:
     影子账天天从零算一遍，这些风控规则从没在影子账里被真正跑过，这份影子账
     也就没法用来观察"按这套风控跑会是什么样"。
 
-    2026-12-19 起快照存 MongoDB，严格取 trade_date < day 的最近一份。
+    2026-12-19 起快照存 PostgreSQL，严格取 trade_date < day 的最近一份。
     """
     from zstock.data_management import shadow_store
 
@@ -119,5 +119,5 @@ async def write_shadow_snapshot(
     }
     if not shadow_store.save_snapshot(payload):
         raise RuntimeError(f"影子账快照 {label_day} 写库失败")
-    logger.info("影子账快照已覆盖写入 MongoDB: trade_date=%s", label_day)
+    logger.info("影子账快照已覆盖写入 PostgreSQL: trade_date=%s", label_day)
     return payload

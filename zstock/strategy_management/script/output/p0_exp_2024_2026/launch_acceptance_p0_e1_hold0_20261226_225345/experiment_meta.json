@@ -1,0 +1,10 @@
+{
+  "experiment": "p0_e1_hold0",
+  "note": "行业ETF最短持有天数 2 -> 0（不设下限，可次日就走）",
+  "baseline_version": "1.38.7",
+  "override": {
+    "book_regime": {
+      "industry_min_hold_days": 0
+    }
+  }
+}

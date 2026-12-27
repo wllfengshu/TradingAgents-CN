@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23165219129918269,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.10119169934460104,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8135827756627041,
+    "total_return_gross": 1.0327135665736007,
+    "annualized_return": 0.23165219129918269,
+    "annualized_vol": 0.14423067274376328,
+    "sharpe": 1.5167846743375741,
+    "sortino": 2.1665278400967343,
+    "calmar": 2.2892410424921104,
+    "max_drawdown": -0.10119169934460104,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.10097579635873519,
+    "win_rate": 0.5611111111111111,
+    "profit_loss_ratio": 1.0516979034495813,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04363122189434032,
+    "avg_turnover": 0.10678864122565754,
+    "max_turnover": 0.6131011264757181,
+    "total_cost": 0.11404653995981096
+  },
+  "generated_at": "2026-12-26T22:53:15",
+  "experiment": "p0_b1_dragon_eq",
+  "experiment_note": "龙头层因子权重 0.5556/0.4444（删 f42 后 0.25:0.20 归一化结果）-> 0.5/0.5 等权",
+  "baseline_version": "1.38.7"
+}

@@ -72,8 +72,9 @@ def test_market_factors_config(strategy_params):
     assert mf["trend_band"] == pytest.approx(
         float(strategy_params["market_factors"]["trend_band"])
     )
+    # trend_release 已从 strategy_params.json 移除（三色灯不再用该字段），配置派生缺省回落 0.0
     assert mf["trend_release"] == pytest.approx(
-        float(strategy_params["market_factors"]["trend_release"])
+        float(strategy_params["market_factors"].get("trend_release", 0.0))
     )
     cached = sc.get_market_factors_config()
     assert cached is mf

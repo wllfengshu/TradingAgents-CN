@@ -1,7 +1,7 @@
 """
-逐表审计 MongoDB：文档量、自然键重复、日期覆盖缺口。
+逐表审计 PostgreSQL：行数、自然键重复、日期覆盖缺口。
 
-大表（>50万）只做：估计文档数、日期范围、交易日覆盖、窗口内重复、抽样代码缺口。
+大表（>=50万行）只做：行数估计、日期范围、交易日覆盖、窗口内重复、抽样代码缺口。
 小表做全量重复 + 完整日历检查。
 
 用法：
@@ -25,33 +25,38 @@ if str(PROJECT_ROOT) not in sys.path:
 
 LARGE_N = 500_000
 
-# 自然键；含 period 的表一并写入
+# 各表自然键（迁移后的 PG 表名）；未列出的表用主键列兜底
 KNOWN_KEYS: Dict[str, List[str]] = {
-    "zstock_stock_info": ["code"],
-    "mainboard_stocks": ["code"],
-    "stock_basic_info": ["code", "source"],
-    "zstock_ohlcv": ["code", "trade_date", "period"],
-    "stock_daily_quotes": ["symbol", "trade_date", "data_source", "period"],
-    "zstock_capital_flow": ["code", "trade_date", "period"],
-    "capital_flow": ["code", "trade_date"],
-    "market_data": ["code", "trade_date"],
-    "market_quotes": ["code", "trade_date"],
-    "zstock_factor_market": ["trade_date"],
-    "zstock_factor_sector": ["sector_code", "trade_date"],
-    # 同一只股票同一天可能同属多个板块各自的龙头候选（query_service.py 的
-    # ensure_indexes 里就是这么设计的，故意不建唯一索引），自然键必须带
-    # sector_code；少了它会把"合法的多板块同日多条"误判成重复。
-    "zstock_factor_dragon": ["code", "trade_date", "sector_code"],
-    "zstock_factor_force": ["code", "trade_date"],
-    "zstock_fundamental_holder": ["code", "ann_date", "end_date", "shareholder"],
-    "zstock_fundamental_pershare": ["code", "ann_date"],
-    "zstock_sector": ["sector_code", "source"],
-    "sector_stocks": ["sector_code", "code", "trade_date"],
-    "trade_status": ["code", "trade_date"],
-    "stock_financial_data": ["code", "report_period", "report_type", "data_source"],
-    "stock_news": ["symbol", "url"],
-    "zstock_orders": ["order_id"],
-    "ai_trading_orders": ["order_id"],
+    "stock_info": ["code"],
+    "ohlcv": ["code", "trade_date", "period"],
+    "capital_flow": ["code", "trade_date", "period"],
+    "lhb": ["code", "trade_date"],
+    "sector": ["sector_code", "source"],
+    "sector_members": ["sector_code", "source", "code"],
+    "factor_market": ["trade_date", "index_code"],
+    "factor_sector": ["sector_code", "trade_date"],
+    # 同一只股票同一天可能同属多个板块各自的龙头候选（故意不建唯一约束），
+    # 自然键必须带 sector_code；少了它会把"合法的多板块同日多条"误判成重复。
+    "factor_dragon": ["code", "trade_date", "sector_code"],
+    "factor_force": ["code", "trade_date"],
+    "fundamental_holder": ["code", "ann_date", "end_date", "shareholder"],
+    "fundamental_pershare": ["code", "ann_date"],
+    "orders": ["order_id"],
+    "strategies": ["id"],
+    "backtests": ["id"],
+    "jobs": ["id"],
+    "shadow_snapshots": ["trade_date"],
+    "shadow_receipts": ["snapshot_date"],
+    "daily_reconciliation": ["trade_date"],
+    "factor_evals": ["id"],
+}
+
+# 逐代码缺口探测仅覆盖策略主表：表 → 代码列
+_GAP_TABLES: Dict[str, str] = {
+    "ohlcv": "code",
+    "capital_flow": "code",
+    "factor_dragon": "code",
+    "factor_force": "code",
 }
 
 
@@ -69,98 +74,120 @@ def _as_ymd(v: Any) -> Optional[str]:
     return s[:10]
 
 
-def _infer_key(doc: Optional[dict], name: str) -> List[str]:
-    if name in KNOWN_KEYS:
-        return list(KNOWN_KEYS[name])
-    if not doc:
-        return []
-    keys: List[str] = []
-    for cand in ("order_id", "task_id", "analysis_id", "job_id", "code", "symbol", "sector_code", "id"):
-        if cand in doc:
-            keys.append(cand)
-            break
-    for cand in ("trade_date", "ann_date", "report_period", "date"):
-        if cand in doc and cand not in keys:
-            keys.append(cand)
-            break
-    if "period" in doc and "period" not in keys and any(k in keys for k in ("code", "symbol")):
-        keys.append("period")
-    if "data_source" in doc and "data_source" not in keys and "trade_date" in keys:
-        keys.append("data_source")
-    if "source" in doc and name.startswith("stock_basic"):
-        if "source" not in keys:
-            keys.append("source")
-    return keys
+def _q(sql: str, params: Sequence[Any] = (), *, timeout_ms: int = 60_000) -> List[Dict[str, Any]]:
+    """带语句超时的只读查询：返回 dict 列表。
+
+    审计可能扫大表（OHLCV 千万行），用语句超时兜底：超时只让单条查询失败被上层
+    记进 report，不会把连接一直占着。表名/列名只取自 information_schema 或本文件
+    常量，不接收外部未校验输入。
+    """
+    from psycopg.rows import dict_row
+
+    from zstock.data_management.db.connection import connection
+
+    with connection() as conn:
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(timeout_ms)),))
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params or None)
+            return list(cur.fetchall()) if cur.description else []
 
 
-async def _load_trade_days(db, start: str, end: str) -> List[str]:
-    # 用日频市场因子作交易日历（与回测窗口一致）
-    if "zstock_factor_market" in await db.list_collection_names():
-        dates = await db["zstock_factor_market"].distinct(
-            "trade_date", {"trade_date": {"$gte": start, "$lte": end}}
-        )
-        out = sorted({d for d in (_as_ymd(x) for x in dates) if d})
-        if out:
-            return out
-    if "zstock_ohlcv" in await db.list_collection_names():
-        dates = await db["zstock_ohlcv"].distinct(
-            "trade_date", {"code": "000001", "trade_date": {"$gte": start, "$lte": end}}
-        )
-        out = sorted({d for d in (_as_ymd(x) for x in dates) if d})
-        if out:
-            return out
-    return []
+def _columns(table: str) -> Dict[str, str]:
+    """表名 → {列名: 类型}（information_schema，顺带校验表存在）。"""
+    rows = _q(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = %s ORDER BY ordinal_position",
+        (table,),
+    )
+    return {r["column_name"]: r["data_type"] for r in rows}
 
 
-async def _date_minmax(col, date_field: str) -> Dict[str, Any]:
-    """优先走排序+limit（可吃 trade_date 索引），避免全表 $group。"""
-    proj = {date_field: 1, "_id": 0}
-    mn = await col.find_one({date_field: {"$exists": True, "$nin": [None, ""]}}, sort=[(date_field, 1)], projection=proj)
-    mx = await col.find_one({date_field: {"$exists": True, "$nin": [None, ""]}}, sort=[(date_field, -1)], projection=proj)
-    if not mn and not mx:
+def _primary_key(table: str) -> List[str]:
+    rows = _q(
+        "SELECT a.attname AS col FROM pg_index i "
+        "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+        "WHERE i.indrelid = to_regclass(%s) AND i.indisprimary "
+        "ORDER BY array_position(i.indkey, a.attnum)",
+        (table,),
+    )
+    return [r["col"] for r in rows]
+
+
+def _unique_indexes(table: str) -> Dict[str, List[str]]:
+    """表上所有唯一索引 → {索引名: [列名...]}。"""
+    rows = _q(
+        "SELECT i.relname AS index_name, a.attname AS col, k.ord "
+        "FROM pg_index x "
+        "JOIN pg_class i ON i.oid = x.indexrelid "
+        "JOIN LATERAL unnest(x.indkey) WITH ORDINALITY AS k(attnum, ord) ON true "
+        "JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = k.attnum "
+        "WHERE x.indrelid = to_regclass(%s) AND x.indisunique "
+        "ORDER BY i.relname, k.ord",
+        (table,),
+    )
+    out: Dict[str, List[str]] = {}
+    for r in rows:
+        out.setdefault(r["index_name"], []).append(r["col"])
+    return out
+
+
+def _load_trade_days(start: str, end: str) -> List[str]:
+    """交易日历：优先 factor_market.trade_date，缺失时退回 000001 日线。"""
+    rows = _q(
+        "SELECT DISTINCT trade_date FROM factor_market "
+        "WHERE trade_date >= %s::date AND trade_date <= %s::date ORDER BY 1",
+        (start, end),
+    )
+    out = sorted({d for d in (_as_ymd(r["trade_date"]) for r in rows) if d})
+    if out:
+        return out
+    rows = _q(
+        "SELECT DISTINCT trade_date FROM ohlcv "
+        "WHERE code = '000001' AND period = 'D' "
+        "AND trade_date >= %s::date AND trade_date < (%s::date + 1) ORDER BY 1",
+        (start, end),
+    )
+    return sorted({d for d in (_as_ymd(r["trade_date"]) for r in rows) if d})
+
+
+def _date_minmax(table: str, date_field: str) -> Dict[str, Any]:
+    rows = _q(
+        f"SELECT min({date_field}) AS mn, max({date_field}) AS mx FROM {table} "
+        f"WHERE {date_field} IS NOT NULL",
+        timeout_ms=120_000,
+    )
+    if not rows:
         return {}
-    return {
-        "date_min": _as_ymd((mn or {}).get(date_field)),
-        "date_max": _as_ymd((mx or {}).get(date_field)),
-    }
+    mn = _as_ymd(rows[0].get("mn"))
+    mx = _as_ymd(rows[0].get("mx"))
+    if mn is None and mx is None:
+        return {}
+    return {"date_min": mn, "date_max": mx}
 
 
-def _unique_index_covers(indexes: Dict[str, Any], key_fields: Sequence[str]) -> Optional[str]:
-    """若存在覆盖 key_fields 的唯一索引，返回索引名。"""
+def _unique_index_covers(indexes: Dict[str, List[str]], key_fields: Sequence[str]) -> Optional[str]:
+    """若存在覆盖 key_fields 的唯一索引/主键，返回索引名（允许多一列如 symbol）。"""
     want = list(key_fields)
     if not want:
         return None
-    for name, meta in (indexes or {}).items():
-        if not meta.get("unique"):
-            continue
-        keys = [k for k, _ in (meta.get("key") or [])]
-        if keys == want or set(want).issubset(set(keys)):
-            # 唯一索引字段集合包含自然键即可（允许多一列如 symbol）
-            if all(f in keys for f in want):
-                return name
+    for name, cols in (indexes or {}).items():
+        if all(f in cols for f in want):
+            return name
     return None
 
 
-async def _distinct_dates_in_window(col, date_field: str, start: str, end: str) -> List[str]:
-    # 兼容 20260701 与 2026-07-01：两边都查再归一
-    starts = [start, start.replace("-", "")]
-    ends = [end, end.replace("-", "")]
-    have: set = set()
-    for s, e in zip(starts, ends):
-        pipe = [
-            {"$match": {date_field: {"$gte": s, "$lte": e}}},
-            {"$group": {"_id": f"${date_field}"}},
-        ]
-        rows = await col.aggregate(pipe, allowDiskUse=True).to_list(None)
-        for r in rows:
-            y = _as_ymd(r.get("_id"))
-            if y:
-                have.add(y)
-    return sorted(have)
+def _distinct_dates_in_window(table: str, date_field: str, start: str, end: str) -> List[str]:
+    rows = _q(
+        f"SELECT DISTINCT {date_field}::date AS d FROM {table} "
+        f"WHERE {date_field} >= %s::date AND {date_field} < (%s::date + 1) ORDER BY 1",
+        (start, end),
+        timeout_ms=180_000,
+    )
+    return sorted({d for d in (_as_ymd(r.get("d")) for r in rows) if d})
 
 
-async def _dup_in_window(
-    col,
+def _dup_in_window(
+    table: str,
     key_fields: Sequence[str],
     date_field: Optional[str],
     start: str,
@@ -169,121 +196,63 @@ async def _dup_in_window(
     large: bool,
     sample_limit: int = 15,
 ) -> Dict[str, Any]:
+    """按自然键分组找重复；有日期字段的大表只扫近 180 日历日窗口。"""
     if not key_fields:
         return {"checked": False, "reason": "no_key"}
-    match: Dict[str, Any] = {}
-    if date_field:
-        # 大表只扫窗口；兼容无横杠日期
-        match = {
-            "$or": [
-                {date_field: {"$gte": start, "$lte": end}},
-                {date_field: {"$gte": start.replace("-", ""), "$lte": end.replace("-", "")}},
-            ]
+    if large and not date_field:
+        # 没有日期字段可以窗口化时无法把扫描缩到可控大小，直接跳过而不是对千万
+        # 行表做全表 group（也把"跳过"和"查过没发现重复"区分开）。
+        return {
+            "checked": False,
+            "reason": "large_without_date_field_skip_full_scan",
+            "key": list(key_fields),
         }
-    group_id = {f: f"${f}" for f in key_fields}
+    keys_sql = ", ".join(key_fields)
+    where_sql = ""
+    params: List[Any] = []
+    scope = "full"
+    note = None
+    if date_field and large:
+        end_d = datetime.strptime(end[:10], "%Y-%m-%d")
+        tail_start = max(start[:10], (end_d - timedelta(days=180)).strftime("%Y-%m-%d"))
+        where_sql = f"WHERE {date_field} >= %s::date AND {date_field} < (%s::date + 1)"
+        params = [tail_start, end[:10]]
+        scope = "window_tail_180d"
+        note = "大表仅检查近180日历日窗口内重复"
     try:
         t0 = time.time()
-        if large and not date_field:
-            # 之前这里会直接落到下面"小表全表 $group"分支，对着大表（可能
-            # 千万级文档）跑一次不带任何窗口限制的 $group——这个函数存在的
-            # 理由就是避免这种扫描。没有日期字段可以窗口化时，没有安全的
-            # 办法把扫描范围缩小到可控大小（抽样后 $group 也无法保证两条
-            # 重复文档同时落进采样，结果不可信），所以直接跳过，不是把
-            # "跳过"伪装成"查过了没发现重复"。
-            return {
-                "checked": False,
-                "reason": "large_without_date_field_skip_full_scan",
-                "key": list(key_fields),
-            }
-        if large and date_field:
-            # 大表无唯一索引：只扫窗口末 120 个日历日，避免千万级全窗 group
-            from datetime import datetime as _dt, timedelta as _td
-
-            end_d = _dt.strptime(end, "%Y-%m-%d")
-            tail_start = (end_d - _td(days=180)).strftime("%Y-%m-%d")
-            if tail_start < start:
-                tail_start = start
-            match_tail = {
-                "$or": [
-                    {date_field: {"$gte": tail_start, "$lte": end}},
-                    {
-                        date_field: {
-                            "$gte": tail_start.replace("-", ""),
-                            "$lte": end.replace("-", ""),
-                        }
-                    },
-                ]
-            }
-            pipe = [
-                {"$match": match_tail},
-                {"$group": {"_id": group_id, "n": {"$sum": 1}}},
-                {"$match": {"n": {"$gt": 1}}},
-                {
-                    "$facet": {
-                        "stats": [
-                            {
-                                "$group": {
-                                    "_id": None,
-                                    "dup_groups": {"$sum": 1},
-                                    "extra_docs": {"$sum": {"$subtract": ["$n", 1]}},
-                                }
-                            }
-                        ],
-                        "samples": [{"$sort": {"n": -1}}, {"$limit": sample_limit}],
-                    }
-                },
-            ]
-            rows = await asyncio.wait_for(
-                col.aggregate(pipe, allowDiskUse=True).to_list(1),
-                timeout=300.0,
-            )
-            facet = rows[0] if rows else {}
-            stats = (facet.get("stats") or [{}])[0]
-            samples = facet.get("samples") or []
-            return {
-                "checked": True,
-                "scope": "window_tail_180d",
-                "window": {"start": tail_start, "end": end},
-                "key": list(key_fields),
-                "dup_groups": int(stats.get("dup_groups") or 0),
-                "extra_docs": int(stats.get("extra_docs") or 0),
-                "samples": [{"key": s.get("_id"), "n": s.get("n")} for s in samples[:10]],
-                "elapsed_sec": round(time.time() - t0, 1),
-                "note": "大表仅检查近180日历日窗口内重复",
-            }
-        # 小表：全表
-        pipe = [
-            {"$group": {"_id": group_id, "n": {"$sum": 1}}},
-            {"$match": {"n": {"$gt": 1}}},
-            {
-                "$facet": {
-                    "stats": [
-                        {
-                            "$group": {
-                                "_id": None,
-                                "dup_groups": {"$sum": 1},
-                                "extra_docs": {"$sum": {"$subtract": ["$n", 1]}},
-                            }
-                        }
-                    ],
-                    "samples": [{"$sort": {"n": -1}}, {"$limit": sample_limit}],
-                }
-            },
-        ]
-        rows = await col.aggregate(pipe, allowDiskUse=True).to_list(1)
-        facet = rows[0] if rows else {}
-        stats = (facet.get("stats") or [{}])[0]
-        samples = facet.get("samples") or []
-        return {
+        stats_rows = _q(
+            f"SELECT count(*) AS dup_groups, COALESCE(sum(n - 1), 0) AS extra_rows FROM ("
+            f"SELECT {keys_sql}, count(*) AS n FROM {table} {where_sql} "
+            f"GROUP BY {keys_sql} HAVING count(*) > 1) s",
+            params,
+            timeout_ms=300_000,
+        )
+        stats = stats_rows[0] if stats_rows else {}
+        sample_rows = _q(
+            f"SELECT {keys_sql}, count(*) AS n FROM {table} {where_sql} "
+            f"GROUP BY {keys_sql} HAVING count(*) > 1 ORDER BY n DESC LIMIT %s",
+            [*params, int(sample_limit)],
+            timeout_ms=300_000,
+        )
+        out: Dict[str, Any] = {
             "checked": True,
-            "scope": "full",
+            "scope": scope,
             "key": list(key_fields),
             "dup_groups": int(stats.get("dup_groups") or 0),
-            "extra_docs": int(stats.get("extra_docs") or 0),
-            "samples": [{"key": s.get("_id"), "n": s.get("n")} for s in samples[:10]],
+            "extra_docs": int(stats.get("extra_rows") or 0),
+            "samples": [
+                {"key": {k: r.get(k) for k in key_fields}, "n": int(r.get("n") or 0)}
+                for r in sample_rows[:10]
+            ],
             "elapsed_sec": round(time.time() - t0, 1),
         }
-    except Exception as e:
+        if scope == "window_tail_180d":
+            out["window"] = {"start": params[0], "end": params[1]}
+        if note:
+            out["note"] = note
+        return out
+    except Exception as e:  # noqa: BLE001
         return {
             "checked": False,
             "reason": f"{type(e).__name__}: {e}",
@@ -291,8 +260,8 @@ async def _dup_in_window(
         }
 
 
-async def _code_gaps(
-    col,
+def _code_gaps(
+    table: str,
     code_field: str,
     date_field: str,
     codes: Sequence[str],
@@ -300,49 +269,36 @@ async def _code_gaps(
     start: str,
     end: str,
 ) -> Dict[str, Any]:
+    """抽样代码在窗口内的日期覆盖率（缺哪些交易日）。"""
     trade_set = set(trade_days)
+    have_by_code: Dict[str, set] = {str(c): set() for c in codes}
+    try:
+        rows = _q(
+            f"SELECT DISTINCT {code_field} AS c, {date_field}::date AS d FROM {table} "
+            f"WHERE {code_field} = ANY(%s) AND {date_field} >= %s::date "
+            f"AND {date_field} < (%s::date + 1)",
+            (list(codes), start, end),
+            timeout_ms=120_000,
+        )
+    except Exception as e:  # noqa: BLE001
+        return {
+            "checked": False,
+            "reason": f"{type(e).__name__}: {e}",
+            "sampled_codes": len(codes),
+        }
+    for r in rows:
+        d = _as_ymd(r.get("d"))
+        if d and str(r.get("c")) in have_by_code:
+            have_by_code[str(r["c"])].add(d)
+
     worst = []
     for code in codes:
-        # 兼容 YYYY-MM-DD 和 YYYYMMDD 两种日期格式（_distinct_dates_in_window /
-        # _dup_in_window 都这么做）。gap_tables 里的 zstock_* 主表确实都是
-        # 带横杠格式，但同一张 KNOWN_KEYS 表里也挂着 stock_daily_quotes 这类
-        # 不一定是 zstock 自己写的历史/第三方表——如果它存的是不带横杠的
-        # YYYYMMDD，单边查询会让所有探针代码都显示"100% 缺失"，是假结果,
-        # 不是真的缺数据。
-        pipe = [
-            {
-                "$match": {
-                    code_field: code,
-                    "$or": [
-                        {date_field: {"$gte": start, "$lte": end}},
-                        {date_field: {"$gte": start.replace("-", ""), "$lte": end.replace("-", "")}},
-                    ],
-                }
-            },
-            {"$group": {"_id": f"${date_field}"}},
-        ]
-        try:
-            rows = await asyncio.wait_for(
-                col.aggregate(pipe, allowDiskUse=True).to_list(None),
-                timeout=60.0,
-            )
-        except asyncio.TimeoutError:
-            worst.append(
-                {
-                    "code": code,
-                    "have": None,
-                    "expect": len(trade_set),
-                    "missing_n": None,
-                    "error": "timeout_60s",
-                    "coverage_pct": None,
-                }
-            )
-            continue
-        have = {d for d in (_as_ymd(r.get("_id")) for r in rows) if d}
+        c = str(code)
+        have = have_by_code.get(c, set())
         missing = sorted(trade_set - have)
         worst.append(
             {
-                "code": code,
+                "code": c,
                 "have": len(have & trade_set),
                 "expect": len(trade_set),
                 "missing_n": len(missing),
@@ -362,81 +318,80 @@ async def _code_gaps(
     }
 
 
-async def audit_one(
-    db,
-    name: str,
+def audit_one(
+    table: str,
     start: str,
     end: str,
     trade_days: List[str],
     probe_codes: List[str],
 ) -> Dict[str, Any]:
-    if name.startswith("system."):
-        return {"collection": name, "skipped": True, "reason": "system_namespace"}
+    """审计单张表：行数/自然键空值/日期范围与交易日覆盖/重复/抽样代码缺口。"""
+    if table.startswith("system.") or table == "schema_migrations":
+        return {"table": table, "skipped": True, "reason": "system_namespace"}
 
-    col = db[name]
     t0 = time.time()
     try:
-        n_est = int(await col.estimated_document_count())
-    except Exception as e:
-        return {"collection": name, "error": f"estimated_count: {e}"}
+        columns = _columns(table)
+    except Exception as e:  # noqa: BLE001
+        return {"table": table, "error": f"columns: {e}"}
+    if not columns:
+        return {"table": table, "error": "table_not_found"}
 
-    large = n_est >= LARGE_N
-    if large:
-        n_count = n_est
-        count_mode = "estimated"
-    else:
+    from zstock.data_management.stores import system_store
+
+    try:
+        n_count = int(system_store.table_count_sync(table))
+    except Exception as e:  # noqa: BLE001
+        return {"table": table, "error": f"count: {e}"}
+    large = n_count >= LARGE_N
+    fields = list(columns.keys())
+    key_fields = list(KNOWN_KEYS.get(table) or [])
+    if not key_fields:
         try:
-            n_count = int(await col.count_documents({}))
-            count_mode = "exact"
-        except Exception:
-            n_count = n_est
-            count_mode = "estimated_fallback"
-
-    sample = await col.find_one({}, projection={"_id": 0})
-    fields = sorted(sample.keys()) if sample else []
-    key_fields = _infer_key(sample, name)
+            key_fields = _primary_key(table)
+        except Exception:  # noqa: BLE001
+            key_fields = []
     date_field = next(
-        (f for f in ("trade_date", "ann_date", "report_period", "date", "publish_time") if sample and f in sample),
+        (f for f in ("trade_date", "ann_date", "report_period", "date", "snapshot_date") if f in columns),
         None,
     )
 
     report: Dict[str, Any] = {
-        "collection": name,
+        "table": table,
         "count": n_count,
-        "count_mode": count_mode,
+        "count_mode": "exact",
         "large": large,
         "sample_fields": fields[:30],
         "key_fields": key_fields,
         "date_field": date_field,
     }
-    try:
-        idx_info = await col.index_information()
-        report["indexes"] = list(idx_info.keys())
-    except Exception as e:
-        idx_info = {}
-        report["indexes_error"] = str(e)
 
-    # null keys
-    if key_fields and n_est < LARGE_N:
-        nulls = {}
+    # null keys（只查小表：大表全扫空值代价太高）
+    if key_fields and not large:
+        nulls: Dict[str, Any] = {}
         for f in key_fields:
+            if f not in columns:
+                nulls[f] = "col_missing"
+                continue
             try:
-                nulls[f] = await col.count_documents(
-                    {"$or": [{f: None}, {f: ""}, {f: {"$exists": False}}]}
-                )
-            except Exception as e:
+                col_type = columns.get(f) or ""
+                is_text = "char" in col_type or "text" in col_type
+                cond = f"{f} IS NULL" + (f" OR {f} = ''" if is_text else "")
+                rows = _q(f"SELECT count(*) AS n FROM {table} WHERE {cond}", timeout_ms=30_000)
+                nulls[f] = int(rows[0]["n"]) if rows else 0
+            except Exception as e:  # noqa: BLE001
                 nulls[f] = f"err:{e}"
         report["null_key_docs"] = nulls
 
     # date range + calendar
-    if date_field and n_est > 0:
-        print(f"    dates...", flush=True)
+    if date_field and n_count > 0:
+        print("    dates...", flush=True)
         try:
-            report.update(await _date_minmax(col, date_field))
-        except Exception as e:
+            report.update(_date_minmax(table, date_field))
+        except Exception as e:  # noqa: BLE001
             report["date_minmax_error"] = f"{type(e).__name__}: {e}"
         try:
-            d_in = await _distinct_dates_in_window(col, date_field, start, end)
+            d_in = _distinct_dates_in_window(table, date_field, start, end)
             expect = set(trade_days)
             have = set(d_in)
             missing = sorted(expect - have)
@@ -447,11 +402,17 @@ async def audit_one(
             report["calendar_missing_days"] = len(missing)
             report["calendar_missing_sample"] = missing[:25]
             report["calendar_extra_days"] = len(have - expect)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             report["calendar_error"] = f"{type(e).__name__}: {e}"
 
-    # duplicates：有唯一索引则免全表扫描
-    uniq = _unique_index_covers(idx_info, key_fields)
+    # duplicates：有覆盖自然键的唯一索引/主键就免扫描
+    try:
+        uniq_idx = _unique_indexes(table)
+    except Exception as e:  # noqa: BLE001
+        uniq_idx = {}
+        report["indexes_error"] = str(e)
+    report["unique_indexes"] = uniq_idx
+    uniq = _unique_index_covers(uniq_idx, key_fields)
     if uniq:
         print(f"    duplicates skipped (unique index {uniq})", flush=True)
         report["duplicates"] = {
@@ -461,31 +422,23 @@ async def audit_one(
             "key": key_fields,
             "dup_groups": 0,
             "extra_docs": 0,
-            "note": "唯一索引保证自然键不重复（同键写入会被拒）",
+            "note": "唯一索引/主键保证自然键不重复（同键写入会被拒）",
         }
     else:
         print(f"    duplicates scope={'window' if large else 'full'}...", flush=True)
-        report["duplicates"] = await _dup_in_window(
-            col, key_fields, date_field, start, end, large=large
+        report["duplicates"] = _dup_in_window(
+            table, key_fields, date_field, start, end, large=large
         )
 
-    # per-code gaps：仅策略主表；字段优先走有索引的 symbol/code
-    gap_tables = {
-        "zstock_ohlcv": "code",
-        "stock_daily_quotes": "symbol",  # 唯一/复合索引在 symbol 上
-        "zstock_capital_flow": "code",
-        "zstock_factor_dragon": "code",
-        "zstock_factor_force": "code",
-    }
-    if name in gap_tables and date_field and trade_days:
-        code_field = gap_tables[name]
-        codes = list(probe_codes)
-        print(f"    code gaps via {code_field} ({len(codes)} probes)...", flush=True)
+    # per-code gaps：仅策略主表
+    if table in _GAP_TABLES and date_field and trade_days:
+        code_field = _GAP_TABLES[table]
+        print(f"    code gaps via {code_field} ({len(probe_codes)} probes)...", flush=True)
         try:
-            report["code_coverage"] = await _code_gaps(
-                col, code_field, date_field, codes, trade_days, start, end
+            report["code_coverage"] = _code_gaps(
+                table, code_field, date_field, probe_codes, trade_days, start, end
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             report["code_coverage_error"] = f"{type(e).__name__}: {e}"
 
     report["elapsed_sec"] = round(time.time() - t0, 1)
@@ -499,25 +452,20 @@ async def quick_completeness_check(
     min_coverage_pct: float = 95.0,
     min_docs_per_day: int = 200,
 ) -> Dict[str, Any]:
-    """夜跑最后一步用的轻量完整性检查：zstock_ohlcv 最近几个交易日，每天是否
-    有"够多"股票的日线（用文档数粗略代表覆盖面，不是精确到某只股票）。
+    """夜跑最后一步用的轻量完整性检查：ohlcv 最近几个交易日，每天是否有
+    "够多"股票的日线（用行数粗略代表覆盖面，不是精确到某只股票）。
 
-    完整审计脚本（本文件的 main_async / audit_one）能真正发现重复键/日期
-    缺口/按代码抽样缺口，但它是为人工一次性体检设计的——会扫重复、按代码
-    探测缺口，在真实数据量下跑一次要几十秒到分钟级，接进每晚流水线里跑
-    太慢，也没必要（代码级缺口交给人工用 main_async 单独查）。这里只用一条
-    按 period+trade_date 命中索引的聚合查询，统计每个交易日的文档数，和
-    "完全没同步/只同步了极少数股票"这类粗粒度失败做区分，足够快到每晚跑。
+    完整审计（main_async / audit_one）能真正发现重复键/日期缺口/按代码抽样
+    缺口，但它是为人工一次性体检设计的，在千万行量级下跑一次要几十秒到分钟级，
+    接进每晚流水线太慢。这里只用一条按 period+trade_date 命中索引的聚合查询，
+    统计每个交易日的行数，和"完全没同步/只同步了极少数股票"这类粗粒度失败
+    做区分，足够快到每晚跑。
     """
-    from zstock.common.utils.db_utils import get_database, init_zstock_database
-
-    await init_zstock_database()
-    db = get_database()
-    end = trade_date
+    end = trade_date[:10]
     start = _as_ymd(
-        datetime.strptime(trade_date, "%Y-%m-%d") - timedelta(days=lookback_days)
-    ) or trade_date
-    trade_days = await _load_trade_days(db, start, end)
+        datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=lookback_days)
+    ) or end
+    trade_days = await asyncio.to_thread(_load_trade_days, start, end)
     if not trade_days:
         return {
             "ok": True,
@@ -525,12 +473,19 @@ async def quick_completeness_check(
             "window": {"start": start, "end": end},
         }
 
-    pipe = [
-        {"$match": {"period": "D", "trade_date": {"$in": trade_days}}},
-        {"$group": {"_id": "$trade_date", "n": {"$sum": 1}}},
-    ]
-    rows = await db["zstock_ohlcv"].aggregate(pipe, allowDiskUse=True).to_list(None)
-    counts = {_as_ymd(r.get("_id")) or str(r.get("_id")): int(r.get("n") or 0) for r in rows}
+    import functools
+
+    rows = await asyncio.to_thread(
+        functools.partial(
+            _q,
+            "SELECT trade_date::date AS d, count(*) AS n FROM ohlcv "
+            "WHERE period = 'D' AND trade_date >= %s::date AND trade_date < (%s::date + 1) "
+            "GROUP BY 1",
+            (start, end),
+            timeout_ms=60_000,
+        )
+    )
+    counts = {_as_ymd(r.get("d")) or str(r.get("d")): int(r.get("n") or 0) for r in rows}
     thin_days = [d for d in trade_days if counts.get(d, 0) < min_docs_per_day]
     coverage_pct = round(100.0 * (len(trade_days) - len(thin_days)) / len(trade_days), 2)
     return {
@@ -546,22 +501,24 @@ async def quick_completeness_check(
 async def main_async(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--start", default="2020-01-01")
-    parser.add_argument("--end", default="2026-11-13")
+    parser.add_argument("--end", default=datetime.now().strftime("%Y-%m-%d"))
     parser.add_argument(
         "--out",
         default=str(Path(__file__).resolve().parent / "output" / "db_completeness_audit.json"),
     )
     args = parser.parse_args(argv)
 
-    from zstock.common.logging_setup import setup_logging
-    from zstock.common.utils.db_utils import close_zstock_database, get_database, init_zstock_database
     from zstock.common.book_codes import BOOK_OHLCV_CODES
+    from zstock.common.logging_setup import setup_logging
+    from zstock.data_management.db.connection import close_storage, init_storage
+    from zstock.data_management.stores import system_store
 
     setup_logging("db_completeness_audit", stamped=False)
-    await init_zstock_database()
-    db = get_database()
-    names = sorted(n for n in await db.list_collection_names() if not n.startswith("system."))
-    trade_days = await _load_trade_days(db, args.start, args.end)
+    await asyncio.to_thread(init_storage)
+    tables = await asyncio.to_thread(system_store.table_names_sync)
+    db_row = await asyncio.to_thread(_q, "SELECT current_database() AS db")
+    db_name = db_row[0]["db"] if db_row else ""
+    trade_days = await asyncio.to_thread(_load_trade_days, args.start, args.end)
 
     # 探针代码：Book + 几只主板
     probe = [str(c) for c in BOOK_OHLCV_CODES]
@@ -570,28 +527,28 @@ async def main_async(argv: Optional[List[str]] = None) -> int:
             probe.append(extra)
 
     summary: Dict[str, Any] = {
-        "database": db.name,
+        "database": db_name,
         "audited_at": datetime.now().isoformat(timespec="seconds"),
         "window": {"start": args.start, "end": args.end},
         "trade_days_calendar": len(trade_days),
-        "trade_calendar_source": "zstock_factor_market.trade_date",
-        "n_collections": len(names),
-        "collections": names,
+        "trade_calendar_source": "factor_market.trade_date",
+        "n_tables": len(tables),
+        "tables": tables,
         "large_threshold": LARGE_N,
         "reports": [],
     }
     print(
-        f"DB={db.name} collections={len(names)} trade_days={len(trade_days)} "
+        f"DB={db_name} tables={len(tables)} trade_days={len(trade_days)} "
         f"window={args.start}~{args.end}",
         flush=True,
     )
 
-    for i, name in enumerate(names, 1):
-        print(f"[{i}/{len(names)}] {name}", flush=True)
+    for i, name in enumerate(tables, 1):
+        print(f"[{i}/{len(tables)}] {name}", flush=True)
         try:
-            rep = await audit_one(db, name, args.start, args.end, trade_days, probe)
-        except Exception as e:
-            rep = {"collection": name, "error": f"{type(e).__name__}: {e}"}
+            rep = await asyncio.to_thread(audit_one, name, args.start, args.end, trade_days, probe)
+        except Exception as e:  # noqa: BLE001
+            rep = {"table": name, "error": f"{type(e).__name__}: {e}"}
         summary["reports"].append(rep)
         dup = (rep.get("duplicates") or {}).get("dup_groups", "-")
         print(
@@ -610,7 +567,7 @@ async def main_async(argv: Optional[List[str]] = None) -> int:
     issues = []
     for r in summary["reports"]:
         row = {
-            "collection": r.get("collection"),
+            "table": r.get("table"),
             "count": r.get("count"),
             "large": r.get("large"),
             "key": r.get("key_fields"),
@@ -636,7 +593,7 @@ async def main_async(argv: Optional[List[str]] = None) -> int:
         if row.get("error"):
             problems.append(str(row["error"]))
         if problems:
-            issues.append({"collection": row["collection"], "problems": problems})
+            issues.append({"table": row["table"], "problems": problems})
 
     compact_path = out.with_name(out.stem + "_compact.json")
     issues_path = out.with_name(out.stem + "_issues.json")
@@ -644,9 +601,9 @@ async def main_async(argv: Optional[List[str]] = None) -> int:
     issues_path.write_text(json.dumps(issues, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"wrote {out}")
     print(f"wrote {compact_path}")
-    print(f"wrote {issues_path} ({len(issues)} collections with flags)")
+    print(f"wrote {issues_path} ({len(issues)} tables with flags)")
 
-    await close_zstock_database()
+    await asyncio.to_thread(close_storage)
     return 0
 
 

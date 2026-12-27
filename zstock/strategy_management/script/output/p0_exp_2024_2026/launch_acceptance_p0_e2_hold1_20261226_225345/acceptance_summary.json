@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23152443729378347,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1240034588461364,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8130453555089348,
+    "total_return_gross": 1.0390375849612998,
+    "annualized_return": 0.23152443729378347,
+    "annualized_vol": 0.1470990625825794,
+    "sharpe": 1.4893834889609268,
+    "sortino": 2.1166733306057983,
+    "calmar": 1.867080478626481,
+    "max_drawdown": -0.1240034588461364,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.10350530329090532,
+    "win_rate": 0.55,
+    "profit_loss_ratio": 1.0954893294088108,
+    "best_day": 0.07265147985905096,
+    "worst_day": -0.048227054792107094,
+    "avg_turnover": 0.11092715520292094,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.11744868046832407
+  },
+  "generated_at": "2026-12-26T23:30:00",
+  "experiment": "p0_e2_hold1",
+  "experiment_note": "行业ETF最短持有天数 2 -> 1",
+  "baseline_version": "1.38.7"
+}

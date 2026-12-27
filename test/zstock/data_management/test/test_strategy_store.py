@@ -1,39 +1,52 @@
-"""strategy_store：用 FakeMongo + 真实 strategy_params 模板测 CRUD。"""
+"""strategy_store：真实 PG 测试库（zstock_ut）+ 真实 strategy_params 模板测 CRUD。"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from zstock.common.config.strategy_config import load_strategy_params
 from zstock.data_management import strategy_store as ss
-from test.zstock.data_management.test.conftest import FakeMongoDB
+from zstock.data_management.stores import strategy_store as pg_store
 
 
 @pytest.fixture
 def db():
-    return FakeMongoDB()
+    """``db`` 参数为过渡兼容保留且被忽略，传 None 即走 PG 连接池（zstock_ut）。"""
+    return None
 
 
-def test_serialize_marks_naive_datetime_as_utc():
-    """FakeMongoDB 不做真实 BSON 往返，不会丢时区信息，测不出这个坑：
-    真实 Motor/PyMongo 默认把 BSON datetime 读回成不带 tzinfo 的 naive
-    datetime（即使写入时是 UTC），isoformat() 直接转会丢掉"这是 UTC"的
-    标记，前端按本地时区解析就会整体偏移 8 小时（2026-12-09 用户反馈的
-    "订单模块时间差8小时"根因）。这里直接构造一个 naive datetime 模拟
-    真实 Mongo 读回的样子，断言序列化结果带着 UTC 偏移量。
+def test_iso_utc_marks_naive_datetime_as_utc():
+    """PG timestamp 读回是不带 tzinfo 的 naive datetime（UTC 墙上时间），
+    直接 isoformat() 会丢掉"这是 UTC"的标记，前端按本地时区解析就会整体
+    偏移 8 小时（2026-12-09 用户反馈的"订单模块时间差8小时"同类坑）。
+    序列化层必须把 naive 当 UTC 补上 +00:00。
     """
-    naive = datetime(2026, 11, 15, 4, 49, 19, 729000)  # 模拟 Motor 读回的 naive datetime
+    naive = datetime(2026, 11, 15, 4, 49, 19, 729000)  # 模拟 PG timestamp 读回的 naive datetime
     assert naive.tzinfo is None
-    out = ss._serialize({"created_at": naive, "updated_at": naive, "name": "x"})
+    assert pg_store._iso_utc(naive) == "2026-11-15T04:49:19.729000+00:00"
+    assert pg_store._iso_utc(None) is None
+
+    # 已经带时区的 datetime（非 UTC 时区要换算到 UTC）保持精确时刻
+    aware = datetime(2026, 11, 15, 4, 49, 19, tzinfo=timezone.utc)
+    assert pg_store._iso_utc(aware) == aware.isoformat()
+    plus8 = datetime(2026, 11, 15, 12, 49, 19, tzinfo=timezone(timedelta(hours=8)))
+    assert pg_store._iso_utc(plus8) == "2026-11-15T04:49:19+00:00"
+
+    # _out 把行上的时间列统一输出为 UTC ISO 字符串
+    out = pg_store._out(
+        {
+            "id": "abc",
+            "name": "x",
+            "created_at": naive,
+            "updated_at": naive,
+            "payload": {"description": "d"},
+        }
+    )
     assert out["created_at"] == "2026-11-15T04:49:19.729000+00:00"
     assert out["updated_at"] == "2026-11-15T04:49:19.729000+00:00"
-
-    # 已经带时区的 datetime（比如内存里刚创建、还没走过 Mongo 往返的）不应被篡改。
-    aware = datetime(2026, 11, 15, 4, 49, 19, tzinfo=timezone.utc)
-    out2 = ss._serialize({"created_at": aware})
-    assert out2["created_at"] == aware.isoformat()
+    assert out["id"] == "abc"
 
 
 def test_count_active_factors_and_template():

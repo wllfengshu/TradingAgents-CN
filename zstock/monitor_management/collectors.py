@@ -90,7 +90,7 @@ def label_day_after_signal_day(signal_day: str) -> str:
 
 
 def load_shadow_payload_for_date(trade_date: str) -> Dict[str, Any]:
-    """按交易日从 MongoDB 读影子账快照；不存在或异常返回空 dict。"""
+    """按交易日从 PostgreSQL 读影子账快照；不存在或异常返回空 dict。"""
     from zstock.data_management import shadow_store
 
     return shadow_store.load_snapshot(trade_date)
@@ -101,7 +101,7 @@ def collect_target_positions(
 ) -> Dict[str, Any]:
     """影子账快照。盘前/早盘传 required_trade_date=当天（与夜跑落库标签一致），缺快照则失败。
 
-    未指定 required 时仍读 MongoDB 里「最新」的一份（兼容其它调用方），并给出 stale_days。
+    未指定 required 时仍读 PostgreSQL 里「最新」的一份（兼容其它调用方），并给出 stale_days。
     """
     out: Dict[str, Any] = {
         "available": False,
@@ -121,7 +121,7 @@ def collect_target_positions(
         day = str(required_trade_date).strip()[:10]
         payload = load_shadow_payload_for_date(day)
         if not payload:
-            out["error"] = f"缺少 {day} 的影子账快照（MongoDB，需先成功跑 20:00 夜跑）"
+            out["error"] = f"缺少 {day} 的影子账快照（PostgreSQL，需先成功跑 20:00 夜跑）"
             return out
         trade_date = str(payload.get("trade_date") or day)[:10]
         if trade_date != day:
@@ -145,7 +145,7 @@ def collect_target_positions(
 
     payload = shadow_store.latest_snapshot()
     if not payload:
-        out["error"] = "影子账（MongoDB）里没有任何快照"
+        out["error"] = "影子账（PostgreSQL）里没有任何快照"
         return out
 
     trade_date = str(payload.get("trade_date") or "")

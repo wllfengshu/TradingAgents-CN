@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23511733501893817,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11133670761705938,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.828199044093509,
+    "total_return_gross": 1.0621561675406856,
+    "annualized_return": 0.23511733501893817,
+    "annualized_vol": 0.15279412912453724,
+    "sharpe": 1.4585120775673177,
+    "sortino": 2.0594231854982894,
+    "calmar": 2.1117683471260893,
+    "max_drawdown": -0.11133670761705938,
+    "max_drawdown_duration": 189.0,
+    "downside_vol": 0.10821092249459037,
+    "win_rate": 0.5486111111111112,
+    "profit_loss_ratio": 1.0920261490553664,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.11227745174981041,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.12039867489700534
+  },
+  "generated_at": "2026-12-26T23:29:03",
+  "experiment": "p0_d1_vb_cut60_80",
+  "experiment_note": "波动率刹车分位阈值 0.5/0.7 -> 0.6/0.8（高波档更少触发、少刹车）",
+  "baseline_version": "1.38.7"
+}

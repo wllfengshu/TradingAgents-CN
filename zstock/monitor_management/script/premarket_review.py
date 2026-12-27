@@ -351,7 +351,7 @@ def run(*, use_llm: bool = True, push: bool = True) -> Dict[str, Any]:
     from zstock.common.utils.db_utils import _load_project_env
     from zstock.monitor_management.event_log import event_source
 
-    # llm_client/wecom_sender 直接读 os.environ，但这条流程不碰 Mongo，不会
+    # llm_client/wecom_sender 直接读 os.environ，但这条流程不碰数据库，不会
     # 像别的脚本那样"连库时顺带把 .env 加载进环境变量"，所以这里手动补一下，
     # 不然 DASHSCOPE_API_KEY/WECOM_WEBHOOK_URL 配在 .env 里也读不到。
     _load_project_env()

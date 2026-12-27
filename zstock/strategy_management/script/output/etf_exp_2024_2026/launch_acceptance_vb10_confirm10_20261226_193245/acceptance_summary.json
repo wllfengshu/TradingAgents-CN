@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.5",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.2260058642425371,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11253723684849282,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7899291879074313,
+    "total_return_gross": 0.999860453613691,
+    "annualized_return": 0.2260058642425371,
+    "annualized_vol": 0.1495071497068455,
+    "sharpe": 1.4377652121485538,
+    "sortino": 1.9560069999908876,
+    "calmar": 2.00827628766828,
+    "max_drawdown": -0.11253723684849282,
+    "max_drawdown_duration": 210.0,
+    "downside_vol": 0.10989540365499191,
+    "win_rate": 0.5486111111111112,
+    "profit_loss_ratio": 1.0945435842052682,
+    "best_day": 0.07802800996107839,
+    "worst_day": -0.048227050224878054,
+    "avg_turnover": 0.10403055417413075,
+    "max_turnover": 0.75,
+    "total_cost": 0.11088172415224234
+  },
+  "generated_at": "2026-12-26T19:59:21",
+  "experiment": "vb10_confirm10",
+  "experiment_note": "波动率刹车档位切换确认 5 日 -> 10 日（另一侧邻域）",
+  "baseline_version": "1.38.5"
+}

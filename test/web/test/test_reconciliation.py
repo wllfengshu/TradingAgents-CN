@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,78 +18,45 @@ from web.backend import order_reconciliation as recon
 from web.backend.routers import reconciliation as router
 
 
-class _Cursor:
-    def __init__(self, docs):
-        self.docs = [dict(d) for d in docs]
-
-    def sort(self, *args, **kwargs):
-        if args and isinstance(args[0], str):
-            reverse = len(args) > 1 and args[1] == -1
-            self.docs.sort(key=lambda d: str(d.get(args[0]) or ""), reverse=reverse)
-        return self
-
-    def limit(self, n):
-        self.docs = self.docs[:n]
-        return self
-
-    async def to_list(self, length=None):
-        return [dict(d) for d in self.docs]
-
-    def __aiter__(self):
-        async def gen():
-            for d in self.docs:
-                yield d
-        return gen()
-
-
-class _Collection:
-    def __init__(self, docs=None):
-        self.docs = [dict(d) for d in (docs or [])]
-        self.updates = []
-
-    def find(self, query=None):
-        return _Cursor(self.docs)
-
-    async def find_one(self, query):
-        for d in self.docs:
-            if all(d.get(k) == v for k, v in (query or {}).items()):
-                return dict(d)
-        return None
-
-    async def update_one(self, key, payload, upsert=False):
-        self.updates.append((key, payload, upsert))
-        for d in self.docs:
-            if all(d.get(k) == v for k, v in key.items()):
-                d.update(payload.get("$set", {}))
-                return
-        if upsert:
-            new = dict(key)
-            new.update(payload.get("$set", {}))
-            new["_id"] = "generated"
-            self.docs.append(new)
-
-
-class _DB:
-    def __init__(self, **collections):
-        self.cols = {name: _Collection(docs) for name, docs in collections.items()}
-
-    def __getitem__(self, name):
-        return self.cols.setdefault(name, _Collection())
-
-
 @pytest.fixture
 def isolated_db(monkeypatch):
-    """把 run_async_with_isolated_db 里的 get_database 换成内存库。"""
-    holder = {}
+    """隔离会话：仓储层注入内存替身（订单 / 组合级对账），不连真实库。"""
+    from test.store_fakes import FakeOrderStore
+    from zstock.data_management.stores import recon_store
 
-    def bind(db):
-        holder["db"] = db
-        monkeypatch.setattr("zstock.common.utils.db_utils.get_database", lambda: db)
-        monkeypatch.setattr(recon, "run_async_with_isolated_db", lambda fn: asyncio.run(fn()))
-        monkeypatch.setattr(daily, "run_async_with_isolated_db", lambda fn: asyncio.run(fn()))
-        return db
+    orders = FakeOrderStore()
+    orders.install(monkeypatch)
 
-    return bind, holder
+    class _ReconStub:
+        def __init__(self):
+            self.rows = {}
+
+        async def save_reconciliation(self, doc):
+            day = str((doc or {}).get("trade_date") or "")[:10]
+            saved = dict(doc)
+            saved["trade_date"] = day
+            self.rows[day] = saved
+            return day
+
+        async def list_reconciliations(self, limit=30):
+            items = sorted(
+                self.rows.values(),
+                key=lambda d: str(d.get("trade_date") or ""),
+                reverse=True,
+            )
+            return [dict(x) for x in items[: max(1, int(limit))]]
+
+        async def get_reconciliation(self, day):
+            row = self.rows.get(str(day or "")[:10])
+            return dict(row) if row else None
+
+    store = _ReconStub()
+    monkeypatch.setattr(recon_store, "save_reconciliation", store.save_reconciliation)
+    monkeypatch.setattr(recon_store, "list_reconciliations", store.list_reconciliations)
+    monkeypatch.setattr(recon_store, "get_reconciliation", store.get_reconciliation)
+    monkeypatch.setattr(daily, "run_async_with_isolated_db", lambda fn: asyncio.run(fn()))
+    monkeypatch.setattr(recon, "run_async_with_isolated_db", lambda fn: asyncio.run(fn()))
+    return SimpleNamespace(orders=orders, recon=store)
 
 
 # ---- 拦截留痕：order_id 写到顶层，供盘后精确回写 -----------------------------
@@ -155,15 +123,20 @@ def test_classify_order_block_reason_wins_and_equal_volume_is_filled():
 
 
 # ---- 订单级批量回写 ----------------------------------------------------------
-def test_reconcile_today_orders_writes_payload_and_stats(isolated_db, monkeypatch):
-    bind, _ = isolated_db
-    db = bind(_DB(zstock_orders=[
-        {"_id": "1", "order_id": "A", "stock_code": "511090", "direction": "buy",
-         "status": "filled", "volume": 100, "filled_volume": 100},
-        {"_id": "2", "order_id": "B", "code": "511260", "side": "sell",
-         "status": "pending", "volume": 50, "filled_volume": 0},
-        {"_id": "3", "status": "partial_filled", "volume": 10, "filled_volume": 4},
-    ]))
+def test_reconcile_today_orders_writes_payload_and_stats(isolated_db):
+    store = isolated_db.orders
+    store.orders["A"] = {
+        "order_id": "A", "stock_code": "511090", "direction": "buy",
+        "status": "filled", "volume": 100, "filled_volume": 100, "trade_date": "2026-12-18",
+    }
+    store.orders["B"] = {
+        "order_id": "B", "code": "511260", "side": "sell",
+        "status": "pending", "volume": 50, "filled_volume": 0, "trade_date": "2026-12-18",
+    }
+    store.orders["C"] = {
+        "stock_code": "600000", "direction": "buy",
+        "status": "partial_filled", "volume": 10, "filled_volume": 4, "trade_date": "2026-12-18",
+    }
     blocks = [
         {"order_id": "A", "code": "511090", "side": "buy", "reason": "涨停不买"},
         {"code": "511260", "side": "sell", "reason": "跌停不卖"},
@@ -175,31 +148,29 @@ def test_reconcile_today_orders_writes_payload_and_stats(isolated_db, monkeypatc
     assert result["by_status"] == {"limit_blocked": 2, "partial": 1}
     assert result["blocks_matched"] == 2
     assert result["blocks_exact_by_order_id"] == 1  # 只有 A 有 order_id
-    col = db[recon.COL_ORDERS]
-    assert len(col.updates) == 3
-    assert col.updates[0][0] == {"order_id": "A"}
-    assert col.updates[0][1]["$set"]["reconcile_status"] == "limit_blocked"
-    assert col.updates[0][1]["$set"]["limit_block_reason"] == "涨停不买"
-    assert col.updates[1][1]["$set"]["limit_block_reason"] == "跌停不卖"
-    # 没有 order_id 的历史文档用 _id 兜底，不写空的 order_id 把库搞脏
-    assert col.updates[2][0] == {"_id": "3"}
-    for _, payload, _ in col.updates:
-        assert payload["$set"]["reconcile_trade_date"] == "2026-12-18"
-        assert payload["$set"]["reconciled_at"].endswith("+08:00")
+    assert len(store.update_calls) == 2
+    (_, oid_a, fields_a), (_, oid_b, fields_b) = store.update_calls
+    assert oid_a == "A"
+    assert fields_a["reconcile_status"] == "limit_blocked"
+    assert fields_a["limit_block_reason"] == "涨停不买"
+    assert oid_b == "B"
+    assert fields_b["reconcile_status"] == "limit_blocked"
+    assert fields_b["limit_block_reason"] == "跌停不卖"
+    for _, _, fields in store.update_calls:
+        assert fields["reconcile_trade_date"] == "2026-12-18"
+        assert fields["reconciled_at"].endswith("+08:00")
+    # 没有 order_id 的历史文档无法定位回写，保持原样
+    assert "reconcile_status" not in store.orders["C"]
 
 
-def test_reconcile_today_orders_failure_is_contained(isolated_db):
+def test_reconcile_today_orders_failure_is_contained(isolated_db, monkeypatch):
     def boom(fn):
-        raise RuntimeError("mongo down")
+        raise RuntimeError("pg down")
 
-    bind, _ = isolated_db
-    bind(_DB(zstock_orders=[]))
-    import web.backend.order_reconciliation as mod
-    from unittest.mock import patch
-    with patch.object(mod, "run_async_with_isolated_db", boom):
-        result = mod.reconcile_today_orders("2026-12-18", blocks=[])
+    monkeypatch.setattr(recon, "run_async_with_isolated_db", boom)
+    result = recon.reconcile_today_orders("2026-12-18", blocks=[])
     assert result["available"] is False
-    assert "mongo down" in result["error"]
+    assert "pg down" in result["error"]
 
 
 # ---- 组合级文档构造 ----------------------------------------------------------
@@ -266,52 +237,38 @@ def test_build_reconciliation_doc_handles_empty_inputs():
 
 
 def test_save_daily_reconciliation_upserts_by_trade_date(isolated_db):
-    bind, _ = isolated_db
-    db = bind(_DB())
     result = daily.save_daily_reconciliation({"trade_date": "2026-12-18", "pushed": True})
     assert result == {"available": True, "trade_date": "2026-12-18"}
-    col = db[daily.DAILY_RECON_COLLECTION]
-    assert len(col.updates) == 1
-    key, payload, upsert = col.updates[0]
-    assert key == {"trade_date": "2026-12-18"} and upsert is True
-    assert payload["$set"]["pushed"] is True
+    assert isolated_db.recon.rows["2026-12-18"]["pushed"] is True
 
 
 def test_save_daily_reconciliation_skips_error_status(isolated_db):
     """失败运行的复盘不能污染 daily_reconciliation（影子账缺失时 L1 是伪值）。"""
-    bind, _ = isolated_db
-    db = bind(_DB())
     result = daily.save_daily_reconciliation({
         "trade_date": "2026-12-19", "status": "error",
         "message": "影子账缺失，报告已生成",
         "shadow_tracking": {"l1_tracking_error": 0.99, "total_value": 1002972.22},
     })
     assert result["available"] is False and "复盘状态=error" in result["skipped"]
-    # 一次 update_one 都不能发
-    assert db[daily.DAILY_RECON_COLLECTION].updates == []
+    # 一次写入都不能发生
+    assert isolated_db.recon.rows == {}
     # 大小写/空值容错，且正常状态仍可写
     assert daily.save_daily_reconciliation({"trade_date": "2026-12-19", "status": "ERROR"})["available"] is False
     assert daily.save_daily_reconciliation({"trade_date": "2026-12-18", "status": "ok"})["available"] is True
-    assert len(db[daily.DAILY_RECON_COLLECTION].updates) == 1
+    assert len(isolated_db.recon.rows) == 1
 
 
-def test_save_daily_reconciliation_failure_is_contained(isolated_db):
-    bind, _ = isolated_db
-    bind(_DB())
-    from unittest.mock import patch
-
+def test_save_daily_reconciliation_failure_is_contained(isolated_db, monkeypatch):
     def boom(fn):
-        raise RuntimeError("mongo down")
+        raise RuntimeError("pg down")
 
-    with patch.object(daily, "run_async_with_isolated_db", boom):
-        result = daily.save_daily_reconciliation({"trade_date": "2026-12-18"})
-    assert result["available"] is False and "mongo down" in result["error"]
+    monkeypatch.setattr(daily, "run_async_with_isolated_db", boom)
+    result = daily.save_daily_reconciliation({"trade_date": "2026-12-18"})
+    assert result["available"] is False and "pg down" in result["error"]
 
 
 def test_save_daily_reconciliation_rejects_unavailable_actual(isolated_db):
     """QMT 实盘取数失败时 total_value=0/L1=1 都是伪值，不允许写入权威源。"""
-    bind, _ = isolated_db
-    db = bind(_DB())
     r1 = daily.save_daily_reconciliation({
         "trade_date": "2026-12-23", "status": "ok",
         "shadow_tracking": {"actual_available": False, "actual_error": "QMT 桥不可用", "total_value": 0.0},
@@ -322,42 +279,38 @@ def test_save_daily_reconciliation_rejects_unavailable_actual(isolated_db):
         "shadow_tracking": {"total_value": 0.0},
     })
     assert r2["available"] is False and "total_value<=0" in r2["skipped"]
-    assert db[daily.DAILY_RECON_COLLECTION].updates == []
+    assert isolated_db.recon.rows == {}
 
 
-# ---- 历史查询：倒序 + limit + _id→id -----------------------------------------
-def test_list_reconciliations_is_descending_and_limited():
-    db = _DB(daily_reconciliation=[
-        {"_id": "a", "trade_date": "2026-12-16"},
-        {"_id": "b", "trade_date": "2026-12-18"},
-        {"_id": "c", "trade_date": "2026-12-17"},
-    ])
-    items = asyncio.run(daily.list_reconciliations(db, 2))
+# ---- 历史查询：倒序 + limit ------------------------------------------------
+def test_list_reconciliations_is_descending_and_limited(isolated_db):
+    for day in ("2026-12-16", "2026-12-18", "2026-12-17"):
+        isolated_db.recon.rows[day] = {"trade_date": day, "id": day}
+    items = asyncio.run(daily.list_reconciliations(None, 2))
     assert [i["trade_date"] for i in items] == ["2026-12-18", "2026-12-17"]
-    assert all(i["id"] and "_id" not in i for i in items)
-    assert len(asyncio.run(daily.list_reconciliations(db, 999))) == 3  # MAX_HISTORY 截断
+    assert len(asyncio.run(daily.list_reconciliations(None, 999))) == 3
 
 
-def test_get_reconciliation_hit_and_miss():
-    db = _DB(daily_reconciliation=[{"_id": "x", "trade_date": "2026-12-18"}])
-    doc = asyncio.run(daily.get_reconciliation(db, "2026-12-18"))
+def test_get_reconciliation_hit_and_miss(isolated_db):
+    isolated_db.recon.rows["2026-12-18"] = {"trade_date": "2026-12-18", "id": "x"}
+    doc = asyncio.run(daily.get_reconciliation(None, "2026-12-18"))
     assert doc["id"] == "x"
-    assert asyncio.run(daily.get_reconciliation(db, "2026-12-17")) is None
+    assert asyncio.run(daily.get_reconciliation(None, "2026-12-17")) is None
 
 
 # ---- API 路由 ---------------------------------------------------------------
-def test_router_list_and_detail():
+def test_router_list_and_detail(isolated_db):
     from fastapi import HTTPException
 
-    db = _DB(daily_reconciliation=[
-        {"_id": "a", "trade_date": "2026-12-18", "analysis": {"risk_level": "medium"}},
-        {"_id": "b", "trade_date": "2026-12-17"},
-    ])
-    listed = asyncio.run(router.list_reconciliations(30, db))
+    isolated_db.recon.rows["2026-12-18"] = {
+        "trade_date": "2026-12-18", "analysis": {"risk_level": "medium"},
+    }
+    isolated_db.recon.rows["2026-12-17"] = {"trade_date": "2026-12-17"}
+    listed = asyncio.run(router.list_reconciliations(30))
     assert listed["count"] == 2
     assert listed["items"][0]["trade_date"] == "2026-12-18"
-    detail = asyncio.run(router.reconciliation_detail("2026-12-18", db))
+    detail = asyncio.run(router.reconciliation_detail("2026-12-18"))
     assert detail["analysis"]["risk_level"] == "medium"
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(router.reconciliation_detail("2026-01-01", db))
+        asyncio.run(router.reconciliation_detail("2026-01-01"))
     assert exc.value.status_code == 404

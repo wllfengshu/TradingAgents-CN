@@ -2,7 +2,7 @@
 因子预计算脚本（手动批处理，不属于在线策略流程）
 
 职责：
-1. 从 MongoDB 加载全部个股 OHLCV / 资金流（不主板/ST/黑名单过滤）
+1. 从 PostgreSQL 加载全部个股 OHLCV / 资金流（不主板/ST/黑名单过滤）
 2. 对各层（M1~M4）按各自宇宙独立算 raw（层间无过滤、无编排漏斗）
 3. 写入 zstock_factor_* 集合
 
@@ -565,35 +565,16 @@ class FactorPrecomputeService:
     ) -> Dict[str, Dict[str, Dict[str, float]]]:
         """区间一次拉基本面，按交易日增量切片，结果与逐日 get_fundamental_asof 一致。"""
         from zstock.common.utils.common_utils import normalize_date
-        from zstock.data_management.query_service import (
-            COL_FUNDAMENTAL_HOLDER,
-            COL_FUNDAMENTAL_PERSHARE,
-            DataQueryService,
-        )
+        from zstock.data_management.query_service import DataQueryService
+        from zstock.data_management.stores import market_store
 
         if not self._load_fundamentals or not trade_dates:
             return {}
         asof = normalize_date(max(trade_dates))
         try:
             pershare, holder = await asyncio.gather(
-                self.query_service.query(
-                    COL_FUNDAMENTAL_PERSHARE,
-                    {"ann_date": {"$lte": asof}, "bps": {"$ne": None}},
-                    projection={"_id": 0, "code": 1, "ann_date": 1, "bps": 1},
-                    sort=[("ann_date", 1)],
-                ),
-                self.query_service.query(
-                    COL_FUNDAMENTAL_HOLDER,
-                    {"ann_date": {"$lte": asof}},
-                    projection={
-                        "_id": 0,
-                        "code": 1,
-                        "ann_date": 1,
-                        "end_date": 1,
-                        "shareholder": 1,
-                    },
-                    sort=[("end_date", 1)],
-                ),
+                market_store.pershare_rows(asof),
+                market_store.holder_rows(asof),
             )
         except Exception as e:
             logger.error("基本面区间预载失败，回退逐日查询: %s", e)
@@ -897,7 +878,7 @@ class FactorPrecomputeService:
         end: str,
     ) -> Tuple[List[str], Dict[str, Dict]]:
         """OHLCV 日线全部个股 ∪ stock_info，排除指数代码。"""
-        from zstock.data_management.query_service import COL_OHLCV
+        from zstock.data_management.stores import market_store
 
         all_stock_docs, _ = await self.query_service.get_all_stocks()
         stock_infos: Dict[str, Dict] = {
@@ -913,15 +894,9 @@ class FactorPrecomputeService:
 
         ohlcv_codes: List[Any] = []
         try:
-            ohlcv_codes = await self.query_service.db[COL_OHLCV].distinct(
-                "code",
-                {
-                    "period": "D",
-                    "trade_date": {"$gte": window_start, "$lte": end},
-                },
-            )
+            ohlcv_codes = await market_store.traded_codes(window_start, end, "D")
         except Exception as e:
-            logger.error("OHLCV distinct codes 失败，回退 stock_info: %s", e)
+            logger.error("OHLCV 区间代码查询失败，回退 stock_info: %s", e)
 
         seen: Set[str] = set()
         all_stocks: List[str] = []
@@ -1003,7 +978,7 @@ class FactorPrecomputeService:
             "xl_sell_amount": 1, "l_sell_amount": 1,
         }
 
-        # 分批顺序加载 MongoDB（小批次 × 日期窗口），全量合并到内存
+        # 分批顺序加载 PostgreSQL（小批次 × 日期窗口），全量合并到内存
         BATCH_SIZE = 120
         OHLCV_CODE_BATCH = 50
         DATE_CHUNK_DAYS = 90
@@ -1097,7 +1072,7 @@ class FactorPrecomputeService:
         )
 
         from collections import defaultdict
-        from zstock.data_management.query_service import COL_LHB
+        from zstock.data_management.stores import market_store
 
         stock_lhb_full: Dict[str, List[Dict]] = defaultdict(list)
         try:
@@ -1106,14 +1081,7 @@ class FactorPrecomputeService:
             lhb_batch = 400
             for i in range(0, len(lhb_codes), lhb_batch):
                 batch = lhb_codes[i : i + lhb_batch]
-                part = await self.query_service.query(
-                    COL_LHB,
-                    {
-                        "code": {"$in": batch},
-                        "trade_date": {"$gte": window_start, "$lte": end},
-                    },
-                    projection={"_id": 0},
-                )
+                part = await market_store.lhb_rows(batch, window_start, end)
                 if part:
                     lhb_docs.extend(part)
             for doc in lhb_docs or []:
@@ -1349,7 +1317,7 @@ class FactorPrecomputeService:
         }
 
     async def _store_market(self, trade_date: str, raw_result: Dict) -> int:
-        from zstock.data_management.query_service import COL_FACTOR_MARKET
+        from zstock.data_management.stores import factor_store
 
         market_raw = raw_result.get("market_raw", {})
         if not market_raw:
@@ -1363,13 +1331,11 @@ class FactorPrecomputeService:
             "trend_gap": market_raw.get("trend_gap", float("nan")),
             "ma_window": market_raw.get("ma_window", 120),
         }
-        await self.query_service.replace_one(
-            COL_FACTOR_MARKET, {"trade_date": trade_date}, doc, upsert=True
-        )
+        await factor_store.replace_factor_market(doc)
         return 1
 
     async def _store_sector(self, trade_date: str, raw_result: Dict) -> int:
-        from zstock.data_management.query_service import COL_FACTOR_SECTOR
+        from zstock.data_management.stores import factor_store
 
         sector_raw = raw_result.get("sector_raw", {})
         if not sector_raw:
@@ -1460,18 +1426,7 @@ class FactorPrecomputeService:
             )
 
         if docs:
-            from pymongo import ReplaceOne
-            ops = [
-                ReplaceOne(
-                    {"trade_date": trade_date, "sector_code": doc["sector_code"]},
-                    doc,
-                    upsert=True,
-                )
-                for doc in docs
-            ]
-            await self.query_service.db[COL_FACTOR_SECTOR].bulk_write(
-                ops, ordered=False
-            )
+            await factor_store.upsert_factor_sector_rows(docs)
         return len(docs)
 
     async def _store_dragon(
@@ -1480,7 +1435,7 @@ class FactorPrecomputeService:
         raw_result: Dict,
         stock_infos: Dict[str, Dict],
     ) -> int:
-        from zstock.data_management.query_service import COL_FACTOR_DRAGON
+        from zstock.data_management.stores import factor_store
 
         dragon_raw_by_sector = raw_result.get("dragon_raw_by_sector", {})
         if not dragon_raw_by_sector:
@@ -1576,18 +1531,7 @@ class FactorPrecomputeService:
                 )
 
         if docs:
-            from pymongo import ReplaceOne
-            ops = [
-                ReplaceOne(
-                    {"trade_date": trade_date, "code": doc["code"], "sector_code": doc["sector_code"]},
-                    doc,
-                    upsert=True,
-                )
-                for doc in docs
-            ]
-            await self.query_service.db[COL_FACTOR_DRAGON].bulk_write(
-                ops, ordered=False
-            )
+            await factor_store.upsert_factor_dragon_rows(docs)
         return len(docs)
 
     async def _store_force(
@@ -1596,7 +1540,7 @@ class FactorPrecomputeService:
         raw_result: Dict,
         stock_infos: Dict[str, Dict],
     ) -> int:
-        from zstock.data_management.query_service import COL_FACTOR_FORCE
+        from zstock.data_management.stores import factor_store
 
         force_raw = raw_result.get("force_raw", [])
         if not force_raw:
@@ -1672,32 +1616,18 @@ class FactorPrecomputeService:
             )
 
         if docs:
-            from pymongo import ReplaceOne
-            ops = [
-                ReplaceOne(
-                    {"trade_date": trade_date, "code": doc["code"]},
-                    doc,
-                    upsert=True,
-                )
-                for doc in docs
-            ]
-            await self.query_service.db[COL_FACTOR_FORCE].bulk_write(
-                ops, ordered=False
-            )
+            await factor_store.upsert_factor_force_rows(docs)
         return len(docs)
 
     async def _gen_trade_dates(self, start_date: str, end_date: str) -> List[str]:
         """区间内全部 OHLCV 日线交易日（不按股票数或 L2 再筛）。"""
         from zstock.common.utils.common_utils import normalize_date
-        from zstock.data_management.query_service import COL_OHLCV
+        from zstock.data_management.stores import market_store
 
         start = normalize_date(start_date)
         end = normalize_date(end_date)
-        dates = await self.query_service.db[COL_OHLCV].distinct(
-            "trade_date",
-            {"period": "D", "trade_date": {"$gte": start, "$lte": end}},
-        )
-        dates = sorted(str(d) for d in dates if d)
+        dates = await market_store.trade_dates(start, end, "D")
+        dates = sorted(str(d)[:10] for d in dates if d)
         logger.info(
             f"交易日: ohlcv={len(dates)} "
             f"({dates[0] if dates else '-'} ~ {dates[-1] if dates else '-'})"
@@ -1707,7 +1637,7 @@ class FactorPrecomputeService:
 
 async def main() -> int:
     parser = argparse.ArgumentParser(
-        description="预计算全部个股因子原始值并存储到 MongoDB（不主板/ST/黑名单过滤）"
+        description="预计算全部个股因子原始值并存储到 PostgreSQL（不主板/ST/黑名单过滤）"
     )
     parser.add_argument("--start", required=False, help="开始日期 YYYY-MM-DD（区间模式）")
     parser.add_argument("--end", required=False, help="结束日期 YYYY-MM-DD（区间模式）")
@@ -1734,33 +1664,26 @@ async def main() -> int:
         "--load-workers",
         type=int,
         default=None,
-        help="MongoDB 预加载并发数（默认按资源预算）",
+        help="PostgreSQL 预加载并发数（默认按资源预算）",
     )
     parser.add_argument(
         "--query-workers",
         type=int,
         default=None,
-        help="MongoDB 子查询并发数（默认按资源预算）",
+        help="PostgreSQL 子查询并发数（默认按资源预算）",
     )
     args = parser.parse_args()
 
     if not args.date and not (args.start and args.end):
         parser.error("必须指定 --date（单日）或 --start + --end（区间）")
 
-    try:
-        from zstock.common.utils import db_utils as db_module
+    from zstock.data_management.db.connection import close_storage, init_storage
 
-        await db_module.db_manager.init_mongodb()
+    try:
+        await asyncio.to_thread(init_storage)
     except Exception as e:
         logging.error(f"数据库初始化失败: {e}")
         return 1
-
-    try:
-        from zstock.data_management.query_service import get_data_query_service
-
-        await get_data_query_service().ensure_indexes()
-    except Exception as e:
-        logging.error(f"索引创建失败（非致命）: {e}")
 
     service = FactorPrecomputeService(
         compute_workers=args.workers,
@@ -1782,6 +1705,8 @@ async def main() -> int:
     except Exception as e:
         logging.error(f"预计算失败: {e}", exc_info=True)
         return 1
+    finally:
+        await asyncio.to_thread(close_storage)
 
 
 if __name__ == "__main__":

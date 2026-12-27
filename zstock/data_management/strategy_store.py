@@ -1,4 +1,13 @@
-"""策略与回测结果的 Mongo CRUD（数据层）。"""
+"""策略与回测记录的存取（PostgreSQL）。
+
+存储实现在 ``stores/strategy_store.py``（表 ``strategies`` / ``backtests``），
+本模块保留原对外函数签名与返回结构：
+- 返回 dict 的 ``id`` 为字符串（不再是 ObjectId，但外观/用法一致：不透明字符串）。
+- 时间字段统一 UTC 带 ``+00:00`` 的 ISO 字符串（前端按 UTC 解析，不再偏 8 小时）。
+- 列表摘要：``list_strategies`` 不带完整 ``params``，改出 ``strategy_name`` /
+  ``version`` / ``factor_summary``；``list_backtests`` 省略 ``equity``。
+- ``db`` 参数为过渡兼容保留，已忽略（PG 连接由连接池提供）。
+"""
 from __future__ import annotations
 
 import copy
@@ -6,14 +15,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from bson import ObjectId
-
 from zstock.common.config.strategy_config import load_strategy_params
+from zstock.data_management.stores import strategy_store as pg_store
 
 logger = logging.getLogger(__name__)
-
-COL_STRATEGIES = "zstock_strategies"
-COL_BACKTESTS = "zstock_backtests"
 
 # active_factors 下允许写回的全部层。各层统一为扁平 list（与 strategy_params.json
 # 同构）；前三层的条目带 weight/polarity 是截面打分因子，etf/low 是 ETF 轮动与
@@ -26,33 +31,9 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _oid(value: str) -> ObjectId:
-    return ObjectId(str(value))
-
-
-def _serialize(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if not doc:
-        return None
-    out = dict(doc)
-    if "_id" in out:
-        out["id"] = str(out.pop("_id"))
-    for key in ("created_at", "updated_at", "finished_at"):
-        val = out.get(key)
-        if isinstance(val, datetime):
-            # Motor/PyMongo 默认不带时区读回 BSON datetime（naive），但 _now()
-            # 写入时存的是 UTC 时刻；不补回 tzinfo 直接 isoformat() 会丢失
-            # "这是 UTC" 的信息，前端按本地时区解析就会整体偏移（2026-12-09
-            # 用户反馈时间差 8 小时，根因就是这里）。
-            if val.tzinfo is None:
-                val = val.replace(tzinfo=timezone.utc)
-            out[key] = val.isoformat()
-    return out
-
-
-async def ensure_strategy_indexes(db) -> None:
-    await db[COL_STRATEGIES].create_index([("updated_at", -1)])
-    await db[COL_STRATEGIES].create_index([("name", 1)])
-    await db[COL_BACKTESTS].create_index([("strategy_id", 1), ("created_at", -1)])
+async def ensure_strategy_indexes(db=None) -> None:
+    """索引由 ``db/schema/002_indexes.sql`` 管理；保留空实现兼容启动钩子调用。"""
+    return None
 
 
 def default_template_params() -> Dict[str, Any]:
@@ -76,8 +57,36 @@ def count_active_factors(active_factors: Optional[Dict[str, Any]]) -> int:
     return n
 
 
+def _merge_active_factors(
+    body: Dict[str, Any], active_factors: Dict[str, Any]
+) -> None:
+    """把 active_factors 按层合并进 params 体（只覆盖传入的层）。"""
+    merged = copy.deepcopy(body.get("active_factors") or {})
+    for layer in ACTIVE_FACTOR_LAYERS:
+        if layer in active_factors:
+            merged[layer] = active_factors[layer]
+    body["active_factors"] = merged
+
+
+def _summarize(item: Dict[str, Any]) -> Dict[str, Any]:
+    """列表摘要：去掉完整 params，改出 strategy_name/version/factor_summary。"""
+    params = item.pop("params", {}) or {}
+    item["strategy_name"] = params.get("strategy_name") or item.get("name")
+    item["version"] = params.get("version")
+    af = params.get("active_factors") or {}
+    # 各层统一为扁平 list；摘要成 {层: {"default": 条数}}，
+    # 前端 StrategiesPage 按层取条数。
+    summary: Dict[str, Dict[str, int]] = {}
+    for layer in ACTIVE_FACTOR_LAYERS:
+        block = af.get(layer)
+        if isinstance(block, list):
+            summary[layer] = {"default": len(block)}
+    item["factor_summary"] = summary
+    return item
+
+
 async def create_strategy(
-    db,
+    db=None,
     *,
     name: str,
     description: str = "",
@@ -109,42 +118,21 @@ async def create_strategy(
         "created_at": now,
         "updated_at": now,
     }
-    result = await db[COL_STRATEGIES].insert_one(doc)
-    doc["_id"] = result.inserted_id
-    return _serialize(doc)  # type: ignore[return-value]
+    return await pg_store.insert_strategy(doc)
 
 
-async def list_strategies(db, *, limit: int = 100) -> List[Dict[str, Any]]:
-    cursor = db[COL_STRATEGIES].find({}).sort("updated_at", -1).limit(limit)
-    rows = []
-    async for doc in cursor:
-        item = _serialize(doc)
-        if item:
-            # 列表不塞完整 params，只摘要
-            params = item.pop("params", {}) or {}
-            item["strategy_name"] = params.get("strategy_name") or item.get("name")
-            item["version"] = params.get("version")
-            af = params.get("active_factors") or {}
-            # 各层统一为扁平 list；摘要成 {层: {"default": 条数}}，
-            # 前端 StrategiesPage 按层取条数。
-            summary: Dict[str, Dict[str, int]] = {}
-            for layer in ACTIVE_FACTOR_LAYERS:
-                block = af.get(layer)
-                if isinstance(block, list):
-                    summary[layer] = {"default": len(block)}
-            item["factor_summary"] = summary
-            rows.append(item)
-    return rows
+async def list_strategies(db=None, *, limit: int = 100) -> List[Dict[str, Any]]:
+    items = await pg_store.list_strategies(limit=limit)
+    return [_summarize(item) for item in items]
 
 
-async def get_strategy(db, strategy_id: str) -> Optional[Dict[str, Any]]:
-    doc = await db[COL_STRATEGIES].find_one({"_id": _oid(strategy_id)})
-    return _serialize(doc)
+async def get_strategy(db=None, strategy_id: str = "") -> Optional[Dict[str, Any]]:
+    return await pg_store.get_strategy(strategy_id)
 
 
 async def update_strategy(
-    db,
-    strategy_id: str,
+    db=None,
+    strategy_id: str = "",
     *,
     name: Optional[str] = None,
     description: Optional[str] = None,
@@ -152,7 +140,7 @@ async def update_strategy(
     backtest: Optional[Dict[str, Any]] = None,
     params: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    doc = await db[COL_STRATEGIES].find_one({"_id": _oid(strategy_id)})
+    doc = await pg_store.get_strategy(strategy_id)
     if not doc:
         return None
     body = copy.deepcopy(doc.get("params") or {})
@@ -165,28 +153,22 @@ async def update_strategy(
         doc["description"] = description
         body["description"] = description
     if active_factors is not None:
-        merged = copy.deepcopy(body.get("active_factors") or {})
-        for layer in ACTIVE_FACTOR_LAYERS:
-            if layer in active_factors:
-                merged[layer] = active_factors[layer]
-        body["active_factors"] = merged
+        _merge_active_factors(body, active_factors)
     if backtest is not None:
         bt = copy.deepcopy(body.get("backtest") or {})
         bt.update(backtest)
         body["backtest"] = bt
     doc["params"] = body
     doc["updated_at"] = _now()
-    await db[COL_STRATEGIES].replace_one({"_id": doc["_id"]}, doc)
-    return _serialize(doc)
+    return await pg_store.replace_strategy(strategy_id, doc)
 
 
-async def delete_strategy(db, strategy_id: str) -> bool:
-    result = await db[COL_STRATEGIES].delete_one({"_id": _oid(strategy_id)})
-    return int(result.deleted_count or 0) > 0
+async def delete_strategy(db=None, strategy_id: str = "") -> bool:
+    return await pg_store.delete_strategy(strategy_id)
 
 
 async def create_backtest_record(
-    db,
+    db=None,
     *,
     strategy_id: str,
     status: str = "running",
@@ -207,14 +189,12 @@ async def create_backtest_record(
         "created_at": now,
         "finished_at": None,
     }
-    result = await db[COL_BACKTESTS].insert_one(doc)
-    doc["_id"] = result.inserted_id
-    return _serialize(doc)  # type: ignore[return-value]
+    return await pg_store.insert_backtest(doc)
 
 
 async def finish_backtest_record(
-    db,
-    backtest_id: str,
+    db=None,
+    backtest_id: str = "",
     *,
     status: str,
     metrics: Optional[Dict[str, Any]] = None,
@@ -228,31 +208,25 @@ async def finish_backtest_record(
         "equity": equity or [],
         "error": error,
     }
-    await db[COL_BACKTESTS].update_one({"_id": _oid(backtest_id)}, {"$set": update})
-    doc = await db[COL_BACKTESTS].find_one({"_id": _oid(backtest_id)})
-    return _serialize(doc)
+    return await pg_store.update_backtest(backtest_id, update)
 
 
-async def get_backtest(db, backtest_id: str) -> Optional[Dict[str, Any]]:
-    doc = await db[COL_BACKTESTS].find_one({"_id": _oid(backtest_id)})
-    return _serialize(doc)
+async def attach_backtest_job(db=None, backtest_id: str = "", job_id: str = "") -> Optional[Dict[str, Any]]:
+    """回填回测记录关联的 job_id（记录先建、job 后提交，原先用 update_one 单独补写）。"""
+    return await pg_store.update_backtest(backtest_id, {"job_id": job_id})
+
+
+async def get_backtest(db=None, backtest_id: str = "") -> Optional[Dict[str, Any]]:
+    return await pg_store.get_backtest(backtest_id)
 
 
 async def list_backtests(
-    db,
+    db=None,
     *,
     strategy_id: Optional[str] = None,
     limit: int = 50,
 ) -> List[Dict[str, Any]]:
-    query: Dict[str, Any] = {}
-    if strategy_id:
-        query["strategy_id"] = strategy_id
-    cursor = db[COL_BACKTESTS].find(query).sort("created_at", -1).limit(limit)
-    rows = []
-    async for doc in cursor:
-        item = _serialize(doc)
-        if item:
-            # 列表省略长 equity
-            item.pop("equity", None)
-            rows.append(item)
-    return rows
+    items = await pg_store.list_backtests(strategy_id=strategy_id, limit=limit)
+    for item in items:
+        item.pop("equity", None)  # 列表省略长 equity
+    return items

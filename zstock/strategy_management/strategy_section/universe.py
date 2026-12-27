@@ -12,7 +12,8 @@ from typing import Any, Dict, Optional, Set
 
 from zstock.common.prefilters import PreFilters
 from zstock.common.utils.common_utils import normalize_date
-from zstock.data_management.query_service import COL_OHLCV, get_data_query_service
+from zstock.data_management.query_service import get_data_query_service
+from zstock.data_management.stores import market_store
 
 logger = logging.getLogger(__name__)
 
@@ -27,14 +28,8 @@ def normalize_universe_mode(mode: Optional[str], *, default: str = "full") -> st
 
 
 async def list_trade_dates(start: str, end: str) -> list[str]:
-    qs = get_data_query_service()
-    s = normalize_date(start)
-    e = normalize_date(end)
-    dates = await qs.db[COL_OHLCV].distinct(
-        "trade_date",
-        {"period": "D", "trade_date": {"$gte": s, "$lte": e}},
-    )
-    return sorted(str(d) for d in dates if d)
+    """区间内有日线行情的交易日（升序去重）。"""
+    return await market_store.trade_dates(normalize_date(start), normalize_date(end), "D")
 
 
 async def build_universe_by_date(
@@ -77,11 +72,7 @@ async def _build_prefilter_universe(dates: list[str]) -> Dict[str, Set[str]]:
 
     out: Dict[str, Set[str]] = {}
     for td in dates:
-        day_codes = await qs.db[COL_OHLCV].distinct(
-            "code",
-            {"period": "D", "trade_date": td},
-        )
-        codes = [str(c) for c in day_codes if c]
+        codes = await market_store.traded_codes(td, None, "D")
         if not codes:
             # 当日无行情：空宇宙（不再回落全市场，避免测评掺入停牌伪码）
             out[td] = set()

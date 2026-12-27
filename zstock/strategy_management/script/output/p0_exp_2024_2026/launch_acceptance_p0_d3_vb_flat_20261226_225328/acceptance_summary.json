@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23932747189437786,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.1163847649191928,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8460605154145144,
+    "total_return_gross": 1.095229635040471,
+    "annualized_return": 0.23932747189437786,
+    "annualized_vol": 0.15832922008496772,
+    "sharpe": 1.4344381301007925,
+    "sortino": 2.043875939997767,
+    "calmar": 2.0563470834051647,
+    "max_drawdown": -0.1163847649191928,
+    "max_drawdown_duration": 189.0,
+    "downside_vol": 0.11111900969842918,
+    "win_rate": 0.55,
+    "profit_loss_ratio": 1.077610339585014,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.11769400229175263,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.12658604863677514
+  },
+  "generated_at": "2026-12-26T23:29:08",
+  "experiment": "p0_d3_vb_flat",
+  "experiment_note": "波动率刹车三档系数 1.0/0.8/0.5 -> 1.0/0.9/0.7（平坦化、更温和）",
+  "baseline_version": "1.38.7"
+}

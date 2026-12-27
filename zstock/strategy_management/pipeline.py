@@ -211,7 +211,7 @@ class StrategyPipeline(SignalFunnelMixin):
             self.prefilters = PreFilters()
             self._query_service = get_data_query_service()
         else:
-            # duck-typed signals：跳过 Mongo/query 初始化，供离线测试
+            # duck-typed signals：跳过 query 初始化，供离线测试
             self.prefilters = None
             self._query_service = None
         self._all_stocks_cache: Optional[List[Dict[str, Any]]] = None
@@ -1321,7 +1321,7 @@ class StrategyPipeline(SignalFunnelMixin):
         """
         从数据库加载真实数据，返回 score_signals_live 所需的入参字典
 
-        数据源：MongoDB（通过 query_service）
+        数据源：PostgreSQL（通过 query_service）
 
         Args:
             trade_date: 交易日期（YYYY-MM-DD 格式），默认今天
@@ -1459,7 +1459,7 @@ class StrategyPipeline(SignalFunnelMixin):
         td = trade_date or datetime.now().strftime("%Y-%m-%d")
         if prebuilt_data is None and prefer_precomputed:
             try:
-                logger.info(f"🔍 {td} 尝试预计算信号（Mongo 快速路径）")
+                logger.info(f"🔍 {td} 尝试预计算信号（预计算快速路径）")
                 return await self.score_signals(td)
             except ValueError as e:
                 logger.info(f"预计算不可用，降级到实时计算: {e}")
@@ -1495,7 +1495,7 @@ class StrategyPipeline(SignalFunnelMixin):
         return self._result_to_signals_df(result)
 
     async def score_signals(self, trade_date: str) -> pd.DataFrame:
-        """预计算路径：Mongo raw → _run_funnel(source=precomputed) → signals DataFrame。"""
+        """预计算路径：库内预计算行 → _run_funnel(source=precomputed) → signals DataFrame。"""
         result = await self._run_funnel_precomputed(trade_date)
         return self._result_to_signals_df(result)
 

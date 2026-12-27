@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 import pytest
+
+from test.store_fakes import FakeOrderStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 FIXTURES_DIR = PROJECT_ROOT / "test" / "zstock" / "strategy_management" / "test" / "fixtures"
@@ -103,111 +106,60 @@ def _matches(doc: Dict[str, Any], query: Optional[Dict[str, Any]]) -> bool:
     return True
 
 
-class FakeDB:
-    """注入订单落库，避免 UT 写真实 Mongo。"""
+class FakeDB(FakeOrderStore):
+    """订单测试用的内存库：仓储语义（``FakeOrderStore``）+ 旧式便捷访问器。
 
-    def __init__(self):
-        self.store: Dict[str, Dict[str, Any]] = {}
-        self.inserted: List[Dict[str, Any]] = []
+    2026-12-27 起委托台账落 PostgreSQL ``orders`` 表，生产代码通过
+    ``stores.order_store`` 读写；``fake_db`` 夹具把该模块的函数整体替换为
+    本对象，用例里仍可沿用 ``await db.query_one("zstock_orders", {...})``、
+    ``await db.insert_one(...)``、``db.store[order_id]`` 做断言或铺数据。
+    """
 
-    async def insert_many(self, collection, documents):
-        self.inserted.extend(documents)
-        for d in documents:
-            if d.get("order_id"):
-                self.store[d["order_id"]] = dict(d)
-        return [str(i) for i in range(len(documents))]
-
-    async def insert_one(self, collection, document):
-        self.inserted.append(document)
-        if document.get("order_id"):
-            self.store[document["order_id"]] = dict(document)
-        return "fake-oid"
+    @property
+    def store(self) -> Dict[str, Dict[str, Any]]:
+        """order_id -> 订单文档（与旧 FakeDB.store 同形）。"""
+        return self.orders
 
     async def query_one(self, collection, query=None, **kwargs):
         query = query or {}
         oid = query.get("order_id")
-        if oid and oid in self.store and _matches(self.store[oid], query):
-            return self.store[oid]
-        for doc in self.store.values():
+        if oid is not None:
+            doc = self.orders.get(str(oid))
+            if doc is not None and _matches(doc, query):
+                return dict(doc)
+            return None
+        for doc in self.orders.values():
             if _matches(doc, query):
-                return doc
+                return dict(doc)
         return None
 
     async def query(self, collection, query=None, **kwargs):
         query = query or {}
-        docs = list(self.store.values())
-        if not query:
-            return docs
-        return [d for d in docs if _matches(d, query)]
+        return [dict(d) for d in self.orders.values() if _matches(d, query)]
 
-    def _find_oid(self, query: Optional[Dict[str, Any]]) -> Optional[str]:
-        query = query or {}
-        oid = query.get("order_id")
-        if isinstance(oid, str) and oid in self.store and _matches(self.store[oid], query):
-            return oid
-        for o, doc in self.store.items():
-            if _matches(doc, query):
-                return o
-        return None
+    async def insert_one(self, collection, document):
+        doc = dict(document)
+        oid = str(doc.get("order_id") or f"o-{len(self.orders) + 1}")
+        doc.setdefault("order_id", oid)
+        self.orders[oid] = doc
+        self.inserted.append(dict(doc))
+        return "fake-oid"
+
+    async def insert_many(self, collection, documents):
+        return [await self.insert_one(collection, d) for d in documents]
 
     async def update_one(self, collection, query, update, upsert: bool = False):
-        # 支持按 order_id / xt_order_id 等字段定位；兼容 $set / $setOnInsert / $push
-        set_patch = update.get("$set") if isinstance(update, dict) and "$set" in update else None
-        setoninsert = update.get("$setOnInsert") if isinstance(update, dict) else None
-        push_patch = update.get("$push") if isinstance(update, dict) else None
-        if set_patch and setoninsert:
-            # 真实 Mongo 对同一路径同时出现在 $set 与 $setOnInsert 会报 code=40
-            # ("Updating the path ... would create a conflict")；FakeDB 也照此拦截，
-            # 避免测试放过实际一写就失败的更新语句（2026-12-22 的 created_at 事故）。
-            conflict = sorted(set(set_patch) & set(setoninsert))
-            if conflict:
-                from pymongo.errors import OperationFailure
-
-                raise OperationFailure(
-                    f"Updating the path '{conflict[0]}' would create a conflict at '{conflict[0]}'"
-                )
-        if set_patch is None and setoninsert is None and push_patch is None:
-            set_patch = update if isinstance(update, dict) else None
-
-        oid = self._find_oid(query)
-        if not oid:
+        """旧式直接调用兼容：仅支持 ``{$set: {...}}``；生产链路已走 order_store。"""
+        oid = (query or {}).get("order_id")
+        doc = self.orders.get(str(oid)) if oid is not None else None
+        if doc is None:
             if not upsert:
                 return 0
-            # 模拟真实 Mongo 的 order_id 唯一索引：query 里显式给了 order_id，
-            # 而这个 order_id 已经存在（只是没匹配上过滤条件，比如 status 不在
-            # 允许抢占的集合里），再按同 id "新插入"就会撞唯一索引——不能像
-            # 之前那样直接覆盖掉已有文档（会把 xt_order_id 等字段冲没）。
-            candidate_id = query.get("order_id") if isinstance(query, dict) else None
-            if candidate_id and candidate_id in self.store:
-                from pymongo.errors import DuplicateKeyError
-
-                raise DuplicateKeyError(f"E11000 duplicate key: order_id={candidate_id}")
-            base = dict(setoninsert or {})
-            base.update(set_patch or {})
-            if isinstance(query, dict):
-                for k, v in query.items():
-                    if not isinstance(v, dict):
-                        base.setdefault(k, v)
-            oid = base.get("order_id") or f"up-{len(self.store)+1}"
-            base.setdefault("order_id", oid)
-            self.store[oid] = base
-            self.inserted.append(dict(base))
-            return 1
-        if set_patch:
-            self.store[oid].update(set_patch)
-        if push_patch:
-            for field, val in push_patch.items():
-                arr = self.store[oid].setdefault(field, [])
-                arr.append(val)
+            doc = {str(k): v for k, v in (query or {}).items() if not isinstance(v, dict)}
+            self.orders[str(oid or doc.get("order_id"))] = doc
+        patch = update.get("$set", update) if isinstance(update, dict) else {}
+        doc.update(copy.deepcopy(patch))
         return 1
-
-    async def update_many(self, collection, query, update):
-        set_patch = update.get("$set") if isinstance(update, dict) else None
-        matched = [doc for doc in self.store.values() if _matches(doc, query or {})]
-        for doc in matched:
-            if set_patch:
-                doc.update(set_patch)
-        return len(matched)
 
 
 class FakeQMT:
@@ -275,8 +227,9 @@ def make_position(code: str, volume: int, price: float):
 
 
 @pytest.fixture
-def fake_db() -> FakeDB:
-    return FakeDB()
+def fake_db(monkeypatch) -> FakeDB:
+    """内存版订单仓储：安装到 ``stores.order_store`` 并返回，用例结束自动还原。"""
+    return FakeDB().install(monkeypatch)
 
 
 def _score_weighted_holdings(

@@ -36,11 +36,11 @@ TOP_N_DEFAULT = 3  # 历史 cond_p5 口径：Top3 板块（注意：当前 strat
                     # 本脚本按任务要求固定用 3，不读取现网配置）
 
 
-async def _fetch_stock_info_map(db) -> Dict[str, Dict[str, Any]]:
+async def _fetch_stock_info_map() -> Dict[str, Dict[str, Any]]:
     """一次性拉全量股票元数据（name/list_date/delist_date/is_st），供主板过滤复用。"""
-    from zstock.data_management.query_service import COL_STOCK_INFO
+    from zstock.data_management.stores import market_store
 
-    docs = await db[COL_STOCK_INFO].find({}, {"_id": 0}).to_list(None)
+    docs = await market_store.all_stocks()
     out: Dict[str, Dict[str, Any]] = {}
     for d in docs or []:
         code = d.get("code")
@@ -183,40 +183,19 @@ async def build_universe_by_date(
     start: str, end: str, top_n: int = TOP_N_DEFAULT
 ) -> Dict[str, Set[str]]:
     """核心构造：{date_str: {code,...}}，口径 = TopN 板块（M2 打分） ∩ 主板非ST。"""
-    from zstock.common.utils.db_utils import db_manager
-    from zstock.data_management.query_service import (
-        COL_FACTOR_DRAGON,
-        COL_FACTOR_SECTOR,
-        get_data_query_service,
-    )
+    from zstock.data_management.stores import factor_store
 
-    qs = get_data_query_service()
-    db = qs.db
-
-    stock_info_map = await _fetch_stock_info_map(db)
+    stock_info_map = await _fetch_stock_info_map()
     print(f"[info] 股票元数据加载: {len(stock_info_map)} 条", flush=True)
 
-    dates = await db[COL_FACTOR_SECTOR].distinct(
-        "trade_date", {"trade_date": {"$gte": start, "$lte": end}}
-    )
-    dates = sorted(str(d)[:10] for d in dates)
+    dates = await factor_store.factor_trade_dates("factor_sector", start, end)
     print(f"[info] 板块因子覆盖交易日: {len(dates)} 天 ({dates[0] if dates else 'N/A'} ~ "
           f"{dates[-1] if dates else 'N/A'})", flush=True)
 
     universe_by_date: Dict[str, Set[str]] = {}
     empty_days = 0
     for i, day in enumerate(dates):
-        sector_docs = await db[COL_FACTOR_SECTOR].find(
-            {"trade_date": day},
-            {
-                "_id": 0,
-                "sector_code": 1,
-                "f21_rps_20d": 1,
-                "f21_rps": 1,
-                "f28_consistency": 1,
-                "f30_sector_concentration": 1,
-            },
-        ).to_list(None)
+        sector_docs = await factor_store.factor_sector_rows(day)
         if not sector_docs:
             empty_days += 1
             continue
@@ -226,10 +205,7 @@ async def build_universe_by_date(
             empty_days += 1
             continue
 
-        dragon_docs = await db[COL_FACTOR_DRAGON].find(
-            {"trade_date": day, "sector_code": {"$in": top_sectors}},
-            {"_id": 0, "code": 1},
-        ).to_list(None)
+        dragon_docs = await factor_store.factor_dragon_rows(day, top_sectors)
         constituent_codes = sorted({d["code"] for d in dragon_docs if d.get("code")})
         if not constituent_codes:
             empty_days += 1
@@ -261,10 +237,10 @@ async def build_universe_by_date(
 
 
 async def _main_async(args: argparse.Namespace) -> int:
-    from zstock.common.utils import db_utils as db_module
+    from zstock.data_management.db.connection import close_storage, init_storage
     from zstock.factor_management.script.factor_evaluation import FactorEvaluation
 
-    await db_module.db_manager.init_mongodb()
+    await asyncio.to_thread(init_storage)
     try:
         universe_by_date = await build_universe_by_date(
             args.start, args.end, top_n=args.top_n
@@ -289,7 +265,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             year_parallel=int(args.year_parallel),
         )
     finally:
-        await db_module.db_manager.close_connections()
+        await asyncio.to_thread(close_storage)
     return 0
 
 

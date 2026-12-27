@@ -1,11 +1,12 @@
-"""影子账户展示接口：从 MongoDB 读快照、按日期倒序、容错。
+"""影子账户展示接口：从 PostgreSQL（内存替身）读快照、按日期倒序、容错。
 
-2026-12-19 迁库：原来 monkeypatch SHADOW_DIR/REBALANCE_DIR 写临时 JSON，
-现在统一 monkeypatch shadow_store._db_override 注入内存 FakeDB。
+2026-12-27 起快照落 PostgreSQL：在仓储函数层注入内存 FakeShadowStore /
+FakeMarketStore（不再连库）。
 """
 import pytest
 
-from test.shadow_store_fake import FakeShadowDB
+from test.shadow_store_fake import install_fake_shadow_store
+from test.store_fakes import FakeMarketStore
 
 from web.backend.routers import shadow as shadow_mod
 from zstock.data_management import shadow_store
@@ -17,22 +18,14 @@ from zstock.strategy_management.market_book import (
 
 
 def _seed(db, snapshots=None, receipts=None):
-    snapshots = snapshots or []
-    receipts = receipts or []
-    for s in snapshots:
-        doc = dict(s)
-        doc["_id"] = doc.get("trade_date")
-        db[shadow_store.COL_SNAPSHOTS].docs[doc["_id"]] = doc
-    for r in receipts:
-        doc = dict(r)
-        doc["_id"] = doc.get("snapshot_date")
-        db[shadow_store.COL_RECEIPTS].docs[doc["_id"]] = doc
+    for s in snapshots or []:
+        db.save_snapshot_sync(dict(s))
+    for r in receipts or []:
+        db.save_receipt_sync(dict(r))
 
 
 def _use_db(monkeypatch):
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
-    return db
+    return install_fake_shadow_store(monkeypatch)
 
 
 def test_load_snapshots_sorted_and_labeled(monkeypatch):
@@ -360,21 +353,23 @@ def test_load_snapshots_skips_recompute_before_index_history(monkeypatch):
 
 def test_load_index_closes_reads_sorted_positive_close(monkeypatch):
     """_load_index_closes：按日期排序、跳过坏 close；读库异常返回空序列。"""
-    db = _use_db(monkeypatch)
-    col = db["zstock_ohlcv"]
-    col.docs.update({
-        1: {"code": "399300", "period": "D", "trade_date": "2026-12-18", "close": 3990.7},
-        2: {"code": "399300", "period": "D", "trade_date": "2026-12-17", "close": "bad"},
-        3: {"code": "399300", "period": "D", "trade_date": "2026-12-16", "close": 3995.2},
-        4: {"code": "399300", "period": "D", "trade_date": "2026-12-15", "close": 0},
-        5: {"code": "399300", "period": "D", "trade_date": "2026-12-14", "close": 3991.3},
-    })
+    market = FakeMarketStore()
+    market.ohlcv.extend([
+        {"code": "399300", "period": "D", "trade_date": "2026-12-18", "close": 3990.7},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-17", "close": "bad"},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-16", "close": 3995.2},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-15", "close": 0},
+        {"code": "399300", "period": "D", "trade_date": "2026-12-14", "close": 3991.3},
+    ])
+    market.install(monkeypatch)
     dates, closes = shadow_mod._load_index_closes()
     assert dates == ["2026-12-14", "2026-12-16", "2026-12-18"]
     assert closes == [3991.3, 3995.2, 3990.7]
 
-    def _boom():
-        raise RuntimeError("mongo down")
+    from zstock.data_management.stores import market_store as market_store_mod
 
-    monkeypatch.setattr(shadow_store, "get_sync_database", _boom)
+    def _boom(*_a, **_k):
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(market_store_mod, "ohlcv_series_sync", _boom)
     assert shadow_mod._load_index_closes() == ([], [])

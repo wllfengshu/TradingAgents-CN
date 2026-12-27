@@ -3,20 +3,20 @@
 口径（2026-12-19 按用户要求从「影子账目标组合」改为「实际成交订单」）：
 
 - 影子账是目标仓位，不一定全部成交；收益必须反映真实发生过的成交。唯一
-  数据源是 MongoDB ``zstock_orders`` 里**实际成交**的订单（fills 明细或
+  数据源是 ``orders`` 表里**实际成交**的订单（fills 明细或
   filled_volume>0），未成交/撤单/拒单一律不计入。
 - 用成交价成本法重建账户账本：买入按成交价扣现金、加持仓股数，卖出按成交价
   回款、减持仓；首笔成交日的净投入作为固定本金，每日净值 =
   (现金 + 持仓×当日收盘价) / 本金。买卖本身不改变净值（现金↔持仓等额转换），
   只有价格变动和买卖价差驱动收益，这是标准的成本法口径。
-- ``zstock_ohlcv`` 日线 ``close`` 用于每日持仓估值。
+- ``ohlcv`` 日线 ``close`` 用于每日持仓估值。
 - ``daily_reconciliation.shadow_tracking.total_value`` 是 18:00 记下的实盘
   账户总资产，作为橙点叠加展示（注意未扣除出入金）；它是独立数据源，与
   成交账本净值并列对照，不参与净值合成。
 
 净值起点是首笔成交日：在那之前没有成交、不做虚拟回放。当前系统订单均为
 created（补跑跳过 QMT），无真实成交时曲线为空，直到 QMT 真正回报成交。
-所有计算走纯 Python，不依赖 pandas，便于单测用内存 FakeDB。
+所有计算走纯 Python，不依赖 pandas；取数经 data_management 的仓储层。
 """
 from __future__ import annotations
 
@@ -27,12 +27,6 @@ from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
-
-COL_OHLCV = "zstock_ohlcv"
-COL_RECON = "daily_reconciliation"
-COL_ORDERS = "zstock_orders"
-COL_SHADOW = "zstock_shadow_snapshots"
-COL_FACTOR_MARKET = "zstock_factor_market"
 
 # 快捷区间：按自然日回溯，最终仍会被「最早影子账快照日」截断。
 RANGE_PRESETS: Dict[str, Optional[int]] = {
@@ -109,69 +103,44 @@ def _fill_day(fill: Dict[str, Any], doc: Dict[str, Any]) -> str:
 
 
 async def _iter_order_batches(
-    col: Any,
-    batch_size: int = _ORDER_BATCH_SIZE,
     max_scan: int = _MAX_ORDER_SCAN,
 ) -> Iterable[Dict[str, Any]]:
-    """按 ``_id`` 键集分批读取订单，替代 ``find({})`` 一次性拉全表。
+    """分批产出订单（经 ``stores.order_store``），超过 ``max_scan`` 抛错。
 
     历史订单的日期字段不统一（trade_date / created_at / order_id 前缀 /
-    fills[].trade_time），无法安全地把日期条件下推给 Mongo 而不漏数据；
-    因此用 ``_id`` 键集分页：每批最多 batch_size 条，内存占用恒定，
-    且不像 skip 深分页那样随偏移增大变慢。
-
-    超过 max_scan 时抛 ``OrderScanTruncated`` 而不是悄悄截断：被截断的账本
-    会让成本法净值整体算错（首笔成交日、本金、持仓都会失真），宁可让调用方
-    显式失败/提示，也不能给用户一条静默少数据的曲线。
+    fills[].trade_time），无法安全地把日期条件下推而不漏数据，因此全量取回
+    后在 Python 端归一日口径。存储层用 ``LIMIT max_scan + 1`` 兜底，避免把
+    超上限的整表拉进内存；超过上限抛 ``OrderScanTruncated`` 而不是悄悄截断：
+    被截断的账本会让成本法净值整体算错（首笔成交日、本金、持仓都会失真），
+    宁可让调用方显式失败/提示，也不能给用户一条静默少数据的曲线。
     """
-    last_id: Any = None
-    scanned = 0
-    while scanned < max_scan:
-        take = min(batch_size, max_scan - scanned)
-        q: Dict[str, Any] = {"_id": {"$gt": last_id}} if last_id is not None else {}
-        batch: List[Dict[str, Any]] = []
-        async for doc in col.find(q).sort("_id", 1).limit(take):
-            batch.append(doc)
-        if not batch:
-            return
-        for doc in batch:
-            yield doc
-        scanned += len(batch)
-        if len(batch) < take:
-            return
-        new_last = batch[-1].get("_id")
-        if new_last is None or new_last == last_id:
-            # 无 _id 或游标无法推进时结束，避免重复读同一批
-            return
-        last_id = new_last
-    # 到达上限：再探一条确认集合里是否真的还有更旧的订单（恰好等于上限时不误报）
-    probe_q: Dict[str, Any] = {"_id": {"$gt": last_id}} if last_id is not None else {}
-    async for _extra in col.find(probe_q).sort("_id", 1).limit(1):
+    from zstock.data_management.stores import order_store
+
+    rows = await order_store.all_orders(limit=max_scan + 1)
+    if len(rows) > max_scan:
         raise OrderScanTruncated(
             f"成交订单超过安全扫描上限 {max_scan} 条，已中止合成收益曲线"
             "（避免用被截断的账本算出错误净值）"
         )
+    for doc in rows:
+        yield doc
 
 
 async def load_filled_orders(
-    db: Any,
     end: str,
     today: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """从 MongoDB 读实际成交订单，展开为成交流水 ``[{day, code, direction, volume, price}]``。
+    """读实际成交订单，展开为成交流水 ``[{day, code, direction, volume, price}]``。
 
     只纳入真实成交：fills 明细里 filled_volume>0 的每一笔，或没有 fills 但顶层
     filled_volume>0 的一笔（用顶层 filled_price）。未成交/撤单/拒单（filled_volume=0
     且无 fills）一律跳过。未来日期（> today）的成交不参与。日期字段不统一，
-    在 Python 端归一，按 _id 键集分批读取（``_iter_order_batches``）以兼容历史文档
-    同时避免全表一次性载入。
-
-    db 是 motor 异步库（生产）或测试 FakeDB，cursor 统一用 ``async for`` 遍历。
+    在 Python 端归一（``_iter_order_batches``）。
     """
     day_limit = (today or end)[:10]
     out: List[Dict[str, Any]] = []
     try:
-        async for doc in _iter_order_batches(db[COL_ORDERS]):
+        async for doc in _iter_order_batches():
             code = normalize_weight_code(
                 doc.get("stock_code") or doc.get("code") or doc.get("broker_code")
             )
@@ -213,7 +182,6 @@ async def load_filled_orders(
 
 
 async def load_daily_close(
-    db: Any,
     start: str,
     end: str,
     codes: List[str],
@@ -221,12 +189,13 @@ async def load_daily_close(
     """按日线取收盘价，返回 {交易日: {代码: 收盘价}}（period=D，纯日期）。"""
     if not codes or start > end:
         return {}
-    cursor = db[COL_OHLCV].find(
-        {"code": {"$in": codes}, "period": "D", "trade_date": {"$gte": start, "$lte": end}},
-        {"code": 1, "trade_date": 1, "close": 1, "_id": 0},
+    from zstock.data_management.stores import market_store
+
+    docs = await market_store.ohlcv_batch_chunk(
+        list(codes), "D", start, end, ["code", "trade_date", "close"]
     )
     out: Dict[str, Dict[str, float]] = {}
-    async for doc in cursor:
+    for doc in docs or []:
         day = str(doc.get("trade_date") or "")[:10]
         if not _DAY_RE.match(day):
             continue
@@ -296,17 +265,19 @@ def build_nav_from_fills(
     return series
 
 
-async def load_shadow_snapshots(db: Any, end: str) -> List[Dict[str, Any]]:
+async def load_shadow_snapshots(end: str) -> List[Dict[str, Any]]:
     """读影子账目标持仓快照，转成 build_nav_series 需要的 [{trade_date, weights}]。
 
     夜跑在 T 日晚写库、trade_date 标签为下一工作日，故只取标签不晚于 end 的
     快照（未来标签不参与）；按 trade_date 升序返回，供 weights_for_date 取
     「最后一个不晚于当日的快照」。权重按代码归一（去后缀、补 6 位），非正权重忽略。
     """
+    from zstock.data_management.stores import shadow_store as shadow_repo
+
     out: List[Dict[str, Any]] = []
     try:
-        cursor = db[COL_SHADOW].find({})
-        async for doc in cursor:
+        docs = await shadow_repo.list_snapshots()
+        for doc in docs or []:
             day = str(doc.get("trade_date") or "")[:10]
             if not _DAY_RE.match(day) or day > end:
                 continue
@@ -352,20 +323,20 @@ def _pct_change(doc: Dict[str, Any]) -> Optional[float]:
 
 
 async def load_daily_returns(
-    db: Any,
     start: str,
     end: str,
     codes: List[str],
 ) -> Dict[str, Dict[str, float]]:
-    """按命中 ``code_period_date`` 索引的条件取日线，返回 {交易日: {代码: 日收益}}。"""
+    """取区间日线（code/period/trade_date 索引），返回 {交易日: {代码: 日收益}}。"""
     if not codes or start > end:
         return {}
-    cursor = db[COL_OHLCV].find(
-        {"code": {"$in": codes}, "period": "D", "trade_date": {"$gte": start, "$lte": end}},
-        {"code": 1, "trade_date": 1, "pct_chg": 1, "close": 1, "preClose": 1, "_id": 0},
+    from zstock.data_management.stores import market_store
+
+    docs = await market_store.ohlcv_batch_chunk(
+        list(codes), "D", start, end, ["code", "trade_date", "pct_chg", "close", "pre_close"]
     )
     out: Dict[str, Dict[str, float]] = {}
-    async for doc in cursor:
+    for doc in docs or []:
         day = str(doc.get("trade_date") or "")[:10]
         # 行情里混有带时分的分钟线，period 过滤后再兜一层纯日期
         if not _DAY_RE.match(day):
@@ -465,12 +436,14 @@ def window_series(
     return {"series": pts, "metrics": metrics}
 
 
-async def load_actual_points(db: Any, start: str, end: str) -> List[Dict[str, Any]]:
+async def load_actual_points(start: str, end: str) -> List[Dict[str, Any]]:
     """实盘账户总资产点，归一到区间内首个点（与影子账净值同基准）。"""
-    cursor = db[COL_RECON].find(
-        {"trade_date": {"$gte": start, "$lte": end}}
-    ).sort("trade_date", 1)
-    docs = await cursor.to_list(length=None)
+    from zstock.data_management.stores import recon_store
+
+    docs = [
+        d for d in (await recon_store.all_reconciliations() or [])
+        if start <= str(d.get("trade_date") or "")[:10] <= end
+    ]
     out: List[Dict[str, Any]] = []
     for doc in docs:
         day = str(doc.get("trade_date") or "")[:10]
@@ -511,23 +484,17 @@ def filter_actual_points(
 _MAX_CALENDAR_DAYS = 1500
 
 
-async def load_trade_calendar(db: Any, start: str, end: str) -> List[str]:
-    """读真实交易日历（zstock_factor_market.trade_date），用于区分休市日与交易日缺行情。
+async def load_trade_calendar(start: str, end: str) -> List[str]:
+    """读真实交易日历（factor_market.trade_date），用于区分休市日与交易日缺行情。
 
     日历只覆盖已同步到的交易日；更晚的日期由 continuous_chart_series 按工作日推断。
     读取失败返回空列表，不打断曲线。
     """
+    from zstock.data_management.stores import factor_store
+
     try:
-        cursor = db[COL_FACTOR_MARKET].find(
-            {"trade_date": {"$gte": start, "$lte": end}},
-            {"trade_date": 1, "_id": 0},
-        )
-        out: set[str] = set()
-        async for doc in cursor:
-            day = str(doc.get("trade_date") or "")[:10]
-            if _DAY_RE.match(day):
-                out.add(day)
-        return sorted(out)
+        dates = await factor_store.market_trade_dates(start, end)
+        return sorted({d for d in (dates or []) if _DAY_RE.match(str(d))})
     except Exception as e:
         logger.error("交易日历读取失败: %s", e)
         return []
@@ -618,10 +585,10 @@ def continuous_chart_series(
     return rows
 
 
-async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
+async def build_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
     """API 入口：返回区间内的净值/回撤序列与指标，异常收敛不打断页面。
 
-    数据源是 zstock_orders 的实际成交订单（成本法重建账户账本），不再是影子账
+    数据源是 orders 表的实际成交订单（成本法重建账户账本），不再是影子账
     目标持仓。无成交时返回 available=False，不虚构收益。
     """
     key = range_key if range_key in RANGE_PRESETS else DEFAULT_RANGE
@@ -630,7 +597,7 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
 
     # 先读实际成交流水（不按 start 截断，先拿到首笔成交日再定区间起点）
     try:
-        fills = await load_filled_orders(db, end, today=today)
+        fills = await load_filled_orders(end, today=today)
     except OrderScanTruncated as e:
         logger.error("收益曲线合成中止：%s", e)
         return {
@@ -655,9 +622,9 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
     fills = [f for f in fills if f["day"] >= start]
     codes = sorted({f["code"] for f in fills})
     try:
-        close_map = await load_daily_close(db, start, end, codes)
-        actual_points = await load_actual_points(db, start, end)
-        trade_calendar = await load_trade_calendar(db, start, end)
+        close_map = await load_daily_close(start, end, codes)
+        actual_points = await load_actual_points(start, end)
+        trade_calendar = await load_trade_calendar(start, end)
     except Exception as e:
         logger.error("收益曲线读取行情/实盘点失败: %s", e)
         return {
@@ -705,11 +672,11 @@ async def build_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str
     }
 
 
-async def build_shadow_performance(db: Any, range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
+async def build_shadow_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
     """影子账页收益曲线：按每日目标权重 × 个股当日涨跌幅累乘（目标组合口径）。
 
-    与订单页的唯一区别是数据源：这里读 zstock_shadow_snapshots 的目标持仓
-    快照，模拟「如果按影子账目标持有」的收益；订单页读 zstock_orders 的实际
+    与订单页的唯一区别是数据源：这里读 shadow_snapshots 的目标持仓
+    快照，模拟「如果按影子账目标持有」的收益；订单页读 orders 的实际
     成交订单、按成交价成本法重建账户账本。两者共用区间裁剪/回撤指标/连续
     自然日图表轴，实盘资产对照点也沿用同一口径（独立数据源，不参与净值合成）。
     """
@@ -717,7 +684,7 @@ async def build_shadow_performance(db: Any, range_key: str = DEFAULT_RANGE) -> D
     today = shanghai_today()
     end = today
 
-    snapshots = await load_shadow_snapshots(db, end)
+    snapshots = await load_shadow_snapshots(end)
     if not snapshots:
         return {
             "available": False, "range": key, "start": None, "end": end,
@@ -734,9 +701,9 @@ async def build_shadow_performance(db: Any, range_key: str = DEFAULT_RANGE) -> D
     snapshots = [s for s in snapshots if s["trade_date"] >= start]
     codes = sorted({code for s in snapshots for code in s["weights"]})
     try:
-        returns = await load_daily_returns(db, start, end, codes)
-        actual_points = await load_actual_points(db, start, end)
-        trade_calendar = await load_trade_calendar(db, start, end)
+        returns = await load_daily_returns(start, end, codes)
+        actual_points = await load_actual_points(start, end)
+        trade_calendar = await load_trade_calendar(start, end)
     except Exception as e:
         logger.error("影子账收益曲线读取行情/实盘点失败: %s", e)
         return {

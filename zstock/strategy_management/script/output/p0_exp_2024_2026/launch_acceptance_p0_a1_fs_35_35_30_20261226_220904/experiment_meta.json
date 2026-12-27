@@ -1,0 +1,14 @@
+{
+  "experiment": "p0_a1_fs_35_35_30",
+  "note": "三层打分权重 0.40/0.35/0.25 -> 0.35/0.35/0.30（合力层权重 +5pp；邻域检验）",
+  "baseline_version": "1.38.7",
+  "override": {
+    "final_score": {
+      "weights": {
+        "sector": 0.35,
+        "dragon": 0.35,
+        "cooperative": 0.3
+      }
+    }
+  }
+}

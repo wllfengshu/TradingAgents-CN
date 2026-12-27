@@ -3,68 +3,36 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 
-from web.backend.deps import get_db
 from web.backend.job_store import job_store
 from web.backend.market_quotes import get_market_bundle
 from web.backend.routers.jobs import nightly_status
 from zstock.data_management import strategy_store as store
-from zstock.data_management.query_service import (
-    COL_CAPITAL_FLOW,
-    COL_FACTOR_DRAGON,
-    COL_FACTOR_FORCE,
-    COL_FACTOR_MARKET,
-    COL_FACTOR_SECTOR,
-    COL_OHLCV,
-)
+from zstock.data_management.stores import order_store, system_store
 
 router = APIRouter(prefix="/api/workbench", tags=["workbench"])
 
-_KEY_COLS = [
-    COL_OHLCV,
-    COL_CAPITAL_FLOW,
-    COL_FACTOR_MARKET,
-    COL_FACTOR_SECTOR,
-    COL_FACTOR_DRAGON,
-    COL_FACTOR_FORCE,
+# 工作台数据健康卡关注的表（PG 表名；接口字段仍叫 collection 以兼容前端 DataStat）
+_KEY_TABLES = [
+    "ohlcv",
+    "capital_flow",
+    "factor_market",
+    "factor_sector",
+    "factor_dragon",
+    "factor_force",
 ]
 
 
-async def _col_health(db, name: str) -> Dict[str, Any]:
-    col = db[name]
-    try:
-        count = await col.estimated_document_count()
-    except Exception:
-        count = await col.count_documents({})
-    latest = None
-    # ohlcv 体量过大且未必有 trade_date 索引，避免拖垮工作台
-    timeout_ms = 800 if name == COL_OHLCV else 2000
-    try:
-        doc = await asyncio.wait_for(
-            col.find_one(
-                {"trade_date": {"$exists": True, "$ne": None}},
-                sort=[("trade_date", -1)],
-                projection={"trade_date": 1, "_id": 0},
-            ),
-            timeout=timeout_ms / 1000.0,
-        )
-        if doc:
-            latest = doc.get("trade_date")
-    except Exception:
-        latest = None
-    return {"collection": name, "count": int(count or 0), "latest_trade_date": latest}
-
-
 @router.get("/summary")
-async def workbench_summary(db=Depends(get_db)):
-    await store.ensure_strategy_indexes(db)
+async def workbench_summary():
+    await store.ensure_strategy_indexes()
 
     data_health, strategies, backtests, order_count, nightly, market = await asyncio.gather(
-        asyncio.gather(*[_col_health(db, name) for name in _KEY_COLS]),
-        store.list_strategies(db, limit=3),
-        store.list_backtests(db, limit=3),
-        db["zstock_orders"].count_documents({}),
+        system_store.table_stats(_KEY_TABLES),
+        store.list_strategies(limit=3),
+        store.list_backtests(limit=3),
+        order_store.count_all_orders(),
         _nightly_safe(),
         get_market_bundle(),
     )
@@ -73,14 +41,14 @@ async def workbench_summary(db=Depends(get_db)):
     running = [j for j in jobs if j.status in ("queued", "running")]
 
     ohlcv_latest = next(
-        (x["latest_trade_date"] for x in data_health if x["collection"] == COL_OHLCV),
+        (x["latest_trade_date"] for x in data_health if x["collection"] == "ohlcv"),
         None,
     )
     market_latest = ohlcv_latest or next(
         (
             x["latest_trade_date"]
             for x in data_health
-            if x["collection"] in (COL_FACTOR_MARKET, COL_CAPITAL_FLOW)
+            if x["collection"] in ("factor_market", "capital_flow")
             and x.get("latest_trade_date")
         ),
         None,

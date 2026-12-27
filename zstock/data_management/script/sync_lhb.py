@@ -1,5 +1,5 @@
 """
-同步龙虎榜到 zstock_lhb（stockdb → MongoDB）
+同步龙虎榜到 lhb 表（stockdb → PostgreSQL）
 
 数据源：stockdb 的 get_billboard_list()，不是 akshare/东方财富。
 
@@ -46,8 +46,6 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 logger = logging.getLogger(__name__)
-
-COL_LHB = "zstock_lhb"
 
 # get_billboard_list() 走的是远程接口，不是本机 7899 服务，网络延迟/限流比
 # 本地资金流接口更明显，超时给宽一点。stock_sdk 本身不支持传超时参数，这里
@@ -113,28 +111,13 @@ def _to_float(value: Any) -> Optional[float]:
 
 
 async def _persist_lhb_bulk(docs: List[Dict]) -> int:
-    """按 (code, trade_date) upsert。必须走 get_database()：Web 隔离任务注入
-    的是 ContextVar 客户端，不能写 db_manager.mongo_db（见 sync_ohlcv.py 的
-    同类说明）。"""
+    """按 (code, trade_date) upsert 到 lhb 表，返回写入条数。"""
     if not docs:
         return 0
-    from pymongo import UpdateOne
-    from zstock.common.utils import db_utils as db_module
-
-    await db_module.db_manager.init_mongodb()
-    db = db_module.get_database()
+    from zstock.data_management.stores import market_store
 
     now = datetime.now(timezone.utc)
-    ops = [
-        UpdateOne(
-            {"code": doc["code"], "trade_date": doc["trade_date"]},
-            {"$set": {**doc, "updated_at": now}},
-            upsert=True,
-        )
-        for doc in docs
-    ]
-    result = await db[COL_LHB].bulk_write(ops, ordered=False)
-    return int(result.upserted_count + result.modified_count)
+    return await market_store.upsert_lhb_records([{**doc, "updated_at": now} for doc in docs])
 
 
 def _abort_checkpoint() -> None:
@@ -154,9 +137,9 @@ async def sync_lhb_range(start: str, end: str) -> Dict[str, int]:
     必要（它不是按股票代码单独请求的接口）。拉取失败直接向上抛出，让调用方
     （nightly_pipeline.py）能感知"今天的龙虎榜数据不完整"，不悄悄吞掉。
     """
-    from zstock.common.utils import db_utils as db_module
+    from zstock.data_management.db.connection import init_storage
 
-    await db_module.db_manager.init_mongodb()
+    init_storage()
     _abort_checkpoint()
 
     logger.info("龙虎榜拉取 %s ~ %s", start, end)
@@ -180,7 +163,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     default_lookback_days = 15
     today = _today()
     default_start = (datetime.now() - timedelta(days=default_lookback_days)).strftime("%Y-%m-%d")
-    parser = argparse.ArgumentParser(description="同步 zstock_lhb（stockdb get_billboard_list → MongoDB）")
+    parser = argparse.ArgumentParser(description="同步 lhb 表（stockdb get_billboard_list → PostgreSQL）")
     parser.add_argument("--start", default=default_start, help=f"起始日期，默认 {default_start}")
     parser.add_argument("--end", default=today, help=f"结束日期，默认 {today}")
     args, _ = parser.parse_known_args(argv)
@@ -203,9 +186,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         return 0
     finally:
         try:
-            from zstock.common.utils import db_utils as db_module
+            from zstock.data_management.db.connection import close_storage
 
-            await db_module.db_manager.close_connections()
+            close_storage()
         except Exception:
             pass
 

@@ -144,18 +144,16 @@ def test_lifespan_branches(monkeypatch):
     from zstock.data_management import strategy_store
     import web.backend.job_scripts as js
 
-    class _Mgr:
-        mongo_db = object()
+    async def _init_db():
+        return None
 
-        async def init_mongodb(self):
-            return None
+    async def _close_db():
+        return None
 
-        async def close_connections(self):
-            return None
+    monkeypatch.setattr(db_module, "init_zstock_database", _init_db)
+    monkeypatch.setattr(db_module, "close_zstock_database", _close_db)
 
-    monkeypatch.setattr(db_module, "db_manager", _Mgr())
-
-    async def _ensure(db):
+    async def _ensure(db=None):
         return None
 
     monkeypatch.setattr(strategy_store, "ensure_strategy_indexes", _ensure)
@@ -196,16 +194,14 @@ def test_lifespan_branches(monkeypatch):
     assert warm_calls == [True]
 
     # 异常分支：init 失败 + 调度启动失败 + stop/close 失败都吞掉
-    class _BadMgr:
-        mongo_db = None
+    async def _bad_init():
+        raise RuntimeError("pg down")
 
-        async def init_mongodb(self):
-            raise RuntimeError("mongo down")
+    async def _bad_close():
+        raise RuntimeError("close fail")
 
-        async def close_connections(self):
-            raise RuntimeError("close fail")
-
-    monkeypatch.setattr(db_module, "db_manager", _BadMgr())
+    monkeypatch.setattr(db_module, "init_zstock_database", _bad_init)
+    monkeypatch.setattr(db_module, "close_zstock_database", _bad_close)
 
     class _BadSched:
         def start(self):

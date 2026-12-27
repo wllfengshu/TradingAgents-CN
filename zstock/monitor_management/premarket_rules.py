@@ -44,19 +44,11 @@ async def latest_market_trade_date(before: Optional[str] = None) -> str:
     推出假的严重告警。before 语义是「执行日开盘前可得的最新行情日」，与
     morning_0927._latest_market_day 的口径一致。实时运行不传 before，口径不变。
     """
-    def _query() -> str:
-        # 必须用同步 pymongo：盘前体检在工作线程里 asyncio.run 本函数，Motor
-        # 全局客户端绑定 Web 后端主循环，跨 loop 查询会抛 "attached to a
-        # different loop"，此前被 except 吞掉后固定误报「无法查询行情日」。
-        from zstock.data_management.shadow_store import get_sync_database
+    from zstock.data_management.stores import market_store
 
-        query: Dict[str, Any] = {"period": "D"}
-        if before:
-            query["trade_date"] = {"$lt": str(before)[:10]}
-        doc = get_sync_database()["zstock_ohlcv"].find_one(
-            query, {"trade_date": 1}, sort=[("trade_date", -1)]
-        )
-        return str(doc.get("trade_date") or "")[:10] if doc else ""
+    def _query() -> str:
+        # 盘前体检在工作线程里 asyncio.run 本函数：数据层是同步连接池，线程直接查即可。
+        return market_store.latest_trade_date_sync("D", before=str(before)[:10] if before else None)
 
     try:
         return await asyncio.to_thread(_query)
@@ -134,7 +126,7 @@ async def evaluate_premarket_rules(
             check_id="shadow_file",
             name="当天影子账文件",
             status="pass",
-            detail=f"MongoDB 中影子账快照 {calendar_shadow_day} 可读",
+            detail=f"PostgreSQL 中影子账快照 {calendar_shadow_day} 可读",
             risk_floor="high",
             current_floor=floor,
         )
@@ -157,7 +149,7 @@ async def evaluate_premarket_rules(
             check_id="signal_fresh",
             name="signal_trade_date 新鲜度",
             status="warn",
-            detail="无法查询全市场最新行情日（Mongo），请人工确认",
+            detail="无法查询全市场最新行情日（PostgreSQL），请人工确认",
             risk_floor="medium",
             current_floor=floor,
         )
@@ -330,7 +322,7 @@ def format_rules_for_prompt(rules: Dict[str, Any]) -> List[str]:
     if rules.get("market_day"):
         bound = rules.get("market_day_before")
         suffix = f"，截至 {bound} 之前" if bound else ""
-        lines.append(f"- 全市场最新行情日（Mongo{suffix}）: {rules['market_day']}")
+        lines.append(f"- 全市场最新行情日（PostgreSQL{suffix}）: {rules['market_day']}")
     for c in rules.get("checks") or []:
         icon = {"pass": "✓", "warn": "△", "fail": "✗"}.get(c.get("status"), "?")
         lines.append(f"- [{icon}] {c.get('name')}: {c.get('detail')}")

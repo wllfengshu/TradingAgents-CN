@@ -164,7 +164,8 @@ def _is_buy_doc(doc: Dict[str, Any]) -> bool:
     return oid.endswith("-B")
 
 
-def order_from_mongo_doc(doc: Dict[str, Any]):
+def order_from_order_doc(doc: Dict[str, Any]):
+    """orders 表读出的订单 dict → Order 实体。"""
     from zstock.common.entity.order_entity import Order
 
     direction = "buy" if _is_buy_doc(doc) else str(doc.get("direction") or "buy")
@@ -310,13 +311,12 @@ async def reset_deferred_buy_for_resubmit(executor: Any, order_id: str) -> bool:
     oid = str(order_id or "").strip()
     if not oid:
         return False
+    from zstock.data_management.stores import order_store
+
     try:
-        db = executor._db()
+        doc = await order_store.get_order(oid)
     except Exception:
         return False
-    from zstock.order_management.orders import ORDER_COLLECTION_NAME
-
-    doc = await db.query_one(ORDER_COLLECTION_NAME, {"order_id": oid})
     if not doc:
         return False
     st = str(doc.get("status") or "").lower()
@@ -324,13 +324,8 @@ async def reset_deferred_buy_for_resubmit(executor: Any, order_id: str) -> bool:
         return True
     if st not in ("cancel_failed", "failed", "error"):
         return False
-    await db.update_one(
-        ORDER_COLLECTION_NAME,
-        {"order_id": oid},
-        {
-            "$set": {"status": "created", "xt_order_id": None},
-            "$unset": {"claimed_at": ""},
-        },
+    await order_store.update_order(
+        oid, {"status": "created", "xt_order_id": None, "claimed_at": None}
     )
     return True
 
@@ -347,27 +342,25 @@ async def _mark_funding_failed(executor: Any, order_id: str, reason: str) -> boo
     if not oid:
         return False
     try:
-        db = executor._db()
         from zstock.common.utils.common_utils import shanghai_now_iso
-        from zstock.order_management.orders import ORDER_COLLECTION_NAME
+        from zstock.data_management.stores import order_store
 
-        doc = await db.query_one(ORDER_COLLECTION_NAME, {"order_id": oid})
+        doc = await order_store.get_order(oid)
         if not doc:
             return False
         try:
             n = int(doc.get("deferred_attempts") or 0) + 1
         except (TypeError, ValueError):
             n = 1
-        await db.update_one(
-            ORDER_COLLECTION_NAME,
-            {"order_id": oid},
-            {"$set": {
+        await order_store.update_order(
+            oid,
+            {
                 "status": "failed",
                 "deferred_attempts": n,
                 "funding_failed": True,
                 "rejection_reason": reason,
                 "updated_at": shanghai_now_iso(),
-            }},
+            },
         )
         return True
     except Exception as e:
@@ -387,24 +380,23 @@ async def _bump_deferred_attempt(executor: Any, order_id: str, *, failed: bool =
     if not oid:
         return
     try:
-        db = executor._db()
-        from zstock.order_management.orders import ORDER_COLLECTION_NAME
+        from zstock.data_management.stores import order_store
 
-        doc = await db.query_one(ORDER_COLLECTION_NAME, {"order_id": oid})
+        doc = await order_store.get_order(oid)
         if not doc:
             return
         try:
             n = int(doc.get("deferred_attempts") or 0) + 1
         except (TypeError, ValueError):
             n = 1
-        update: Dict[str, Any] = {"$set": {"deferred_attempts": n}}
+        payload: Dict[str, Any] = {"deferred_attempts": n}
         if failed:
             try:
                 hard = int(doc.get("last_hard_failure") or 0) + 1
             except (TypeError, ValueError):
                 hard = 1
-            update["$set"]["last_hard_failure"] = hard
-        await db.update_one(ORDER_COLLECTION_NAME, {"order_id": oid}, update)
+            payload["last_hard_failure"] = hard
+        await order_store.update_order(oid, payload)
     except Exception as e:
         logger.error("累计买单补发次数失败 %s: %s", oid, e)
 
@@ -524,7 +516,7 @@ async def submit_deferred_morning_buys(
                 logger.error("早盘推迟买单补发：无法重置 %s 为 created", oid)
 
     try:
-        orders = [order_from_mongo_doc(d) for d in pending]
+        orders = [order_from_order_doc(d) for d in pending]
         from ._base import execution_strategy_for_shadow_live
 
         # 补发不追高：买单限价封顶为 min(开盘价, 现价)，实时重算。

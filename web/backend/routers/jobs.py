@@ -236,7 +236,7 @@ def _job_to_dict(j) -> dict:
 
 @router.get("")
 async def list_jobs(limit: int = 100):
-    # 内存优先，再与 Mongo 合并（重启后仍能看见历史）
+    # 内存优先，再与 jobs 表合并（重启后仍能看见历史）
     live = {j.id for j in job_store.list(limit=500)}
     mem_rows = [_job_to_dict(j) for j in job_store.list(limit=limit)]
     mem = {row["id"]: row for row in mem_rows}
@@ -244,7 +244,7 @@ async def list_jobs(limit: int = 100):
         await job_persist.ensure_job_indexes()
         for row in await job_persist.list_jobs(limit=limit):
             mid = row["id"]
-            # Mongo 里仍 running、但本进程没有的任务 = 幽灵任务（进程已死）
+            # 库里仍 running、但本进程没有的任务 = 幽灵任务（进程已死）
             if (
                 mid not in live
                 and str(row.get("status") or "") in ("queued", "running")
@@ -267,14 +267,14 @@ async def list_jobs(limit: int = 100):
             elif mid in mem and row.get("result") and not mem[mid].get("result"):
                 mem[mid]["result"] = row["result"]
     except Exception as e:
-        logger.warning("合并 Mongo 历史任务失败，仅返回内存中的任务: %s", e)
+        logger.warning("合并 jobs 历史任务失败，仅返回内存中的任务: %s", e)
     rows = sorted(mem.values(), key=lambda x: x.get("created_at") or "", reverse=True)
     return {"items": _jsonable(rows[:limit])}
 
 
 @router.post("/reap-orphans")
 async def reap_orphan_jobs():
-    """手动清理：Mongo 中 queued/running 但不在本进程的幽灵任务。"""
+    """手动清理：jobs 表中 queued/running 但不在本进程的幽灵任务。"""
     live = {j.id for j in job_store.list(limit=500)}
     return await job_persist.reap_orphan_jobs(keep_ids=live)
 

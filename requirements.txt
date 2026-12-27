@@ -6,8 +6,6 @@ akshare
 numpy
 scipy
 matplotlib
-pymongo
-motor
 pydantic
 requests
 pytest

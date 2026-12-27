@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.20913734667022488,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11173765368069455,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.7204603676226427,
+    "total_return_gross": 0.895222680214318,
+    "annualized_return": 0.20913734667022488,
+    "annualized_vol": 0.1257336227597094,
+    "sharpe": 1.5736986708090548,
+    "sortino": 2.1038319113498907,
+    "calmar": 1.8716819244107552,
+    "max_drawdown": -0.11173765368069455,
+    "max_drawdown_duration": 167.0,
+    "downside_vol": 0.09405068624802998,
+    "win_rate": 0.5513888888888889,
+    "profit_loss_ratio": 1.0953611561333534,
+    "best_day": 0.0386364085663955,
+    "worst_day": -0.04479498826584427,
+    "avg_turnover": 0.09124314279941059,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.0967293325657477
+  },
+  "generated_at": "2026-12-27T00:40:00",
+  "experiment": "p0_d4_vb_cut30_50",
+  "experiment_note": "波动率刹车分位 0.5/0.7 -> 0.3/0.5（d2 同方向再走一步；看 d2 是不是山顶）",
+  "baseline_version": "1.38.7"
+}

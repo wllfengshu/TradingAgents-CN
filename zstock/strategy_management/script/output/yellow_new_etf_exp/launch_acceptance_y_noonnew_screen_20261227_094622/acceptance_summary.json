@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.8",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.24824498755613722,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11010218816396367,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8842667026265469,
+    "total_return_gross": 1.0776272000103488,
+    "annualized_return": 0.24824498755613722,
+    "annualized_vol": 0.1375654872675374,
+    "sharpe": 1.6808024992389021,
+    "sortino": 2.4168866398663367,
+    "calmar": 2.2546780558661736,
+    "max_drawdown": -0.11010218816396367,
+    "max_drawdown_duration": 168.0,
+    "downside_vol": 0.0956687049339979,
+    "win_rate": 0.5597222222222222,
+    "profit_loss_ratio": 1.09823981025953,
+    "best_day": 0.0802831408918292,
+    "worst_day": -0.046132780610625534,
+    "avg_turnover": 0.09228298115428332,
+    "max_turnover": 0.8000000000000003,
+    "total_cost": 0.09767087473706895
+  },
+  "generated_at": "2026-12-27T10:12:21",
+  "experiment": "y_noonnew_screen",
+  "experiment_note": "黄灯时行业ETF不允许新开，只保留已持有且仍被选中的（权重沿用 ETF 选码目标、不重新归一，空出份额给低波）",
+  "baseline_version": "1.38.8"
+}

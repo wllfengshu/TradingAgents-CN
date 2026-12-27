@@ -232,9 +232,9 @@ async def run_light_detection(
 ) -> dict:
     """执行灯色检测并落盘；返回可写入 job.result 的摘要。"""
     if init_db:
-        from zstock.common.utils import db_utils as db_module
+        from zstock.data_management.db.connection import init_storage
 
-        await db_module.db_manager.init_mongodb()
+        await asyncio.to_thread(init_storage)
 
     if output_dir is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

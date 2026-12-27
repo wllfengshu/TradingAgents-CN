@@ -56,7 +56,7 @@ def _abort_checkpoint() -> None:
         return
 
 
-# 全量因子字段（MongoDB 数值因子；与策略 active_factors 无关）
+# 全量因子字段（PostgreSQL 数值因子；与策略 active_factors 无关）
 def _default_factors_by_layer() -> Dict[str, List[str]]:
     """测评默认字段：从 FactorRegistry 展开（含 catalog=False 的测评字段）。"""
     from zstock.common.entity.factor_spec import FactorRegistry
@@ -175,22 +175,23 @@ class FactorEvaluation:
 
     async def load_stock_factor_panel(
         self,
-        collection: str,
+        table: str,
         field: str,
         code_key: str = "code",
     ) -> pd.DataFrame:
         from zstock.common.utils.common_utils import normalize_date
+        from zstock.data_management.stores import factor_store
 
         start = normalize_date(self.start_date)
         end = normalize_date(self.end_date)
+        # 兼容旧调用方传 "zstock_factor_dragon" 这种旧集合名
+        table = str(table)
+        if table.startswith("zstock_"):
+            table = table[len("zstock_") :]
 
-        docs = await self.db.query(
-            collection,
-            {"trade_date": {"$gte": start, "$lte": end}},
-            projection={"_id": 0, "trade_date": 1, code_key: 1, field: 1, "sector_code": 1},
-        )
+        docs = await factor_store.factor_panel_rows(table, field, start, end, code_key)
         if not docs:
-            logger.error(f"{collection}.{field} 无数据")
+            logger.error(f"{table}.{field} 无数据")
             return pd.DataFrame()
 
         df = pd.DataFrame(docs)
@@ -215,16 +216,14 @@ class FactorEvaluation:
                 .sort_index()
             )
         logger.info(
-            f"加载因子 {collection}.{field}: "
+            f"加载因子 {table}.{field}: "
             f"{panel.shape[0]} 日 × {panel.shape[1]} 标的"
         )
         return panel
 
     async def load_sector_factor_panel(self, field: str) -> pd.DataFrame:
-        from zstock.data_management.query_service import COL_FACTOR_SECTOR
-
         return await self.load_stock_factor_panel(
-            COL_FACTOR_SECTOR, field, code_key="sector_code"
+            "factor_sector", field, code_key="sector_code"
         )
 
     async def load_price_panel(
@@ -384,12 +383,7 @@ class FactorEvaluation:
         layer: str,
         field: str,
     ) -> Tuple[pd.DataFrame, dict]:
-        from zstock.data_management.query_service import (
-            COL_FACTOR_DRAGON,
-            COL_FACTOR_FORCE,
-        )
-
-        col_map = {"dragon": COL_FACTOR_DRAGON, "force": COL_FACTOR_FORCE}
+        col_map = {"dragon": "factor_dragon", "force": "factor_force"}
         if layer not in col_map:
             raise ValueError(f"未知个股层: {layer}")
 
@@ -1702,9 +1696,9 @@ class FactorEvaluation:
             return 0
 
         try:
-            from zstock.common.utils import db_utils as db_module
+            from zstock.data_management.db.connection import init_storage
 
-            await db_module.db_manager.init_mongodb()
+            await asyncio.to_thread(init_storage)
         except Exception as e:
             logger.error(f"数据库初始化失败: {e}")
             return 1

@@ -1,0 +1,21 @@
+{
+  "experiment": "p0_b1_dragon_eq",
+  "note": "龙头层因子权重 0.5556/0.4444（删 f42 后 0.25:0.20 归一化结果）-> 0.5/0.5 等权",
+  "baseline_version": "1.38.7",
+  "override": {
+    "active_factors": {
+      "dragon": [
+        {
+          "field": "f31b_rps_percentile",
+          "weight": 0.5,
+          "polarity": "positive"
+        },
+        {
+          "field": "f35_bollinger_trend",
+          "weight": 0.5,
+          "polarity": "positive"
+        }
+      ]
+    }
+  }
+}

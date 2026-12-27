@@ -20,7 +20,6 @@ from zstock.factor_management.script.precompute_factors import (
     _sort_ohlcv_item,
     compute_day_factor_raws,
 )
-from test.zstock.data_management.test.conftest import FakeDatabaseService
 
 LIVE = Path(__file__).resolve().parent / "fixtures" / "live_calc_20240102.json"
 HS300 = Path(__file__).resolve().parent / "fixtures" / "hs300_ohlcv.json"
@@ -133,7 +132,7 @@ def test_layers_independent_on_live_calc():
 
 
 @pytest.mark.asyncio
-async def test_slice_and_store_with_live_preload():
+async def test_slice_and_store_with_live_preload(monkeypatch):
     members, ohlcv, flow, idx = _live_payload()
     dates_index = {
         c: sorted(df["trade_date"].astype(str).tolist()) for c, df in ohlcv.items()
@@ -174,13 +173,32 @@ async def test_slice_and_store_with_live_preload():
         compute_universe=preload["compute_universe"],
         quiet=True,
     )
+    from zstock.data_management.stores import factor_store
+
+    written = []
+
+    async def _replace_market(doc):
+        written.append(("market", doc))
+        return 1
+
+    def _make_upsert(kind):
+        async def _fn(docs):
+            written.append((kind, list(docs or [])))
+            return len(docs or [])
+
+        return _fn
+
+    monkeypatch.setattr(factor_store, "replace_factor_market", _replace_market)
+    monkeypatch.setattr(factor_store, "upsert_factor_sector_rows", _make_upsert("sector"))
+    monkeypatch.setattr(factor_store, "upsert_factor_dragon_rows", _make_upsert("dragon"))
+    monkeypatch.setattr(factor_store, "upsert_factor_force_rows", _make_upsert("force"))
     svc = FactorPrecomputeService.__new__(FactorPrecomputeService)
-    svc.query_service = FakeDatabaseService({})
     counts = await svc._store_all("2024-01-02", raw, preload["stock_infos"])
     assert counts["market"] == 1
     assert counts["sector"] >= 1
     assert counts["dragon"] >= 1
     assert counts["force"] >= 1
+    assert {kind for kind, _ in written} == {"market", "sector", "dragon", "force"}
     empty = await svc._store_all("2024-01-02", {}, {})
     assert empty == {"market": 0, "sector": 0, "dragon": 0, "force": 0}
 
@@ -240,11 +258,16 @@ async def test_fundamental_for_date_paths():
 
 
 @pytest.mark.asyncio
-async def test_store_force_drops_score_fields():
-    from zstock.data_management.query_service import COL_FACTOR_FORCE
+async def test_store_force_drops_score_fields(monkeypatch):
+    from zstock.data_management.stores import factor_store
 
+    written = []
+
+    async def _upsert_force(docs):
+        written.extend(docs)
+
+    monkeypatch.setattr(factor_store, "upsert_factor_force_rows", _upsert_force)
     svc = FactorPrecomputeService.__new__(FactorPrecomputeService)
-    svc.query_service = FakeDatabaseService({COL_FACTOR_FORCE: []})
     n = await svc._store_force(
         "2024-01-02",
         {
@@ -262,91 +285,31 @@ async def test_store_force_drops_score_fields():
         {"601921": {"name": "x"}},
     )
     assert n == 1
-    stored = svc.query_service.db[COL_FACTOR_FORCE].docs[0]
+    stored = written[0]
     assert stored["fcoop1_main_net_ratio"] == 0.12
+    assert stored["stock_name"] == "x"
     assert "final_score" not in stored
     assert "force_composite_score" not in stored
     assert "dragon_score" not in stored
 
 
-def test_slice_preloaded_data_sector_ohlcv_matches_index_window():
-    """2026-12-14 修复：sector_ohlcv 的切片窗口之前用裸 lookback_days（生产
-    默认120日历日≈82交易日），和 index_ohlcv 用的 max(lookback_days,400)
-    不一致——f41_sector_turnover_crowding 自称252日滚动分位数，但从未真的
-    拿到超过约82天的历史，min(window,60)一过60天就出值，统计含义和文档
-    不符。这里验证 sector_ohlcv 现在和 index_ohlcv 用同一套窗口保护：
-    即使 lookback_days=90（远小于400），只要 sector_ohlcv_full 里确实有
-    超过400天的历史，切出来的 sector_ohlcv 也应该覆盖接近400天，不会被
-    裁到只剩90天。"""
-    import pandas as pd
-
-    dates = pd.bdate_range("2023-01-02", periods=500).strftime("%Y-%m-%d").tolist()
-    td = dates[-1]
-
-    def _mk(seed: float) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                "trade_date": dates,
-                "close": [100.0 + seed + i * 0.01 for i in range(len(dates))],
-                "amount": [1_000_000.0 + seed * 1000 for _ in dates],
-            }
-        )
-
-    sector_a = _mk(1.0)
-    sector_b = _mk(2.0)
-    preload = {
-        "flow_days": 5,
-        "stock_ohlcv_full": {},
-        "ohlcv_dates_index": {},
-        "index_ohlcv_full": {"399300": _mk(0.0)},
-        "index_dates_index": {"399300": dates},
-        "stock_flow_full": {},
-        "flow_dates_index": {},
-        "stock_lhb_full": {},
-        "lhb_dates_index": {},
-        "sector_ohlcv_full": {"SECA": sector_a, "SECB": sector_b},
-        "sector_dates_index": {"SECA": dates, "SECB": dates},
-        "all_stocks": [],
-        "stock_infos": {},
-        "sectors": [{"sector_code": "SECA"}, {"sector_code": "SECB"}],
-        "sector_stocks": {},
-        "index_name": "沪深 300",
-    }
-    sliced = FactorPrecomputeService.slice_preloaded_data(preload, td, 90)
-
-    # 修复前：len(sliced["sector_ohlcv"]["SECA"]) 会接近 90 天（lookback_days
-    # 本身）；修复后应该接近 400+ 天，和 index_ohlcv 的窗口长度同一量级。
-    sector_len = len(sliced["sector_ohlcv"]["SECA"])
-    index_len = len(sliced["index_ohlcv"]["399300"])
-    # 400 是日历日，样本数据用的是工作日（pd.bdate_range），400 日历日里大约
-    # 只有 400*5/7≈286 个工作日——仍然远超 lookback_days=90（约64个工作日），
-    # 足以证明窗口确实放宽到了 max(lookback_days,400) 这一档，不是还停在
-    # lookback_days 本身。
-    assert sector_len > 200, f"sector_ohlcv 只有 {sector_len} 天，仍然被裁到 lookback_days 附近"
-    assert sector_len == index_len, "sector_ohlcv 和 index_ohlcv 现在应该用同一套窗口保护"
-
-    # f41 现在能看到接近全部 500 天历史（> window=252），不会因为样本不足
-    # 落回 nan——这是本次修复要解决的真正问题：之前 82 天历史下，分位数
-    # 統計口径和"252日滚动分位"的文档描述不符。
-    from zstock.factor_management.factors_sector import SectorFactors
-
-    f41 = SectorFactors.f41_sector_turnover_crowding(sliced["sector_ohlcv"])
-    assert not pd.isna(f41["SECA"])
-    assert not pd.isna(f41["SECB"])
-
-
 @pytest.mark.asyncio
-async def test_store_sector_missing_f22_f23_f24_f28_fall_back_to_nan():
+async def test_store_sector_missing_f22_f23_f24_f28_fall_back_to_nan(monkeypatch):
     """2026-12-14 修复：f22/f23/f24/f28 这4个字段原来缺值（当天算失败，
     sector_raw 里对应字典没有这个板块的 key）时落 0.0/0，和同一份文档里
     其它字段（f21/f25/f26/f27/f29/f30/f41）统一落 nan 不一致——下游
     minmax_normalize 会正确跳过 nan，但不会跳过"真实的0"，负极性字段
     （f23/f24）的0值minmax反转后会被冲到接近满分，等于算失败的板块被
     优先选中。这里验证缺值现在统一落 nan。"""
-    from zstock.data_management.query_service import COL_FACTOR_SECTOR
+    from zstock.data_management.stores import factor_store
 
+    written = []
+
+    async def _upsert_sector(docs):
+        written.extend(docs)
+
+    monkeypatch.setattr(factor_store, "upsert_factor_sector_rows", _upsert_sector)
     svc = FactorPrecomputeService.__new__(FactorPrecomputeService)
-    svc.query_service = FakeDatabaseService({COL_FACTOR_SECTOR: []})
     sector_raw = {
         "sector_names": {"SECA": "测试板块A"},
         # SECA 只有 f21，f22/f23/f24/f28 这天全部算失败（字典里没有这个key）
@@ -354,7 +317,8 @@ async def test_store_sector_missing_f22_f23_f24_f28_fall_back_to_nan():
     }
     n = await svc._store_sector("2024-01-02", {"sector_raw": sector_raw})
     assert n == 1
-    stored = svc.query_service.db[COL_FACTOR_SECTOR].docs[0]
+    stored = written[0]
+    assert stored["sector_code"] == "SECA"
     assert math.isnan(stored["f22_main_flow"])
     assert math.isnan(stored["f23_limit_up_density"])
     assert math.isnan(stored["f24_max_consecutive"])

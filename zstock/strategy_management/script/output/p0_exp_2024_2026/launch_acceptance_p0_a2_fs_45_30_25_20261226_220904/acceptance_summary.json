@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2024-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.23709600808089282,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.11728385946497577,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 720.0,
+    "total_return": 0.8365794898900962,
+    "total_return_gross": 1.0574161318653834,
+    "annualized_return": 0.23709600808089282,
+    "annualized_vol": 0.1486622106198555,
+    "sharpe": 1.5056361842787942,
+    "sortino": 2.1094382596438606,
+    "calmar": 2.0215570084619894,
+    "max_drawdown": -0.11728385946497577,
+    "max_drawdown_duration": 187.0,
+    "downside_vol": 0.10610938837428663,
+    "win_rate": 0.5513888888888889,
+    "profit_loss_ratio": 1.0961716804877755,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.04822705022493623,
+    "avg_turnover": 0.1073032450011704,
+    "max_turnover": 0.602482513107769,
+    "total_cost": 0.113526124145814
+  },
+  "generated_at": "2026-12-26T22:53:27",
+  "experiment": "p0_a2_fs_45_30_25",
+  "experiment_note": "三层打分权重 0.40/0.35/0.25 -> 0.45/0.30/0.25（板块层 +5pp、龙头层 -5pp；邻域检验）",
+  "baseline_version": "1.38.7"
+}

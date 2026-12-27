@@ -226,18 +226,20 @@ async def test_persist_orders_extra_fields_only_on_insert(
 
 @pytest.mark.asyncio
 async def test_persist_orders_returns_false_on_db_error(
-    target_holdings, real_price_map, initial_capital
+    target_holdings, real_price_map, initial_capital, monkeypatch
 ):
     """落库异常必须返回 False，由 pipeline 收口拒绝提交，避免未记账的委托。"""
-    class BoomDB:
-        async def update_one(self, *a, **k):
-            raise RuntimeError("mongo down")
+    from zstock.data_management.stores import order_store
 
+    async def _boom(order_id, doc):
+        raise RuntimeError("storage down")
+
+    monkeypatch.setattr(order_store, "insert_order_if_absent", _boom)
     orders = OrderGenerator().generate_orders(
         target_holdings, trade_date="2024-01-02",
         price_map=real_price_map, total_capital=initial_capital,
     )
-    assert await OrderGenerator.persist_orders(orders, BoomDB()) is False
+    assert await OrderGenerator.persist_orders(orders, None) is False
 
 
 def test_normalize_requires_code_column():

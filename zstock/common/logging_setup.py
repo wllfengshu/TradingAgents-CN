@@ -119,7 +119,7 @@ class _NoWarningFilter(logging.Filter):
 
 # 系统日志只保留「正常(INFO)」和「错误(ERROR)」两级，不产生 WARNING 级别。
 # 项目源码已全部改用 logger.error；这里在 Logger.handle 分发前统一把任何
-# WARNING 升级为 ERROR，兜底第三方库（uvicorn / akshare / motor 等）以及
+# WARNING 升级为 ERROR，兜底第三方库（uvicorn / akshare 等）以及
 # 后续新增代码，保证落盘日志和控制台都不会再出现 WARNING。
 _NO_WARNING_POLICY_INSTALLED = False
 _ORIGINAL_LOGGER_HANDLE = logging.Logger.handle

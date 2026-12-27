@@ -5,23 +5,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from web.backend.deps import get_db
 from web.backend.job_store import Job, job_store
 from web.backend.manual_task_runs import TASK_ACTIONS, TASK_LABELS, TASK_LOG_NAME
-from zstock.data_management.query_service import (
-    COL_CAPITAL_FLOW,
-    COL_FACTOR_DRAGON,
-    COL_FACTOR_FORCE,
-    COL_FACTOR_MARKET,
-    COL_FACTOR_SECTOR,
-    COL_OHLCV,
-    COL_SECTOR,
-    COL_STOCK_INFO,
-)
+from zstock.data_management.stores import market_store, system_store
 
 router = APIRouter(prefix="/api/data", tags=["data"])
 
@@ -32,20 +22,21 @@ def _shanghai_now() -> datetime:
     """上海时间的 naive datetime，交易日/日期区间统一口径。"""
     return datetime.now(_SHANGHAI_TZ).replace(tzinfo=None)
 
+# 数据管理页「表健康」关注的全部表（PG 表名；接口字段名沿用 collection）
 _WATCH = [
-    COL_STOCK_INFO,
-    COL_OHLCV,
-    COL_CAPITAL_FLOW,
-    COL_SECTOR,
-    COL_FACTOR_MARKET,
-    COL_FACTOR_SECTOR,
-    COL_FACTOR_DRAGON,
-    COL_FACTOR_FORCE,
-    "zstock_strategies",
-    "zstock_backtests",
-    "zstock_orders",
-    "zstock_jobs",
-    "zstock_factor_evals",
+    "stock_info",
+    "ohlcv",
+    "capital_flow",
+    "sector",
+    "factor_market",
+    "factor_sector",
+    "factor_dragon",
+    "factor_force",
+    "strategies",
+    "backtests",
+    "orders",
+    "jobs",
+    "factor_evals",
 ]
 
 _OHLCV_ACTIONS = {
@@ -205,15 +196,10 @@ async def run_nightly_range_no_precompute(
         if log:
             log(line)
 
-    # 交易日列表：优先用传入 db，否则用当前隔离会话注入的库。
-    if db is None:
-        from zstock.common.utils.db_utils import get_database
-
-        db = get_database()
-    days = await db[COL_OHLCV].distinct(
-        "trade_date", {"period": "D", "trade_date": {"$gte": start, "$lte": end}}
-    )
-    trade_days = sorted(str(d)[:10] for d in days if d)
+    # 交易日列表：ohlcv 日线在 [start, end] 内出现过的 trade_date（升序去重）。
+    # ``db`` 形参仅为旧调用签名保留，已不再使用。
+    _ = db
+    trade_days = await market_store.trade_dates(start, end, "D")
     if not trade_days:
         raise RuntimeError(
             f"区间 {start}~{end} 内没有交易日行情，无法逐日跑夜间计算任务"
@@ -432,26 +418,9 @@ async def volatility_run_artifact(run_id: str, filename: str):
 
 
 @router.get("/stats")
-async def collection_stats(db=Depends(get_db)):
-    items: List[Dict[str, Any]] = []
-    for name in _WATCH:
-        col = db[name]
-        try:
-            count = await col.estimated_document_count()
-        except Exception:
-            count = await col.count_documents({})
-        latest = None
-        try:
-            doc = await col.find_one(
-                {"trade_date": {"$exists": True}},
-                sort=[("trade_date", -1)],
-                projection={"trade_date": 1},
-            )
-            if doc:
-                latest = doc.get("trade_date")
-        except Exception:
-            latest = None
-        items.append({"collection": name, "count": int(count or 0), "latest_trade_date": latest})
+async def table_stats():
+    """各表行数 + 最新 trade_date（大表用 pg_class 估计值，不扫全表）。"""
+    items = await system_store.table_stats(_WATCH)
     return {"items": items}
 
 
@@ -484,8 +453,8 @@ async def trigger_sync(body: TriggerBody):
         ).strftime("%Y-%m-%d")
 
     async def _dispatch(job: Job):
-        # 隔离任务由 job_store 注入 ContextVar Mongo；主循环任务用已有全局连接。
-        # 勿在此再 init_mongodb，以免隔离线程 ping 到跨 loop 的全局客户端。
+        # 隔离任务由 job_store 注入 ContextVar 独立 PG 连接池；主循环任务共用全局池。
+        # 这里不要再手动初始化连接层。
 
         if action in TASK_ACTIONS:
             # 「（结束时间）」按钮：只认 end，把它当作任务执行日；start 完全不参与。
@@ -542,7 +511,7 @@ async def trigger_sync(body: TriggerBody):
             return await sync_lhb_range(sync_start, end)
 
         if action == "sector":
-            job_store.log(job.id, "sync_sector (stockdb 板块快照 → Mongo，source=stockdb)")
+            job_store.log(job.id, "sync_sector (stockdb 板块快照 → PostgreSQL，source=stockdb)")
             from zstock.data_management.script.sync_sector import sync_sector_from_stockdb
 
             return await sync_sector_from_stockdb()

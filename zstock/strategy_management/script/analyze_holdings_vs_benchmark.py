@@ -1,7 +1,7 @@
 """只读分析脚本：从 night_bt 回测产出的 holdings CSV 重建个股持仓区间，
 计算每笔持仓的实际涨跌幅，并与沪深300同期收益对比。
 
-不修改任何策略代码/配置，只读 MongoDB 和已有 CSV 产出。
+不修改任何策略代码/配置，只读 PostgreSQL 和已有 CSV 产出。
 
 用法：
   python -m zstock.strategy_management.script.analyze_holdings_vs_benchmark \

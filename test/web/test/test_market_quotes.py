@@ -107,7 +107,7 @@ def test_fetch_gold(monkeypatch):
         mq._fetch_sge_gold()
 
 
-def test_mongo_index_fallback(monkeypatch):
+def test_ohlcv_index_fallback(monkeypatch):
     import zstock.data_management.query_service as qs_mod
 
     class _QS:
@@ -125,40 +125,40 @@ def test_mongo_index_fallback(monkeypatch):
     df = pd.DataFrame({"trade_date": ["2026-12-19", "2026-12-20"], "close": [100.0, 101.0]})
     qs = _QS({"000300": (pd.DataFrame(), None), "399300": (df, None)})
     monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: qs)
-    out = asyncio.run(mq._mongo_index_fallback("000300", "沪深300"))
+    out = asyncio.run(mq._ohlcv_index_fallback("000300", "沪深300"))
     assert out["price"] == 101.0 and out["change_pct"] == pytest.approx(1.0)
     assert out["asof"] == "2026-12-20" and qs.calls == ["000300", "399300"]
 
     # 只有一根 → change_pct None；无 trade_date 列
     df_one = pd.DataFrame({"close": [100.0]})
     monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _QS({"000001": (df_one, None)}))
-    out2 = asyncio.run(mq._mongo_index_fallback("000001", "上证指数"))
+    out2 = asyncio.run(mq._ohlcv_index_fallback("000001", "上证指数"))
     assert out2["price"] == 100.0 and out2["change_pct"] is None and out2["asof"] is None
 
     # 无数据
     monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _QS({"000001": (pd.DataFrame(), None)}))
-    out3 = asyncio.run(mq._mongo_index_fallback("000001", "上证指数"))
-    assert out3["message"] == "Mongo 无日线" and out3["source"] == "mongo"
+    out3 = asyncio.run(mq._ohlcv_index_fallback("000001", "上证指数"))
+    assert out3["message"] == "库内无日线" and out3["source"] == "ohlcv"
 
     # close 列缺失
     monkeypatch.setattr(qs_mod, "get_data_query_service",
                         lambda: _QS({"000001": (pd.DataFrame({"x": [1]}), None)}))
-    assert asyncio.run(mq._mongo_index_fallback("000001", "上证指数"))["message"] == "Mongo 无日线"
+    assert asyncio.run(mq._ohlcv_index_fallback("000001", "上证指数"))["message"] == "库内无日线"
 
     # close 全空
     monkeypatch.setattr(qs_mod, "get_data_query_service",
                         lambda: _QS({"000001": (pd.DataFrame({"close": [None, None]}), None)}))
-    assert asyncio.run(mq._mongo_index_fallback("000001", "上证指数"))["message"] == "Mongo close 空"
+    assert asyncio.run(mq._ohlcv_index_fallback("000001", "上证指数"))["message"] == "库内收盘价为空"
 
     # 异常
     monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _QS({"000001": RuntimeError("db down")}))
-    out4 = asyncio.run(mq._mongo_index_fallback("000001", "上证指数"))
+    out4 = asyncio.run(mq._ohlcv_index_fallback("000001", "上证指数"))
     assert out4["message"] == "db down" and out4["price"] is None
 
     # 前值 0 → 不计算
     df_zero = pd.DataFrame({"close": [0.0, 100.0]})
     monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _QS({"000001": (df_zero, None)}))
-    assert asyncio.run(mq._mongo_index_fallback("000001", "上证指数"))["change_pct"] is None
+    assert asyncio.run(mq._ohlcv_index_fallback("000001", "上证指数"))["change_pct"] is None
 
 
 def _resp_index():
@@ -215,15 +215,15 @@ def test_get_market_bundle_cache_fallback(monkeypatch):
         raise RuntimeError("timeout down")
 
     async def _fb_none(code, name):
-        return mq._quote(code=code, name=name, price=None, message="mongo unavailable")
+        return mq._quote(code=code, name=name, price=None, message="ohlcv unavailable")
 
     monkeypatch.setattr(mq, "_sync_live_bundle", _fail)
-    monkeypatch.setattr(mq, "_mongo_index_fallback", _fb_none)
+    monkeypatch.setattr(mq, "_ohlcv_index_fallback", _fb_none)
     b4 = asyncio.run(mq.get_market_bundle(force=True))
     assert len(b4["quotes"]) == 6 and b4["index"]["price"] is None
     assert b4["gold"]["code"] == "GC" and b4["gold_sge"]["code"] == "SGE"
 
-    # 指数价全空 → Mongo 回退补齐
+    # 指数价全空 → 库内日线回退补齐
     quotes = [
         mq._quote(code="000001", name="上证指数", price=None),
         mq._quote(code="399001", name="深证成指", price=None),
@@ -233,9 +233,9 @@ def test_get_market_bundle_cache_fallback(monkeypatch):
         "quotes": quotes, "index": quotes[0], "gold": {}, "gold_sge": {}, "fetched_at": "t"})
 
     async def _fallback(code, name):
-        return mq._quote(code=code, name=name, price=3100.0, source="mongo:ohlcv")
+        return mq._quote(code=code, name=name, price=3100.0, source="ohlcv")
 
-    monkeypatch.setattr(mq, "_mongo_index_fallback", _fallback)
+    monkeypatch.setattr(mq, "_ohlcv_index_fallback", _fallback)
     b5 = asyncio.run(mq.get_market_bundle(force=True))
     by = {q["code"]: q for q in b5["quotes"]}
     assert by["000001"]["price"] == 3100.0 and by["399001"]["price"] == 3100.0

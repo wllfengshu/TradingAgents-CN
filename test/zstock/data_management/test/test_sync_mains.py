@@ -1,4 +1,4 @@
-"""同步脚本：stockdb → Mongo（ohlcv / capital_flow / nightly）。"""
+"""同步脚本：stockdb → PostgreSQL（ohlcv / capital_flow / nightly）。"""
 
 from __future__ import annotations
 
@@ -8,8 +8,16 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from zstock.data_management.query_service import COL_CAPITAL_FLOW, COL_OHLCV, COL_STOCK_INFO
-from test.zstock.data_management.test.conftest import FakeDatabaseService, FakeMongoDB
+from test.store_fakes import FakeMarketStore
+
+
+def _stub_storage(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.init_storage", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.close_storage", lambda *a, **k: None
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -41,44 +49,16 @@ LIVE = (
 )
 
 
-def _mgr(fake: FakeMongoDB):
-    class Mgr:
-        mongo_db = fake
-
-        async def init_mongodb(self):
-            self.mongo_db = fake
-
-        async def close_connections(self):
-            return None
-
-    return Mgr()
-
-
-def _patch_db(monkeypatch, fake: FakeMongoDB, fake_ds: FakeDatabaseService | None = None):
-    mgr = _mgr(fake)
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", mgr)
-    monkeypatch.setattr("zstock.common.utils.db_utils.get_database", lambda: fake)
-    ds = fake_ds or FakeDatabaseService({})
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.get_database", lambda: ds.db
-    )
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.DataQueryService._instance",
-        None,
-    )
-    return mgr, ds
-
-
 @pytest.mark.asyncio
 async def test_sync_ohlcv_main(stock_ohlcv_docs, hs300_rows, stock_info_sample, monkeypatch):
-    fake = FakeMongoDB()
+    _stub_storage(monkeypatch)
+    store = FakeMarketStore().install(monkeypatch)
     stocks = [
         d for d in stock_info_sample["sample"] if d["code"] in {"603201", "601107", "000060"}
     ]
     if not stocks:
         stocks = [{"code": "603201", "name": "常润股份", "is_mainboard": True, "is_st": False}]
-    ds = FakeDatabaseService({COL_STOCK_INFO: stocks})
-    _patch_db(monkeypatch, fake, ds)
+    store.stock_info_rows = [dict(d) for d in stocks]
     df_stocks = pd.DataFrame([d for d in stock_ohlcv_docs if d["code"] == "603201"][:8])
     df_idx = pd.DataFrame(hs300_rows[:8])
 
@@ -96,11 +76,15 @@ async def test_sync_ohlcv_main(stock_ohlcv_docs, hs300_rows, stock_info_sample, 
         "zstock.data_management.script.sync_ohlcv._load_bars",
         _load,
     )
+    monkeypatch.setattr(
+        "zstock.data_management.script.sync_ohlcv._load_index_bars_akshare",
+        lambda *a, **k: pd.DataFrame(),
+    )
     monkeypatch.setattr("sys.argv", ["sync_ohlcv.py", "--start", "2024-01-02", "--end", "2024-01-16"])
     from zstock.data_management.script.sync_ohlcv import main
 
     await main()
-    assert await fake[COL_OHLCV].count_documents({"code": "603201"}) >= 1
+    assert sum(1 for r in store.ohlcv if r.get("code") == "603201") >= 1
 
 
 @pytest.mark.asyncio
@@ -110,45 +94,13 @@ async def test_sync_capital_flow_stockdb(monkeypatch):
     with open(LIVE, encoding="utf-8") as f:
         rows = json.load(f)["flow"]["000060"]
     df = pd.DataFrame(rows)
-    fake = FakeMongoDB()
-    _patch_db(monkeypatch, fake)
+    _stub_storage(monkeypatch)
+    store = FakeMarketStore().install(monkeypatch)
+    store.stock_info_rows = [{"code": "000060", "name": "中金岭南"}]
 
-    class QS:
-        async def ensure_indexes(self):
-            return None
-
-        async def get_all_stocks(self):
-            return [{"code": "000060", "name": "中金岭南"}], "fake"
-
-        async def get_ohlcv_batch(self, codes, start, end, **kwargs):
-            return {
-                "000060": pd.DataFrame(
-                    [
-                        {
-                            "code": "000060",
-                            "trade_date": r["trade_date"],
-                            "amount": float(r.get("turnover") or 0.0),
-                        }
-                        for r in rows
-                    ]
-                )
-            }
-
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.DataQueryService",
-        QS,
-    )
     monkeypatch.setattr(
         "zstock.data_management.script.sync_capital_flow._load_money_flow",
         lambda codes, start, end: {"000060": df},
-    )
-
-    async def _no_sleep(_):
-        return None
-
-    monkeypatch.setattr(
-        "zstock.data_management.script.sync_capital_flow.asyncio.sleep",
-        _no_sleep,
     )
     from zstock.data_management.script.sync_capital_flow import (
         PERIOD_L2_DAILY,
@@ -157,12 +109,14 @@ async def test_sync_capital_flow_stockdb(monkeypatch):
 
     n = await sync_capital_flow_range("2024-01-01", "2024-01-02", code_batch=10, pause=0)
     assert n >= 1
-    docs = fake[COL_CAPITAL_FLOW].docs
+    docs = store.capital_flow_rows_data
     assert any(d.get("period") == PERIOD_L2_DAILY for d in docs)
+    assert any(d.get("code") == "000060" for d in docs)
 
 
 @pytest.mark.asyncio
 async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
+    _stub_storage(monkeypatch)
     from zstock.data_management.script import nightly_pipeline as np
 
     calls = {"ohlcv": 0, "flow": 0, "lhb": 0, "factors": 0}
@@ -184,7 +138,7 @@ async def test_nightly_pipeline_skips(monkeypatch, tmp_path):
         return {"market": 1}
 
     async def fake_completeness(trade_date, **kwargs):
-        # 第 6 步打真实 Mongo，"今天"是否完整取决于夜跑是否已经跑过——
+        # 第 6 步打真实库，"今天"是否完整取决于夜跑是否已经跑过——
         # 不 mock 会让这个测试随运行时刻真假不定，和这里要测的"按 skip
         # 标志决定跑哪几步"完全无关。
         return {"ok": True, "window": {"start": trade_date, "end": trade_date}}

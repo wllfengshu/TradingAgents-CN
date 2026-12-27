@@ -6,16 +6,14 @@ import pytest
 
 from zstock.common.entity.order_entity import Order
 from zstock.order_management.broker import XtQuantExecutor
-from test.zstock.order_management.test.conftest import FakeDB, FakeQMT
+from test.zstock.order_management.test.conftest import FakeQMT
 
 
 @pytest.fixture
-def executor(real_price_map, initial_capital):
-    db = FakeDB()
+def executor(real_price_map, initial_capital, fake_db):
     qmt = FakeQMT(real_price_map, capital=initial_capital)
     ex = XtQuantExecutor(qmt_util=qmt)
-    ex._db_service = db
-    return ex, db, qmt
+    return ex, fake_db, qmt
 
 
 @pytest.mark.asyncio
@@ -124,23 +122,25 @@ async def test_rejected_order_not_reused_as_success(executor, real_price_map):
 
 
 @pytest.mark.asyncio
-async def test_successful_submit_update_has_no_mongo_path_conflict(executor, real_price_map):
-    """回归：提交成功落库的 update 不能把同一字段同时放进 $set 与 $setOnInsert
-    （Mongo 报 code=40，曾导致 2026-12-22 9:15 卖单被误判失败）。"""
+async def test_successful_submit_persists_xt_order_id_and_keeps_fields(executor, real_price_map):
+    """回归：提交成功落库要把订单推进为 pending 并带上 xt_order_id，
+    同时保留订单实体字段（stock_code/volume/direction/created_at）。
+
+    旧实现用 Mongo 的 $set + $setOnInsert 写同一字段会报 code=40（2026-12-22 9:15
+    卖单被误判失败）；现在抢占（claim_order）+ 合并写（upsert_order）在 PG 里是
+    payload || patch 的 jsonb 合并，不会再有路径冲突。
+    """
     ex, db, qmt = executor
     px = real_price_map["603201"]
-    seen = []
-    orig = db.update_one
-
-    async def spy(collection, query, update, upsert=False):
-        seen.append(update)
-        return await orig(collection, query, update, upsert=upsert)
-
-    db.update_one = spy
     order = Order("o-no-conflict", "603201", "buy", 100, price_type="limit", price=px)
     xt = await ex.submit_order(order)
     assert xt and int(xt) > 0
-    assert any("$setOnInsert" in (u or {}) for u in seen)
-    for u in seen:
-        if isinstance(u, dict) and "$set" in u and "$setOnInsert" in u:
-            assert not (set(u["$set"]) & set(u["$setOnInsert"]))
+    doc = db.orders["o-no-conflict"]
+    assert doc["status"] == "pending"
+    assert int(doc["xt_order_id"]) == int(xt)
+    assert doc["stock_code"] == "603201"
+    assert doc["direction"] == "buy"
+    assert doc["volume"] == 100
+    assert doc["created_at"]
+    # 预登记台账：commissions 里有一条已推进为 pending 的委托，带桥序号
+    assert any(c.get("status") == "pending" and c.get("xt_order_id") == xt for c in doc["commissions"])

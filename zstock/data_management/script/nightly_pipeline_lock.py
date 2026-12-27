@@ -1,4 +1,4 @@
-"""夜跑跨进程互斥锁：避免多实例同时写 Mongo / stockdb / 因子。"""
+"""夜跑跨进程互斥锁：避免多实例同时写 PostgreSQL / stockdb / 因子。"""
 
 from __future__ import annotations
 

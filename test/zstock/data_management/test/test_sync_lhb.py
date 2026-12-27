@@ -5,12 +5,21 @@ from __future__ import annotations
 
 import pytest
 
-from zstock.common.utils import db_utils as db_module
+from test.store_fakes import FakeMarketStore
 from zstock.data_management.script import sync_lhb
 
 
 async def _noop(*_a, **_k):
     return None
+
+
+def _stub_storage(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.init_storage", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.close_storage", lambda *a, **k: None
+    )
 
 
 def test_aggregate_merges_multiple_reasons_same_day():
@@ -54,7 +63,7 @@ async def test_sync_lhb_range_raises_when_fetch_fails(monkeypatch):
     def _boom(start, end):
         raise RuntimeError("网络超时")
 
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _noop)
+    _stub_storage(monkeypatch)
     monkeypatch.setattr(sync_lhb, "_fetch_billboard_list", _boom)
 
     with pytest.raises(RuntimeError, match="龙虎榜拉取失败"):
@@ -73,7 +82,7 @@ async def test_sync_lhb_range_writes_merged_docs(monkeypatch):
         written_docs.extend(docs)
         return len(docs)
 
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _noop)
+    _stub_storage(monkeypatch)
     monkeypatch.setattr(sync_lhb, "_fetch_billboard_list", lambda start, end: rows)
     monkeypatch.setattr(sync_lhb, "_persist_lhb_bulk", _fake_persist)
 
@@ -85,7 +94,7 @@ async def test_sync_lhb_range_writes_merged_docs(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sync_lhb_range_empty_result_returns_zero(monkeypatch):
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _noop)
+    _stub_storage(monkeypatch)
     monkeypatch.setattr(sync_lhb, "_fetch_billboard_list", lambda start, end: [])
 
     result = await sync_lhb.sync_lhb_range("2026-12-07", "2026-12-07")
@@ -134,30 +143,23 @@ def test_aggregate_fallback_date_and_invalid_numbers():
 
 @pytest.mark.asyncio
 async def test_persist_lhb_bulk_upserts(monkeypatch):
-    calls = {}
-
-    class FakeCollection:
-        async def bulk_write(self, ops, ordered=False):
-            calls["ops"] = ops
-            calls["ordered"] = ordered
-            return type("Res", (), {"upserted_count": 2, "modified_count": 1})()
-
-    class FakeDB:
-        def __getitem__(self, name):
-            calls["collection"] = name
-            return FakeCollection()
-
-    monkeypatch.setattr(db_module.db_manager, "init_mongodb", _noop)
-    monkeypatch.setattr(db_module, "get_database", lambda: FakeDB())
+    store = FakeMarketStore().install(monkeypatch)
     assert await sync_lhb._persist_lhb_bulk([]) == 0
     written = await sync_lhb._persist_lhb_bulk([
         {"code": "000062", "trade_date": "2026-12-07", "buy_value": 1.0},
         {"code": "600000", "trade_date": "2026-12-07", "buy_value": 2.0},
     ])
-    assert written == 3
-    assert calls["collection"] == sync_lhb.COL_LHB
-    assert calls["ordered"] is False
-    assert len(calls["ops"]) == 2
+    assert written == 2
+    by_code = {d["code"]: d for d in store.lhb_rows_data}
+    assert set(by_code) == {"000062", "600000"}
+    assert by_code["000062"]["buy_value"] == 1.0
+    assert all(d.get("updated_at") is not None for d in store.lhb_rows_data)
+    # 同日同码重复写入是 upsert（不新增行）
+    assert await sync_lhb._persist_lhb_bulk([
+        {"code": "000062", "trade_date": "2026-12-07", "buy_value": 9.0},
+    ]) == 1
+    assert len(store.lhb_rows_data) == 2
+    assert {d["code"]: d for d in store.lhb_rows_data}["000062"]["buy_value"] == 9.0
 
 
 def test_abort_checkpoint_import_error_ignored(monkeypatch):
@@ -193,10 +195,12 @@ async def test_main_success_and_close_error_ignored(monkeypatch):
         seen.append((start, end))
         return {"written": 1, "total": 1}
 
-    async def bad_close():
+    def bad_close():
         raise RuntimeError("db not open")
 
     monkeypatch.setattr(sync_lhb, "sync_lhb_range", ok_range)
-    monkeypatch.setattr(db_module.db_manager, "close_connections", bad_close)
+    monkeypatch.setattr(
+        "zstock.data_management.db.connection.close_storage", bad_close
+    )
     assert await sync_lhb.main(["--start", "2026-12-01", "--end", "2026-12-07"]) == 0
     assert seen == [("2026-12-01", "2026-12-07")]

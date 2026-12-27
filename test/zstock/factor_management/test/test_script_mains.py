@@ -10,16 +10,6 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from zstock.data_management.query_service import (
-    COL_CAPITAL_FLOW,
-    COL_FACTOR_DRAGON,
-    COL_FACTOR_SECTOR,
-    COL_OHLCV,
-    COL_SECTOR,
-    COL_STOCK_INFO,
-    PERIOD_L2_DAILY,
-)
-from test.zstock.data_management.test.conftest import FakeDatabaseService
 from zstock.factor_management.script.precompute_factors import (
     FactorPrecomputeService,
     _compute_day_sync,
@@ -68,22 +58,13 @@ class _InlinePool:
         return False
 
 
-def _svc_from_live(strategy_params):
+def _svc_from_live(strategy_params=None):
     members, ohlcv, flow, idx = _live_payload()
     codes = list(ohlcv)
     infos = {
         c: {"code": c, "name": c, "is_mainboard": True, "is_st": False} for c in codes
     }
     sectors = [{"sector_code": k, "sector_name": k, "stocks": v} for k, v in members.items()]
-    store = {
-        COL_STOCK_INFO: list(infos.values()),
-        COL_SECTOR: sectors,
-        COL_OHLCV: [],
-        COL_CAPITAL_FLOW: [],
-        COL_FACTOR_DRAGON: [],
-        COL_FACTOR_SECTOR: [],
-    }
-    ds = FakeDatabaseService(store)
 
     class QS:
         async def get_all_stocks(self):
@@ -104,9 +85,6 @@ def _svc_from_live(strategy_params):
         async def get_capital_flow_range(self, batch_codes, start, end, **kwargs):
             return {c: flow.get(c, []) for c in batch_codes}
 
-        async def ensure_indexes(self):
-            return None
-
         async def get_ohlcv(self, code, start, end, period="daily"):
             if code == "399300":
                 return idx, "fixture"
@@ -114,22 +92,57 @@ def _svc_from_live(strategy_params):
                 return ohlcv[code], "fixture"
             return pd.DataFrame(), "fixture"
 
-    qs = QS()
-    qs.db = ds.db
-    qs.query = ds.query
-    qs.replace_one = ds.replace_one
     svc = FactorPrecomputeService.__new__(FactorPrecomputeService)
-    svc.query_service = qs
+    svc.query_service = QS()
     svc.compute_workers = 1
     svc.load_workers = 1
     svc.query_workers = 1
     svc.fund_provider = None
     svc._load_fundamentals = False
-    return svc, members, ohlcv, flow, idx, infos, ds
+    return svc, members, ohlcv, flow, idx, infos
+
+
+def _stab_factor_store_writes(monkeypatch):
+    """把因子预计算的 PostgreSQL 写入替换为内存桩，返回写入记录。"""
+    from zstock.data_management.stores import factor_store
+
+    written = []
+
+    async def _replace_market(doc):
+        written.append(("market", doc))
+        return 1
+
+    def _make_upsert(kind):
+        async def _fn(docs):
+            docs = list(docs or [])
+            written.append((kind, docs))
+            return len(docs)
+
+        return _fn
+
+    monkeypatch.setattr(factor_store, "replace_factor_market", _replace_market)
+    monkeypatch.setattr(factor_store, "upsert_factor_sector_rows", _make_upsert("sector"))
+    monkeypatch.setattr(factor_store, "upsert_factor_dragon_rows", _make_upsert("dragon"))
+    monkeypatch.setattr(factor_store, "upsert_factor_force_rows", _make_upsert("force"))
+    return written
+
+
+def _install_market_for_trade_dates(monkeypatch, td="2024-01-02"):
+    from test.store_fakes import FakeMarketStore
+
+    market = FakeMarketStore()
+    market.ohlcv.append({
+        "code": "603201", "trade_date": td, "period": "D",
+        "name": "常润股份",
+        "close": 10.0, "open": 10.0, "high": 10.0, "low": 10.0,
+        "volume": 100.0, "amount": 1000.0,
+    })
+    market.install(monkeypatch)
+    return market
 
 
 def test_compute_helpers_on_live_slice(strategy_params):
-    svc, members, ohlcv, flow, idx, infos, _ = _svc_from_live(strategy_params)
+    svc, members, ohlcv, flow, idx, infos = _svc_from_live(strategy_params)
     dates_index = {c: sorted(df["trade_date"].astype(str).tolist()) for c, df in ohlcv.items()}
     flow_dates = {c: sorted(str(d.get("trade_date")) for d in rows) for c, rows in flow.items()}
     idx_dates = sorted(idx["trade_date"].astype(str).tolist())
@@ -170,29 +183,20 @@ def test_compute_helpers_on_live_slice(strategy_params):
 
 @pytest.mark.asyncio
 async def test_precompute_service_paths(strategy_params, monkeypatch):
-    svc, members, ohlcv, flow, idx, infos, ds = _svc_from_live(strategy_params)
-
-    counts = await svc.precompute_single_date("2024-01-02", lookback_days=90)
-    assert counts["market"] == 1
-
-    # 交易日：写入当日 OHLCV，确认 _gen_trade_dates 收录该日
-    template = dict(idx.iloc[-1]) if "trade_date" in idx.columns else {}
+    svc, members, ohlcv, flow, idx, infos = _svc_from_live(strategy_params)
     td = "2024-01-02"
-    docs = []
-    for i in range(1000):
-        doc = dict(template)
-        doc["code"] = f"{i:06d}"
-        doc["trade_date"] = td
-        doc["period"] = "D"
-        docs.append(doc)
-    ds.db[COL_OHLCV].docs = docs
-    ds.db[COL_CAPITAL_FLOW].docs = [
-        {"code": "603201", "trade_date": td, "period": PERIOD_L2_DAILY}
-    ]
+    written = _stab_factor_store_writes(monkeypatch)
+    _install_market_for_trade_dates(monkeypatch, td)
+
+    counts = await svc.precompute_single_date(td, lookback_days=90)
+    assert counts["market"] == 1
+    assert written and written[0][0] == "market"
+
+    # 交易日：FakeMarketStore 的 OHLCV 区间交易日，确认 _gen_trade_dates 收录该日
     dates = await svc._gen_trade_dates("2024-01-01", "2024-01-31")
     assert td in dates
 
-    preload = await svc._preload_range_data("2024-01-02", "2024-01-02", 90)
+    preload = await svc._preload_range_data(td, td, 90)
     assert preload["stock_ohlcv_full"]
     monkeypatch.setattr(
         "zstock.factor_management.script.precompute_factors.ProcessPoolExecutor",
@@ -203,7 +207,7 @@ async def test_precompute_service_paths(strategy_params, monkeypatch):
         return [td]
 
     svc._gen_trade_dates = _dates
-    total = await svc.precompute_date_range("2024-01-02", "2024-01-02", lookback_days=90)
+    total = await svc.precompute_date_range(td, td, lookback_days=90)
     assert total["market"] >= 0
 
 
@@ -218,21 +222,10 @@ async def test_precompute_date_range_stops_at_batch_boundary_when_aborted(
     算完才返回。这里用 compute_workers=1（批大小 step=4）喂 5 个交易日，
     强制产生 2 个批次，在第 2 批提交前让 check_job_aborted 抛出，验证
     precompute_date_range 确实在那个边界停了，不会去跑第 2 批。"""
-    svc, members, ohlcv, flow, idx, infos, ds = _svc_from_live(strategy_params)
-
-    template = dict(idx.iloc[-1]) if "trade_date" in idx.columns else {}
+    svc, members, ohlcv, flow, idx, infos = _svc_from_live(strategy_params)
     td = "2024-01-02"
-    docs = []
-    for i in range(1000):
-        doc = dict(template)
-        doc["code"] = f"{i:06d}"
-        doc["trade_date"] = td
-        doc["period"] = "D"
-        docs.append(doc)
-    ds.db[COL_OHLCV].docs = docs
-    ds.db[COL_CAPITAL_FLOW].docs = [
-        {"code": "603201", "trade_date": td, "period": PERIOD_L2_DAILY}
-    ]
+    _stab_factor_store_writes(monkeypatch)
+    _install_market_for_trade_dates(monkeypatch, td)
     monkeypatch.setattr(
         "zstock.factor_management.script.precompute_factors.ProcessPoolExecutor",
         _InlinePool,
@@ -268,16 +261,10 @@ async def test_precompute_date_range_stops_at_batch_boundary_when_aborted(
 
 @pytest.mark.asyncio
 async def test_precompute_init_and_main(strategy_params, monkeypatch):
-    members, ohlcv, flow, idx = _live_payload()
-    ds = FakeDatabaseService({COL_STOCK_INFO: [{"code": "603201", "name": "常润股份"}]})
+    from zstock.data_management import query_service as qs_mod
+    from zstock.data_management.db import connection as db_conn
 
-    class QS:
-        async def ensure_indexes(self):
-            return None
-
-    monkeypatch.setattr(
-        "zstock.data_management.query_service.get_data_query_service", lambda: QS()
-    )
+    monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: object())
     svc = FactorPrecomputeService(
         load_fundamentals=False, compute_workers=1, load_workers=1, query_workers=1, resource_fraction=0.2
     )
@@ -296,34 +283,28 @@ async def test_precompute_init_and_main(strategy_params, monkeypatch):
 
     import zstock.factor_management.script.precompute_factors as mod
 
-    class Mgr:
-        async def init_mongodb(self):
-            return None
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", Mgr())
+    lifecycle = []
+    monkeypatch.setattr(db_conn, "init_storage", lambda: lifecycle.append("init"))
+    monkeypatch.setattr(db_conn, "close_storage", lambda: lifecycle.append("close"))
     monkeypatch.setattr(mod, "FactorPrecomputeService", FakeSvc)
     monkeypatch.setattr("sys.argv", ["precompute_factors.py", "--date", "2024-01-02", "--lookback", "30"])
     assert await mod.main() == 0
+    assert lifecycle == ["init", "close"]
     monkeypatch.setattr(
         "sys.argv",
         ["precompute_factors.py", "--start", "2024-01-02", "--end", "2024-01-16"],
     )
     assert await mod.main() == 0
+    assert lifecycle == ["init", "close", "init", "close"]
     monkeypatch.setattr("sys.argv", ["precompute_factors.py"])
     with pytest.raises(SystemExit):
         await mod.main()
 
-    async def _fail_init():
+    def _fail_init():
         raise RuntimeError("down")
 
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager.init_mongodb", _fail_init)
+    monkeypatch.setattr(db_conn, "init_storage", _fail_init)
     monkeypatch.setattr("sys.argv", ["precompute_factors.py", "--date", "2024-01-02"])
-    # 上面 setattr 在实例方法上可能无效，改 Mgr
-    class BadMgr:
-        async def init_mongodb(self):
-            raise RuntimeError("down")
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", BadMgr())
     assert await mod.main() == 1
 
 
@@ -494,25 +475,30 @@ async def test_overnight_helpers_run_wrappers(monkeypatch, tmp_path, stock_ohlcv
 async def test_factor_eval_run_and_async_main(
     factor_raw, stock_ohlcv_by_code, tmp_path, monkeypatch
 ):
+    from zstock.data_management.db import connection as db_conn
+    from zstock.data_management.stores import factor_store
     from zstock.factor_management.script.factor_evaluation import (
         FactorEvaluation,
         async_main,
         build_parser,
     )
-    from test.zstock.data_management.test.conftest import FakeDatabaseService
 
     dragons = list(factor_raw.get("dragons") or [])
     sectors = list(factor_raw.get("sectors") or [])
-    ds = FakeDatabaseService(
-        {
-            COL_FACTOR_DRAGON: dragons,
-            COL_FACTOR_SECTOR: sectors,
-            COL_STOCK_INFO: [
-                {"code": c, "is_mainboard": True, "is_st": False, "name": c}
-                for c in stock_ohlcv_by_code
-            ],
-        }
-    )
+
+    async def _factor_panel_rows(table, field, start_date, end_date, code_column="code"):
+        source = {"factor_dragon": dragons, "factor_sector": sectors}.get(table) or []
+        out = []
+        for d in source:
+            day = str(d.get("trade_date", ""))[:10]
+            if not (str(start_date) <= day <= str(end_date)):
+                continue
+            if d.get(field) is None or code_column not in d:
+                continue
+            out.append(d)
+        return out
+
+    monkeypatch.setattr(factor_store, "factor_panel_rows", _factor_panel_rows)
 
     class QS:
         async def get_all_stocks(self):
@@ -543,17 +529,15 @@ async def test_factor_eval_run_and_async_main(
         field="f32_amount",
         workers=1,
     )
-    pipe.db = ds
     pipe.qs = QS()
+    pipe.db = object()
     rows = await pipe.run()
     assert rows
     assert rows[0]["field"] == "f32_amount"
 
-    class Mgr:
-        async def init_mongodb(self):
-            return None
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", Mgr())
+    lifecycle = []
+    monkeypatch.setattr(db_conn, "init_storage", lambda: lifecycle.append("init"))
+    monkeypatch.setattr(db_conn, "close_storage", lambda: lifecycle.append("close"))
 
     args = build_parser().parse_args(
         ["--start", "2024-01-02", "--end", "2024-01-16", "--output", str(tmp_path)]
@@ -571,12 +555,12 @@ async def test_factor_eval_run_and_async_main(
     assert await async_main(args) == 0
     assert await async_main(args2) == 0
     assert await async_main(args3) == 1
+    assert "init" in lifecycle
 
-    class BadMgr:
-        async def init_mongodb(self):
-            raise RuntimeError("down")
+    def _fail_init():
+        raise RuntimeError("down")
 
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", BadMgr())
+    monkeypatch.setattr(db_conn, "init_storage", _fail_init)
     assert await async_main(args) == 1
 
 
@@ -785,9 +769,7 @@ async def test_factor_evaluation_compare_report_and_async_main(
     """因子测评对比报告 + compare CLI（此前误拼在网格测试尾部，缺少定义与导入）。"""
     from zstock.factor_management.script.factor_evaluation import FactorEvaluation
 
-    class Mgr:
-        async def init_mongodb(self):
-            return None
+    from zstock.data_management.db import connection as db_conn
 
     async def stub_run(self):
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
@@ -827,7 +809,8 @@ async def test_factor_evaluation_compare_report_and_async_main(
         layer=None,
         field=None,
     )
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", Mgr())
+    monkeypatch.setattr(db_conn, "init_storage", lambda: None)
+    monkeypatch.setattr(db_conn, "close_storage", lambda: None)
     monkeypatch.setattr(FactorEvaluation, "run", stub_run)
     assert await FactorEvaluation.async_main(ns) == 0
     ns_bad = SimpleNamespace(**{**ns.__dict__, "modes": "nope", "output": None})

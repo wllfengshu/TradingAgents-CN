@@ -143,21 +143,16 @@ def test_main_entry(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_preflight_mongo_fail(monkeypatch, tmp_path):
-    class _DB:
-        async def command(self, *_a, **_k):
-            raise RuntimeError("down")
+    from zstock.data_management.db import connection as db_conn
 
-        def __getitem__(self, name):
-            class _C:
-                async def estimated_document_count(self):
-                    raise RuntimeError("no")
+    def _fail_init():
+        raise RuntimeError("down")
 
-            return _C()
+    def _fail_scalar(sql):
+        raise RuntimeError("no")
 
-    class _Mgr:
-        mongo_db = _DB()
-
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager", _Mgr())
+    monkeypatch.setattr(db_conn, "init_storage", _fail_init)
+    monkeypatch.setattr(db_conn, "fetch_scalar", _fail_scalar)
     # strategy params path exists in repo
     info = await ob.preflight_checks()
     assert info["ok"] is False or info["issues"]

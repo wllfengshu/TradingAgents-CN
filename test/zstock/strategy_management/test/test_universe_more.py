@@ -2,41 +2,14 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
+from test.store_fakes import FakeMarketStore
 from zstock.strategy_management.strategy_section import universe as u
 
 
-class _FakeCursor:
-    def __init__(self, values):
-        self.values = list(values)
-
-    async def to_list(self, n=None):
-        return self.values[:n] if n else self.values
-
-
-class _FakeCol:
-    def __init__(self, by_query=None):
-        self.by_query = by_query or {}
-        self.queries = []
-
-    async def distinct(self, field, query=None):
-        self.queries.append((field, query))
-        qd = query.get("trade_date") if query else None
-        key = (field, None if isinstance(qd, dict) else qd)
-        return self.by_query.get(key, self.by_query.get(field, []))
-
-
 class _FakeQS:
-    def __init__(self, dates=None, day_codes=None, stocks=None, sector_error=False):
-        self.db = {"zstock_ohlcv": _FakeCol({
-            ("trade_date", None): dates or [],
-            ("code", "2026-01-02"): day_codes or [],
-            ("code", "20260102"): day_codes or [],
-            ("code", "20260105"): day_codes or [],
-        })}
+    def __init__(self, stocks=None, sector_error=False):
         self._stocks = stocks or []
         self._sector_error = sector_error
 
@@ -47,6 +20,15 @@ class _FakeQS:
         if self._sector_error:
             raise RuntimeError("sector unavailable")
         return [], None
+
+
+def _market(monkeypatch, rows):
+    """rows: [(code, trade_date), ...] 写入 FakeMarketStore 的 OHLCV。"""
+    market = FakeMarketStore()
+    for code, day in rows:
+        market.ohlcv.append({"code": code, "trade_date": day, "period": "D"})
+    market.install(monkeypatch)
+    return market
 
 
 @pytest.mark.parametrize(
@@ -70,13 +52,17 @@ def test_normalize_universe_mode_rejects_unknown():
 
 @pytest.mark.asyncio
 async def test_list_trade_dates_sorted_and_filtered(monkeypatch):
-    monkeypatch.setattr(u, "get_data_query_service", lambda: _FakeQS(dates=["20260105", "20260102", "", None]))
-    assert await u.list_trade_dates("2026-01-01", "2026-01-10") == ["20260102", "20260105"]
+    _market(monkeypatch, [
+        ("600000", "2026-01-05"),
+        ("600000", "2026-01-02"),
+        ("600000", "2026-01-15"),  # 区间外
+    ])
+    assert await u.list_trade_dates("2026-01-01", "2026-01-10") == ["2026-01-02", "2026-01-05"]
 
 
 @pytest.mark.asyncio
 async def test_build_universe_full_and_empty_dates(monkeypatch):
-    monkeypatch.setattr(u, "get_data_query_service", lambda: _FakeQS(dates=[]))
+    _market(monkeypatch, [])
     assert await u.build_universe_by_date("2026-01-01", "2026-01-02", "full") is None
     assert await u.build_universe_by_date("2026-01-01", "2026-01-02", "prefilter") == {}
 
@@ -87,12 +73,11 @@ async def test_build_prefilter_universe_filters_and_handles_sector_error(monkeyp
         {"code": "600000", "name": "浦发银行"},
         {"code": "000001", "name": "平安银行"},
     ]
-    qs = _FakeQS(
-        dates=["20260102", "20260105"],
-        day_codes=["600000", "000001"],
-        stocks=stocks,
-        sector_error=True,
-    )
+    qs = _FakeQS(stocks=stocks, sector_error=True)
+    _market(monkeypatch, [
+        ("600000", "2026-01-02"), ("000001", "2026-01-02"),
+        ("600000", "2026-01-05"), ("000001", "2026-01-05"),
+    ])
     monkeypatch.setattr(u, "get_data_query_service", lambda: qs)
 
     class _PF:
@@ -104,15 +89,15 @@ async def test_build_prefilter_universe_filters_and_handles_sector_error(monkeyp
 
     monkeypatch.setattr(u, "PreFilters", _PF)
     out = await u.build_universe_by_date("2026-01-01", "2026-01-10", "prefilter")
-    assert out == {"20260102": {"600000"}, "20260105": {"600000"}}
+    assert out == {"2026-01-02": {"600000"}, "2026-01-05": {"600000"}}
 
 
 @pytest.mark.asyncio
 async def test_build_prefilter_universe_empty_day_uses_empty_set(monkeypatch):
-    qs = _FakeQS(dates=["20260102"], day_codes=[], stocks=[])
-    monkeypatch.setattr(u, "get_data_query_service", lambda: qs)
-    out = await u._build_prefilter_universe(["20260102"])
-    assert out == {"20260102": set()}
+    _market(monkeypatch, [])
+    monkeypatch.setattr(u, "get_data_query_service", lambda: _FakeQS(stocks=[]))
+    out = await u._build_prefilter_universe(["2026-01-02"])
+    assert out == {"2026-01-02": set()}
 
 
 @pytest.mark.asyncio
@@ -124,17 +109,16 @@ async def test_build_funnel_universe_calls_pipeline_per_day(monkeypatch):
             called.append(config_override)
 
         async def m3_universe_codes(self, td):
-            if td == "20260102":
+            if td == "2026-01-02":
                 raise RuntimeError("pipeline down")
             return {"600000", "000001"}
 
-    monkeypatch.setattr(u, "get_data_query_service", lambda: _FakeQS(dates=["20260102", "20260105"]))
-
+    _market(monkeypatch, [("600000", "2026-01-02"), ("600000", "2026-01-05")])
     import zstock.strategy_management.pipeline as pipe_mod
 
     monkeypatch.setattr(pipe_mod, "StrategyPipeline", _Pipe)
     out = await u.build_universe_by_date(
         "2026-01-01", "2026-01-10", "funnel", strategy_config={"foo": 1}
     )
-    assert out == {"20260102": set(), "20260105": {"600000", "000001"}}
+    assert out == {"2026-01-02": set(), "2026-01-05": {"600000", "000001"}}
     assert called == [{"foo": 1, "universe_mode": "funnel"}]

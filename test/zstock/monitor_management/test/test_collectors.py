@@ -52,22 +52,21 @@ def test_grep_error_lines_respects_min_time_str(tmp_path):
 # ---------------------------------------------------------------- targets ----
 
 def test_collect_target_positions_no_snapshots(monkeypatch):
-    """MongoDB 无快照：available=False，error 说明缺数据。"""
-    from test.shadow_store_fake import FakeShadowDB
-    from zstock.data_management import shadow_store
+    """PostgreSQL 无快照：available=False，error 说明缺数据。"""
+    from test.shadow_store_fake import install_fake_shadow_store
 
-    monkeypatch.setattr(shadow_store, "_db_override", FakeShadowDB())
+    install_fake_shadow_store(monkeypatch)
     out = collectors.collect_target_positions()
     assert out["available"] is False
     assert "没有任何快照" in out["error"]
 
 
 def test_collect_target_positions_latest_and_fresh(monkeypatch):
-    from test.shadow_store_fake import FakeShadowDB
+    from test.shadow_store_fake import FakeShadowStore
     from zstock.data_management import shadow_store
 
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
+    store = FakeShadowStore()
+    store.install(monkeypatch)
     today = datetime.now().strftime("%Y-%m-%d")
     shadow_store.save_snapshot(
         {
@@ -76,8 +75,7 @@ def test_collect_target_positions_latest_and_fresh(monkeypatch):
             "book_state": "attack",
             "regime": "momentum",
             "holdings": [{"code": "600000", "weight": 0.5}],
-        },
-        db=db,
+        }
     )
     out = collectors.collect_target_positions()
     assert out["available"] is True
@@ -87,15 +85,15 @@ def test_collect_target_positions_latest_and_fresh(monkeypatch):
 
 
 def test_collect_target_positions_picks_latest_by_date_and_flags_stale(monkeypatch):
-    from test.shadow_store_fake import FakeShadowDB
+    from test.shadow_store_fake import FakeShadowStore
     from zstock.data_management import shadow_store
 
-    db = FakeShadowDB()
-    monkeypatch.setattr(shadow_store, "_db_override", db)
+    store = FakeShadowStore()
+    store.install(monkeypatch)
     old_day = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
     older_day = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
-    shadow_store.save_snapshot({"trade_date": older_day, "holdings": []}, db=db)
-    shadow_store.save_snapshot({"trade_date": old_day, "holdings": []}, db=db)
+    shadow_store.save_snapshot({"trade_date": older_day, "holdings": []})
+    shadow_store.save_snapshot({"trade_date": old_day, "holdings": []})
     out = collectors.collect_target_positions()
     assert out["trade_date"] == old_day  # 按 trade_date 排序取最新
     assert out["stale_days"] == 5

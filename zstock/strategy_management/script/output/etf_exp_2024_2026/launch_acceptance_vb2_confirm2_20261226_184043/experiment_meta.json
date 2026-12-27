@@ -1,0 +1,12 @@
+{
+  "experiment": "vb2_confirm2",
+  "note": "波动率刹车档位切换确认 5 日 -> 2 日",
+  "baseline_version": "1.38.5",
+  "override": {
+    "book_regime": {
+      "volatility_brake": {
+        "confirm_days": 2
+      }
+    }
+  }
+}

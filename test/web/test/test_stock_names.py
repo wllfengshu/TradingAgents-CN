@@ -12,32 +12,14 @@ async def test_resolve_stock_names_known_etf():
 
 
 @pytest.mark.asyncio
-async def test_resolve_stock_names_mongo():
+async def test_resolve_stock_names_from_market_store(monkeypatch):
+    """名称缺失时经 market_store.stock_names 读 stock_info / ohlcv.name。"""
+    from test.store_fakes import FakeMarketStore
     from web.backend.stock_names import resolve_stock_names
 
-    class FakeCursor:
-        def __init__(self, rows):
-            self._rows = rows
+    market = FakeMarketStore()
+    market.stock_info_rows.append({"code": "600000", "name": "浦发银行"})
+    market.install(monkeypatch)
 
-        def __aiter__(self):
-            self._i = 0
-            return self
-
-        async def __anext__(self):
-            if self._i >= len(self._rows):
-                raise StopAsyncIteration
-            row = self._rows[self._i]
-            self._i += 1
-            return row
-
-    class FakeColl:
-        def find(self, query, projection):
-            return FakeCursor([{"code": "600000", "name": "浦发银行"}])
-
-    class FakeDb:
-        def __getitem__(self, name):
-            return FakeColl()
-
-    m = await resolve_stock_names(FakeDb(), ["600000"])
+    m = await resolve_stock_names(None, ["600000"])
     assert m["600000"] == "浦发银行"
-

@@ -17,11 +17,10 @@ from zstock.common.utils.common_utils import (
     to_shanghai_iso,
 )
 from zstock.common.utils.qmt_util import to_qmt_code
-from zstock.data_management.query_service import get_data_query_service
+from zstock.data_management.stores import order_store
 
 logger = logging.getLogger(__name__)
 
-_ORDERS_COLLECTION = "zstock_orders"
 
 _REMARK_ORDER_RE = re.compile(r"Order:(\S+)")
 
@@ -298,7 +297,6 @@ class XtQuantExecutor:
     """XtQuant 执行器：提交/查询/撤单，代码统一转为 QMT 格式。"""
 
     def __init__(self, qmt_util=None):
-        self._db_service = None
 
         if qmt_util is None:
             qmt_util = QMTClientFactory.create()
@@ -306,10 +304,6 @@ class XtQuantExecutor:
         self._qmt_util = qmt_util
         logger.info("XtQuantExecutor 初始化完成")
 
-    def _db(self):
-        if self._db_service is None:
-            self._db_service = get_data_query_service()
-        return self._db_service
 
     @staticmethod
     def _to_broker_code(stock_code: str) -> str:
@@ -453,7 +447,7 @@ class XtQuantExecutor:
     )
 
     async def submit_order(self, order: Order) -> Optional[int]:
-        """提交订单到券商，并将订单记录写入 MongoDB。
+        """提交订单到券商，并将订单记录写入 `orders` 表。
 
         幂等性守卫：先原子抢占把状态切到 "submitting"（配合 zstock_orders.order_id
         的唯一索引），只有抢占成功的那次调用才会真正去调 broker；没抢到就直接
@@ -466,37 +460,22 @@ class XtQuantExecutor:
         now_iso = shanghai_now_iso()
         # 每次调用都重设：同一协程内连续提交不会继承上一次的"复用"标记。
         _submit_reused.set(False)
-        claim_filter = {
-            "order_id": order.order_id,
-            "status": {"$nin": list(self._CLAIMED_STATUSES)},
-        }
         try:
-            claimed = await self._db().update_one(
-                _ORDERS_COLLECTION,
-                claim_filter,
-                {"$set": {"status": "submitting", "claimed_at": now_iso}},
-                upsert=True,
+            claimed = await order_store.claim_order(
+                order.order_id,
+                {"status": "submitting", "claimed_at": now_iso},
+                self._CLAIMED_STATUSES,
             )
         except Exception as e:
-            # 并发抢占冲突（撞唯一索引）或其它写入异常，都当"没抢到"处理，
-            # 不能把这类异常当成"提交异常"直接吞掉返回 None——那样会掩盖
-            # 真实的并发冲突信号。
-            msg = str(e)
-            if "duplicate key" in msg.lower() or "E11000" in msg:
-                logger.info(
-                    "订单 %s 当日记录已存在（幂等复用），按已被占用处理",
-                    order.order_id,
-                )
-            else:
-                logger.error(
-                    "⚠️ 抢占订单 %s 失败，按已被占用处理: %s", order.order_id, e
-                )
-            claimed = 0
+            # 写库异常（连接/超时等）一律当"没抢到"处理，不能当成"提交异常"
+            # 直接吞掉返回 None——那样会掩盖真实的并发/存储信号。
+            logger.error(
+                "⚠️ 抢占订单 %s 失败，按已被占用处理: %s", order.order_id, e
+            )
+            claimed = False
 
         if not claimed:
-            existing = await self._db().query_one(
-                _ORDERS_COLLECTION, {"order_id": order.order_id}
-            )
+            existing = await order_store.get_order(order.order_id)
             if existing:
                 xt_id = existing.get("xt_order_id")
                 existing_status = existing.get("status")
@@ -571,9 +550,7 @@ class XtQuantExecutor:
             # 序号区分），不再按 xt_order_id 去重——队列负号（-1 等）在重提时
             # 可能重复，按它去重会把真实发生的委托漏记。
             pre_iso = shanghai_now_iso()
-            prev = await self._db().query_one(
-                _ORDERS_COLLECTION, {"order_id": order.order_id}
-            ) or {}
+            prev = await order_store.get_order(order.order_id) or {}
             commissions = [dict(c) for c in (prev.get("commissions") or [])]
             entry = _new_commission_entry(
                 order, None, broker_code, pre_iso, len(commissions) + 1,
@@ -584,22 +561,18 @@ class XtQuantExecutor:
             pre_commission_id = entry["commission_id"]
             # 预登记写库失败就不发单：记不下来宁可不报，避免出现「已提交但库里
             # 查不到」的幽灵委托。
-            await self._db().update_one(
-                _ORDERS_COLLECTION,
-                {"order_id": order.order_id},
+            await order_store.upsert_order(
+                order.order_id,
                 {
-                    "$set": {
-                        "stock_code": normalize_code(order.stock_code),
-                        "broker_code": broker_code,
-                        "direction": order.direction,
-                        "volume": order.volume,
-                        "price": order.price,
-                        "updated_at": pre_iso,
-                        "created_at": prev.get("created_at") or pre_iso,
-                        "commissions": commissions,
-                    }
+                    "stock_code": normalize_code(order.stock_code),
+                    "broker_code": broker_code,
+                    "direction": order.direction,
+                    "volume": order.volume,
+                    "price": order.price,
+                    "updated_at": pre_iso,
+                    "created_at": prev.get("created_at") or pre_iso,
+                    "commissions": commissions,
                 },
-                upsert=True,
             )
 
             if order.direction == "buy":
@@ -641,39 +614,27 @@ class XtQuantExecutor:
                         comm["submitted_at"] = submit_iso
                         break
                 commission_snapshot = commissions
-                await self._db().update_one(
-                    _ORDERS_COLLECTION,
-                    {"order_id": order.order_id},
+                await order_store.upsert_order(
+                    order.order_id,
                     {
-                        "$set": {
-                            "xt_order_id": xt_order_id,
-                            "stock_code": normalize_code(order.stock_code),
-                            "broker_code": broker_code,
-                            "direction": order.direction,
-                            "volume": order.volume,
-                            "price": order.price,
-                            "status": "pending",
-                            "submitted_at": submit_iso,
-                            "updated_at": submit_iso,
-                            "commissions": commissions,
-                            # 抢占步骤 upsert 出来的文档没有订单实体字段；
-                            # 这里补齐（不覆盖已有值），否则订单列表拿不到
-                            # 订单生成时间 / 成交数量 / 成交明细。
-                            "created_at": prev.get("created_at") or submit_iso,
-                            "filled_volume": prev.get("filled_volume") or 0,
-                        },
-                        # created_at 只能由 $set 写入一次（重提保留原值、首次为
-                        # submit_iso）。2026-12-22 修复：此前这里同时放进 $setOnInsert，
-                        # MongoDB 会报 "Updating the path 'created_at' would create a
-                        # conflict"，导致桥已受理的委托提交被判失败。
-                        "$setOnInsert": {
-                            "order_id": order.order_id,
-                            # 成交台账只在新建时初始化，绝不能用 $set 覆盖：
-                            # 补发重提与回报轮询可能交错，覆盖会丢真实成交。
-                            "fills": [],
-                        },
+                        "xt_order_id": xt_order_id,
+                        "stock_code": normalize_code(order.stock_code),
+                        "broker_code": broker_code,
+                        "direction": order.direction,
+                        "volume": order.volume,
+                        "price": order.price,
+                        "status": "pending",
+                        "submitted_at": submit_iso,
+                        "updated_at": submit_iso,
+                        "commissions": commissions,
+                        # 抢占步骤建出来的文档没有订单实体字段；这里补齐（不覆盖
+                        # 已有值），否则订单列表拿不到订单生成时间 / 成交数量 / 成交明细。
+                        "created_at": prev.get("created_at") or submit_iso,
+                        "filled_volume": prev.get("filled_volume") or 0,
+                        # 成交台账只在新建时初始化，绝不覆盖已有值：
+                        # 补发重提与回报轮询可能交错，覆盖会丢真实成交。
+                        "fills": prev.get("fills") or [],
                     },
-                    upsert=True,
                 )
                 logger.info(f"✅ 订单提交成功: xt_order_id={xt_order_id}")
                 succeeded_xt_id = xt_order_id
@@ -688,10 +649,9 @@ class XtQuantExecutor:
                     if c.get("commission_id") != pre_commission_id
                 ]
                 commission_snapshot = kept
-                await self._db().update_one(
-                    _ORDERS_COLLECTION,
-                    {"order_id": order.order_id},
-                    {"$set": {"commissions": kept, "updated_at": shanghai_now_iso()}},
+                await order_store.update_order(
+                    order.order_id,
+                    {"commissions": kept, "updated_at": shanghai_now_iso()},
                 )
             except Exception:
                 logger.exception("撤回订单 %s 预登记委托记录失败", order.order_id)
@@ -708,9 +668,7 @@ class XtQuantExecutor:
                     if commission_snapshot is None:
                         # 主落库异常发生在预登记之前：兜底把这条委托追加到已有
                         # commissions 末尾（不能只写一条覆盖历史委托台账）。
-                        latest = await self._db().query_one(
-                            _ORDERS_COLLECTION, {"order_id": order.order_id}
-                        ) or {}
+                        latest = await order_store.get_order(order.order_id) or {}
                         kept = [dict(c) for c in (latest.get("commissions") or [])]
                         kept.append(_new_commission_entry(
                             order, succeeded_xt_id,
@@ -718,19 +676,13 @@ class XtQuantExecutor:
                             fallback_iso, len(kept) + 1,
                         ))
                         commission_snapshot = kept
-                    await self._db().update_one(
-                        _ORDERS_COLLECTION,
-                        {"order_id": order.order_id},
-                        {
-                            "$set": {
-                                "xt_order_id": succeeded_xt_id,
-                                "status": "pending",
-                                "submitted_at": fallback_iso,
-                                "updated_at": fallback_iso,
-                                "commissions": commission_snapshot,
-                            }
-                        },
-                    )
+                    await order_store.update_order(order.order_id, {
+                        "xt_order_id": succeeded_xt_id,
+                        "status": "pending",
+                        "submitted_at": fallback_iso,
+                        "updated_at": fallback_iso,
+                        "commissions": commission_snapshot,
+                    })
                 except Exception:
                     logger.critical(
                         "订单 %s 已被桥受理(broker id=%s)但落库失败，保持 submitting 状态待人工核对",
@@ -750,16 +702,10 @@ class XtQuantExecutor:
                                 f"QMT 桥调用异常，提交结果未知：{str(e)[:200]}"
                             )
                             break
-                    await self._db().update_one(
-                        _ORDERS_COLLECTION,
-                        {"order_id": order.order_id},
-                        {
-                            "$set": {
-                                "commissions": commission_snapshot,
-                                "updated_at": shanghai_now_iso(),
-                            }
-                        },
-                    )
+                    await order_store.update_order(order.order_id, {
+                        "commissions": commission_snapshot,
+                        "updated_at": shanghai_now_iso(),
+                    })
                 except Exception:
                     logger.exception(
                         "标记订单 %s 预登记委托为提交结果未知失败", order.order_id
@@ -768,10 +714,10 @@ class XtQuantExecutor:
         finally:
             if succeeded_xt_id is None:
                 try:
-                    await self._db().update_one(
-                        _ORDERS_COLLECTION,
-                        {"order_id": order.order_id, "status": "submitting"},
-                        {"$set": {"status": "created", "updated_at": shanghai_now_iso()}},
+                    await order_store.update_order_if_status(
+                        order.order_id,
+                        "submitting",
+                        {"status": "created", "updated_at": shanghai_now_iso()},
                     )
                 except Exception:
                     logger.exception("释放订单 %s 的 submitting 占位失败", order.order_id)
@@ -809,16 +755,13 @@ class XtQuantExecutor:
         )
 
     async def query_order(self, order_id: str) -> Optional[Dict]:
-        doc = await self._db().query_one(
-            _ORDERS_COLLECTION, {"order_id": order_id}
-        )
+        doc = await order_store.get_order(order_id)
         if not doc:
             logger.error(f"❌ 订单不存在: {order_id}")
         return doc
 
     async def query_all_orders(self, status: Optional[str] = None) -> List[Dict]:
-        query = {"status": status} if status else {}
-        return await self._db().query(_ORDERS_COLLECTION, query)
+        return await order_store.list_orders(status=status, limit=100000)
 
     async def cancel_order(self, order_id: str) -> bool:
         """请求撤单（不立即改 status=cancelled）。
@@ -838,9 +781,7 @@ class XtQuantExecutor:
         """
         logger.info(f"🚫 撤单请求: {order_id}")
 
-        doc = await self._db().query_one(
-            _ORDERS_COLLECTION, {"order_id": order_id}
-        )
+        doc = await order_store.get_order(order_id)
         if not doc:
             logger.error(f"❌ 订单不存在: {order_id}")
             return False
@@ -857,15 +798,11 @@ class XtQuantExecutor:
         # 券商侧没有委托可撤，也没有"撤单失败"可言；本地直接作废为 cancelled。
         if not xt_order_id and str(doc.get("status") or "").lower() == "created":
             note = doc.get("rejection_reason") or "订单未提交到券商（created 无委托号），本地撤销，无需券商撤单"
-            await self._db().update_one(
-                _ORDERS_COLLECTION,
-                {"order_id": order_id},
-                {"$set": {
-                    "status": "cancelled",
-                    "rejection_reason": note,
-                    "updated_at": shanghai_now_iso(),
-                }},
-            )
+            await order_store.update_order(order_id, {
+                "status": "cancelled",
+                "rejection_reason": note,
+                "updated_at": shanghai_now_iso(),
+            })
             logger.info(
                 "订单 %s 从未提交到券商（created 无 xt_order_id），本地标记 cancelled，不发券商撤单",
                 order_id,
@@ -888,17 +825,11 @@ class XtQuantExecutor:
         idx, _ = _commission_index(doc, xt_order_id)
         if idx is not None:
             commissions[idx]["status"] = "pending_cancel" if cancel_ok else "cancel_failed"
-        await self._db().update_one(
-            _ORDERS_COLLECTION,
-            {"order_id": order_id},
-            {
-                "$set": {
-                    "status": "pending_cancel" if cancel_ok else "cancel_failed",
-                    "updated_at": shanghai_now_iso(),
-                    "commissions": commissions,
-                },
-            },
-        )
+        await order_store.update_order(order_id, {
+            "status": "pending_cancel" if cancel_ok else "cancel_failed",
+            "updated_at": shanghai_now_iso(),
+            "commissions": commissions,
+        })
         logger.info(
             "撤单请求已发送: %s (broker_ret_ok=%s)，最终状态等 broker 回执",
             order_id, cancel_ok,
@@ -917,16 +848,9 @@ class XtQuantExecutor:
         """按 xt_order_id 找父订单：先查 commissions 台账（含历史委托），
         再退回顶层 xt_order_id（兼容改造前的旧文档）。"""
         try:
-            doc = await self._db().query_one(
-                _ORDERS_COLLECTION, {"commissions.xt_order_id": xt_order_id}
-            )
+            return await order_store.find_by_xt(xt_order_id)
         except Exception:
-            doc = None
-        if doc:
-            return doc
-        return await self._db().query_one(
-            _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
-        )
+            return None
 
     @staticmethod
     def _is_active_commission(doc: Dict[str, Any], xt_order_id: int) -> bool:
@@ -1001,10 +925,8 @@ class XtQuantExecutor:
         active = self._is_active_commission(doc, xt_order_id)
         if not active:
             if idx is not None:
-                await self._db().update_one(
-                    _ORDERS_COLLECTION,
-                    {"order_id": doc.get("order_id")},
-                    {"$set": {"commissions": commissions}},
+                await order_store.update_order(
+                    doc.get("order_id"), {"commissions": commissions}
                 )
             logger.debug(
                 "订单 %s 的历史委托 xt=%s 状态回报只记台账，不动顶层状态",
@@ -1039,11 +961,7 @@ class XtQuantExecutor:
             update["$set"]["filled_volume"] = max(prev_filled, int(filled_volume))
         if rejection_reason:
             update["$set"]["rejection_reason"] = rejection_reason
-        await self._db().update_one(
-            _ORDERS_COLLECTION,
-            {"order_id": doc.get("order_id")},
-            update,
-        )
+        await order_store.update_order(doc.get("order_id"), update["$set"])
         return True
 
     async def on_trade(
@@ -1116,19 +1034,13 @@ class XtQuantExecutor:
             else:
                 new_status = "partial_filled"
 
-        await self._db().update_one(
-            _ORDERS_COLLECTION,
-            {"order_id": doc.get("order_id")},
-            {
-                "$set": {
-                    "status": new_status,
-                    "filled_volume": total_filled,
-                    "updated_at": shanghai_now_iso(),
-                    "fills": top_fills,
-                    "commissions": commissions,
-                },
-            },
-        )
+        await order_store.update_order(doc.get("order_id"), {
+            "status": new_status,
+            "filled_volume": total_filled,
+            "updated_at": shanghai_now_iso(),
+            "fills": top_fills,
+            "commissions": commissions,
+        })
         return True
 
     async def _resolve_xt_order_id(self, reported_xt_id: int, remark: Any) -> int:
@@ -1136,7 +1048,7 @@ class XtQuantExecutor:
         "桥入队成功时 order_id 为负的队列序号；正数是柜台号"——轮询到的订单
         可能已经从队列号换成了柜台号），按 order_remark 里我们自己塞的业务
         order_id 找回本地文档并纠正 xt_order_id，否则 on_order_status/
-        on_trade 按旧的队列号去查 Mongo 会查不到，更新落空。
+        on_trade 按旧的队列号去查会查不到，更新落空。
 
         两者一致、或找不到对应本地文档时原样返回 reported_xt_id。
         """
@@ -1144,7 +1056,7 @@ class XtQuantExecutor:
         if not order_ref:
             return reported_xt_id
         try:
-            doc = await self._db().query_one(_ORDERS_COLLECTION, {"order_id": order_ref})
+            doc = await order_store.get_order(order_ref)
         except Exception:
             return reported_xt_id
         if not doc:
@@ -1185,11 +1097,7 @@ class XtQuantExecutor:
         if stored_xt_id != reported_xt_id:
             patch["xt_order_id"] = reported_xt_id
         try:
-            await self._db().update_one(
-                _ORDERS_COLLECTION,
-                {"order_id": order_ref},
-                {"$set": patch},
-            )
+            await order_store.update_order(order_ref, patch)
         except Exception:
             logger.exception("纠正 xt_order_id 失败: order_id=%s", order_ref)
         return reported_xt_id
@@ -1199,20 +1107,14 @@ class XtQuantExecutor:
 
         QMT 桥上常挂着本系统之外下的单（手工单/其它策略单）：它们的
         ``order_remark`` 没有我们下单时塞的 ``Order:<order_id>`` 标记，
-        Mongo 里也没有对应文档。这类单不该当成"字段解析失败"反复告警，
+        库里也没有对应文档。这类单不该当成"字段解析失败"反复告警，
         更不能传给 on_order_status 触发"未找到订单"的 ERROR。
         判定：带本系统 remark 标记即认；否则看本地有没有 xt_order_id 对得上。
         """
         if _extract_order_ref(remark):
             return True
         try:
-            doc = await self._db().query_one(
-                _ORDERS_COLLECTION, {"commissions.xt_order_id": xt_order_id}
-            )
-            if not doc:
-                doc = await self._db().query_one(
-                    _ORDERS_COLLECTION, {"xt_order_id": xt_order_id}
-                )
+            doc = await order_store.find_by_xt(xt_order_id)
         except Exception:
             return False
         return bool(doc)
@@ -1230,13 +1132,7 @@ class XtQuantExecutor:
             return managed
         unique_ids = list(dict.fromkeys(need_db))
         try:
-            docs = await self._db().query(
-                _ORDERS_COLLECTION,
-                {"$or": [
-                    {"xt_order_id": {"$in": unique_ids}},
-                    {"commissions.xt_order_id": {"$in": unique_ids}},
-                ]},
-            )
+            docs = await order_store.find_by_xts(unique_ids)
         except Exception:
             logger.debug("批量查询 xt_order_id 失败", exc_info=True)
             return managed
@@ -1263,7 +1159,7 @@ class XtQuantExecutor:
         的负号 pending 单标记 rejected，让状态机有终态。
         """
         try:
-            docs = await self._db().query(_ORDERS_COLLECTION, {"status": "pending"}) or []
+            docs = await order_store.list_orders(status="pending", limit=100000) or []
         except Exception:
             logger.debug("查询 pending 委托失败，跳过队列号超时核对", exc_info=True)
             return 0
@@ -1314,16 +1210,12 @@ class XtQuantExecutor:
             if idx is not None:
                 commissions[idx]["status"] = "rejected"
                 commissions[idx]["rejection_reason"] = reason
-            await self._db().update_one(
-                _ORDERS_COLLECTION,
-                {"order_id": oid},
-                {"$set": {
-                    "status": "rejected",
-                    "rejection_reason": reason,
-                    "updated_at": shanghai_now_iso(),
-                    "commissions": commissions,
-                }},
-            )
+            await order_store.update_order(oid, {
+                "status": "rejected",
+                "rejection_reason": reason,
+                "updated_at": shanghai_now_iso(),
+                "commissions": commissions,
+            })
             changed += 1
             logger.error(
                 "订单 %s 队列号 %s 超时未进券商委托列表，标记 rejected（%s）",

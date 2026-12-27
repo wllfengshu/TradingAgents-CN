@@ -118,12 +118,12 @@ export default function WorkbenchPage() {
 
   const chartData = useMemo(() => {
     const prefer = [
-      'zstock_ohlcv',
-      'zstock_capital_flow',
-      'zstock_factor_market',
-      'zstock_factor_sector',
-      'zstock_factor_dragon',
-      'zstock_factor_force',
+      'ohlcv',
+      'capital_flow',
+      'factor_market',
+      'factor_sector',
+      'factor_dragon',
+      'factor_force',
     ]
     const map = new Map((data?.data_health || []).map((x) => [x.collection, x.count]))
     return prefer.map((name) => ({
@@ -156,7 +156,7 @@ export default function WorkbenchPage() {
     },
     {
       title: '数据管理',
-      desc: 'Mongo 只读浏览',
+      desc: 'PostgreSQL 只读浏览',
       href: '/ops/data',
       icon: <DatabaseOutlined />,
       status: 'ok' as const,

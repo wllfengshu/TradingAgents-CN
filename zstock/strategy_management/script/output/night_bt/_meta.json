@@ -1,13 +1,18 @@
 {
   "suite": "night",
-  "workers": 2,
-  "n_experiments": 2,
-  "started_at": "2026-12-15T16:29:11",
+  "workers": 3,
+  "n_experiments": 7,
+  "started_at": "2026-12-27T13:29:45",
   "ids": [
+    "year_2020",
+    "year_2021",
+    "year_2022",
+    "year_2023",
+    "year_2024",
     "year_2025",
     "year_2026"
   ],
-  "finished_at": "2026-12-15T16:39:58",
-  "ok": 2,
+  "finished_at": "2026-12-27T13:50:25",
+  "ok": 7,
   "error": 0
 }

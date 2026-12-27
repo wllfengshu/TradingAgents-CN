@@ -7,7 +7,7 @@
 - f29_sector_breadth / f30_sector_concentration / f41_sector_turnover_crowding
 - calculate_all_sector_factors_raw / raw_from_docs / aggregate_sector_ohlcv
 
-MongoDB 只存原始因子值；打分与选股在 strategy_management。
+因子表只存原始因子值；打分与选股在 strategy_management。
 """
 
 from __future__ import annotations

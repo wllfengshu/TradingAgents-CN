@@ -6,7 +6,7 @@ _run_async；不再作为独立常驻调度注册（不在 TRADING_KEYS / ALL_SC
 
 09:15~09:25 开盘集合竞价：统一价撮合，报价只决定能否成交、不决定成交价。
 用宽价报价（卖报跌停、买报涨停）保证以开盘价成交；9:20 前完成提交以保留撤单窗口。
-影子账由前一自然日 20:00 夜跑写入 MongoDB（trade_date 为今天）。当天快照缺失则拒绝真实下单。
+影子账由前一自然日 20:00 夜跑写入 PostgreSQL（trade_date 为今天）。当天快照缺失则拒绝真实下单。
 与「订单」页走同一 pipeline_for_shadow_live_submit：只生成订单并提交委托。
 涨跌停硬风控在 XtQuantExecutor._ensure_limit_price 统一生效：跌停不买、涨停不卖。
 每次收口推送企微摘要；引用当日 8:00 盘前 risk/规则（仅标注，不因 high 拒绝下单）。
@@ -184,7 +184,7 @@ def write_rebalance_receipt(
 
     try:
         if shadow_store.save_receipt(payload):
-            return f"mongodb://{shadow_store.COL_RECEIPTS}/{snapshot_date}"
+            return f"db://shadow_receipts/{snapshot_date}"
         logger.error("写调仓回执失败: 存储层返回 False")
         return None
     except Exception as e:
@@ -302,19 +302,13 @@ async def _latest_market_day(before: str = "") -> str:
     前一交易日。实时定时跑/立即跑/CLI 不传 before（等价空串），仍按原口径取全库
     最大行情日，下单决策与改动前完全一致；只有补跑路径才传执行日。
     """
-    from zstock.common.utils.db_utils import get_database
+    from zstock.data_management.stores import market_store
 
-    query = {"period": "D"}
-    if before:
-        query = {"period": "D", "trade_date": {"$lt": before}}
-    doc = await get_database()["zstock_ohlcv"].find_one(
-        query, {"trade_date": 1}, sort=[("trade_date", -1)]
-    )
-    return str(doc.get("trade_date") or "")[:10] if doc else ""
+    return await market_store.latest_trade_date("D", before=before or None)
 
 
 def run(*, trade_date: Optional[str] = None) -> Dict[str, Any]:
-    """从 MongoDB 读当天影子账快照 → 生成订单 → 提交委托（同步入口，供调度器线程池调用）。"""
+    """从 PostgreSQL 读当天影子账快照 → 生成订单 → 提交委托（同步入口，供调度器线程池调用）。"""
     from zstock.monitor_management.event_log import event_source
 
     _load_env()
@@ -358,7 +352,7 @@ async def _run_async(
     by_code: Dict[str, str] = {}
     market_day = ""
     try:
-        logger.info("9:15 集合竞价·从 MongoDB 读取影子账快照 trade_date=%s", label_day)
+        logger.info("9:15 集合竞价·从 PostgreSQL 读取影子账快照 trade_date=%s", label_day)
         snapshot, shadow_err = load_shadow_for_calendar_day(
             label_day, require_non_empty_holdings=True,
         )

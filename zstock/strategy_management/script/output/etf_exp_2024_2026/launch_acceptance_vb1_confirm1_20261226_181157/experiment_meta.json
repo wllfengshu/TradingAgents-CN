@@ -1,0 +1,12 @@
+{
+  "experiment": "vb1_confirm1",
+  "note": "波动率刹车档位切换确认 5 日 -> 1 日（瞬时切换，无确认期）",
+  "baseline_version": "1.38.5",
+  "override": {
+    "book_regime": {
+      "volatility_brake": {
+        "confirm_days": 1
+      }
+    }
+  }
+}

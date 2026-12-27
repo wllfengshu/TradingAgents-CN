@@ -20,13 +20,13 @@ import {
 import { CopyOutlined, DatabaseOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
-import { api, type MongoCollection, type MongoStatus } from '../api'
-import { loadMongoBrowseCache, saveMongoBrowseCache } from '../mongoBrowseCache'
+import { api, type DbStatus, type DbTable } from '../api'
+import { loadDbBrowseCache, saveDbBrowseCache } from '../dbBrowseCache'
 
 const { Title, Paragraph, Text } = Typography
 
-// 和后端 /api/mongo/query 的默认 page_size 保持一致（见
-// web/backend/routers/mongo_browser.py::query_collection）。
+// 和后端 /api/db/query 的默认 page_size 保持一致（见
+// web/backend/routers/db_browser.py::query_table）。
 const PAGE_SIZE = 10
 
 function formatCell(v: unknown): string {
@@ -36,9 +36,9 @@ function formatCell(v: unknown): string {
 }
 
 export default function DataBrowsePage() {
-  const cached = loadMongoBrowseCache()
-  const [status, setStatus] = useState<MongoStatus | null>(cached.status)
-  const [collections, setCollections] = useState<MongoCollection[]>(cached.collections)
+  const cached = loadDbBrowseCache()
+  const [status, setStatus] = useState<DbStatus | null>(cached.status)
+  const [tables, setTables] = useState<DbTable[]>(cached.tables)
   const [selected, setSelected] = useState(cached.selected)
   const [code, setCode] = useState(cached.code)
   const [start, setStart] = useState(cached.start)
@@ -52,20 +52,20 @@ export default function DataBrowsePage() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [metaBusy, setMetaBusy] = useState(false)
-  const [selectedMeta, setSelectedMeta] = useState<MongoCollection | null>(null)
+  const [selectedMeta, setSelectedMeta] = useState<DbTable | null>(null)
 
-  const persist = useCallback((patch: Parameters<typeof saveMongoBrowseCache>[0]) => {
-    saveMongoBrowseCache(patch)
+  const persist = useCallback((patch: Parameters<typeof saveDbBrowseCache>[0]) => {
+    saveDbBrowseCache(patch)
   }, [])
 
   const loadStatus = useCallback(async () => {
     try {
-      const s = await api.mongoStatus()
+      const s = await api.dbStatus()
       setStatus(s)
       persist({ status: s })
       return s
     } catch (e) {
-      const s: MongoStatus = {
+      const s: DbStatus = {
         ok: false,
         host: '—',
         port: 0,
@@ -78,14 +78,14 @@ export default function DataBrowsePage() {
     }
   }, [persist])
 
-  const loadCollections = useCallback(async () => {
+  const loadTables = useCallback(async () => {
     try {
       setError('')
-      const cols = await api.mongoCollections()
-      setCollections(cols.items)
+      const cols = await api.dbTables()
+      setTables(cols.items)
       setSelected((prev) => {
         const next = prev || cols.items[0]?.name || ''
-        persist({ collections: cols.items, selected: next })
+        persist({ tables: cols.items, selected: next })
         return next
       })
       return cols.items
@@ -100,8 +100,8 @@ export default function DataBrowsePage() {
     void (async () => {
       setMetaBusy(true)
       try {
-        // 集合目录只列名，始终刷新；本地缓存仅作首屏占位
-        await Promise.all([loadStatus(), loadCollections()])
+        // 表目录只列名，始终刷新；本地缓存仅作首屏占位
+        await Promise.all([loadStatus(), loadTables()])
       } finally {
         if (alive) setMetaBusy(false)
       }
@@ -109,7 +109,7 @@ export default function DataBrowsePage() {
     return () => {
       alive = false
     }
-  }, [loadStatus, loadCollections])
+  }, [loadStatus, loadTables])
 
   useEffect(() => {
     if (!selected) {
@@ -120,7 +120,7 @@ export default function DataBrowsePage() {
     setSelectedMeta(null)
     void (async () => {
       try {
-        const meta = await api.mongoCollectionMeta(selected)
+        const meta = await api.dbTableMeta(selected)
         if (alive) setSelectedMeta(meta)
       } catch {
         if (alive) setSelectedMeta({ name: selected })
@@ -131,7 +131,7 @@ export default function DataBrowsePage() {
     }
   }, [selected])
 
-  async function testMongo() {
+  async function testDb() {
     setMetaBusy(true)
     try {
       await loadStatus()
@@ -143,7 +143,7 @@ export default function DataBrowsePage() {
   async function loadMeta() {
     setMetaBusy(true)
     try {
-      await Promise.all([loadStatus(), loadCollections()])
+      await Promise.all([loadStatus(), loadTables()])
     } finally {
       setMetaBusy(false)
     }
@@ -154,8 +154,8 @@ export default function DataBrowsePage() {
     setBusy(true)
     setError('')
     try {
-      const res = await api.mongoQuery({
-        collection: col,
+      const res = await api.dbQuery({
+        table: col,
         code: code || undefined,
         start: start || undefined,
         end: end || undefined,
@@ -187,7 +187,7 @@ export default function DataBrowsePage() {
 
   useEffect(() => {
     if (!selected) return
-    const c = loadMongoBrowseCache()
+    const c = loadDbBrowseCache()
     if (c.selected === selected && c.rows.length > 0) {
       setRows(c.rows)
       setFields(c.fields)
@@ -239,15 +239,15 @@ export default function DataBrowsePage() {
             数据管理
           </Title>
           <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            只读浏览 Mongo 集合与文档。
+            只读浏览 PostgreSQL 表与数据。
           </Paragraph>
         </div>
         <Space wrap>
-          <Button icon={<DatabaseOutlined />} loading={metaBusy} onClick={() => void testMongo()}>
-            测试 Mongo
+          <Button icon={<DatabaseOutlined />} loading={metaBusy} onClick={() => void testDb()}>
+            测试 PostgreSQL
           </Button>
           <Button icon={<ReloadOutlined />} loading={metaBusy} onClick={() => void loadMeta()}>
-            刷新集合
+            刷新表
           </Button>
         </Space>
       </div>
@@ -260,7 +260,7 @@ export default function DataBrowsePage() {
             <Badge status={status == null ? 'default' : status.ok ? 'success' : 'error'} />
             <div>
               <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
-                Mongo 连接
+                PostgreSQL 连接
               </Text>
               <Space wrap size={8}>
                 <Tag color={status == null ? 'default' : status.ok ? 'success' : 'error'}>
@@ -273,20 +273,20 @@ export default function DataBrowsePage() {
               </Space>
             </div>
           </Space>
-          <Text type="secondary">{collections.length} 个集合</Text>
+          <Text type="secondary">{tables.length} 张表</Text>
         </Flex>
       </Card>
 
       <Row gutter={[12, 12]}>
         <Col xs={24} lg={7}>
-          <Card className="panel-card" title="集合目录" styles={{ body: { padding: 0 } }}>
+          <Card className="panel-card" title="表目录" styles={{ body: { padding: 0 } }}>
             <div style={{ maxHeight: 620, overflow: 'auto' }}>
-              {metaBusy && !collections.length ? (
+              {metaBusy && !tables.length ? (
                 <div style={{ padding: 24, textAlign: 'center' }}>
                   <Spin />
                 </div>
-              ) : collections.length ? (
-                collections.map((c) => (
+              ) : tables.length ? (
+                tables.map((c) => (
                   <button
                     key={c.name}
                     type="button"
@@ -310,7 +310,7 @@ export default function DataBrowsePage() {
                 <div style={{ padding: 24 }}>
                   <Empty
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description={metaBusy ? '加载中…' : '暂无集合，点「刷新集合」'}
+                    description={metaBusy ? '加载中…' : '暂无表，点「刷新表」'}
                   />
                 </div>
               )}
@@ -323,7 +323,7 @@ export default function DataBrowsePage() {
             className="panel-card"
             title={
               <Space wrap>
-                <span>文档查询</span>
+                <span>表查询</span>
                 <Text type="secondary">· {selected || '未选择'}</Text>
                 {selectedMeta?.count != null && (
                   <Text type="secondary" style={{ fontSize: 12 }}>
@@ -380,7 +380,7 @@ export default function DataBrowsePage() {
             {advanced && (
               <Input.TextArea
                 rows={3}
-                placeholder='例如 {"period":"day"}'
+                placeholder='例如 {"period":"D"}'
                 value={filterJson}
                 onChange={(e) => {
                   setFilterJson(e.target.value)
@@ -396,7 +396,7 @@ export default function DataBrowsePage() {
 
             <Table
               size="small"
-              rowKey={(row) => String(row._id ?? JSON.stringify(row).slice(0, 80))}
+              rowKey={(_, index) => String(index ?? 0)}
               loading={busy}
               columns={columns}
               dataSource={rows}
@@ -406,7 +406,7 @@ export default function DataBrowsePage() {
                 emptyText: (
                   <Empty
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description={selected ? '无匹配结果 / 暂无文档' : '请选择集合'}
+                    description={selected ? '无匹配结果 / 暂无数据' : '请选择表'}
                   />
                 ),
               }}

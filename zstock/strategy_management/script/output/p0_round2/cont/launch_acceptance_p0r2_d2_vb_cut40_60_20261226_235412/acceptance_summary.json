@@ -1,0 +1,45 @@
+{
+  "pass": true,
+  "strategy_version": "1.38.7",
+  "start": "2020-01-02",
+  "end": "2026-12-22",
+  "slippage_bps_per_side": 10.0,
+  "checks": [
+    {
+      "id": "annualized_return",
+      "required": ">= 10%",
+      "actual": 0.13216788877537122,
+      "pass": true
+    },
+    {
+      "id": "max_drawdown",
+      "required": ">= -20% (回撤不超过 20%)",
+      "actual": -0.16117690182420596,
+      "pass": true
+    }
+  ],
+  "metrics": {
+    "rebalance_count": 1690.0,
+    "total_return": 1.2990312372171702,
+    "total_return_gross": 1.8591461945317351,
+    "annualized_return": 0.13216788877537122,
+    "annualized_vol": 0.12316546005554897,
+    "sharpe": 1.0693714058572406,
+    "sortino": 1.4900433853588886,
+    "calmar": 0.8200175538770773,
+    "max_drawdown": -0.16117690182420596,
+    "max_drawdown_duration": 904.0,
+    "downside_vol": 0.08839314510357894,
+    "win_rate": 0.5349112426035503,
+    "profit_loss_ratio": 1.0796751650057277,
+    "best_day": 0.07802800996107861,
+    "worst_day": -0.046132780610625646,
+    "avg_turnover": 0.09090649818887318,
+    "max_turnover": 0.6988107899283253,
+    "total_cost": 0.21799869119372678
+  },
+  "generated_at": "2026-12-27T01:13:21",
+  "experiment": "p0r2_d2_vb_cut40_60",
+  "experiment_note": "P0 胜出候选 d2：波动率刹车分位 0.5/0.7 -> 0.4/0.6",
+  "baseline_version": "1.38.7"
+}

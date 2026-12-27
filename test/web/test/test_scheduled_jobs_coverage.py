@@ -533,8 +533,8 @@ async def test_nightly_first_step_starts_stockdb_service_and_blocks_on_failure(m
     monkeypatch.setattr(np, "_run_shadow", lambda *a: asyncio.sleep(0, result={"ok": True}))
     monkeypatch.setattr("zstock.data_management.script.audit_db_completeness.quick_completeness_check",
                         lambda *a: asyncio.sleep(0, result={"ok": True, "calendar_coverage_pct": 100}))
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager.close_connections",
-                        lambda: asyncio.sleep(0, result=None))
+    monkeypatch.setattr("zstock.data_management.db.connection.close_storage",
+                        lambda: None)
     args = np._parse_args([])
     assert await np.run_nightly(args) == 0
     assert calls == ["start"]
@@ -559,6 +559,9 @@ def test_postmarket_before_step6_starts_stockdb_service_and_blocks_on_failure(tm
 
     monkeypatch.setattr(base, "OUTPUT_ROOT", tmp_path / "output")
     monkeypatch.setattr(pm, "OUTPUT_DIR", tmp_path / "output/postmarket")
+    from test.store_fakes import FakeOrderStore
+
+    FakeOrderStore().install(monkeypatch)
     monkeypatch.setattr("web.backend.daily_trading_summary._SUMMARY_DIR", tmp_path / "daily_summary")
     monkeypatch.setattr(pm, "collect_task_states", lambda day=None: {})
     monkeypatch.setattr(pm, "collect_today_orders",
@@ -641,8 +644,8 @@ async def test_nightly_logs_strict_chinese_step_sequence(monkeypatch, caplog):
     monkeypatch.setattr(np, "_run_shadow", lambda *a: asyncio.sleep(0, result={"ok": True}))
     monkeypatch.setattr("zstock.data_management.script.audit_db_completeness.quick_completeness_check",
                         lambda *a: asyncio.sleep(0, result={"ok": True, "calendar_coverage_pct": 100}))
-    monkeypatch.setattr("zstock.common.utils.db_utils.db_manager.close_connections",
-                        lambda: asyncio.sleep(0, result=None))
+    monkeypatch.setattr("zstock.data_management.db.connection.close_storage",
+                        lambda: None)
 
     with caplog.at_level(logging.INFO, logger="zstock.data_management.script.nightly_pipeline"):
         args = np._parse_args([])

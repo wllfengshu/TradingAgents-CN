@@ -1,5 +1,5 @@
 """
-同步资金流到 zstock_capital_flow（stockdb → MongoDB）
+同步资金流到 capital_flow 表（stockdb → PostgreSQL）
 
 落库约定与因子查询对齐：
   - period = L2_daily（DataQueryService 默认读这个 period）
@@ -28,7 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from zstock.common.utils.common_utils import WAN_TO_YUAN
-from zstock.data_management.query_service import COL_CAPITAL_FLOW, COL_OHLCV, PERIOD_L2_DAILY
+from zstock.data_management.query_service import PERIOD_L2_DAILY
 
 logger = logging.getLogger(__name__)
 
@@ -44,42 +44,39 @@ STOCKDB_BATCH_TIMEOUT_SECONDS = float(os.environ.get("STOCKDB_BATCH_TIMEOUT_SECO
 
 
 async def _persist_capital_flow_bulk(df: pd.DataFrame) -> int:
-    """批量 upsert 资金流。返回写入条数。
+    """批量 upsert 资金流到 capital_flow 表（主键 code+trade_date+period）。返回写入条数。
 
-    必须走 ``get_database()``：Web 隔离任务注入的是 ContextVar 客户端，
-    不能写 ``db_manager.mongo_db``（主循环客户端，会报不同 event loop）。
+    ``main_net_ratio`` / ``main_net_pct`` / ``xl_net_ratio`` / ``xl_net_pct``
+    四个派生占比字段 PG 表未收，仓储层写入时忽略（无读取方）。
     """
     if df is None or df.empty:
         return 0
-    from pymongo import UpdateOne
-    from zstock.common.utils import db_utils as db_module
-
-    await db_module.db_manager.init_mongodb()
-    db = db_module.get_database()
+    from zstock.data_management.stores import market_store
 
     if "code" in df.columns and not pd.api.types.is_numeric_dtype(df["code"]):
         df = df.copy()
         df["code"] = df["code"].astype(str).str.zfill(6)
 
     now = datetime.now(timezone.utc)
-    ops = []
+    records: List[Dict[str, object]] = []
     for record in df.to_dict(orient="records"):
         code = record.get("code")
         td = record.get("trade_date")
-        period = record.get("period") or PERIOD_L2_DAILY
         if not code or not td:
             continue
-        payload = {**record, "period": period, "updated_at": now}
-        ops.append(
-            UpdateOne(
-                {"code": code, "trade_date": td, "period": period},
-                {"$set": payload},
-                upsert=True,
-            )
-        )
-    if ops:
-        await db[COL_CAPITAL_FLOW].bulk_write(ops, ordered=False)
-    return len(ops)
+        clean = {}
+        for k, v in record.items():
+            if hasattr(v, "item"):
+                try:
+                    v = v.item()
+                except Exception:
+                    pass
+            clean[k] = v
+        clean["updated_at"] = now
+        records.append(clean)
+    if not records:
+        return 0
+    return await market_store.upsert_capital_flow_records(records, default_period=PERIOD_L2_DAILY)
 
 
 async def _load_ohlcv_amount_map(
@@ -119,7 +116,7 @@ def _frames_to_df(
     并进来之后，才有分母可以真正算占比。2026-12-11 发现：之前这四个字段
     从没在这里补算过，一直停在 _local_flow_row 里查一个不存在的 stockdb
     字段算出来的假 0（见 _local_flow_row 的说明），用户直接浏览
-    zstock_capital_flow 才发现。
+    capital_flow 表才发现。
     """
     parts: List[pd.DataFrame] = []
     amount_map = amount_map or {}
@@ -178,7 +175,7 @@ def _load_money_flow(codes: List[str], start: str, end: str) -> Dict[str, pd.Dat
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     today = datetime.now().strftime("%Y-%m-%d")
     default_start = (datetime.now() - timedelta(days=DEFAULT_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    parser = argparse.ArgumentParser(description="同步 zstock_capital_flow（stockdb → MongoDB）")
+    parser = argparse.ArgumentParser(description="同步 capital_flow 表（stockdb → PostgreSQL）")
     parser.add_argument("--start", default=default_start, help=f"起始日期，默认 {default_start}")
     parser.add_argument("--end", default=today, help=f"结束日期，默认 {today}")
     parser.add_argument("--code-batch", type=int, default=80, help="每批股票数，默认 80")
@@ -195,18 +192,14 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 async def _verify_end_day_flow(end: str) -> None:
     """交易日 end 必须有足量个股资金流入库，防止「写 0 条」静默成功。
 
-    与 sync_ohlcv._verify_end_day_bars 同口径：先查 Mongo 已有条数，足量
+    与 sync_ohlcv._verify_end_day_bars 同口径：先查库里已有条数，足量
     （补跑历史日/同日重复执行）直接放行、不碰交易日历；不足时仅交易日判失败，
     休市日与日历接口不可用时保守跳过，避免日历故障导致误报。
     """
-    from zstock.common.utils import db_utils as db_module
     from zstock.common.utils.common_utils import trading_day_status_async
+    from zstock.data_management.stores import market_store
 
-    db = db_module.get_database()
-    n = await db[COL_CAPITAL_FLOW].count_documents({
-        "trade_date": end,
-        "period": PERIOD_L2_DAILY,
-    })
+    n = await market_store.count_capital_flow_day(end, PERIOD_L2_DAILY)
     if n >= MIN_REQUIRED_END_DAY_FLOW_ROWS:
         return
     # 异步路径禁止直接调同步交易日历（akshare 无超时会卡住事件循环）
@@ -228,12 +221,11 @@ async def sync_capital_flow_range(
     require_end_day_flow: bool = False,
 ) -> int:
     """从 stockdb 增量同步资金流，返回写入条数。"""
-    from zstock.common.utils import db_utils as db_module
+    from zstock.data_management.db.connection import init_storage
     from zstock.data_management.query_service import DataQueryService
 
-    await db_module.db_manager.init_mongodb()
+    init_storage()
     qs = DataQueryService()
-    await qs.ensure_indexes()
 
     all_stocks, source = await qs.get_all_stocks()
     all_codes = [s["code"] for s in all_stocks if s.get("code")]
@@ -307,9 +299,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         return 0
     finally:
         try:
-            from zstock.common.utils import db_utils as db_module
+            from zstock.data_management.db.connection import close_storage
 
-            await db_module.db_manager.close_connections()
+            close_storage()
         except Exception:
             pass
 

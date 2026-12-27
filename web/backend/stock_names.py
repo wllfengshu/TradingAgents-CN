@@ -8,7 +8,7 @@ from zstock.common.utils.common_utils import normalize_code
 
 logger = logging.getLogger(__name__)
 
-# 常见 ETF / 债券基金；Mongo / 现货里没有时用固定名。
+# 常见 ETF / 债券基金；库里 / 现货里没有时用固定名。
 KNOWN_DISPLAY_NAMES: Dict[str, str] = {
     "511090": "30年国债 ETF",
     "511260": "10年国债 ETF",
@@ -32,7 +32,7 @@ def _code_key(raw: Any) -> str:
 
 
 def _code_variants(code: str) -> List[str]:
-    """Mongo / akshare 里代码格式不统一时用多个键查询。"""
+    """代码格式不统一时（去零/补零）用多个键查询。"""
     if not code:
         return []
     base = _code_key(code)
@@ -67,7 +67,10 @@ def _unique_codes(codes: Iterable[Any]) -> List[str]:
 
 
 async def resolve_stock_names(db: Any, codes: Iterable[Any]) -> Dict[str, str]:
-    """批量解析 6 位代码的展示名：已知表 → Mongo zstock_stock_info → akshare 现货缓存。"""
+    """批量解析 6 位代码的展示名：已知表 → PG stock_info / ohlcv.name → akshare 现货缓存。
+
+    ``db`` 参数仅为兼容旧调用签名，已不使用。
+    """
     uniq = _unique_codes(codes)
     if not uniq:
         return {}
@@ -75,42 +78,17 @@ async def resolve_stock_names(db: Any, codes: Iterable[Any]) -> Dict[str, str]:
     out: Dict[str, str] = {c: KNOWN_DISPLAY_NAMES.get(c, "") for c in uniq}
     missing = [c for c in uniq if not out[c]]
 
-    if missing and db is not None:
+    if missing:
         try:
-            query_codes: List[str] = []
-            for c in missing:
-                query_codes.extend(_code_variants(c))
-            cursor = db["zstock_stock_info"].find(
-                {"code": {"$in": list(set(query_codes))}},
-                {"_id": 0, "code": 1, "name": 1},
-            )
-            async for doc in cursor:
-                code = _code_key(doc.get("code"))
-                name = str(doc.get("name") or "").strip()
-                if code and name:
-                    out[code] = name
-        except Exception as e:
-            logger.error("resolve_stock_names Mongo stock_info 查询失败: %s", e)
+            from zstock.data_management.stores import market_store
 
-        still = [c for c in uniq if not out.get(c) or out.get(c) == c]
-        if still:
-            try:
-                ohclv_codes = list({c for c in still})
-                cursor = db["zstock_ohlcv"].find(
-                    {"code": {"$in": ohclv_codes}, "name": {"$type": "string"}},
-                    {"_id": 0, "code": 1, "name": 1},
-                ).sort("trade_date", -1)
-                seen: Dict[str, None] = {}
-                async for doc in cursor:
-                    code = _code_key(doc.get("code"))
-                    if not code or code in seen:
-                        continue
-                    name = str(doc.get("name") or "").strip()
-                    if name:
-                        seen[code] = None
-                        out[code] = name
-            except Exception as e:
-                logger.debug("resolve_stock_names Mongo ohlcv.name 降级失败: %s", e)
+            found = await market_store.stock_names(missing)
+            for c in missing:
+                name = str(found.get(c) or "").strip()
+                if name:
+                    out[c] = name
+        except Exception as e:
+            logger.error("resolve_stock_names 查询 stock_info/ohlcv 名称失败: %s", e)
 
     missing = [c for c in uniq if not out.get(c) or out.get(c) == c]
     if missing:

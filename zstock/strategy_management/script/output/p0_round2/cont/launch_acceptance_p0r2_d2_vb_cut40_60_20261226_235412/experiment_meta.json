@@ -1,0 +1,13 @@
+{
+  "experiment": "p0r2_d2_vb_cut40_60",
+  "note": "P0 胜出候选 d2：波动率刹车分位 0.5/0.7 -> 0.4/0.6",
+  "baseline_version": "1.38.7",
+  "override": {
+    "book_regime": {
+      "volatility_brake": {
+        "regime_low_max": 0.4,
+        "regime_high_min": 0.6
+      }
+    }
+  }
+}

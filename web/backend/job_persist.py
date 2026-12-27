@@ -1,4 +1,4 @@
-"""任务与因子测评结果持久化到 Mongo。"""
+"""任务与因子测评结果持久化（PostgreSQL，经 ``stores.job_store`` 存取）。"""
 from __future__ import annotations
 
 import logging
@@ -6,12 +6,10 @@ import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from zstock.common.utils.db_utils import get_database
+from zstock.data_management.db.errors import StorageError
+from zstock.data_management.stores import job_store
 
 logger = logging.getLogger(__name__)
-
-COL_JOBS = "zstock_jobs"
-COL_FACTOR_EVALS = "zstock_factor_evals"
 
 
 def _now() -> str:
@@ -19,7 +17,7 @@ def _now() -> str:
 
 
 def _jsonable(obj: Any) -> Any:
-    """把 numpy/pandas 标量及 NaN/Inf 转成 JSON/Mongo 安全类型。"""
+    """把 numpy/pandas 标量及 NaN/Inf 转成 JSON 安全类型。"""
     if obj is None or isinstance(obj, (str, int, bool)):
         return obj
     if isinstance(obj, float):
@@ -52,25 +50,14 @@ def _jsonable(obj: Any) -> Any:
 
 
 async def ensure_job_indexes(db=None) -> None:
-    db = db or get_database()
-    await db[COL_JOBS].create_index([("created_at", -1)])
-    await db[COL_JOBS].create_index([("status", 1), ("created_at", -1)])
-    # 定时执行记录按 (kind, trigger) 保留最近 N 条时用得上。
-    await db[COL_JOBS].create_index([("kind", 1), ("params.trigger", 1), ("created_at", -1)])
-    await db[COL_FACTOR_EVALS].create_index([("created_at", -1)])
-    await db[COL_FACTOR_EVALS].create_index([("job_id", 1)])
-    await db[COL_FACTOR_EVALS].create_index([("layer", 1), ("field", 1), ("created_at", -1)])
+    """索引已在 ``db/schema/002_indexes.sql`` 建好（jobs/factor_evals），保留空实现兼容旧调用。"""
+    return None
 
 
 async def upsert_job(job: Any) -> None:
-    """把内存 Job 写入 Mongo（_id=job.id）。"""
-    try:
-        db = get_database()
-    except Exception as e:
-        logger.error("upsert_job 跳过（无库）: %s", e)
-        return
+    """把内存 Job 写入库（主键 = job.id）。"""
     doc = {
-        "_id": job.id,
+        "id": str(job.id),
         "kind": job.kind,
         "status": job.status,
         "message": job.message,
@@ -83,8 +70,8 @@ async def upsert_job(job: Any) -> None:
         "updated_at": _now(),
     }
     try:
-        await db[COL_JOBS].replace_one({"_id": job.id}, doc, upsert=True)
-    except Exception as e:
+        await job_store.upsert_job(doc)
+    except (StorageError, Exception) as e:  # noqa: BLE001
         logger.error("upsert_job 失败 %s: %s", job.id, e)
 
 
@@ -96,107 +83,41 @@ async def prune_scheduled_jobs(kind: str, keep: int, *, scan_limit: int = 500) -
     看不见——正是「任务怎么没运行」错觉的成因。只裁 ``params.trigger ==
     "scheduled"`` 的记录，「立即跑」和其他异步任务不受影响。
     """
-    db = get_database()
-    query = {"kind": kind, "params.trigger": "scheduled"}
-    docs = await (
-        db[COL_JOBS]
-        .find(query, {"_id": 1})
-        .sort("created_at", -1)
-        .skip(keep)
-        .limit(scan_limit)
-        .to_list(scan_limit)
-    )
-    ids = [str(d["_id"]) for d in docs]
-    if ids:
-        await db[COL_JOBS].delete_many({"_id": {"$in": ids}})
-    return ids
+    return await job_store.prune_scheduled_jobs(kind, keep, scan_limit=scan_limit)
 
 
 async def list_jobs(limit: int = 50) -> List[Dict[str, Any]]:
     try:
-        db = get_database()
-    except Exception:
+        rows = await job_store.list_jobs(limit)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("list_jobs 读取失败: %s", e)
         return []
-    cursor = db[COL_JOBS].find({}).sort("created_at", -1).limit(limit)
-    rows: List[Dict[str, Any]] = []
-    async for doc in cursor:
-        rows.append(
-            _jsonable(
-                {
-                    "id": str(doc.get("_id")),
-                    "kind": doc.get("kind"),
-                    "status": doc.get("status"),
-                    "message": doc.get("message") or "",
-                    "created_at": doc.get("created_at") or "",
-                    "started_at": doc.get("started_at"),
-                    "finished_at": doc.get("finished_at"),
-                    "logs": doc.get("logs") or [],
-                    "result": doc.get("result"),
-                    "params": doc.get("params") or {},
-                }
-            )
-        )
-    return rows
+    return [_jsonable(r) for r in rows]
 
 
 async def get_job(job_id: str) -> Optional[Dict[str, Any]]:
     try:
-        db = get_database()
-    except Exception as e:
+        doc = await job_store.get_job(str(job_id))
+    except Exception as e:  # noqa: BLE001
         logger.debug("读取任务 %s 时数据库未就绪: %s", job_id, e)
         return None
-    doc = await db[COL_JOBS].find_one({"_id": job_id})
-    if not doc:
-        return None
-    return _jsonable(
-        {
-            "id": str(doc.get("_id")),
-            "kind": doc.get("kind"),
-            "status": doc.get("status"),
-            "message": doc.get("message") or "",
-            "created_at": doc.get("created_at") or "",
-            "started_at": doc.get("started_at"),
-            "finished_at": doc.get("finished_at"),
-            "logs": doc.get("logs") or [],
-            "result": doc.get("result"),
-            "params": doc.get("params") or {},
-        }
-    )
+    return _jsonable(doc) if doc else None
 
 
 async def reap_orphan_jobs(
     *,
-    keep_ids: Optional[set[str]] = None,
+    keep_ids: Optional[set] = None,
     message: str = "服务重启或进程退出，任务已中断",
 ) -> Dict[str, Any]:
-    """把 Mongo 里仍标为 queued/running、但不在本进程内存中的任务收成 error。
+    """把库里仍标为 queued/running、但不在本进程内存中的任务收成 error。
 
     隔离线程任务一旦进程被杀掉，不会走到 job_store 的 finally，容易永久 running。
     """
-    try:
-        db = get_database()
-    except Exception as e:
-        return {"ok": False, "updated": 0, "error": str(e)}
-
-    keep = keep_ids or set()
     now = _now()
-    query: Dict[str, Any] = {"status": {"$in": ["queued", "running"]}}
-    if keep:
-        query["_id"] = {"$nin": list(keep)}
     try:
-        result = await db[COL_JOBS].update_many(
-            query,
-            {
-                "$set": {
-                    "status": "error",
-                    "message": message,
-                    "finished_at": now,
-                    "updated_at": now,
-                }
-            },
-        )
-        return {"ok": True, "updated": int(result.modified_count or 0)}
-    except Exception as e:
+        updated = await job_store.reap_orphan_jobs(keep_ids or set(), message, now)
+        return {"ok": True, "updated": int(updated or 0)}
+    except Exception as e:  # noqa: BLE001
         logger.error("reap_orphan_jobs 失败: %s", e)
         return {"ok": False, "updated": 0, "error": str(e)}
 
@@ -207,28 +128,11 @@ async def mark_job_error(
     message: str = "已手动终止",
 ) -> Optional[Dict[str, Any]]:
     try:
-        db = get_database()
-    except Exception as e:
-        logger.debug("标记任务 %s 失败时数据库未就绪: %s", job_id, e)
+        doc = await job_store.mark_job_error(str(job_id), message, _now())
+    except Exception as e:  # noqa: BLE001
+        logger.debug("标记任务 %s 失败: %s", job_id, e)
         return None
-    now = _now()
-    from pymongo import ReturnDocument
-
-    doc = await db[COL_JOBS].find_one_and_update(
-        {"_id": job_id},
-        {
-            "$set": {
-                "status": "error",
-                "message": message,
-                "finished_at": now,
-                "updated_at": now,
-            }
-        },
-        return_document=ReturnDocument.AFTER,
-    )
-    if not doc:
-        return None
-    return await get_job(job_id)
+    return _jsonable(doc) if doc else None
 
 
 async def begin_factor_eval(
@@ -243,12 +147,8 @@ async def begin_factor_eval(
     total: int = 0,
 ) -> str:
     """测评开始即入库，状态 running，便于前端过程中可见。"""
-    db = get_database()
-    from bson import ObjectId
-
-    oid = ObjectId()
+    now = _now()
     doc = {
-        "_id": oid,
         "job_id": job_id,
         "start": start,
         "end": end,
@@ -262,11 +162,10 @@ async def begin_factor_eval(
         "total": int(total or 0),
         "rows": [],
         "row_count": 0,
-        "created_at": _now(),
-        "updated_at": _now(),
+        "created_at": now,
+        "updated_at": now,
     }
-    await db[COL_FACTOR_EVALS].insert_one(doc)
-    return str(oid)
+    return await job_store.insert_factor_eval(doc)
 
 
 async def update_factor_eval(
@@ -279,13 +178,6 @@ async def update_factor_eval(
     status: Optional[str] = None,
     error: Optional[str] = None,
 ) -> None:
-    from bson import ObjectId
-
-    db = get_database()
-    try:
-        oid = ObjectId(eval_id)
-    except Exception:
-        return
     patch: Dict[str, Any] = {"updated_at": _now()}
     if rows is not None:
         clean = _jsonable(rows)
@@ -301,7 +193,7 @@ async def update_factor_eval(
         patch["status"] = status
     if error is not None:
         patch["error"] = error
-    await db[COL_FACTOR_EVALS].update_one({"_id": oid}, {"$set": patch})
+    await job_store.update_factor_eval(eval_id, patch)
 
 
 async def save_factor_eval(
@@ -329,12 +221,9 @@ async def save_factor_eval(
         )
         return eval_id
 
-    db = get_database()
-    from bson import ObjectId
-
-    oid = ObjectId()
+    now = _now()
+    count = len(clean_rows) if isinstance(clean_rows, list) else 0
     doc = {
-        "_id": oid,
         "job_id": job_id,
         "start": start,
         "end": end,
@@ -344,48 +233,40 @@ async def save_factor_eval(
         "field": field,
         "status": status,
         "progress": "完成",
-        "done": len(clean_rows) if isinstance(clean_rows, list) else 0,
-        "total": len(clean_rows) if isinstance(clean_rows, list) else 0,
+        "done": count,
+        "total": count,
         "rows": clean_rows,
-        "row_count": len(clean_rows) if isinstance(clean_rows, list) else 0,
-        "created_at": _now(),
-        "updated_at": _now(),
+        "row_count": count,
+        "created_at": now,
+        "updated_at": now,
     }
-    await db[COL_FACTOR_EVALS].insert_one(doc)
-    return str(oid)
+    return await job_store.insert_factor_eval(doc)
 
 
 async def get_factor_eval(eval_id: str) -> Optional[Dict[str, Any]]:
-    from bson import ObjectId
-
-    db = get_database()
     try:
-        oid = ObjectId(eval_id)
-    except Exception:
+        doc = await job_store.get_factor_eval(eval_id)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("读取因子评估 %s 失败: %s", eval_id, e)
         return None
-    doc = await db[COL_FACTOR_EVALS].find_one({"_id": oid})
-    if not doc:
-        return None
-    out = dict(doc)
-    out["id"] = str(out.pop("_id"))
-    return _jsonable(out)
+    return _jsonable(doc) if doc else None
 
 
 async def list_factor_evals(limit: int = 30) -> List[Dict[str, Any]]:
     try:
-        db = get_database()
-    except Exception:
+        docs = await job_store.list_factor_evals(limit)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("list_factor_evals 读取失败: %s", e)
         return []
-    cursor = db[COL_FACTOR_EVALS].find({}).sort("created_at", -1).limit(limit)
     rows: List[Dict[str, Any]] = []
-    async for doc in cursor:
+    for doc in docs:
         preview = doc.get("rows") or []
         if isinstance(preview, list):
             preview = preview[:5]
         rows.append(
             _jsonable(
                 {
-                    "id": str(doc.get("_id")),
+                    "id": doc.get("id"),
                     "job_id": doc.get("job_id"),
                     "start": doc.get("start"),
                     "end": doc.get("end"),

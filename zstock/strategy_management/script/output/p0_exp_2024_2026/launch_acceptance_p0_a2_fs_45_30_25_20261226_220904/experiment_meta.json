@@ -1,0 +1,14 @@
+{
+  "experiment": "p0_a2_fs_45_30_25",
+  "note": "三层打分权重 0.40/0.35/0.25 -> 0.45/0.30/0.25（板块层 +5pp、龙头层 -5pp；邻域检验）",
+  "baseline_version": "1.38.7",
+  "override": {
+    "final_score": {
+      "weights": {
+        "sector": 0.45,
+        "dragon": 0.3,
+        "cooperative": 0.25
+      }
+    }
+  }
+}

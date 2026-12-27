@@ -87,7 +87,7 @@ def _run_intraday(now: datetime) -> Dict[str, Any]:
     """9:15~14:55 盘中任务：run(now=...) 本来就支持指定时刻，跑一拍（9:15 首拍）。
 
     补跑用 skip_qmt_orders=True 跳过全部报单/撤单步骤：9:15 集合竞价照常按目标日
-    影子账生成调仓订单并以 created 落库 MongoDB（qmt_submitted=false / source=backfill
+    影子账生成调仓订单并以 created 落库 orders 表（qmt_submitted=false / source=backfill
     标记供盘后对账识别），但绝不向 QMT 桥报单；风控卖出/补发/撤挂/盘尾避险整段跳过。
     定时调度器与「立即跑」无参调用 intraday_0930.run()，默认不跳过，下单链路不受影响。
     """

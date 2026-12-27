@@ -12,7 +12,7 @@
 - raw_from_doc / apply_fundamental_factors
 
 基本面 f39/f40：调用方传入 fund_provider（get_fundamental_asof 结果）；
-未传入则 f39/f40 为 NaN。MongoDB 只存原始值；打分在 strategy_management。
+未传入则 f39/f40 为 NaN。因子表只存原始值；打分在 strategy_management。
 """
 
 from __future__ import annotations
@@ -386,7 +386,7 @@ class DragonFactors:
 
         **重要**：`last_close[code]` 必须是**未复权价（raw close）**。
         因为 BPS 是绝对金额、不随除权除息调整，若传入前复权价会让除权后 PB
-        系统性低估（f39 反向）。当前 pipeline 从 xtquant/MongoDB 取 close
+        系统性低估（f39 反向）。当前 pipeline 从行情表取 close
         时使用的复权类型由数据层决定，因子层无法反查；若上游改用前复权，
         请务必同步保留一份 raw close 供本函数使用。
         """

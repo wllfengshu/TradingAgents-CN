@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -142,57 +143,55 @@ def test_build_daily_panel_ffill_only_after_announcement():
     assert roe_ic._build_daily_panel(pd.DataFrame(), days).shape == (len(days), 0)
 
 
-class _RoeFakeDB:
-    def __init__(self, pershare=None, stock_info=None, ohlcv=None):
-        self.pershare = pershare or []
-        self.stock_info = stock_info or []
-        self.ohlcv = ohlcv or []
+def _roe_fake_db(stock_info=None, ohlcv=None):
+    rows = stock_info if stock_info is not None else []
 
-    async def query(self, collection, query=None, **kwargs):
-        return {
-            "zstock_fundamental_pershare": self.pershare,
-            "zstock_stock_info": self.stock_info,
-            "zstock_ohlcv": self.ohlcv,
-        }[collection]
+    async def _get_all_stocks():
+        return rows, None
+
+    async def _get_ohlcv_batch(codes, start, end, **kwargs):
+        return ohlcv or {}
+
+    return SimpleNamespace(get_all_stocks=_get_all_stocks, get_ohlcv_batch=_get_ohlcv_batch)
 
 
 @pytest.mark.asyncio
 async def test_roe_run_year_early_exits(monkeypatch):
+    from test.store_fakes import FakeMarketStore
+
     class _FE:
         pass
 
-    monkeypatch.setattr(
-        roe_ic, "_compute_roe_yoy_by_code", lambda docs: pd.DataFrame(columns=["code", "ann_date", "roe_yoy"])
-    )
-    assert (await roe_ic._run_year(2024, _RoeFakeDB(), _FE)).empty is True
+    market = FakeMarketStore().install(monkeypatch)
+    assert (await roe_ic._run_year(2024, _roe_fake_db(), _FE)).empty is True
 
-    many = [
-        {"code": f"6000{i:02d}", "ann_date": "2024-04-01", "roe": 12.0}
-        for i in range(35)
-    ] + [
-        {"code": f"6000{i:02d}", "ann_date": "2023-04-01", "roe": 10.0}
-        for i in range(35)
-    ]
-    db = _RoeFakeDB(pershare=many, stock_info=[])  # 无有效主板股票 → <30
-    assert (await roe_ic._run_year(2024, db, _FE)).empty is True
+    # 有 ΔROE 记录，但有效主板股票为空 → 过滤后无标的 → 早退
+    for i in range(35):
+        market.pershare_rows_data.extend([
+            {"code": f"6000{i:02d}", "ann_date": "2024-04-01", "roe": 12.0},
+            {"code": f"6000{i:02d}", "ann_date": "2023-04-01", "roe": 10.0},
+        ])
+    assert (await roe_ic._run_year(2024, _roe_fake_db(stock_info=[]), _FE)).empty is True
+
+    # 有效股票数不足 30 → 跳过
+    stock_info = [{"code": "600000", "is_st": False, "is_mainboard": True}]
+    assert (await roe_ic._run_year(2024, _roe_fake_db(stock_info=stock_info), _FE)).empty is True
 
 
 @pytest.mark.asyncio
 async def test_roe_async_main_prints_empty_results(monkeypatch, capsys):
-    import zstock.common.logging_setup as ls
+    from test.store_fakes import FakeMarketStore
     from zstock.common.utils import db_utils
     from zstock.data_management import query_service as qs_mod
 
     async def _noop():
         return None
 
-    monkeypatch.setattr(ls, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(roe_ic, "setup_logging", lambda *a, **k: None)
     monkeypatch.setattr(db_utils, "init_zstock_database", _noop)
     monkeypatch.setattr(db_utils, "close_zstock_database", _noop)
-    monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _RoeFakeDB())
-    monkeypatch.setattr(
-        roe_ic, "_compute_roe_yoy_by_code", lambda docs: pd.DataFrame(columns=["code", "ann_date", "roe_yoy"])
-    )
+    monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _roe_fake_db())
+    FakeMarketStore().install(monkeypatch)
     assert await roe_ic.async_main() == 0
     assert "无结果（数据不足）" in capsys.readouterr().out
 
@@ -242,77 +241,84 @@ class _F41QS:
         return {"600000": pd.DataFrame({"trade_date": dates, "amount": np.arange(len(dates), dtype=float) + 1.0})}
 
 
-class _F41Col:
-    def __init__(self, docs=None, dates=None):
-        self.docs = docs or []
-        self.dates = dates or []
-        self.ops = []
-
-    def find(self, query=None):
-        async def _to_list(length=None):
-            return list(self.docs)
-        return SimpleNamespace(to_list=_to_list)
-
-    async def distinct(self, field, query=None):
-        return list(self.dates)
-
-    async def bulk_write(self, ops, ordered=False):
-        self.ops.extend(ops)
-        return SimpleNamespace(modified_count=len(ops))
-
-
-class _F41DB:
-    def __init__(self, col):
-        self._col = col
-
-    def __getitem__(self, name):
-        return self._col
-
-
 @pytest.mark.asyncio
 async def test_f41_verify_against_real_value(monkeypatch):
     import zstock.factor_management.factors_sector as fs
+    from zstock.data_management.stores import factor_store
 
     monkeypatch.setattr(fs.SectorFactors, "f41_sector_turnover_crowding", lambda data, window=252: {"SW2": 0.5})
-    assert await bf.verify_against_real_value(_F41QS(), _F41DB(_F41Col(docs=[])), "2023-01-03") is False
+    day = "2026-12-16"
 
-    db = _F41DB(_F41Col(docs=[{"sector_code": "SW2", "f41_sector_turnover_crowding": 0.5}]))
-    assert await bf.verify_against_real_value(_F41QS(), db, "2023-01-03") is True
+    def _install(rows):
+        async def _sector_rows(trade_date):
+            return list(rows)
 
-    db_bad = _F41DB(_F41Col(docs=[{"sector_code": "SW2", "f41_sector_turnover_crowding": 0.9}]))
-    assert await bf.verify_against_real_value(_F41QS(), db_bad, "2023-01-03") is False
+        monkeypatch.setattr(factor_store, "factor_sector_rows", _sector_rows)
 
-    db_nan = _F41DB(_F41Col(docs=[{"sector_code": "SW2", "f41_sector_turnover_crowding": None}]))
-    assert await bf.verify_against_real_value(_F41QS(), db_nan, "2023-01-03") is False
+    # 早于口径修复日直接拒绝（旧库值是 ~82 交易日窗口，不能当基准）
+    assert await bf.verify_against_real_value(_F41QS(), "2023-01-03") is False
+
+    _install([])
+    assert await bf.verify_against_real_value(_F41QS(), day) is False
+
+    _install([{"sector_code": "SW2", "f41_sector_turnover_crowding": 0.5}])
+    assert await bf.verify_against_real_value(_F41QS(), day) is True
+
+    _install([{"sector_code": "SW2", "f41_sector_turnover_crowding": 0.9}])
+    assert await bf.verify_against_real_value(_F41QS(), day) is False
+
+    _install([{"sector_code": "SW2", "f41_sector_turnover_crowding": None}])
+    assert await bf.verify_against_real_value(_F41QS(), day) is False
 
 
 @pytest.mark.asyncio
 async def test_f41_backfill_range_writes_updates(monkeypatch):
     import zstock.factor_management.factors_sector as fs
+    from zstock.data_management.stores import factor_store
 
     monkeypatch.setattr(
         fs.SectorFactors, "f41_sector_turnover_crowding", lambda data, window=252: {"SW2": float("nan")}
     )
-    col = _F41Col(dates=["2023-01-03"])
-    await bf.backfill_range(_F41QS(), _F41DB(col), "2023-01-01", "2023-01-05")
-    assert len(col.ops) == 1
-    assert col.ops[0]._doc["$set"]["f41_sector_turnover_crowding"] is None
+    calls = []
+
+    async def _factor_trade_dates(table, start, end):
+        assert table == "factor_sector"
+        return ["2023-01-03"]
+
+    async def _set_field(td, field, values):
+        calls.append((td, field, dict(values)))
+        return len(values)
+
+    monkeypatch.setattr(factor_store, "factor_trade_dates", _factor_trade_dates)
+    monkeypatch.setattr(factor_store, "set_factor_sector_field", _set_field)
+
+    await bf.backfill_range(_F41QS(), "2023-01-01", "2023-01-05")
+    assert len(calls) == 1
+    td, field, values = calls[0]
+    assert td == "2023-01-03"
+    assert field == "f41_sector_turnover_crowding"
+    assert set(values) == {"SW2"}
+    assert math.isnan(values["SW2"])
 
 
 @pytest.mark.asyncio
 async def test_f41_async_main_verify_and_backfill(monkeypatch):
-    import zstock.common.logging_setup as ls
     from zstock.common.utils import db_utils
     from zstock.data_management import query_service as qs_mod
+    from zstock.data_management.stores import factor_store
 
     async def _noop():
         return None
 
-    monkeypatch.setattr(ls, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(bf, "setup_logging", lambda *a, **k: None)
     monkeypatch.setattr(db_utils, "init_zstock_database", _noop)
     monkeypatch.setattr(db_utils, "close_zstock_database", _noop)
-    monkeypatch.setattr(db_utils, "get_database", lambda: _F41DB(_F41Col()))
     monkeypatch.setattr(qs_mod, "get_data_query_service", lambda: _F41QS())
+
+    async def _trade_dates(table, start, end):
+        return ["2026-12-16"]
+
+    monkeypatch.setattr(factor_store, "factor_trade_dates", _trade_dates)
     monkeypatch.setattr(bf, "verify_against_real_value", lambda *a: asyncio.sleep(0, result=True))
     monkeypatch.setattr(bf, "backfill_range", lambda *a: asyncio.sleep(0, result=None))
     monkeypatch.setattr("sys.argv", ["backfill_f41_crowding", "--verify-only"])

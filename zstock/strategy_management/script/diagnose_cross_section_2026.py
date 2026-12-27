@@ -172,40 +172,30 @@ def forward_open_entry_ret(
     return ex / op - 1.0
 
 
-async def run_rankic(db, calendar: List[str], price_book: Dict) -> pd.DataFrame:
-    dates = await db["zstock_factor_sector"].distinct(
-        "trade_date", {"trade_date": {"$gte": START, "$lte": END}}
-    )
-    dates = sorted(str(d)[:10] for d in dates if START <= str(d)[:10] <= END)
+async def run_rankic(calendar: List[str], price_book: Dict) -> pd.DataFrame:
+    from zstock.data_management.stores import factor_store
+
+    dates = await factor_store.factor_trade_dates("factor_sector", START, END)
     rows = []
     for i, day in enumerate(dates):
-        docs = await db["zstock_factor_sector"].find(
-            {"trade_date": day},
-            {"_id": 0, "sector_code": 1, **{k: 1 for k in SECTOR_W}},
-        ).to_list(None)
+        docs = await factor_store.factor_sector_rows(day)
         if len(docs) < 8:
             continue
-        sectors = pd.DataFrame(docs)
+        sectors = pd.DataFrame(docs)[["sector_code", *SECTOR_W]]
         sectors["score"] = _rank_score(sectors)
         top = sectors.nlargest(4, "score")["sector_code"].tolist()
-        dragons = await db["zstock_factor_dragon"].find(
-            {"trade_date": day, "sector_code": {"$in": top}},
-            {
-                "_id": 0,
-                "code": 1,
-                "sector_code": 1,
-                "f31b_rps_percentile": 1,
-                "f35_bollinger_trend": 1,
-            },
-        ).to_list(None)
+        dragons = await factor_store.factor_dragon_rows(day, top)
         if len(dragons) < 8:
             continue
         codes = [d["code"] for d in dragons if d.get("code")]
-        forces = await db["zstock_factor_force"].find(
-            {"trade_date": day, "code": {"$in": codes}},
-            {"_id": 0, "code": 1, **{k: 1 for k in STOCK_FIELDS if k.startswith("fcoop")}},
-        ).to_list(None)
-        merged = pd.DataFrame(dragons).merge(pd.DataFrame(forces), on="code", how="left")
+        forces = await factor_store.factor_force_rows(day, codes)
+        d_cols = ("code", "sector_code", "f31b_rps_percentile", "f35_bollinger_trend")
+        f_cols = ("code", *(k for k in STOCK_FIELDS if k.startswith("fcoop")))
+        merged = pd.DataFrame([{k: d.get(k) for k in d_cols} for d in dragons]).merge(
+            pd.DataFrame([{k: f.get(k) for k in f_cols} for f in forces]),
+            on="code",
+            how="left",
+        )
         merged["trade_date"] = day
         rows.append(merged)
         if i and i % 50 == 0:
@@ -418,7 +408,6 @@ def md_table(df: pd.DataFrame) -> str:
 async def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     await init_zstock_database()
-    db = get_data_query_service().db
     dates = await trade_dates(START, END)
     print(f"交易日 {len(dates)} {dates[0]}~{dates[-1]}", flush=True)
 
@@ -437,7 +426,7 @@ async def main() -> None:
     price_book = await build_price_book(sorted(codes), START, END)
     calendar = _calendar(price_book)
 
-    rankic_df = await run_rankic(db, calendar, price_book)
+    rankic_df = await run_rankic(calendar, price_book)
     rankic_df.to_csv(OUT_DIR / "rankic_mainline.csv", index=False, encoding="utf-8-sig")
 
     m4_fwd = summarize_m4_forward(m4_df, price_book, calendar)

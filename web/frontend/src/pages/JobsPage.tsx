@@ -236,23 +236,23 @@ const TRIGGER_META: Record<
     realRunWarning?: string
   }
 > = {
-  ohlcv: { title: '同步日线', blurb: '从 stockdb 拉取日线 OHLCV 写入 Mongo。' },
-  ohlcv_5m: { title: '同步 5 分钟', blurb: '从 stockdb 拉取 5 分钟 K 线写入 Mongo。' },
-  ohlcv_1m: { title: '同步 1 分钟', blurb: '从 stockdb 拉取 1 分钟 K 线写入 Mongo。' },
+  ohlcv: { title: '同步日线', blurb: '从 stockdb 拉取日线 OHLCV 写入 PostgreSQL。' },
+  ohlcv_5m: { title: '同步 5 分钟', blurb: '从 stockdb 拉取 5 分钟 K 线写入 PostgreSQL。' },
+  ohlcv_1m: { title: '同步 1 分钟', blurb: '从 stockdb 拉取 1 分钟 K 线写入 PostgreSQL。' },
   ohlcv_index: {
     title: '同步指数',
     blurb: '仅同步沪深300/深成指/创业板/北证50 等指数日线（INDEX_CODES），不拉全市场股票。',
   },
-  capital_flow: { title: '同步资金流', blurb: '从 stockdb 拉取个股资金流写入 Mongo。' },
+  capital_flow: { title: '同步资金流', blurb: '从 stockdb 拉取个股资金流写入 PostgreSQL。' },
   lhb: {
     title: '同步龙虎榜',
     blurb:
-      '从 stockdb 拉取区间内全市场上榜记录（按代码+日期合并买入/卖出/净额）写入 Mongo，供「龙虎榜加分」因子使用；不含机构/游资席位明细。',
+      '从 stockdb 拉取区间内全市场上榜记录（按代码+日期合并买入/卖出/净额）写入 PostgreSQL，供「龙虎榜加分」因子使用；不含机构/游资席位明细。',
   },
   sector: {
     title: '同步板块成分',
     blurb:
-      '从 stockdb 拉取板块与成分股写入 Mongo（source=stockdb，当前快照，与上方区间无关）；不覆盖现有 xtquant 名单，不接入定时调度。',
+      '从 stockdb 拉取板块与成分股写入 PostgreSQL（source=stockdb，当前快照，与上方区间无关）；不覆盖现有 xtquant 名单，不接入定时调度。',
   },
   precompute: {
     title: '区间预计算因子',
@@ -445,8 +445,8 @@ export default function JobsPage() {
       content: (
         <Space orientation="vertical" size={10} style={{ width: '100%', marginTop: 8 }}>
           <Text>
-            将删除 <Text code>{today}</Text> 在 MongoDB <Text code>zstock_orders</Text> 里已生成的订单记录、
-            当天的调仓回执（<Text code>zstock_shadow_receipts</Text>），并重置当日任务守卫
+            将删除 <Text code>{today}</Text> 在 PostgreSQL <Text code>orders</Text> 里已生成的订单记录、
+            当天的调仓回执（<Text code>shadow_receipts</Text>），并重置当日任务守卫
             （9:15 报单 / 9:30 核对 / 买单补发 / 14:00 撤挂 / 14:55 避险）。
           </Text>
           <Text type="warning" strong>
@@ -855,8 +855,8 @@ export default function JobsPage() {
         '交给 AI 分析，达到阈值推企微；写本地复盘报告与日结对账',
         '启动 stockdb 本地服务（D:\\stockdb\\stockdb.exe，确保 7899 端口就绪）',
         '更新 stockdb 本地行情（数据更新.exe）',
-        '同步日线 OHLCV（stockdb → Mongo）',
-        '同步资金流（stockdb → Mongo）',
+        '同步日线 OHLCV（stockdb → PostgreSQL）',
+        '同步资金流（stockdb → PostgreSQL）',
       ],
       footer: '提交后会出现在下方「执行结果」；完整日志 logs/postmarket_review/<日期>.log。同步步骤复用 20:00 夜跑实现，20:00 夜跑会再全量跑一次并做硬校验。',
     },
@@ -1432,7 +1432,7 @@ export default function JobsPage() {
           key: 'postmarket' as const,
           title: '18:00盘后复盘任务',
           blurb:
-            '每个交易日 18:00 触发：收集今天各任务执行情况 + 当天影子账目标 + 今日委托 + 系统日志 + 财经快讯，交给 AI 分析，达到阈值发企微；最后更新 stockdb 本地行情、同步当日日线 OHLCV 与资金流到 Mongo。',
+            '每个交易日 18:00 触发：收集今天各任务执行情况 + 当天影子账目标 + 今日委托 + 系统日志 + 财经快讯，交给 AI 分析，达到阈值发企微；最后更新 stockdb 本地行情、同步当日日线 OHLCV 与资金流到 PostgreSQL。',
         },
       ]).map((t) => (
         <TradingTaskCard
@@ -1565,9 +1565,9 @@ export default function JobsPage() {
                               日志写入 logs/nightly_pipeline/{endDay}.log（按执行当晚日期，与影子账文件名无关）
                             </li>
                             <li>更新 stockdb 本地行情（数据更新.exe）</li>
-                            <li>同步日线 OHLCV（stockdb → Mongo）</li>
-                            <li>同步资金流（stockdb → Mongo）</li>
-                            <li>预计算因子（板块 / 龙头 / 合力等写入 Mongo）</li>
+                            <li>同步日线 OHLCV（stockdb → PostgreSQL）</li>
+                            <li>同步资金流（stockdb → PostgreSQL）</li>
+                            <li>预计算因子（板块 / 龙头 / 合力等写入 PostgreSQL）</li>
                             <li>
                               写影子账到 <Text code>{'shadow/{下一工作日}.json'}</Text>
                               （按当晚最新行情日算策略，标签 trade_date 为下一工作日，供次日盘前/早盘读取）
@@ -1721,7 +1721,7 @@ export default function JobsPage() {
           <Col xs={24} lg={8}>
             <Card size="small" type="inner" title="行情同步" styles={{ body: { paddingTop: 12 } }}>
               <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
-                均从 stockdb → Mongo；按上方区间写入，不改调度配置。
+                均从 stockdb → PostgreSQL；按上方区间写入，不改调度配置。
               </Paragraph>
               <Space orientation="vertical" style={{ width: '100%' }}>
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('ohlcv')}>
