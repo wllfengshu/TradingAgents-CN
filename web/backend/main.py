@@ -32,6 +32,7 @@ setup_logging(
     console_fmt="%(asctime)s  %(levelname)-7s  %(name)s: %(message)s",
 )
 
+from web.backend.auth import api_auth_middleware, configured_token
 from web.backend.routers import (
     backtests,
     data,
@@ -54,6 +55,11 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not configured_token():
+        logger.warning(
+            "未配置 WEB_API_TOKEN：Web API 仅接受本机回环访问（127.0.0.1/::1）；"
+            "远程或局域网访问请配置 WEB_API_TOKEN 并在请求头携带 X-API-Token"
+        )
     try:
         from zstock.common.utils import db_utils as db_module
 
@@ -113,6 +119,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="ZStock Web API", version="0.1.0", lifespan=lifespan)
+# 鉴权中间件必须在 CORS 之前注册：Starlette 后注册的中间件在外层，
+# 这样 401/403 响应也会经过 CORSMiddleware 带上 CORS 头（前端能读到 detail）。
+app.middleware("http")(api_auth_middleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],

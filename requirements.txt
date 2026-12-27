@@ -8,7 +8,9 @@ scipy
 matplotlib
 pydantic
 requests
-pytest
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
 fastapi
 uvicorn[standard]
+# 开发/测试依赖（pytest）见 requirements-dev.txt；装了运行依赖后测试请再 pip install -r requirements-dev.txt
 

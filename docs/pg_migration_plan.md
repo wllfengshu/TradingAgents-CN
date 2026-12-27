@@ -1,9 +1,13 @@
 # 数据库层归口与 MongoDB → PostgreSQL 迁移计划书
 
-- 状态：草案（待评审）
+- 状态：**已落地**（2026-12-27 迁移完成：存储层已切到 PostgreSQL，G1 架构门禁 `test/architecture/test_storage_boundary.py` 已启用并清零）
 - 起草日期：2026-12-27
 - 适用范围：`zstock/` 全部数据读写、`web/backend/` 后端数据访问
 - 关联文档：`zstock/data_management/doc/README.md`（数据层职责说明）、`docs/decisions.md`
+
+> 说明：下文第 2 节「现状盘点」（Mongo 集合规模、42 个文件的耦合清单）与第 4~6 节的
+> 迁移方案保留为历史决策记录；实际落地形态以 `zstock/data_management/db/` +
+> `stores/` + `db/schema/00*.sql` 为准。
 
 ---
 
@@ -28,7 +32,7 @@
 
 | 编号 | 目标 | 验收方式 |
 |---|---|---|
-| G1 | 除 `zstock/data_management/` 外，全仓库无 `pymongo` / `motor` / `bson` / `psycopg` 的 import | 架构测试 `test/architecture/test_storage_boundary.py` 通过，基线清单清零 |
+| G1 | 除 `zstock/data_management/` 外，全仓库无 `pymongo` / `motor` / `bson` / `psycopg` 的 import | 架构测试 `test/architecture/test_storage_boundary.py` 通过，基线清单清零（✅ 已清零，门禁已启用） |
 | G2 | 策略、回测、因子算法的业务规则零改动 | 同参数、同区间的回测净值曲线与迁移前逐位一致（快照对比） |
 | G3 | 全量数据无损迁移 | 逐表行数 + 关键列 checksum 一致；交易类表逐 key 相等 |
 | G4 | 读写接口对外签名不变 | `DataQueryService` 现有公开方法签名与返回结构不变，既有单测全绿（数据库 fake 层按第 5 节替换） |
@@ -354,13 +358,19 @@ PG 有事务，但迁移原则是**先保语义、再谈加强**：
 
 ### 4.6 边界门禁（G1 的落地方式）
 
-新增 `test/architecture/test_storage_boundary.py`：
+已落地：`test/architecture/test_storage_boundary.py`（2026-12-27）。
 
-1. 用 `ast` 遍历 `zstock/`（除 `data_management/` 外）与 `web/` 下所有 `.py` 的 import 语句，
-   命中禁用模块（`pymongo`、`motor`、`bson`、`psycopg`、`psycopg_pool`、`asyncpg`、`sqlalchemy`）即失败。
-2. 启动时把现有 42 个文件的清单写成 `BASELINE_ALLOWLIST`（文件→当前命中行数）；测试断言「实际命中集合 ⊆ allowlist」且行数不增长；
-   每完成一个域，从 allowlist 删掉对应文件条目，清单只会变短不会变长。全部清零时把测试改为「禁用集合必须为空」。
-3. 第二条断言（轻量）：禁止 `get_database(` / `_db_override` / `isolated_mongo_session` 出现在 `data_management/` 以外的源码文本里。
+1. 用 `ast` 遍历仓库内所有 `.py`（跳过 `.venv` / `node_modules` / `.workbuddy` 等目录）的 import，
+   含 `__import__` / `importlib.import_module` 的常量字符串参数。
+2. 不维护 allowlist：历史 42 个文件的耦合基线已随迁移清零，测试改为硬约束——
+   旧 Mongo 驱动（`pymongo` / `motor` / `bson` / `gridfs`）任何位置都不允许再出现；
+   PostgreSQL 驱动（`psycopg` / `psycopg_pool` 等）仅允许出现在 `zstock/data_management/` 内
+   （含其 `script/` 子目录）。命中即失败，并列出违规文件与模块。
+3. 另带两条自检：扫描器能识别 `import` / `from ... import` / 动态 import；
+   `zstock/data_management/db/connection.py` 确实在使用 PG 驱动（防止门禁空转）。
+4. 相关清理：`test/zstock/data_management/test/conftest.py` 中内存模拟 Mongo 驱动的
+   `_match` / `FakeCursor` / `FakeCollection` / `FakeMongoDB` / `FakeDatabaseService`
+   （含 `bson.ObjectId`）已删除；`test/web/test/test_api_small.py` 未使用的 `bson` import 已删除。
 
 ---
 
@@ -466,8 +476,9 @@ M6 全量切换稳定一周后删除开关与 Mongo 侧代码。
 ### 9.1 附录 A：现状代码耦合清单（allowlist 初稿，按命中行数降序）
 
 见 2.2 表格前 9 项 + 其余 33 个文件（`script/sync_*`、`factor_management/script/*`、`strategy_management/script/*`、
-`data_management/strategy_store.py`、`web/backend/*` 若干），完整清单以 `test/architecture/test_storage_boundary.py` 生成时固化。
-（M0 第一步：脚本扫描 `ast` 输出此清单，写入测试基线。）
+`data_management/strategy_store.py`、`web/backend/*` 若干），完整清单原计划以
+`test/architecture/test_storage_boundary.py` 生成时固化。
+（**已落地**：2026-12-27 迁移完成后该清单已全部清零，门禁测试不再需要 allowlist，改为直接断言零违规。）
 
 ### 9.2 附录 B：MongoDB 集合规模快照（2026-12-27，`collStats`）
 

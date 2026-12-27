@@ -663,7 +663,7 @@ class JobScheduler:
         poll_seconds: int = 20,
     ) -> None:
         self.key = key
-        # 「异步任务」列表（zstock_jobs）的 kind，与 routers/jobs.py 的「立即跑」
+        # 「异步任务」列表（jobs 表）的 kind，与 routers/jobs.py 的「立即跑」
         # 及前端 JOB_LABEL 保持一致，定时触发与手动触发才能在同一个列表里对上。
         self.job_kind = (
             f"scheduler:{key}" if key in ("premarket", "nightly")
@@ -986,10 +986,10 @@ class JobScheduler:
         return " ".join(bits) or f"完成 status={result.get('status')}"
 
     async def _execute_scheduled(self) -> None:
-        """定时到点：先落一条 zstock_jobs 执行记录，再执行 ``_execute``。
+        """定时到点：先落一条 jobs 执行记录，再执行 ``_execute``。
 
         之前 ``_loop`` 直接 ``await self._execute()``，只写本地
-        ``scheduler_state.json``，页面「异步任务」列表（数据源 zstock_jobs）
+        ``scheduler_state.json``，页面「异步任务」列表（数据源 jobs 表）
         看不到定时触发，容易被误判成「任务没运行」。这里走 job_store.run
         的 wait=True 分支，与「立即跑」复用同一套记录/日志/持久化，各调度任务
         统一留痕；wait=True 保证跑完才进下一拍，语义与原来一致。

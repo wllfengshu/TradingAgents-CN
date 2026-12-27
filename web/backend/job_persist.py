@@ -11,6 +11,10 @@ from zstock.data_management.stores import job_store
 
 logger = logging.getLogger(__name__)
 
+# 任务日志在库里 / 接口返回里保留的最大条数（统一口径：落库与 API 响应一致）。
+# 完整日志始终在 logs/<脚本>/<日期>.log，这里只是让 UI/历史任务尽量接近全量。
+JOB_LOGS_MAX = 2000
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -64,7 +68,7 @@ async def upsert_job(job: Any) -> None:
         "created_at": job.created_at,
         "started_at": getattr(job, "started_at", None),
         "finished_at": job.finished_at,
-        "logs": list(job.logs or [])[-200:],
+        "logs": list(job.logs or [])[-JOB_LOGS_MAX:],
         "result": _jsonable(job.result),
         "params": _jsonable(getattr(job, "params", None) or {}),
         "updated_at": _now(),

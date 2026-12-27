@@ -175,7 +175,10 @@ def list_orders_sync(
     where = ["TRUE"]
     params: List[Any] = []
     if status:
-        where.append("payload->>'status' = %s")
+        # 走顶层冗余列 status（由 _refresh_columns 与 payload 同事务维护，
+        # 有 002_indexes.sql 的 orders_status 索引）；表达式 payload->>'status'
+        # 用不上该索引，只能全表扫。
+        where.append("status = %s")
         params.append(str(status))
     if code:
         code6 = str(code).zfill(6)
@@ -235,6 +238,33 @@ def all_orders_sync(limit: Optional[int] = None) -> List[Dict[str, Any]]:
 
 def count_all_orders_sync() -> int:
     return int(fetch_scalar("SELECT count(*) FROM orders") or 0)
+
+
+_PAGE_ORDERS_SQL = """
+SELECT payload FROM orders
+WHERE (COALESCE(payload->>'created_at', ''), order_id) > (%s, %s)
+ORDER BY COALESCE(payload->>'created_at', ''), order_id
+LIMIT %s
+"""
+
+
+def page_orders_sync(
+    after_created: str = "",
+    after_id: str = "",
+    limit: int = 500,
+) -> List[Dict[str, Any]]:
+    """键集分页（按 ``(created_at, order_id)`` 升序）取游标之后的一批订单。
+
+    收益曲线/盘后自检需要遍历全量订单但又不该把整表读进内存：首页传
+    ``("", "")``，之后用上一批最后一条的 ``(created_at, order_id)`` 作游标。
+    游标比较用行值 ``(a, b) > (c, d)``，复用主键 ``order_id`` 保证全序唯一
+    （同 created_at 不会跨页重复或漏读）。
+    """
+    rows = fetch_all(
+        _PAGE_ORDERS_SQL,
+        (str(after_created or ""), str(after_id or ""), max(1, int(limit))),
+    )
+    return [p for p in (_row_payload(r) for r in rows) if p]
 
 
 def find_by_xt_sync(xt_order_id: int) -> Optional[Dict[str, Any]]:
@@ -418,6 +448,14 @@ async def all_orders(limit: Optional[int] = None) -> List[Dict[str, Any]]:
 
 async def count_all_orders() -> int:
     return await run_sync(count_all_orders_sync)
+
+
+async def page_orders(
+    after_created: str = "",
+    after_id: str = "",
+    limit: int = 500,
+) -> List[Dict[str, Any]]:
+    return await run_sync(page_orders_sync, after_created, after_id, limit)
 
 
 async def find_by_xt(xt_order_id: int) -> Optional[Dict[str, Any]]:

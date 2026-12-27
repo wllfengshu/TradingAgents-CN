@@ -8,7 +8,7 @@
 判据：``broker.submit_order`` 下单时在 ``order_remark`` 里塞了
 ``Order:<order_id>``，券商侧 ``query_stock_orders`` 返回的行带同一个 remark
 即视为「已进柜台」（柜台号可能变，remark 不变，见
-``broker._resolve_xt_order_id``）。本地订单取 ``zstock_orders`` 里当天
+``broker._resolve_xt_order_id``）。本地订单取 ``orders`` 表里当天
 ``YYYYMMDD-`` 前缀的早盘单，排除 INTRADAY-/NOON-/TAIL- 等其它任务前缀。
 
 只做核对与告警，不自动补发：同日 order_id 幂等守卫会「跳过重发」，补发

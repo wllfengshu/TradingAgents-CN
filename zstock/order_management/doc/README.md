@@ -48,7 +48,7 @@ StrategyPipeline → final_holdings (code + weight)
 
 工作流：订单生成 → 按时段执行 → XtQuant 提交 → 目标股数 vs 券商持仓对账。
 
-订单集合：`zstock_orders`（`created` → `pending` → `filled` / `partial_filled` / `cancelled` / `rejected` / `pending_cancel`；撤单请求本身失败会落 `cancel_failed`，不是终态，可以再次 `cancel_order`）。
+订单表：`orders`（`created` → `pending` → `filled` / `partial_filled` / `cancelled` / `rejected` / `pending_cancel`；撤单请求本身失败会落 `cancel_failed`，不是终态，可以再次 `cancel_order`）。
 
 ---
 
@@ -167,7 +167,7 @@ flowchart TD
     S5 -->|sell| S7[QMTUtil.sell]
     S6 --> S8{xt_order_id > 0?}
     S7 --> S8
-    S8 -->|是| S9[upsert zstock_orders<br/>status=pending]
+    S8 -->|是| S9[upsert orders<br/>status=pending]
     S8 -->|否| S10[返回失败]
   end
 
@@ -193,7 +193,7 @@ flowchart TD
   end
 ```
 
-### 细节 4：订单状态机（`zstock_orders`）
+### 细节 4：订单状态机（`orders`）
 
 ```mermaid
 stateDiagram-v2
@@ -237,7 +237,7 @@ flowchart LR
   P --> XE[broker<br/>下单/查账]
   P --> TS[orders<br/>对账]
   ES -->|submit_order| XE
-  OG -->|persist created| DB[(Mongo<br/>zstock_orders)]
+  OG -->|persist created| DB[(PostgreSQL<br/>orders)]
   XE -->|pending/fills| DB
   XE <-->|HTTP 桥| QMT[QMT]
   TS -->|对比| XE
@@ -280,7 +280,7 @@ flowchart LR
 | 方法 | 作用 |
 |------|------|
 | `__init__` | 绑定 `QMTUtil`（可注入）；`allow_mock` 控制是否允许纸面客户端 |
-| `submit_order` | 提交买卖单并写/更新 `zstock_orders`；同 `order_id` 幂等不重发 |
+| `submit_order` | 提交买卖单并写/更新 `orders` 表；同 `order_id` 幂等不重发 |
 | `query_order` | 按 `order_id` 查库中订单文档 |
 | `query_all_orders` | 查全部订单（可按 status 过滤） |
 | `cancel_order` | 发撤单请求，状态置 `pending_cancel`（终态由回报推进） |

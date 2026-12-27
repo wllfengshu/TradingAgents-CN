@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from zstock.common.utils.common_utils import normalize_code, shanghai_now_iso, to_shanghai_iso
@@ -94,7 +94,7 @@ def _shadow_ref(doc: Dict[str, Any]) -> Dict[str, Any]:
     }
     if not m or not trade_date:
         return ref
-    ref["snapshot_file"] = f"zstock_shadow_snapshots/{trade_date}"
+    ref["snapshot_file"] = f"shadow_snapshots/{trade_date}"
     # TWAP 子单是父订单拆出来的委托批次，不直接对应影子账行；
     # 通过 origin_order_id 指回父单，对照关系由父单承担。
     if origin:
@@ -364,7 +364,7 @@ class ManualQuoteRequest(BaseModel):
 async def manual_quote(body: ManualQuoteRequest):
     """手动报价：填标的/方向/价格/份数，直接经 QMT 桥提交一笔限价委托。
 
-    真实报单：会写入 zstock_orders（order_id 前缀 MANUAL-）并占用/冻结资金；
+    真实报单：会写入 orders 表（order_id 前缀 MANUAL-）并占用/冻结资金；
     仍走 XtQuantExecutor 的限价风控（价格裁剪到涨跌停区间、跌停不买、涨停不卖、
     行情非当天拒绝）。同步等待执行完返回 order_id / xt_order_id / 订单状态，
     同时把本次操作记进「异步任务」（kind=manual:order:quote）。

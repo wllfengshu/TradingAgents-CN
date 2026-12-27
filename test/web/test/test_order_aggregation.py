@@ -130,7 +130,7 @@ def test_shadow_ref_matched_absent_none():
     assert matched["match"] == "matched"
     assert matched["weight"] == 0.5
     assert matched["trade_date"] == "2026-12-18"
-    assert matched["snapshot_file"] == "zstock_shadow_snapshots/2026-12-18"
+    assert matched["snapshot_file"] == "shadow_snapshots/2026-12-18"
 
     # 卖出清仓单：影子账当天没有该 code，也是一条 1:1 关系
     absent = order_router._shadow_ref(_base_doc(

@@ -16,6 +16,7 @@ import atexit
 import functools
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 _pool_override: ContextVar[Any] = ContextVar("zstock_pg_pool_override", default=None)
 _global_pool: Any = None
-_global_pool_lock = __import__("threading").Lock()
+_global_pool_lock = threading.Lock()
 
 
 def _pool_params() -> Dict[str, Any]:

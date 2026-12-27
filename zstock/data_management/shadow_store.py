@@ -82,6 +82,7 @@ def save_receipt(payload: Dict[str, Any], db: Any = None) -> bool:
     """按 snapshot_date upsert 一份调仓回执；返回是否成功。"""
     day = str(payload.get("snapshot_date") or "").strip()[:10]
     if not day:
+        logger.error("调仓回执缺 snapshot_date，拒写")
         return False
     try:
         _store.save_receipt_sync(payload)

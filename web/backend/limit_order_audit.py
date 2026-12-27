@@ -28,7 +28,7 @@ def record_limit_block(
 ) -> None:
     """追加一条拦截记录（JSONL，按自然日分文件）。
 
-    order_id 提升到顶层，供 18:00 盘后对账精确回写到 zstock_orders；
+    order_id 提升到顶层，供 18:00 盘后对账精确回写到 orders 表；
     兼容调用方放在 extra["order_id"] 的老写法（broker.py 三处即如此）。
     """
     now_sh = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)

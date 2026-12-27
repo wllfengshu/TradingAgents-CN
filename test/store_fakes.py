@@ -334,6 +334,26 @@ class FakeOrderStore:
     async def all_orders(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         return self.all_orders_sync(limit)
 
+    def page_orders_sync(
+        self, after_created: str = "", after_id: str = "", limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        """键集分页（与 order_store.page_orders_sync 同语义）：(created_at, order_id) 升序。"""
+        docs = sorted(
+            self.orders.values(),
+            key=lambda d: (str(d.get("created_at") or ""), str(d.get("order_id") or "")),
+        )
+        cursor = (str(after_created or ""), str(after_id or ""))
+        rest = [
+            d for d in docs
+            if (str(d.get("created_at") or ""), str(d.get("order_id") or "")) > cursor
+        ]
+        return [self._copy(d) for d in rest[: max(1, int(limit))]]
+
+    async def page_orders(
+        self, after_created: str = "", after_id: str = "", limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        return self.page_orders_sync(after_created, after_id, limit)
+
     def count_all_orders_sync(self) -> int:
         return len(self.orders)
 
@@ -470,6 +490,7 @@ class FakeOrderStore:
                 "count_orders_on_day_sync", "count_orders_on_day",
                 "delete_orders_on_day_sync", "delete_orders_on_day",
                 "all_orders_sync", "all_orders", "count_all_orders_sync", "count_all_orders",
+                "page_orders_sync", "page_orders",
                 "find_by_xt_sync", "find_by_xt", "find_by_xts_sync", "find_by_xts",
                 "claim_order_sync", "claim_order",
                 "insert_order_if_absent_sync", "insert_order_if_absent",

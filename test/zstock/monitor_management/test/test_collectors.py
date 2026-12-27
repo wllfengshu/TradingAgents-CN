@@ -172,14 +172,29 @@ def test_grep_error_lines_filters_by_cutoff_timestamp(tmp_path):
 
 
 def test_tail_bridge_errors_missing_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "missing.log")
+    # 目录存在但没有指定日期的文件 / 目录本身不存在，都应安全返回 unavailable。
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", bridge_dir)
     out = collectors._tail_bridge_errors(datetime.now() - timedelta(hours=1))
     assert out["available"] is False
+    assert "找不到桥日志" in out["error"]
+
+    missing_dir = tmp_path / "never_created"
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", missing_dir)
+    out = collectors._tail_bridge_errors(
+        None, date_prefix="2026-12-20"
+    )
+    assert out["available"] is False
+    assert "2026-12-20.log" in out["error"]
 
 
 def test_tail_bridge_errors_filters_event_type_and_time(tmp_path, monkeypatch):
-    path = tmp_path / "http_bridge.log"
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
     now = datetime.now()
+    day = now.strftime("%Y-%m-%d")
+    path = bridge_dir / f"{day}.log"
     lines = [
         json.dumps({"ts": now.strftime("%Y-%m-%d %H:%M:%S.000"), "event": "BIND_OK"}),
         json.dumps({"ts": now.strftime("%Y-%m-%d %H:%M:%S.000"), "event": "ORDER_SUBMIT_FAILED", "error": "x"}),
@@ -187,20 +202,69 @@ def test_tail_bridge_errors_filters_event_type_and_time(tmp_path, monkeypatch):
         "not even json",
     ]
     path.write_text("\n".join(lines), encoding="utf-8")
-    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", path)
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", bridge_dir)
     out = collectors._tail_bridge_errors(now - timedelta(hours=1))
     assert out["available"] is True
+    assert out["file"] == f"{day}.log"
     events = out["events"]
     assert len(events) == 1
     assert events[0]["event"] == "ORDER_SUBMIT_FAILED"
     assert events[0]["error"] == "x"
 
 
+def test_tail_bridge_errors_date_prefix_reads_that_day_file(tmp_path, monkeypatch):
+    # 传了日期只读当天的 <YYYY-MM-DD>.log，不会被目录里更新的文件干扰。
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "2026-12-18.log").write_text(
+        json.dumps(
+            {"ts": "2026-12-18 09:20:00.000", "event": "ORDER_SUBMIT_FAILED", "error": "旧日"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (bridge_dir / "2026-12-19.log").write_text(
+        json.dumps(
+            {"ts": "2026-12-19 09:20:00.000", "event": "ORDER_SUBMIT_FAILED", "error": "新日"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", bridge_dir)
+    out = collectors._tail_bridge_errors(None, date_prefix="2026-12-18")
+    assert out["available"] is True
+    assert out["file"] == "2026-12-18.log"
+    assert [e["error"] for e in out["events"]] == ["旧日"]
+
+    # 当天没有文件时不回退到别的日期。
+    missing = collectors._tail_bridge_errors(None, date_prefix="2026-12-20")
+    assert missing["available"] is False
+    assert "2026-12-20.log" in missing["error"]
+
+
+def test_tail_bridge_errors_without_date_uses_latest_file(tmp_path, monkeypatch):
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    for day, err in (("2026-12-18", "旧日"), ("2026-12-19", "新日")):
+        (bridge_dir / f"{day}.log").write_text(
+            json.dumps(
+                {"ts": f"{day} 09:20:00.000", "event": "ORDER_SUBMIT_FAILED", "error": err}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", bridge_dir)
+    out = collectors._tail_bridge_errors(None)
+    assert out["available"] is True
+    assert out["file"] == "2026-12-19.log"
+    assert [e["error"] for e in out["events"]] == ["新日"]
+
+
 def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
     monkeypatch.setattr(collectors, "NIGHTLY_STATE_PATH", tmp_path / "missing.json")
     monkeypatch.setattr(collectors, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(collectors, "WEB_BACKEND_LOG_DIR", tmp_path / "web_backend")
-    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "missing.log")
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", tmp_path / "bridge_logs")
     out = collectors.collect_system_health(lookback_hours=1)
     assert set(out.keys()) == {
         "nightly_scheduler",
@@ -228,7 +292,7 @@ def test_collect_system_health_uses_separate_nightly_log_date(tmp_path, monkeypa
     monkeypatch.setattr(collectors, "NIGHTLY_STATE_PATH", tmp_path / "missing.json")
     monkeypatch.setattr(collectors, "LOGS_DIR", tmp_path)
     monkeypatch.setattr(collectors, "WEB_BACKEND_LOG_DIR", tmp_path / "web_backend")
-    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG", tmp_path / "bridge.log")
+    monkeypatch.setattr(collectors, "QMT_BRIDGE_LOG_DIR", tmp_path / "bridge_logs")
 
     out = collectors.collect_system_health(
         log_date="2026-12-20", nightly_log_date="2026-12-18"

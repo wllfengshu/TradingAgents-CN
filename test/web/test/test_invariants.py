@@ -198,7 +198,7 @@ async def test_warm_calendar_does_not_stack_threads(monkeypatch):
 
 
 class _OrderStoreStub:
-    """订单仓储异步接口桩：``count_all_orders`` / ``all_orders`` 两条路径可分别注入。"""
+    """订单仓储异步接口桩：``count_all_orders`` / ``page_orders`` 两条路径可分别注入。"""
 
     def __init__(self, docs, reported_total=None, count_error=None, scan_error=None):
         self.docs = list(docs)
@@ -216,12 +216,27 @@ class _OrderStoreStub:
             raise self.scan_error
         return [dict(d) for d in self.docs]
 
+    async def page_orders(self, after_created="", after_id="", limit=500):
+        if self.scan_error is not None:
+            raise self.scan_error
+        rows = sorted(
+            self.docs,
+            key=lambda d: (str(d.get("created_at") or ""), str(d.get("order_id") or "")),
+        )
+        cursor = (str(after_created or ""), str(after_id or ""))
+        rest = [
+            dict(d) for d in rows
+            if (str(d.get("created_at") or ""), str(d.get("order_id") or "")) > cursor
+        ]
+        return rest[: max(1, int(limit))]
+
 
 def _install_order_store(monkeypatch, stub):
     from zstock.data_management.stores import order_store
 
     monkeypatch.setattr(order_store, "count_all_orders", stub.count_all_orders)
     monkeypatch.setattr(order_store, "all_orders", stub.all_orders)
+    monkeypatch.setattr(order_store, "page_orders", stub.page_orders)
 
 
 def test_order_scan_integrity_ok_when_counts_match(monkeypatch):

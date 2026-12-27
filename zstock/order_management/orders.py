@@ -448,7 +448,7 @@ class OrderGenerator:
         # 产出一笔父订单（sell_codes/buy_codes/adjust_codes 本身是按 code 去重的
         # 集合），TWAP 子批次在 order_id 后面另加 "_B{i}" 后缀，不受影响。
         # 当前系统只对接单一 QMT 账户（见 qmt_util.py 的 account_id），尚无多账户
-        # 并发写同一 zstock_orders 集合的场景；若未来接入多账户，这里要把
+        # 并发写同一 orders 表的场景；若未来接入多账户，这里要把
         # account_id 一并编进 key，否则不同账户会撞到同一个 order_id。
         order_id = f"{self.trade_date.replace('-', '')}-{normalize_code(stock_code)}-{direction[:1].upper()}"
         return Order(
@@ -602,7 +602,7 @@ class OrderGenerator:
     ) -> bool:
         """把订单落库为 created（幂等：$setOnInsert，不覆盖已存在文档）。
 
-        与 XtQuantExecutor 共用 zstock_orders，按 order_id 幂等：
+        与 XtQuantExecutor 共用 orders 表，按 order_id 幂等：
           created  (OrderGenerator.persist_orders)
               → pending  (submit_order 成功后写 xt_order_id/status)
               → filled / partial / cancelled / rejected

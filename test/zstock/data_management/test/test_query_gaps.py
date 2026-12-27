@@ -173,12 +173,18 @@ async def test_traded_codes_and_pit_universe(market, monkeypatch):
     async def _boom(*a, **k):
         raise RuntimeError("db down")
 
+    orig_traded = ms.traded_codes
     monkeypatch.setattr(ms, "traded_codes", _boom)
     assert await qs.get_traded_codes_on("2024-01-02") == []
     assert await qs.get_traded_codes_between("2024-01-02", "2024-01-03") == []
-    # traded 查询失败时 PIT 过滤跳过交集（保留上市/退市截断结果），不抛异常
-    docs2, _ = await qs.get_all_stocks(as_of="2024-01-02")
-    assert {d["code"] for d in docs2} == {"603201", "300001"}
+    # traded 查询失败时 fail-closed：不跳过 PIT 交集返回全市场，而是显式报错
+    with pytest.raises(ValueError, match="traded_codes 查询失败"):
+        await qs.get_all_stocks(as_of="2024-01-02")
+    monkeypatch.setattr(ms, "traded_codes", orig_traded)
+
+    # 当日没有任何行情（非交易日 / 日线未同步）同样 fail-closed，不能静默返回全市场
+    with pytest.raises(ValueError, match="当日无行情数据"):
+        await qs.get_all_stocks(as_of="2024-01-06")
 
 
 def test_iter_date_windows():

@@ -1,6 +1,9 @@
 # ZStock Web 控制台
 
-React + Vite + **Ant Design** 前端，FastAPI 后端。策略 / 回测 / 订单落 **MongoDB**；行情同步走 **stockdb → Mongo**。
+React + Vite + **Ant Design** 前端，FastAPI 后端。策略 / 回测 / 订单 / 任务落 **PostgreSQL**；行情同步走 **stockdb → PostgreSQL**。
+
+> 访问控制：Web API 默认只接受本机回环（`127.0.0.1` / `::1`）访问；配置 `WEB_API_TOKEN`
+> 后所有请求须带 `X-API-Token: <同值>`（前端构建注入 `VITE_API_TOKEN`）。详见根 `README.md`。
 
 ## 启动
 
@@ -22,7 +25,7 @@ cd .\web\frontend\;npm run dev
 |------|------|
 | 工作台 | 今日状态、行情、快捷入口 |
 | 研究 | 因子库（按层浏览，无动量/反转分栏）/ 策略库 / 回测 |
-| 运维 | 数据源探测 · Mongo 只读 · 任务与夜跑（Python 调度） |
+| 运维 | 数据源探测 · 数据库只读浏览（PostgreSQL 表） · 任务与夜跑（Python 调度） |
 | 交易 | 订单只读 |
 
 7 个定时任务（盘前体检 / 早盘 / 盘中 / 午盘 / 盘尾 / 盘后复盘 / 夜间计算）
@@ -40,6 +43,6 @@ cd .\web\frontend\;npm run dev
 .\.venv\Scripts\python.exe -m web.backend.job_scripts.premarket_0800 --disable
 ```
 
-## Mongo 集合（Web）
+## PostgreSQL 表（Web）
 
-- `zstock_strategies` / `zstock_backtests` / `zstock_orders`
+- `strategies` / `backtests` / `orders`

@@ -580,7 +580,7 @@ def _run_collected(now: datetime, *, use_llm: bool, push: bool,
         logger.error("%s", reason)
         log_step("第五步", "日结对账落库 reconciliation（跳过）", {"available": False, "skipped": reason})
     else:
-        # 订单级结论回写 zstock_orders：reconcile_status / limit_block_reason。
+        # 订单级结论回写 orders 表：reconcile_status / limit_block_reason。
         try:
             from web.backend.order_reconciliation import reconcile_today_orders
 

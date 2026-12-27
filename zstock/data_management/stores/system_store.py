@@ -280,7 +280,7 @@ def table_meta_sync(table: str) -> Optional[Dict[str, Any]]:
     if not table_exists_sync(table):
         return None
     count = table_count_sync(table)
-    latest = table_latest_trade_date_sync(table) if count and count < 2_000_000 else None
+    latest = table_latest_trade_date_sync(table) if count else None
     return {"name": table, "count": int(count or 0), "latest_trade_date": latest}
 
 

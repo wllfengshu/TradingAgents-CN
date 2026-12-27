@@ -1,0 +1,5 @@
+# 开发/测试依赖（在 requirements.txt 基础上追加）
+# 安装：pip install -r requirements-dev.txt
+# 测试：.venv/Scripts/python.exe -m pytest test -q --no-header
+-r requirements.txt
+pytest

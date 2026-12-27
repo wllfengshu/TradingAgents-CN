@@ -105,25 +105,42 @@ def _fill_day(fill: Dict[str, Any], doc: Dict[str, Any]) -> str:
 async def _iter_order_batches(
     max_scan: int = _MAX_ORDER_SCAN,
 ) -> Iterable[Dict[str, Any]]:
-    """分批产出订单（经 ``stores.order_store``），超过 ``max_scan`` 抛错。
+    """分批产出订单（经 ``stores.order_store`` 键集分页），超过 ``max_scan`` 抛错。
 
     历史订单的日期字段不统一（trade_date / created_at / order_id 前缀 /
-    fills[].trade_time），无法安全地把日期条件下推而不漏数据，因此全量取回
-    后在 Python 端归一日口径。存储层用 ``LIMIT max_scan + 1`` 兜底，避免把
-    超上限的整表拉进内存；超过上限抛 ``OrderScanTruncated`` 而不是悄悄截断：
-    被截断的账本会让成本法净值整体算错（首笔成交日、本金、持仓都会失真），
-    宁可让调用方显式失败/提示，也不能给用户一条静默少数据的曲线。
+    fills[].trade_time），无法安全地把日期条件下推而不漏数据，因此全量遍历
+    后在 Python 端归一日口径。遍历按 ``_ORDER_BATCH_SIZE`` 键集分页流式进行
+    （每批只拉 ``limit`` 条，游标为上一批末条的 ``(created_at, order_id)``），
+    不再像旧实现那样一次性把全表拉进内存；累计条数超过 ``max_scan`` 时抛
+    ``OrderScanTruncated`` 而不是悄悄截断：被截断的账本会让成本法净值整体
+    算错（首笔成交日、本金、持仓都会失真），宁可让调用方显式失败/提示，
+    也不能给用户一条静默少数据的曲线。
     """
     from zstock.data_management.stores import order_store
 
-    rows = await order_store.all_orders(limit=max_scan + 1)
-    if len(rows) > max_scan:
-        raise OrderScanTruncated(
-            f"成交订单超过安全扫描上限 {max_scan} 条，已中止合成收益曲线"
-            "（避免用被截断的账本算出错误净值）"
+    cursor_created, cursor_id = "", ""
+    scanned = 0
+    while True:
+        remaining = max_scan + 1 - scanned
+        limit = min(_ORDER_BATCH_SIZE, remaining)
+        rows = await order_store.page_orders(
+            after_created=cursor_created, after_id=cursor_id, limit=limit
         )
-    for doc in rows:
-        yield doc
+        if not rows:
+            return
+        for doc in rows:
+            if scanned >= max_scan:
+                raise OrderScanTruncated(
+                    f"成交订单超过安全扫描上限 {max_scan} 条，已中止合成收益曲线"
+                    "（避免用被截断的账本算出错误净值）"
+                )
+            scanned += 1
+            yield doc
+        last = rows[-1]
+        cursor_created = str(last.get("created_at") or "")
+        cursor_id = str(last.get("order_id") or "")
+        if len(rows) < limit:
+            return
 
 
 async def load_filled_orders(

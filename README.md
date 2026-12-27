@@ -34,8 +34,17 @@ E:\TradingAgents-CN\.venv\Scripts\python.exe -m zstock.strategy_management.scrip
 # 七年回测
 E:\TradingAgents-CN\.venv\Scripts\python.exe -m zstock.strategy_management.script.run_night_backtests --suite night --workers 3
 
-# 启动 Web 控制台
-E:\TradingAgents-CN\.venv\Scripts\python.exe -m uvicorn web.backend.main:app --reload
+# 启动 Web 控制台（默认仅本机访问；远程访问需配置 WEB_API_TOKEN，见下）
+E:\TradingAgents-CN\.venv\Scripts\python.exe -m uvicorn web.backend.main:app --host 127.0.0.1 --port 18081 --reload
 ```
 
+Web API 鉴权（`web/backend/auth.py`）：
+- 未配置 `WEB_API_TOKEN`（默认）：只接受本机回环地址（`127.0.0.1` / `::1`）的请求，其它来源返回 403；
+  `/api/health` 与 `OPTIONS` 预检免鉴权。
+- 配置了 `WEB_API_TOKEN`（环境变量或项目根 `.env`）：请求必须带 `X-API-Token: <同值>`，否则 401；
+  前端需以 `VITE_API_TOKEN=<同值>` 构建（`web/frontend/src/api.ts` 会自动附带该请求头）。
+- 前端 Vite dev server 只监听 `127.0.0.1:5173` 并经代理访问 `127.0.0.1:18081`。
+
 虚拟环境必须用 `E:\TradingAgents-CN\.venv\Scripts\python.exe`（系统 Python 缺 `fastapi`、`xtquant` 等依赖，回测/实盘都会失败）。
+
+测试依赖单独放在 `requirements-dev.txt`（`-r requirements.txt` + `pytest`）；运行依赖（含 `psycopg[binary]`、`psycopg-pool`）见 `requirements.txt`。

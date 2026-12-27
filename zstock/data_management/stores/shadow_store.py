@@ -239,6 +239,7 @@ VALUES (%s, %s::jsonb)
 ON CONFLICT (snapshot_date) DO UPDATE SET
     payload = shadow_receipts.payload || EXCLUDED.payload,
     status = COALESCE(EXCLUDED.payload->>'status', shadow_receipts.status),
+    execution_date = COALESCE(%s::date, shadow_receipts.execution_date),
     executed_at = COALESCE(EXCLUDED.payload->>'executed_at', shadow_receipts.executed_at),
     orders_submitted = COALESCE(
         (EXCLUDED.payload->>'orders_submitted')::int, shadow_receipts.orders_submitted
@@ -254,7 +255,10 @@ def patch_receipt_sync(day: str, fields: Dict[str, Any]) -> None:
         raise DataIntegrityError("调仓回执缺 snapshot_date，拒写")
     patch = {k: v for k, v in dict(fields).items() if k not in ("_id", "snapshot_date")}
     patch["snapshot_date"] = key
-    execute(_PATCH_RECEIPT_SQL, (key, _jsonb(patch)))
+    execute(
+        _PATCH_RECEIPT_SQL,
+        (key, _jsonb(patch), _normalize_day(patch.get("execution_date"))),
+    )
 
 
 # ---------------------------------------------------------------- async 包装

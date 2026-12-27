@@ -109,7 +109,7 @@ def _morning_check_alert(day: str, check: Dict[str, Any]) -> str:
     if check.get("status") == "error":
         return (
             f"【9:15 委托核对失败】{day} 首拍无法确认早盘委托是否进柜台："
-            f"{check.get('error')}。请人工核对 D:\\GJZQqmt\\http_bridge.log 的 "
+            f"{check.get('error')}。请人工核对 D:\\GJZQqmt\\logs\\http_bridge\\{day}.log 的 "
             f"ORDER_QUEUED / order_shares 与 9:30 后 query_stock_orders。"
         )
     missing = check.get("missing") or []
@@ -119,7 +119,7 @@ def _morning_check_alert(day: str, check: Dict[str, Any]) -> str:
         f"{len(missing)} 笔在 9:30 券商委托列表里找不到（券商当日委托 "
         f"{check.get('broker_orders')} 笔，查了 {check.get('attempts')} 次），"
         f"可能柜台未暂存 9:15 委托或已被判废单。未进柜台：{detail}。"
-        f"请核对 D:\\GJZQqmt\\http_bridge.log 的 ORDER_QUEUED / order_shares "
+        f"请核对 D:\\GJZQqmt\\logs\\http_bridge\\{day}.log 的 ORDER_QUEUED / order_shares "
         f"与 9:30 后 query_stock_orders；14:00 本任务内午盘撤挂只处理未成交委托，看不到废单。"
     )
 
@@ -515,7 +515,7 @@ async def regenerate_today_orders_async(
 ) -> Dict[str, Any]:
     """手动重新生成当天调仓订单并提交（复用早盘报单链路，按当前时段选报价方式）。
 
-    - 仅当当天 zstock_orders 里还没有订单时才允许，避免重复下单；
+    - 仅当当天 orders 表里还没有订单时才允许，避免重复下单；
     - 报价按 regenerate_pricing_plan(now)：集合竞价时段宽价（卖跌停/买涨停），
       连续竞价时段现价限价、买单封顶 min(开盘价,现价)；休市时段直接拒绝；
     - 先复位当日守卫与 IntradayBook，再读当天影子账 → 校验 → 生成订单 →

@@ -226,7 +226,9 @@ def _job_to_dict(j) -> dict:
             # 早期的日志会在这里被直接切掉，前端再怎么改都看不到。完整record
             # 始终在 logs/<job 对应脚本>/<日期>.log 里，这里放宽上限只是让
             # UI 预览更接近"全量"，不是唯一的完整来源。
-            "logs": j.logs[-2000:],
+            # 截断上限与落库口径共用 job_persist.JOB_LOGS_MAX，避免 UI 条数与
+            # 持久化条数不一致。
+            "logs": j.logs[-job_persist.JOB_LOGS_MAX:],
             "result": j.result,
             "params": getattr(j, "params", None) or {},
             "abort_requested": bool(getattr(j, "abort_requested", False)),

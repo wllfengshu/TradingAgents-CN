@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 _SUMMARY_DIR = output_dir("daily_summary")
 
-# 注：逐笔委托明细不写进日结摘要（orders.items 已移除）。订单表 zstock_orders
+# 注：逐笔委托明细不写进日结摘要（orders.items 已移除）。订单表 orders
 # 是权威源，日结页按 trade_date 实时查 /api/orders。逐笔明细仍留在 18:00 的
 # markdown 报告（build_prompt 用原始采集 orders）与 logs/postmarket_review/<day>.log。
 

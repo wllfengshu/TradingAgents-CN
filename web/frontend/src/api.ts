@@ -1,9 +1,16 @@
 const BASE = ''
+// Web 后端配置了 WEB_API_TOKEN 时，所有请求需带同值 token（构建时用 VITE_API_TOKEN 注入）；
+// 未配置 token 的后端只接受本机回环访问，浏览器经 Vite 代理访问即可，无需额外配置。
+const API_TOKEN = (import.meta.env.VITE_API_TOKEN as string | undefined) || ''
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(API_TOKEN ? { 'X-API-Token': API_TOKEN } : {}),
+      ...(init?.headers || {}),
+    },
   })
   if (!res.ok) {
     let detail = res.statusText

@@ -76,10 +76,21 @@ def test_upsert_job_paths(fake, monkeypatch):
     )
     asyncio.run(jp.upsert_job(job))
     doc = fake.jobs["j1"]
-    assert len(doc["logs"]) == 200 and doc["logs"][0] == "l50"
+    assert len(doc["logs"]) == 250 and doc["logs"][0] == "l0"
     assert doc["started_at"] == "2026-12-21T00:00:01"
     assert doc["result"] == {"x": None} and doc["params"] == {"a": 1}
     assert doc["updated_at"]
+
+    # 超过上限（与 API 响应一致的 JOB_LOGS_MAX）才截断，保留最新的
+    big = SimpleNamespace(
+        id="j2", kind="backtest", status="ok", message="done",
+        created_at="2026-12-21T00:00:00", started_at=None, finished_at=None,
+        logs=[f"x{i}" for i in range(jp.JOB_LOGS_MAX + 50)], result=None, params=None,
+    )
+    asyncio.run(jp.upsert_job(big))
+    big_doc = fake.jobs["j2"]
+    assert len(big_doc["logs"]) == jp.JOB_LOGS_MAX
+    assert big_doc["logs"][0] == "x50"
 
     # 无库（写库抛异常）被吞，不向上抛
     async def _boom(*a, **k):

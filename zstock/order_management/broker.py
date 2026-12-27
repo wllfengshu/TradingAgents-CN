@@ -449,8 +449,8 @@ class XtQuantExecutor:
     async def submit_order(self, order: Order) -> Optional[int]:
         """提交订单到券商，并将订单记录写入 `orders` 表。
 
-        幂等性守卫：先原子抢占把状态切到 "submitting"（配合 zstock_orders.order_id
-        的唯一索引），只有抢占成功的那次调用才会真正去调 broker；没抢到就直接
+        幂等性守卫：先原子抢占把状态切到 "submitting"（配合 orders 表 order_id
+        主键），只有抢占成功的那次调用才会真正去调 broker；没抢到就直接
         复用已有记录。这堵住了"先查后写"之间的竞态窗口——两次并发调用（调度与
         手动触发撞车、TWAP 重试等）不可能都认为自己可以下单。
         抢占成功后若没能走到"提交成功"（价格无效/未知方向/broker 拒绝/异常），
@@ -600,7 +600,7 @@ class XtQuantExecutor:
                 # 退回 created 并丢掉 xt_order_id，下一轮同 order_id 会被重新
                 # 抢占并再次提交，同一笔目标仓在券商下两次。
                 succeeded_xt_id = xt_order_id
-                # 与 OrderGenerator.persist_orders 共享同一 zstock_orders 集合，
+                # 与 OrderGenerator.persist_orders 共享同一 orders 表，
                 # 按 order_id 幂等——这里必须用 upsert 而不是 insert_one：
                 # 1) generator 侧可能已经把该 order_id 写为 status="created"，
                 #    再 insert_one 会 DuplicateKey；

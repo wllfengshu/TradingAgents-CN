@@ -190,8 +190,8 @@ def test_load_filled_orders_falls_back_to_order_id_date(orders):
     assert len(out) == 1 and out[0]["day"] == "2026-12-03"
 
 
-def test_iter_order_batches_limits_and_raises_over_cap(orders):
-    """订单经 order_store.all_orders 一次带 limit 读取；超上限显式报错而不是静默截断。"""
+def test_iter_order_batches_limits_and_raises_over_cap(orders, monkeypatch):
+    """订单经 order_store.page_orders 键集分页流式读取；超上限显式报错而不是静默截断。"""
     for i in range(1, 8):
         orders.orders[f"o{i}"] = {"order_id": f"o{i}", "trade_date": "2026-12-03"}
 
@@ -209,6 +209,16 @@ def test_iter_order_batches_limits_and_raises_over_cap(orders):
     with pytest.raises(perf.OrderScanTruncated) as ei:
         asyncio.run(_collect(max_scan=4))
     assert "4" in str(ei.value)
+
+    # 多页流式：把每批缩小到 2 条，跨页拼接结果与顺序必须与单批一致
+    monkeypatch.setattr(perf, "_ORDER_BATCH_SIZE", 2)
+    paged = asyncio.run(_collect(max_scan=100))
+    assert [d["order_id"] for d in paged] == [f"o{i}" for i in range(1, 8)]
+    # 恰好等于上限仍不误报（7 条 / 每批 2 条 → 4 页）
+    assert len(asyncio.run(_collect(max_scan=7))) == 7
+    with pytest.raises(perf.OrderScanTruncated) as ei2:
+        asyncio.run(_collect(max_scan=6))
+    assert "6" in str(ei2.value)
 
 
 # ---- 成本法净值合成 ----------------------------------------------------------
@@ -442,7 +452,7 @@ def test_build_performance_db_failure_is_contained(fixed_today, monkeypatch):
     async def _boom(*a, **k):
         raise RuntimeError("pg down")
 
-    monkeypatch.setattr(order_store, "all_orders", _boom)
+    monkeypatch.setattr(order_store, "page_orders", _boom)
     d = asyncio.run(perf.build_performance("3m"))
     # 读订单失败被 load_filled_orders 收敛为「无成交」→ 返回空曲线，不抛错打断页面
     assert d["available"] is False and d["error"]

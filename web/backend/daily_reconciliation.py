@@ -39,8 +39,10 @@ async def check_order_scan_integrity(db: Any = None, *, max_scan: int = 0) -> Di
 
     收益曲线（``performance.build_performance``）全量扫描订单合成净值，一旦
     读取被截断/漏读，净值会静默算错。这里用两条路径对照：
-    ``count(*)`` 全量计数 vs 实际载入内存的订单条数；不相等或扫描超上限都返回
-    ``ok=False`` + 明确 error，供盘后任务记失败并告警。
+    ``count(*)`` 全量计数 vs 按同样的键集分页（``page_orders``，每批
+    ``performance._ORDER_BATCH_SIZE`` 条）实扫的订单条数，不把整表拉进内存；
+    不相等或扫描超上限都返回 ``ok=False`` + 明确 error，供盘后任务记失败并
+    告警。
 
     ``max_scan``（扫描条数上限）默认用 performance 模块同一常量，可注入小值做单测。
     """
@@ -54,19 +56,34 @@ async def check_order_scan_integrity(db: Any = None, *, max_scan: int = 0) -> Di
     except Exception as e:
         out["error"] = f"订单全量计数失败: {str(e)[:200]}"
         return out
+    scanned = 0
+    after_created, after_id = "", ""
     try:
-        docs = await order_store.all_orders()
+        while True:
+            batch = await order_store.page_orders(
+                after_created=after_created,
+                after_id=after_id,
+                limit=perf._ORDER_BATCH_SIZE,
+            )
+            if not batch:
+                break
+            scanned += len(batch)
+            if cap and scanned > cap:
+                out["scanned"] = scanned
+                out["error"] = (
+                    f"订单条数 {scanned} 超过安全扫描上限 {cap}，"
+                    "已中止（避免用被截断的账本算出错误净值）"
+                )
+                return out
+            last = batch[-1]
+            after_created = str(last.get("created_at") or "")
+            after_id = str(last.get("order_id") or "")
+            if len(batch) < perf._ORDER_BATCH_SIZE:
+                break
     except Exception as e:
         out["error"] = f"订单全量扫描失败: {str(e)[:200]}"
         return out
-    scanned = len(docs or [])
     out["scanned"] = scanned
-    if cap and scanned > cap:
-        out["error"] = (
-            f"订单条数 {scanned} 超过安全扫描上限 {cap}，"
-            "已中止（避免用被截断的账本算出错误净值）"
-        )
-        return out
     if scanned != out["total"]:
         out["error"] = (
             f"订单扫描条数 {scanned} != 全量订单数 {out['total']}，"

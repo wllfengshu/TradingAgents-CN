@@ -172,15 +172,45 @@ def test_clear_strategy_caches():
     assert sc._params_cache is None
 
 
-def test_logging_helpers(tmp_path):
-    _setup_console_utf8()
-    _quiet_loggers()
-    _setup_logging(tmp_path / "run.log")
-    logging.getLogger("zstock.strategy_management").info("hello")
-    assert (tmp_path / "run.log").is_file()
-    counter = ob._StepCounter(2)
-    counter.next("unit")
-    assert counter.current == 1
+def test_logging_helpers(tmp_path, monkeypatch):
+    """_quiet_loggers / _setup_logging 会改全局 logging 状态，测试后必须恢复。
+
+    否则后续用例（例如 test_job_context 里依赖 WARNING 级别生效的 cn_step 断言）
+    会被这里的 ERROR 级别/额外 root handler 污染，单跑通过、合并跑失败。
+    """
+    root = logging.getLogger()
+    saved_root_level = root.level
+    saved_root_handlers = list(root.handlers)
+    touched = (
+        "zstock",
+        "zstock.strategy_management",
+        "zstock.data_management",
+        "zstock.factor_management",
+        "zstock.factor_management.script.precompute_factors",
+        "app",
+    )
+    saved_levels = {name: logging.getLogger(name).level for name in touched}
+    try:
+        _setup_console_utf8()
+        _quiet_loggers()
+        _setup_logging(tmp_path / "run.log")
+        logging.getLogger("zstock.strategy_management").info("hello")
+        assert (tmp_path / "run.log").is_file()
+        counter = ob._StepCounter(2)
+        counter.next("unit")
+        assert counter.current == 1
+    finally:
+        for h in list(root.handlers):
+            if h not in saved_root_handlers:
+                root.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        root.handlers[:] = saved_root_handlers
+        root.setLevel(saved_root_level)
+        for name, level in saved_levels.items():
+            logging.getLogger(name).setLevel(level)
 
 
 def test_step_counter_next_checks_abort(monkeypatch):

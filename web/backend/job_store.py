@@ -46,7 +46,7 @@ _trading_slots = threading.BoundedSemaphore(_TRADING_MAX_CONCURRENCY)
 # 交易名额等待上限（秒）：等不到就明确失败，不能让调度循环在 _acquire 里无限挂起。
 _TRADING_ACQUIRE_TIMEOUT_SECONDS = 30.0
 # 通用名额不限时（用户手动任务可以排队，且随时可手动终止），仅交易名额有上限。
-# 每个定时任务在 zstock_jobs 里保留最近多少条「定时触发」记录。
+# 每个定时任务在 jobs 表里保留最近多少条「定时触发」记录。
 # 盘中任务每分钟一拍，不裁剪会把「异步任务」列表刷满，反而看不到定点任务。
 SCHEDULED_KEEP = 30
 _job_log_handler: Optional[JobLogHandler] = None
@@ -172,7 +172,7 @@ class JobStore:
         ``wait=True``：直接 await runner，返回时 job 已收口（status / result /
         finished_at 都已写回 jobs 表）。定时调度循环用这个模式——它本来就是
         「到点执行一次、跑完才进下一拍」的串行语义，同步等待既能复用同一套
-        zstock_jobs 执行记录，也避免 create_task 抢跑导致 next_run 重复触发。
+        jobs 表执行记录，也避免 create_task 抢跑导致 next_run 重复触发。
         """
         job = self.create(kind, message=message, params=params)
         await self._persist(job)

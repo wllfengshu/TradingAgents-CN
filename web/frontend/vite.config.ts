@@ -18,7 +18,9 @@ export default defineConfig({
     include: ['react', 'react-dom', 'antd', '@ant-design/icons', 'dayjs'],
   },
   server: {
-    host: '0.0.0.0',
+    // 只监听本机回环：0.0.0.0 会把 dev server 暴露到局域网；
+    // 需要手机/其它机器访问请显式改 host 并在后端配置 WEB_API_TOKEN。
+    host: '127.0.0.1',
     port: 5173,
     proxy: {
       '/api': {

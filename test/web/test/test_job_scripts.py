@@ -3304,7 +3304,7 @@ def test_tick_check_alert_error_and_missing_branches():
 
     err = _morning_check_alert("2026-12-18", {"status": "error", "error": "桥日志不可读"})
     assert "【9:15 委托核对失败】" in err and "桥日志不可读" in err
-    assert "http_bridge.log" in err and "ORDER_QUEUED" in err
+    assert r"logs\http_bridge\2026-12-18.log" in err and "ORDER_QUEUED" in err
 
     missing = [f"20261218-{i}-buy" for i in range(12)]
     ok = _morning_check_alert("2026-12-18", {

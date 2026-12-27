@@ -290,17 +290,26 @@ class DataQueryService:
             return doc, SOURCE_LABEL
         raise ValueError(f"get_stock_info无法获取数据: {symbol}")
 
+    async def _fetch_traded_codes(
+        self,
+        start_date: str,
+        end_date: Optional[str],
+        period: str = "daily",
+    ) -> List[str]:
+        """直接查库取有行情的代码；异常上抛（不做吞错处理，交给调用方决定语义）。"""
+        period_key = _PERIOD_MAP.get(period, period)
+        codes = await market_store.traded_codes(start_date, end_date, period_key)
+        return [normalize_code(c) for c in (codes or []) if c]
+
     async def get_traded_codes_on(
         self,
         trade_date: str,
         period: str = "daily",
     ) -> List[str]:
-        """指定交易日有日线 bar 的代码（PIT 宇宙交集用）。"""
+        """指定交易日有日线 bar 的代码（PIT 宇宙交集用）；失败返回空列表。"""
         td = normalize_date(trade_date)
-        period_key = _PERIOD_MAP.get(period, period)
         try:
-            codes = await market_store.traded_codes(td, None, period_key)
-            return [normalize_code(c) for c in (codes or []) if c]
+            return await self._fetch_traded_codes(td, None, period)
         except Exception as e:
             logger.error("get_traded_codes_on(%s) 失败: %s", td, e)
             return []
@@ -311,13 +320,11 @@ class DataQueryService:
         end_date: str,
         period: str = "daily",
     ) -> List[str]:
-        """区间内任意交易日有行情的代码（回测加载宇宙，减轻幸存者偏差）。"""
+        """区间内任意交易日有行情的代码（回测加载宇宙，减轻幸存者偏差）；失败返回空列表。"""
         start = normalize_date(start_date)
         end = normalize_date(end_date)
-        period_key = _PERIOD_MAP.get(period, period)
         try:
-            codes = await market_store.traded_codes(start, end, period_key)
-            return [normalize_code(c) for c in (codes or []) if c]
+            return await self._fetch_traded_codes(start, end, period)
         except Exception as e:
             logger.error("get_traded_codes_between(%s~%s) 失败: %s", start, end, e)
             return []
@@ -330,6 +337,11 @@ class DataQueryService:
         as_of 非空时做 Point-in-Time 过滤：
         1) 若有 list_date / delist_date 字段则按上市/退市截断；
         2) 与当日有 OHLCV 的代码求交（排除尚未上市/已无行情的票）。
+
+        第 2 步是 fail-closed：查询失败或当日返回空（非交易日/日线未同步）时
+        直接抛 ValueError，绝不跳过交集返回全市场——跳过交集等于把未上市、
+        已退市、当日停牌无行情的票都算进宇宙，会静默引入未来数据/幸存者偏差，
+        且调用方只看到「一切正常」。
         """
         try:
             docs = await market_store.all_stocks()
@@ -355,10 +367,24 @@ class DataQueryService:
                     except (TypeError, ValueError):
                         pass
                     filtered.append(d)
-                traded = await self.get_traded_codes_on(td)
-                if traded:
-                    traded_set = set(traded)
-                    filtered = [d for d in filtered if d.get("code") in traded_set]
+                try:
+                    traded = await self._fetch_traded_codes(td, None, "daily")
+                except Exception as e:
+                    logger.error("get_all_stocks(as_of=%s) PIT 交集查询失败: %s", td, e)
+                    raise ValueError(
+                        f"get_all_stocks(as_of={td}) 无法确认当日有行情的代码"
+                        "（traded_codes 查询失败），拒绝跳过 PIT 交集返回全市场"
+                    ) from e
+                if not traded:
+                    logger.error(
+                        "get_all_stocks(as_of=%s) 当日无任何行情数据，PIT 交集为空", td
+                    )
+                    raise ValueError(
+                        f"get_all_stocks(as_of={td}) 当日无行情数据"
+                        "（非交易日或日线尚未同步），拒绝跳过 PIT 交集返回全市场"
+                    )
+                traded_set = set(traded)
+                filtered = [d for d in filtered if d.get("code") in traded_set]
                 out = filtered
             return out, SOURCE_LABEL
         except ValueError:

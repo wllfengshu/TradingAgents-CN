@@ -23,10 +23,25 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 # Web 服务日志目录：logs/web_backend/<YYYY-MM-DD>.log（每脚本一个文件夹、每天一个文件）
 WEB_BACKEND_LOG_DIR = LOGS_DIR / "web_backend"
 
-# QMT 桥的日志路径：和 D:\GJZQqmt\1-脚本\HTTP桥_API.py 里 LOG_FILES 常量保持一致。
+# QMT 桥的日志目录：和 D:\GJZQqmt\1-脚本\HTTP桥_API.py 里 LOG_DIR 常量保持一致。
+# 桥按自然日每天写一个文件：<LOG_DIR>\<YYYY-MM-DD>.log（JSON Lines）。
 # 桥和这个监控脚本是两个独立进程，没有办法互相 import 常量，这里只能手动对齐，
 # 桥那边改了路径记得同步改这里。
-QMT_BRIDGE_LOG = Path(r"D:\GJZQqmt\http_bridge.log")
+QMT_BRIDGE_LOG_DIR = Path(r"D:\GJZQqmt\logs\http_bridge")
+
+
+def _resolve_bridge_log(date_prefix: Optional[str] = None) -> Optional[Path]:
+    """挑出要读的桥日志文件：给了日期（YYYY-MM-DD）只认当天的 <日期>.log；
+    没给日期就读目录里按文件名排序最新的一个（文件名是日期，排序即时间顺序）。
+    目录不存在 / 当天文件不存在 / 目录里没有日志时返回 None。"""
+    if not QMT_BRIDGE_LOG_DIR.is_dir():
+        return None
+    day = str(date_prefix or "").strip()[:10]
+    if day:
+        candidate = QMT_BRIDGE_LOG_DIR / f"{day}.log"
+        return candidate if candidate.is_file() else None
+    files = sorted(QMT_BRIDGE_LOG_DIR.glob("*.log"), key=lambda p: p.name)
+    return files[-1] if files else None
 
 # 桥日志里代表"出错/需要人看"的 event 名称。
 _BRIDGE_ERROR_EVENTS = {
@@ -426,24 +441,30 @@ def _tail_bridge_errors(
     *,
     date_prefix: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """QMT 桥是 JSON Lines，一行一个事件，按 event 名称筛错误，按 ts 字段筛时间。"""
-    if not QMT_BRIDGE_LOG.is_file():
+    """QMT 桥是 JSON Lines，一行一个事件，按 event 名称筛错误，按 ts 字段筛时间。
+
+    桥日志按自然日一天一个文件（<QMT_BRIDGE_LOG_DIR>/<YYYY-MM-DD>.log）：
+    传了 date_prefix 只读当天的文件；没传就读目录里最新的那个文件，再按 cutoff 过滤。
+    """
+    day = str(date_prefix or "").strip()[:10]
+    path = _resolve_bridge_log(day or None)
+    if path is None:
+        expected = QMT_BRIDGE_LOG_DIR / f"{day}.log" if day else QMT_BRIDGE_LOG_DIR
         return {
             "available": False,
-            "error": f"找不到桥日志: {QMT_BRIDGE_LOG}（桥没开，或路径变了）",
+            "error": f"找不到桥日志: {expected}（桥没开，或路径变了）",
             "events": [],
         }
     try:
-        mtime = datetime.fromtimestamp(QMT_BRIDGE_LOG.stat().st_mtime)
+        mtime = datetime.fromtimestamp(path.stat().st_mtime)
     except OSError:
         mtime = None
     try:
-        text = QMT_BRIDGE_LOG.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except Exception as e:
         return {"available": True, "error": f"读取失败: {e}", "events": [], "mtime": None}
 
     cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S") if cutoff else None
-    day = str(date_prefix or "").strip()[:10]
     events: List[Dict[str, Any]] = []
     for line in text.splitlines():
         line = line.strip()
@@ -463,6 +484,7 @@ def _tail_bridge_errors(
         events.append(rec)
     return {
         "available": True,
+        "file": path.name,
         "mtime": mtime.isoformat(sep=" ") if mtime else None,
         "events": events[-max_lines:],
     }

@@ -1,5 +1,5 @@
 """web/backend 小路由与基础模块 UT：factors/backtests/workbench/sources/strategies/
-mongo_browser/shadow/monitor + stock_names/deps，全部用内存桩，不连真实 Mongo / 网络。"""
+shadow/monitor/db_browser + stock_names，全部用内存桩，不连真实 PostgreSQL / 网络。"""
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from bson import ObjectId
 from fastapi import HTTPException
 
 from web.backend import factor_catalog, stock_names
