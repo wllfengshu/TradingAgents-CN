@@ -33,7 +33,7 @@ from zstock.common.utils.common_utils import normalize_code
 from zstock.data_management.stores import order_store
 
 from .orders import OrderGenerator, TradeSettlement
-from .broker import XtQuantExecutor
+from .broker import SIMULATION_MODE_ERROR, XtQuantExecutor
 from .timing import ExecutionStrategy
 
 logger = logging.getLogger(__name__)
@@ -247,6 +247,9 @@ class OrderManagementPipeline:
             return {"status": "no_target", "error": "目标持仓为空"}
 
         try:
+            simulated = getattr(self._xtquant_executor, "in_simulation_mode", None)
+            if self._submit_to_broker and callable(simulated) and simulated() is True:
+                return {"status": "failed", "error": SIMULATION_MODE_ERROR}
             account_info = self._xtquant_executor.get_account_info() or {}
             available_cash = None
             if total_capital is None:

@@ -376,6 +376,152 @@ def test_wait_updater_idle_close_after_manifest_stable(tmp_path, monkeypatch):
     assert out.get("closed_after_idle") is True
 
 
+def test_wait_updater_active_download_not_killed_by_no_change_rule(tmp_path, monkeypatch):
+    """manifest 未更新但 data1 持续有文件写入时，不能按 90s no-change 规则误杀。
+
+    2026-12-29 18:00 事故：数据更新.exe 同步 >90s，manifest 最后才写，
+    旧逻辑 90s 就把客户端强杀，留下 .part 文件且本地库无当日日线。
+    """
+    from zstock.common.utils import stockdb_utils as su
+
+    manifest = tmp_path / ".sync_manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    os.utime(str(manifest), (900, 900))
+    data1 = tmp_path / "data1"
+    data1.mkdir()
+    part = data1 / "011974.ldb.range-1-2.part"
+    part.write_bytes(b"x")
+    os.utime(str(part), (900, 900))
+
+    state = {"t": 1000.0, "killed": 0, "manifest_written": False}
+
+    class HungProc:
+        pid = 321
+        returncode = 1
+
+        def poll(self):
+            return None
+
+    def fake_time():
+        return state["t"]
+
+    def fake_sleep(_s):
+        state["t"] += 30.0
+        if state["t"] < 1300.0:
+            # 仍在分块下载：data1 里文件 mtime 持续推进，manifest 尚未写
+            os.utime(str(part), (state["t"], state["t"]))
+        elif not state["manifest_written"]:
+            # 下载完成：manifest 落盘（仅一次）
+            state["manifest_written"] = True
+            os.utime(str(manifest), (state["t"], state["t"]))
+
+    monkeypatch.setattr(su.time, "time", fake_time)
+    monkeypatch.setattr(su.time, "sleep", fake_sleep)
+    monkeypatch.setattr(su, "_process_has_active_conn", lambda _pid: False)
+    monkeypatch.setattr(
+        su, "_kill_process_tree", lambda _p: state.__setitem__("killed", state["killed"] + 1)
+    )
+
+    out = su._wait_updater_process(
+        HungProc(),
+        stockdb_dir=str(tmp_path),
+        timeout=600.0,
+        kill_on_timeout=False,
+        idle_close_seconds=20.0,
+    )
+    assert out.get("closed_after_idle") is True
+    assert state["t"] >= 1300.0  # 超过 90s 仍没被误杀
+    assert state["killed"] == 1
+
+
+def test_wait_updater_no_change_kills_when_data_dir_idle(tmp_path, monkeypatch):
+    """data1 有文件但没有任何写入活动时，仍按 90s no-change 规则结束空转的 GUI。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    manifest = tmp_path / ".sync_manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    os.utime(str(manifest), (900, 900))
+    data1 = tmp_path / "data1"
+    data1.mkdir()
+    stale = data1 / "old.ldb"
+    stale.write_bytes(b"x")
+    os.utime(str(stale), (500, 500))
+
+    state = {"t": 1000.0, "killed": 0}
+
+    class HungProc:
+        pid = 322
+        returncode = 1
+
+        def poll(self):
+            return None
+
+    def fake_sleep(_s):
+        state["t"] += 30.0
+
+    monkeypatch.setattr(su.time, "time", lambda: state["t"])
+    monkeypatch.setattr(su.time, "sleep", fake_sleep)
+    monkeypatch.setattr(su, "_process_has_active_conn", lambda _pid: False)
+    monkeypatch.setattr(
+        su, "_kill_process_tree", lambda _p: state.__setitem__("killed", state["killed"] + 1)
+    )
+
+    out = su._wait_updater_process(
+        HungProc(),
+        stockdb_dir=str(tmp_path),
+        timeout=600.0,
+        kill_on_timeout=False,
+        idle_close_seconds=20.0,
+    )
+    assert out.get("closed_after_idle") is True
+    assert state["killed"] == 1
+    # 阈值从 90s 提到 480s（正常同步会长时间无文件写入），但要远小于 timeout
+    assert state["t"] >= 1000.0 + 480.0
+    assert state["t"] < 1600.0
+
+
+def test_wait_updater_keeps_waiting_while_remote_conn_active(tmp_path, monkeypatch):
+    """同步等待上游响应期间（data1 无写入）只要还有远端连接就不能当空转杀掉。"""
+    from zstock.common.utils import stockdb_utils as su
+
+    manifest = tmp_path / ".sync_manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    os.utime(str(manifest), (900, 900))
+
+    state = {"t": 1000.0, "killed": 0, "wrote": False}
+
+    class HungProc:
+        pid = 323
+        returncode = 1
+
+        def poll(self):
+            return None
+
+    def fake_sleep(_s):
+        state["t"] += 30.0
+        if state["t"] >= 1300.0 and not state["wrote"]:
+            state["wrote"] = True
+            os.utime(str(manifest), (state["t"], state["t"]))
+
+    monkeypatch.setattr(su.time, "time", lambda: state["t"])
+    monkeypatch.setattr(su.time, "sleep", fake_sleep)
+    monkeypatch.setattr(su, "_process_has_active_conn", lambda _pid: state["t"] < 1300.0)
+    monkeypatch.setattr(
+        su, "_kill_process_tree", lambda _p: state.__setitem__("killed", state["killed"] + 1)
+    )
+
+    out = su._wait_updater_process(
+        HungProc(),
+        stockdb_dir=str(tmp_path),
+        timeout=900.0,
+        kill_on_timeout=False,
+        idle_close_seconds=20.0,
+    )
+    assert out.get("closed_after_idle") is True
+    assert state["t"] >= 1300.0
+    assert state["killed"] == 1
+
+
 def test_update_data_rejects_bad_clock_and_missing_exe(tmp_path):
     with pytest.raises(StockDbError, match="找不到数据更新程序"):
         update_data(str(tmp_path))

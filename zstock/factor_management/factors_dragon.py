@@ -27,6 +27,8 @@ from zstock.common.utils.common_utils import (
     average_rank_percentile,
     ensure_ohlcv_sorted,
     is_limit_up,
+    limit_price_vec,
+    limit_ratio_needs_dates,
     ohlcv_asof,
 )
 from zstock.common.entity.factor_spec import FactorRegistry, FactorSpec, factor
@@ -669,22 +671,17 @@ class DragonFactors:
                 continue
             d = df.tail(window + 1)
             closes = d["close"].to_numpy(dtype=float, copy=False)
-            dates = (
-                d["trade_date"].astype(str).tolist()
-                if "trade_date" in d.columns
-                else [None] * len(closes)
-            )
-            n_up = 0
-            n_total = 0
-            for i in range(1, len(closes)):
-                prev = closes[i - 1]
-                if not (prev > 0) or not np.isfinite(closes[i]):
-                    continue
-                n_total += 1
-                if is_limit_up(code, prev, closes[i], dates[i]):
-                    n_up += 1
+            prev = closes[:-1]
+            cur = closes[1:]
+            tdates = None
+            if limit_ratio_needs_dates(code) and "trade_date" in d.columns:
+                tdates = d["trade_date"].tolist()[1:]
+            lim = limit_price_vec(code, prev, tdates, up=True)
+            valid = (prev > 0) & np.isfinite(cur)
+            n_total = int(valid.sum())
             if n_total > 0:
-                result[code] = n_up / n_total
+                is_up = valid & (cur > 0) & np.isfinite(lim) & (cur + 1e-6 >= lim)
+                result[code] = int(is_up.sum()) / n_total
         return result
 
     @staticmethod
@@ -765,29 +762,21 @@ class DragonFactors:
             d = df.tail(window + 1)
             closes = d["close"].to_numpy(dtype=float, copy=False)
             highs = d["high"].to_numpy(dtype=float, copy=False)
-            dates = (
-                d["trade_date"].astype(str).tolist()
-                if "trade_date" in d.columns
-                else [None] * len(closes)
-            )
-            from zstock.common.utils.common_utils import limit_price, limit_ratio
-
-            n_break = 0
-            n_total = 0
-            for i in range(1, len(closes)):
-                prev = closes[i - 1]
-                if not (prev > 0) or not np.isfinite(highs[i]) or not np.isfinite(closes[i]):
-                    continue
-                n_total += 1
-                lim = limit_price(prev, limit_ratio(code, dates[i]), up=True, code=code)
-                if not np.isfinite(lim) or lim <= 0:
-                    continue
-                touched = highs[i] + 1e-6 >= lim
-                sealed = closes[i] + 1e-6 >= lim
-                if touched and not sealed and closes[i] < lim * seal_tolerance:
-                    n_break += 1
+            prev = closes[:-1]
+            cur = closes[1:]
+            hi = highs[1:]
+            tdates = None
+            if limit_ratio_needs_dates(code) and "trade_date" in d.columns:
+                tdates = d["trade_date"].tolist()[1:]
+            lim = limit_price_vec(code, prev, tdates, up=True)
+            valid = (prev > 0) & np.isfinite(hi) & np.isfinite(cur)
+            n_total = int(valid.sum())
             if n_total > 0:
-                result[code] = n_break / n_total
+                lim_ok = valid & np.isfinite(lim) & (lim > 0)
+                touched = hi + 1e-6 >= lim
+                sealed = cur + 1e-6 >= lim
+                is_break = lim_ok & touched & (~sealed) & (cur < lim * seal_tolerance)
+                result[code] = int(is_break.sum()) / n_total
         return result
 
     @staticmethod
@@ -978,20 +967,19 @@ class DragonFactors:
             if df is None or len(df) < 2 or "close" not in df.columns:
                 continue
             closes = df["close"].to_numpy(dtype=float, copy=False)
-            dates = (
-                df["trade_date"].astype(str).tolist()
-                if "trade_date" in df.columns
-                else [None] * len(closes)
-            )
-            count = 0
-            for i in range(len(closes) - 1, 0, -1):
-                prev = closes[i - 1]
-                if not (prev > 0) or not np.isfinite(closes[i]):
-                    break
-                if is_limit_up(code, prev, closes[i], dates[i]):
-                    count += 1
-                else:
-                    break
+            prev = closes[:-1]
+            cur = closes[1:]
+            tdates = None
+            if limit_ratio_needs_dates(code) and "trade_date" in df.columns:
+                tdates = df["trade_date"].tolist()[1:]
+            lim = limit_price_vec(code, prev, tdates, up=True)
+            valid = (prev > 0) & np.isfinite(cur)
+            flags = valid & (cur > 0) & np.isfinite(lim) & (cur + 1e-6 >= lim)
+            if flags.size and flags[-1]:
+                rev = flags[::-1]
+                count = int(rev.size) if rev.all() else int(np.argmin(rev))
+            else:
+                count = 0
             result[code] = count
         return result
 
@@ -1130,16 +1118,17 @@ class DragonFactors:
             price_chg = np.diff(close_arr)
             vol_chg = np.diff(vol_arr)
             prev_close = close_arr[:-1]
-            if "trade_date" in df.columns:
-                day_dates = df["trade_date"].astype(str).tolist()[-need:]
-            else:
-                day_dates = [None] * len(close_arr)
-            limit_up = np.array(
-                [
-                    is_limit_up(code, prev_close[i], close_arr[i + 1], day_dates[i + 1])
-                    for i in range(len(prev_close))
-                ],
-                dtype=bool,
+            cur_close = close_arr[1:]
+            tdates = None
+            if limit_ratio_needs_dates(code) and "trade_date" in df.columns:
+                tdates = df["trade_date"].tolist()[-(need - 1):]
+            lim = limit_price_vec(code, prev_close, tdates, up=True)
+            limit_up = (
+                (prev_close > 0)
+                & (cur_close > 0)
+                & np.isfinite(cur_close)
+                & np.isfinite(lim)
+                & (cur_close + 1e-6 >= lim)
             )
             is_sync = ((price_chg > 0) & (vol_chg > 0)) | (
                 (price_chg < 0) & (vol_chg < 0)

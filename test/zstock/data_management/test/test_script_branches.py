@@ -342,7 +342,7 @@ async def test_nightly_shadow_fails_when_index_lags_stock_day(monkeypatch, caplo
 
     written = []
 
-    async def _fake_write(day, snapshot_trade_date=None):
+    async def _fake_write(day, snapshot_trade_date=None, broker_account=None):
         written.append(day)
         return {"trade_date": day, "holdings": []}
 
@@ -379,7 +379,7 @@ async def test_nightly_shadow_backfill_uses_end_to_cap_index_day(monkeypatch):
 
     captured = {}
 
-    async def _fake_write(day, snapshot_trade_date=None):
+    async def _fake_write(day, snapshot_trade_date=None, broker_account=None):
         captured["day"] = day
         captured["label"] = snapshot_trade_date
         return {"trade_date": snapshot_trade_date or day, "holdings": []}

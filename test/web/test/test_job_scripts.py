@@ -139,6 +139,14 @@ def _load(name):
 
 
 @pytest.fixture(autouse=True)
+def _protection_on(monkeypatch):
+    """生产已关闭浮盈保护；这里打开，继续验证它的卖出链路。"""
+    from web.backend.job_scripts import intraday_book
+
+    monkeypatch.setattr(intraday_book, "protection_enabled", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_task_report_dir(tmp_path, monkeypatch):
     """任务报告写进 tmp，并隔离盘后对账落库，避免 UT 污染生产库。
 
@@ -3524,6 +3532,19 @@ async def test_tick_valid_action_builds_order_and_submits(monkeypatch):
     assert [o.stock_code for o in ex.submitted] == ["600000", "600001"]
 
 
+@pytest.mark.asyncio
+async def test_tick_does_not_sell_when_protection_is_off(monkeypatch):
+    from web.backend.job_scripts import intraday_book
+
+    intraday, ex, _ctx = _tick_stub(monkeypatch)
+    monkeypatch.setattr(intraday_book, "protection_enabled", lambda: False)
+    monkeypatch.setattr(intraday_book.IntradayBook, "on_prices", lambda self, now, prices: [
+        {"code": "600000", "volume": 100, "price": 12.0, "reason": "止盈"},
+    ])
+    r = await intraday._run_async(now=datetime(2026, 12, 18, 10, 0))
+    assert r["status"] == "ok" and r["sells"] == 0 and ex.submitted == []
+
+
 # ---------- 11:30 窗口结束：终局告警与守卫收口 ----------
 @pytest.mark.asyncio
 async def test_tick_window_end_terminal_alert_marks_unresolved_day(monkeypatch):
@@ -5111,8 +5132,17 @@ def test_next_intraday_minute_ends_with_1501_reconcile_tick():
 @pytest.mark.asyncio
 async def test_closing_reconcile_tick_only_polls_broker_reports(monkeypatch):
     """15:01 拍只读回报：不下单/不读行情/不覆盖当天盘中报告。"""
+    from zstock.data_management import shadow_store
+
     intraday, ex, ctx = _tick_stub(monkeypatch)
+    account = {"captured_at": "2026-12-25T15:01:02+08:00", "holdings": []}
+    saved = []
+    ex.account_snapshot = lambda: account
+    monkeypatch.setattr(
+        shadow_store, "patch_receipt", lambda day, fields: saved.append((day, fields)) or True
+    )
     res = await intraday._run_async(now=datetime(2026, 12, 25, 15, 1, 2))
+    assert saved == [("2026-12-25", {"broker_account": account})]
     assert res["status"] == "ok" and res["closing_reconcile"] is True
     assert ctx.seq == ["poll"]
     assert ex.submitted == [] and ctx.reports == []

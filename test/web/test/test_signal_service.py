@@ -12,23 +12,9 @@ from web.backend import signal_service as ss
 from web.backend.signal_service import StrategySignalService
 
 
-class _Book:
-    def __init__(self):
-        self.calls = []
-
-    def restore(self, snap):
-        self.calls.append(("restore", snap))
-
-    def prepare_for_date(self, day):
-        self.calls.append(("prepare", day))
-
-    def snapshot(self):
-        return {"snap": 1}
-
 
 class _Pipe:
     def __init__(self, signals=None, compute_errors=None, summary=None):
-        self.book = _Book()
         self.signals = signals if signals is not None else pd.DataFrame()
         self.compute_errors = list(compute_errors or [])
         self.summary = summary or {}
@@ -56,7 +42,7 @@ def _svc(pipe=None, params=None):
     s._pipeline = pipe or _Pipe()
     s._params_cache = params if params is not None else {
         "strategy_name": "s", "version": "v", "description": "d",
-        "scoring_method": "m", "backtest": {}, "adaptive_rebalance": {},
+        "scoring_method": "m", "backtest": {},
     }
     return s
 
@@ -73,7 +59,6 @@ def test_instance_properties_and_books(monkeypatch):
     class _Fake:
         def __init__(self):
             created.append(1)
-            self.book = _Book()
 
     monkeypatch.setattr(ss, "StrategyPipeline", _Fake)
     s = StrategySignalService()
@@ -81,13 +66,6 @@ def test_instance_properties_and_books(monkeypatch):
     assert isinstance(p, _Fake) and s.signal_pipeline is p
     assert s.strategy_pipeline is p
 
-    s._restore_book_for_date("2026-01-05")
-    assert p.book.calls == [("prepare", "2026-01-05")]
-    s._book_snapshot = {"x": 1}
-    s._restore_book_for_date("2026-01-06")
-    assert p.book.calls[-2:] == [("restore", {"x": 1}), ("prepare", "2026-01-06")]
-    s._save_book_snapshot()
-    assert s._book_snapshot == {"snap": 1}
 
 
 def test_params_config_meta(monkeypatch):
@@ -112,18 +90,17 @@ def test_params_config_meta(monkeypatch):
 
 def test_load_execution_context(monkeypatch):
     s = _svc(params={"backtest": {"initial_capital": 2e7}})
-    book = SimpleNamespace(index_bars=[1], index_closes=[2], asset_closes={"a": [3]})
 
-    async def _load_book(day):
-        return book
+    async def _load_closes(day):
+        return [2]
 
-    monkeypatch.setattr(ss, "load_book_market_inputs", _load_book)
+    monkeypatch.setattr(ss, "load_index_closes", _load_closes)
     monkeypatch.setattr(ss, "positions_to_weights_frame", lambda pos, cap: pd.DataFrame([{"code": "600000", "weight": 0.1}]))
 
     # use_qmt=False
     ctx = asyncio.run(s._load_execution_context("2026-01-05", use_qmt=False))
     assert ctx["total_capital"] == 2e7 and ctx["current_positions"] is None
-    assert ctx["index_bars"] == [1] and ctx["index_closes"] == [2] and ctx["asset_closes"] == {"a": [3]}
+    assert ctx["index_closes"] == [2]
 
     # QMT 成功
     import sys
@@ -211,10 +188,9 @@ def test_get_daily_signals(monkeypatch):
         {"code": "000001", "signal_type": "hold", "final_score": 0.1},
     ])
     summary = {
-        "status": "success", "book_state": "attack", "book_regime": "r",
-        "book_detail": {}, "market_grade": "green", "effective_top_k": 1,
-        "reduce_only": False, "position_scale": 0.9, "volatility_regime": "normal",
-        "attack_idle": False, "book_rebalance_skipped": False, "statistics": {},
+        "status": "success", "book_state": "attack",
+        "market_grade": "green", "position_scale": 0.9, "volatility_regime": "normal",
+        "book_rebalance_skipped": False, "statistics": {},
         "results": {"final_holdings": pd.DataFrame([{"code": "600000", "weight": 0.5}])},
     }
     pipe = _Pipe(signals=signals, summary=summary)
@@ -247,7 +223,7 @@ def test_get_daily_signals(monkeypatch):
 
     async def _exec_ctx(day, **kw):
         return {"current_positions": "pos", "total_capital": 123.0,
-                "index_bars": [1], "index_closes": [2], "asset_closes": {"a": [3]}}
+                "index_closes": [2]}
 
     monkeypatch.setattr(s, "_load_execution_context", _exec_ctx)
     # signals 要带 buy 列以通过 pipeline_summary
@@ -353,14 +329,14 @@ def test_validate_consistency(monkeypatch):
     api.attrs = dict(bt.attrs)
     hold = pd.DataFrame([{"code": "600000", "weight": 0.5}])
     summary = {"status": "success", "book_state": "attack", "market_grade": "green",
-               "effective_top_k": 1, "reduce_only": False, "position_scale": 1.0,
+               "position_scale": 1.0,
                "results": {"final_holdings": hold}}
     pipe = _Pipe(signals=bt, summary=summary)
     s = _svc(pipe)
     monkeypatch.setattr(s, "_load_runtime_config", lambda override=None: {"cfg": 1})
 
     async def _ctx(day, **kw):
-        return {"index_bars": [1], "index_closes": [2], "asset_closes": {"a": [3]}}
+        return {"index_closes": [2]}
 
     monkeypatch.setattr(s, "_load_execution_context", _ctx)
     # 让 score_signals / compute_signals 返回 api 版本一致
@@ -448,18 +424,18 @@ def test_compare_signal_frames():
 def test_compare_pipeline_summaries():
     hold = pd.DataFrame([{"code": "600000", "weight": 0.5}])
     base = {"status": "ok", "book_state": "attack", "market_grade": "green",
-            "effective_top_k": 1, "reduce_only": False, "position_scale": 1.0,
+            "position_scale": 1.0,
             "results": {"final_holdings": hold}}
     assert StrategySignalService._compare_pipeline_summaries(base, dict(base), weight_tolerance=1e-6) == []
 
     api = {**base, "status": "error", "book_state": "defense", "market_grade": "red",
-           "effective_top_k": 2, "reduce_only": True, "position_scale": 0.5,
+           "position_scale": 0.5,
            "results": {"final_holdings": pd.DataFrame([{"code": "600000", "weight": 0.9}])}}
     diffs = StrategySignalService._compare_pipeline_summaries(base, api, weight_tolerance=1e-6)
     fields = {d["field"] for d in diffs}
     assert "pipeline.status" in fields and "pipeline.book_state" in fields
-    assert "pipeline.market_grade" in fields and "pipeline.effective_top_k" in fields
-    assert "pipeline.reduce_only" in fields and "pipeline.position_scale" in fields
+    assert "pipeline.market_grade" in fields
+    assert "pipeline.position_scale" in fields
     assert "pipeline.weight.600000" in fields
 
     # 持仓代码不同 → 直接返回

@@ -688,7 +688,7 @@ async def _run_async(*, now: Optional[datetime] = None,
                      skip_qmt_orders: bool = False) -> Dict[str, Any]:
     from zstock.common.utils.common_utils import normalize_code
 
-    from .intraday_book import IntradayBook
+    from .intraday_book import IntradayBook, protection_enabled
 
     global _intraday_book, _intraday_book_day
 
@@ -750,7 +750,14 @@ async def _run_async(*, now: Optional[datetime] = None,
             result["error"] = "收盘回报核对轮询失败"
             return result
         logger.info("收盘回报核对完成，已推进订单状态机")
-        _end_step({"ok": True})
+        # 存收盘真实持仓：夜跑时 QMT 通常已关，策略要靠这份知道账户里实际有什么
+        from zstock.data_management import shadow_store
+
+        account = executor.account_snapshot()
+        saved = bool(account) and shadow_store.patch_receipt(day, {"broker_account": account})
+        if not saved:
+            logger.error("收盘真实持仓没有存下来，夜跑会沿用影子持仓")
+        _end_step({"ok": True, "positions_saved": saved})
         result["status"] = "ok"
         result["message"] = "收盘回报核对完成"
         result["closing_reconcile"] = True
@@ -971,6 +978,10 @@ async def _run_async(*, now: Optional[datetime] = None,
         if now.time() < time(9, 30):
             actions = []
             logger.info("盘中本 tick 在 9:30 前（集合竞价/静默期），跳过浮盈保护卖出")
+        elif not protection_enabled():
+            # 2026-12-29 关闭：日线回测里没有这条规则，实盘先和回测保持一致（开关在 intraday_risk.json）
+            actions = []
+            logger.info("盘中浮盈保护已关闭（intraday_risk.json enabled=false），不卖出")
         else:
             actions = book.on_prices(now, prices)
         log_payload("盘中 on_prices 决策动作", actions)

@@ -489,7 +489,7 @@ class DataQueryService:
         if projection:
             columns = [k for k, v in projection.items() if v and k != "_id"]
         else:
-            columns = ["code", "trade_date", "period", "main_net", "m_net", "s_net", "xl_net", "turnover"]
+            columns = ["code", "trade_date", "period", "main_net", "l_net", "m_net", "s_net", "xl_net", "turnover"]
         # 分组/排序依赖 code、trade_date，投影里必须带上
         for required in ("code", "trade_date"):
             if required not in columns:

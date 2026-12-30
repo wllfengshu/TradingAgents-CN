@@ -8,15 +8,8 @@ import pandas as pd
 import pytest
 
 from zstock.strategy_management import market_book as mb
+from zstock.common.book_codes import BOND, BOND30, GOLD, INDUSTRY_ETFS
 from zstock.strategy_management.market_book import (
-    BOND,
-    BOND30,
-    GOLD,
-    INDUSTRY_ETFS,
-    MarketBook,
-    build_asset_closes,
-    build_index_bars,
-    compose_book_inputs,
     holdings_frame,
     needs_book_trade,
     park_treasury,
@@ -27,28 +20,15 @@ from zstock.strategy_management.strategy_etf import industry_targets
 from zstock.factor_management.factors_low import LowFactors
 
 
-def test_window_sma_trailing_slope_vol():
+def test_trailing_chunk_and_annual_vol():
     assert mb.trailing_chunk([1, 2, 3], 1, 3) is None
     assert mb.trailing_chunk([1, 2, 0], 2, 3) is None
     assert mb.trailing_chunk([1.0, 2.0, 3.0], 2, 3) == [1.0, 2.0, 3.0]
-    assert mb._trailing_return([1.0, 1.1, 1.2], 2, 2) == pytest.approx(0.2)
-    assert mb._trailing_return([1.0, 1.1], 0, 2) is None
-    slope, r2 = mb._slope_r2([100.0, 101.0, 102.5, 104.0, 106.0])
-    assert slope > 0 and r2 >= 0
-    assert mb._momentum_score([100.0, 99.0, 98.0]) == 0.0
-    assert mb._momentum_score([100.0, 101.0, 103.0, 106.0, 110.0]) >= 0.0
     assert mb.annual_vol([0.01]) == 0.0
     assert mb.annual_vol([0.01, -0.01, 0.02]) > 0
-    assert mb.portfolio_vol([], []) == 0.0
-    assert mb.portfolio_vol([[0.01], [0.02]], [0.5, 0.5]) == 0.0
-    vol = mb.portfolio_vol([[0.01, 0.02, -0.01], [0.0, 0.01, 0.01]], [0.6, 0.4])
-    assert vol >= 0
 
 
-def test_cap_pick_ready_bond_gold():
-    capped = mb.cap_weights({"a": 0.6, "b": 0.3, "c": 0.1}, 0.4)
-    assert capped["a"] == pytest.approx(0.4)
-    assert abs(sum(capped.values()) - 1.0) < 1e-8
+def test_pick_ready_bond_gold():
     ranked = [(0.9, "x"), (0.8, "y"), (0.7, "z"), (0.6, "w")]
     picked = mb.pick_codes(ranked, held=["z", "w"])
     assert len(picked) <= mb.TOP_N
@@ -71,7 +51,7 @@ def test_industry_keeps_a_winner_whose_regression_slope_turned_down():
     n = 80
     flat = [100.0] * n
     closes = {code: list(flat) for code in INDUSTRY_ETFS}
-    for code in (BOND, BOND30, GOLD, mb.POLICY, mb.INDEX_CODE):
+    for code in (BOND, BOND30, GOLD, "511520", mb.INDEX_CODE):
         closes[code] = list(flat)
     jagged = [100.0] * n
     for i, px in enumerate(
@@ -92,7 +72,7 @@ def test_industry_keeps_a_winner_whose_regression_slope_turned_down():
 def test_industry_and_defense_edge(tmp_path):
     n = 80
     closes = {code: [100.0 + (i % 7) * 0.1 for i in range(n)] for code in INDUSTRY_ETFS}
-    for code in (BOND, BOND30, GOLD, mb.POLICY):
+    for code in (BOND, BOND30, GOLD, "511520"):
         closes[code] = [100.0] * n
     # 一只带波动的上行 ETF（纯指数增长日波动≈0 会被 vol 过滤踢掉）
     closes[INDUSTRY_ETFS[0]] = [
@@ -118,7 +98,7 @@ def test_industry_and_defense_edge(tmp_path):
 
 
 def test_industry_exit_needs_two_consecutive_failing_days():
-    """已持有的 ETF 动量/相对强度不达标：1 天在确认期内（继续持有），
+    """已持有的 ETF 动量转负：1 天在确认期内（继续持有），
     连续 2 天（industry_exit_confirm_days=2）才真退出。
 
     生产配置自 2026-12-21 起为 1 天（连续失败满 1 日即退出），本用例显式
@@ -168,53 +148,11 @@ def test_holdings_and_trade_band():
     assert needs_book_trade({"A": 0.1}, {"B": 0.9}, band=0.05) is True
 
 
-def test_build_bars_closes_compose_positions():
-    idx = pd.DataFrame(
-        {
-            "trade_date": ["2024-01-02", "2024-01-03", "2024-01-04"],
-            "open": [1, 2, 3],
-            "high": [1, 2, 3],
-            "low": [1, 2, 3],
-            "close": [10.0, 11.0, 12.0],
-            "volume": [1, 1, 1],
-        }
-    )
-    bars = build_index_bars(idx)
-    assert len(bars) == 3
-    # build_asset_closes 只收集 BOOK_OHLCV_CODES
-    ohlcv = {
-        "399300": idx,
-        BOND: pd.DataFrame(
-            {"trade_date": ["2024-01-02", "2024-01-03"], "close": [100.0, 100.1]}
-        ),
-        "512480": pd.DataFrame(
-            {"trade_date": ["2024-01-02", "2024-01-03"], "close": [1.0, 1.1]}
-        ),
-    }
-    closes = build_asset_closes(ohlcv, "2024-01-03")
-    assert BOND in closes or "512480" in closes or "399300" in closes
-    inputs = compose_book_inputs("2024-01-03", ohlcv)
-    assert inputs.trade_date
+def test_positions_to_weights_frame_sums():
     wf = positions_to_weights_frame(
         [{"code": "600000", "market_value": 200_000}, {"code": "600001", "market_value": 300_000}],
         1_000_000,
     )
     assert abs(float(wf["weight"].sum()) - 0.5) < 1e-9
 
-
-def test_market_book_prepare_and_step_branches():
-    book = MarketBook()
-    book.prepare_for_date("2024-01-02")
-    d1 = book.step("2024-01-02", "green", index_closes=[100.0] * 40, nav=1e6)
-    assert d1.state in ("neutral", "attack", "defense")
-    d2 = book.step("2024-01-03", "green", index_closes=[100.0 + i * 0.1 for i in range(40)], nav=1e6)
-    assert d2.state in ("neutral", "attack", "defense")
-    d3 = book.step(
-        "2024-01-04",
-        "yellow",
-        index_closes=[100.0] * 40,
-        nav=1e6,
-        closes={c: [100.0] * 40 for c in list(INDUSTRY_ETFS)[:3] + [BOND, GOLD, BOND30]},
-    )
-    assert d3.state == "neutral"
 

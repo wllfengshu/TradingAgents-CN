@@ -37,6 +37,12 @@ _submit_reused: ContextVar[bool] = ContextVar("zstock_submit_reused", default=Fa
 _QUEUED_ORDER_TIMEOUT_SECONDS = 60.0
 
 
+SIMULATION_MODE_ERROR = (
+    "QMT 桥策略处在模拟信号模式，委托不会送到柜台。"
+    "请在 QMT“模型交易”里把桥接策略切到实盘（QMT 每次重启后都要切）"
+)
+
+
 def last_submit_was_reused() -> bool:
     """供调用方（ExecutionStrategy）区分"新提交"与"复用已有委托"。"""
     return _submit_reused.get()
@@ -460,6 +466,10 @@ class XtQuantExecutor:
         now_iso = shanghai_now_iso()
         # 每次调用都重设：同一协程内连续提交不会继承上一次的"复用"标记。
         _submit_reused.set(False)
+        if self.in_simulation_mode():
+            # 不抢占、不落委托：切到实盘后同一订单可以直接重试
+            logger.error("❌ %s 未提交：%s", order.order_id, SIMULATION_MODE_ERROR)
+            return None
         try:
             claimed = await order_store.claim_order(
                 order.order_id,
@@ -793,6 +803,33 @@ class XtQuantExecutor:
             price=price,
             remark=f"Order:{order.order_id}",
         )
+
+    def in_simulation_mode(self) -> bool:
+        """桥策略明确处在模拟信号模式。读不到状态时返回 False，不拦单。"""
+        probe = getattr(self._qmt_util, "live_mode", None)
+        return callable(probe) and probe() is False
+
+    def account_snapshot(self) -> Optional[Dict]:
+        """券商账户的真实权重，给夜跑当 current_positions。查询失败或自相矛盾返回 None。"""
+        account = self.get_account_info() or {}
+        positions = self.get_positions()
+        total = float(account.get("total_value") or 0.0)
+        cash = float(account.get("cash") or 0.0)
+        if positions is None or total <= 0:
+            return None
+        if not positions and total - cash > max(100.0, total * 0.01):
+            logger.error("持仓为空但总资产 %.0f 明显大于现金 %.0f，不采用", total, cash)
+            return None
+        holdings = []
+        for p in positions:
+            value = int(p["volume"]) * float(p.get("current_price") or 0.0)
+            if value <= 0:
+                logger.error("%s 没有有效现价，本次持仓不采用", p["code"])
+                return None
+            holdings.append(
+                {"code": p["code"], "volume": int(p["volume"]), "weight": round(value / total, 6)}
+            )
+        return {"captured_at": shanghai_now_iso(), "total_value": total, "holdings": holdings}
 
     async def query_order(self, order_id: str) -> Optional[Dict]:
         doc = await order_store.get_order(order_id)

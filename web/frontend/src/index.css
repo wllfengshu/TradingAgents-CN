@@ -41,32 +41,47 @@ a {
   position: sticky !important;
   top: 0;
   height: 100vh;
-  overflow: auto;
+  overflow: hidden;
+}
+
+.zs-sider .ant-layout-sider-children {
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.zs-sider .ant-layout-sider-children::-webkit-scrollbar {
+  display: none;
 }
 
 .zs-sider .ant-layout-sider-trigger {
+  height: 24px !important;
+  line-height: 24px !important;
   border-top: 1px solid #e4e4e7;
   background: #fafafa !important;
   color: #52525b !important;
 }
 
+.zs-sider .ant-layout-sider-trigger .anticon {
+  font-size: 11px;
+}
+
 .zs-brand {
   display: flex;
   align-items: center;
-  gap: 0.7rem;
-  padding: 1.15rem 1rem 0.85rem;
-  margin-bottom: 0.35rem;
+  gap: 0.6rem;
+  padding: 0.65rem 0.85rem 0.45rem;
+  margin-bottom: 0.05rem;
 }
 
 .zs-brand-mark {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
   background: linear-gradient(145deg, #18181b, #3f3f46);
   color: #fff;
   display: grid;
   place-items: center;
-  font-size: 15px;
+  font-size: 13px;
   flex-shrink: 0;
   box-shadow: 0 8px 18px rgba(15, 23, 42, 0.18);
 }
@@ -79,7 +94,16 @@ a {
 .zs-menu {
   border-inline-end: none !important;
   background: transparent !important;
-  padding-bottom: 1.5rem;
+  padding-bottom: 4px;
+  scrollbar-width: none;
+}
+
+.zs-menu::-webkit-scrollbar {
+  display: none;
+}
+
+.zs-menu .ant-menu-item-group-title {
+  padding: 2px 14px 0 !important;
 }
 
 .zs-menu .ant-menu-item-selected {

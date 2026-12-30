@@ -532,8 +532,13 @@ def continuous_chart_series(
       ``data_ready=False``），例如盘中或 20:00 夜跑同步前的当天；
     - ``day_type='closed'``：周末/法定节假日休市（``is_trading=False``, ``data_ready=False``）。
 
-    后两类行沿用**前一交易日**的 nav/return_pct/drawdown（组合无当日行情、净值不变），
-    因此曲线呈水平段而非断开，时间轴与视觉都连续；daily_return 记 0。
+    只有休市日（``closed``）沿用**前一交易日**的 nav/return_pct/drawdown（标 ``carried=True``，
+    daily_return 记 0），组合净值在非交易日天然不变；交易日但当日行情尚未就绪（``pending``，
+    例如 18:00 盘后任务跑完之前的当天）**不沿用前值**，nav/daily_return/return_pct/drawdown
+    一律为 ``None``——当日数据未出就是没有数据，红线止于最后一个有行情的交易日，不能把
+    昨天的净值伪装成今天的（2026-12-30 用户反馈：09:19 就显示当天收益，实为沿用前一日）。
+    实盘资产 actual_nav 同样只在休市日沿用前一交易日记录值（标 actual_carried=True），
+    交易日未取到记录则缺省不补。
     交易日判定优先用真实交易日历（factor_market 日历 + 行情日），日历覆盖截止日之后
     的日期按周一~周五推断（与系统调度口径一致）；日历覆盖窗口内不在日历上的日期
     （含法定节假日）视为休市。实盘资产记录一条都不丢，逐日挂 ``actual_nav``，
@@ -553,11 +558,24 @@ def continuous_chart_series(
     def _day_type(day: str, cur: date) -> str:
         if day in by_date:
             return "trading"
-        if day in known or day > calendar_end:
-            # 日历已覆盖窗口内的交易日（即使本组合当日缺行情）与日历截止日之后的
-            # 工作日都算交易日，只是行情未就绪，不是休市。
-            if day in known or cur.weekday() < 5:
-                return "pending"
+        if day in known:
+            # 日历已覆盖窗口内的交易日（即使本组合当日缺行情）：行情未就绪，不是休市。
+            return "pending"
+        if day > calendar_end and cur.weekday() < 5:
+            # 超出因子日历覆盖上限的工作日：先查进程内 A 股交易日历缓存（含法定节假日，
+            # 零网络 IO）。缓存明确判休市（False）→ closed，避免元旦/春节等工作日节假日
+            # 被标成「交易日·行情未就绪」（误画浅黄带、实盘橙线在该日断值）；
+            # 明确是交易日或缓存不可用（None）→ 仍按 pending 保守处理。
+            status = None
+            try:
+                from zstock.common.utils.common_utils import trading_day_status_cached
+
+                status = trading_day_status_cached(day)
+            except Exception:
+                status = None
+            if status is False:
+                return "closed"
+            return "pending"
         return "closed"
 
     if (d1 - d0).days > _MAX_CALENDAR_DAYS:
@@ -577,6 +595,10 @@ def continuous_chart_series(
 
     rows: List[Dict[str, Any]] = []
     last: Optional[Dict[str, Any]] = None
+    # 2026-12-29：实盘资产在休市日（周末/节假日）沿用前一交易日收盘的实盘记录值，
+    # 与净值曲线在休市日保持水平段的做法一致（此前只有 nav 延续，橙线在周末断值）。
+    # 仅对 day_type=closed 补齐，交易日但尚未取到实盘记录的日期保持缺省，不伪造。
+    last_actual: Optional[float] = None
     cur = d0
     while cur <= d1:
         day = cur.isoformat()
@@ -584,19 +606,34 @@ def continuous_chart_series(
         if day in by_date:
             row = by_date[day]
             last = row
-        else:
+        elif dtype == "closed" and last is not None:
+            # 休市日：净值天然不变，沿用前一交易日值（水平段），标 carried 便于前端/排查区分。
             row = {
                 "date": day,
-                "nav": last["nav"] if last else None,
-                "daily_return": 0.0 if last else None,
-                "return_pct": last["return_pct"] if last else None,
-                "drawdown": last["drawdown"] if last else None,
+                "nav": last["nav"],
+                "daily_return": 0.0,
+                "return_pct": last["return_pct"],
+                "drawdown": last["drawdown"],
+                "carried": True,
+            }
+        else:
+            # 交易日但当日行情尚未就绪（pending）：不沿用前值，当日就是没有净值数据。
+            row = {
+                "date": day,
+                "nav": None,
+                "daily_return": None,
+                "return_pct": None,
+                "drawdown": None,
             }
         row["day_type"] = dtype
         row["is_trading"] = dtype != "closed"
         row["data_ready"] = dtype == "trading"
         if day in actual_by_date:
             row["actual_nav"] = actual_by_date[day]["nav"]
+            last_actual = row["actual_nav"]
+        elif dtype == "closed" and last_actual is not None:
+            row["actual_nav"] = last_actual
+            row["actual_carried"] = True
         rows.append(row)
         cur += timedelta(days=1)
     return rows
@@ -652,20 +689,32 @@ async def build_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
 
     # 交易日序列 = 有收盘行情的交易日（区间内、首笔成交日之后）
     dates = sorted(d for d in close_map if start <= d <= end)
-    # 曲线交易日上的实盘点挂到对应行；非交易日记录不丢弃，由连续自然日图表轴补成散点。
-    curve_actual = filter_actual_points(actual_points, dates)
     nav_series = build_nav_from_fills(fills, close_map, dates)
-    window = window_series(nav_series, start, end, curve_actual)
+    # 实盘对照点直接挂到区间行上（与 chart_series/橙点同一份 nav、同一基准），
+    # 不再经 filter_actual_points 二次换基，避免 series 与图表基准不一致。
+    window = window_series(nav_series, start, end, actual_points)
     metrics = window["metrics"]
     if actual_points:
         metrics["actual_points"] = len(actual_points)
         metrics["actual_total_return_pct"] = round((actual_points[-1]["nav"] - 1.0) * 100, 6)
         metrics["actual_latest_value"] = actual_points[-1]["total_value"]
+        metrics["actual_base_date"] = actual_points[0]["date"]
     else:
         metrics["actual_points"] = 0
         metrics["actual_total_return_pct"] = None
         metrics["actual_latest_value"] = None
+        metrics["actual_base_date"] = None
 
+    # 净值曲线为空时不生成 chart_series：否则自然日轴仍带 actual_nav 行，前端会画出
+    # 一条「只有橙线、没有红线、交易日 0 天」的错图（红线整条消失）。
+    chart_series = (
+        continuous_chart_series(
+            window["series"], actual_points, start, end,
+            trade_calendar=set(dates) | set(trade_calendar),
+        )
+        if window["series"]
+        else []
+    )
     return {
         "available": bool(window["series"]),
         "range": key,
@@ -677,12 +726,10 @@ async def build_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
         "snapshot_count": len(fills),  # 成交笔数
         "source": "实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）",
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
+        "actual_base_date": actual_points[0]["date"] if actual_points else None,
         "series": window["series"],
         # 专供图表：自然日连续轴（休市/交易但未就绪日均水平延续），橙点数 == 指标计数
-        "chart_series": continuous_chart_series(
-            window["series"], actual_points, start, end,
-            trade_calendar=set(dates) | set(trade_calendar),
-        ),
+        "chart_series": chart_series,
         "actual_points": actual_points,
         "metrics": metrics,
         "error": None if window["series"] else "所选区间暂无行情数据",
@@ -716,6 +763,16 @@ async def build_shadow_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, 
     range_clipped = requested_start is not None and requested_start < first_day
     start = max(requested_start or first_day, first_day)
     snapshots = [s for s in snapshots if s["trade_date"] >= start]
+    if not snapshots:
+        # 区间内一份快照都没有（夜跑长期未生成 / 所选区间晚于最后一份快照）：
+        # 明确报错。不能落进下面的「空仓平线」分支——那会把「没有数据」伪装成 0% 收益。
+        return {
+            "available": False, "range": key, "start": start, "end": end,
+            "shadow_start": first_day, "range_clipped": range_clipped,
+            "error": "所选区间内没有影子账快照（夜间任务尚未生成区间内快照）",
+            "series": [], "chart_series": [], "actual_points": [],
+            "metrics": {"trading_days": 0},
+        }
     codes = sorted({code for s in snapshots for code in s["weights"]})
     try:
         returns = await load_daily_returns(start, end, codes)
@@ -730,19 +787,44 @@ async def build_shadow_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, 
         }
 
     dates = sorted(d for d in returns if start <= d <= end)
+    if not dates and not codes:
+        # 区间内快照都在、但目标持仓全为现金（快照空仓 / 权重全 <=0）：没有任何个股行情
+        # 可读，但组合净值应是 0% 水平线而不是「无数据」——否则 window.series 为空，红线整条消失。
+        dates = sorted(d for d in (trade_calendar or []) if start <= d <= end)
+        if not dates:
+            dates = [start]
     nav_series = build_nav_series(dates, returns, snapshots)
-    curve_actual = filter_actual_points(actual_points, dates)
-    window = window_series(nav_series, start, end, curve_actual)
+    # 实盘对照点直接挂到区间行上（与 chart_series/橙点同一份 nav、同一基准），
+    # 不再经 filter_actual_points 二次换基，避免 series 与图表基准不一致。
+    window = window_series(nav_series, start, end, actual_points)
     metrics = window["metrics"]
     if actual_points:
         metrics["actual_points"] = len(actual_points)
         metrics["actual_total_return_pct"] = round((actual_points[-1]["nav"] - 1.0) * 100, 6)
         metrics["actual_latest_value"] = actual_points[-1]["total_value"]
+        metrics["actual_base_date"] = actual_points[0]["date"]
     else:
         metrics["actual_points"] = 0
         metrics["actual_total_return_pct"] = None
         metrics["actual_latest_value"] = None
+        metrics["actual_base_date"] = None
 
+    # 净值曲线为空时不生成 chart_series：否则自然日轴仍会带上 actual_nav 行，前端会画出
+    # 一条「只有橙线、没有红线、交易日 0 天」的错图。
+    chart_series = (
+        continuous_chart_series(
+            window["series"], actual_points, start, end,
+            trade_calendar=set(dates) | set(trade_calendar),
+        )
+        if window["series"]
+        else []
+    )
+    if window["series"]:
+        err = None
+    elif codes and not dates:
+        err = "所选区间内目标持仓代码缺少日线行情，无法合成净值曲线"
+    else:
+        err = "所选区间暂无行情数据"
     return {
         "available": bool(window["series"]),
         "range": key,
@@ -753,12 +835,10 @@ async def build_shadow_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, 
         "snapshot_count": len(snapshots),
         "source": "影子账目标组合：按每日目标权重 × 个股当日涨跌幅累乘（权重不足 1 视为现金）",
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
+        "actual_base_date": actual_points[0]["date"] if actual_points else None,
         "series": window["series"],
-        "chart_series": continuous_chart_series(
-            window["series"], actual_points, start, end,
-            trade_calendar=set(dates) | set(trade_calendar),
-        ),
+        "chart_series": chart_series,
         "actual_points": actual_points,
         "metrics": metrics,
-        "error": None if window["series"] else "所选区间暂无行情数据",
+        "error": err,
     }

@@ -365,9 +365,27 @@ def test_continuous_chart_series_fills_calendar_days():
     assert [p["is_trading"] for p in out] == [True, True, False, False, True]
     assert [p["data_ready"] for p in out] == [True, True, False, False, False]
     tail = [p for p in out if p["date"] >= "2026-12-04"]
-    assert all(p["return_pct"] == 1.0 and p["nav"] == 1.01 for p in tail)
-    assert all(p["daily_return"] == 0.0 for p in out if not p["data_ready"])
-    assert [p["date"] for p in out if p.get("actual_nav") is not None] == ["2026-12-04", "2026-12-06"]
+    # 只有休市日（12-05/12-06 周末）沿用前一交易日净值，并标 carried
+    closed_tail = [p for p in tail if p["day_type"] == "closed"]
+    assert len(closed_tail) == 2
+    assert all(
+        p["return_pct"] == 1.0 and p["nav"] == 1.01 and p["daily_return"] == 0.0 and p["drawdown"] == 0.0
+        for p in closed_tail
+    )
+    assert all(p.get("carried") is True for p in closed_tail)
+    # 12-07 周一交易日但行情未就绪（pending）：不沿用前值，当日就是没有净值
+    pend = out[-1]
+    assert pend["date"] == "2026-12-07" and pend["day_type"] == "pending"
+    assert pend["data_ready"] is False
+    assert pend["nav"] is None and pend["return_pct"] is None
+    assert pend["daily_return"] is None and pend["drawdown"] is None
+    assert "carried" not in pend
+    # 交易日行不标 carried
+    assert all(p.get("carried") is None for p in out if p["day_type"] == "trading")
+    # 休市日（12-05 周六）沿用前一交易日实盘资产，标 actual_carried；12-07 周一 pending 不补
+    assert [p["date"] for p in out if p.get("actual_nav") is not None] == ["2026-12-04", "2026-12-05", "2026-12-06"]
+    assert out[2]["actual_nav"] == 1.0 and out[2].get("actual_carried") is True
+    assert out[0].get("actual_carried") is None and out[3].get("actual_carried") is None
     pre = perf.continuous_chart_series(series, [], "2026-12-01", "2026-12-03")
     assert pre[0]["nav"] is None and pre[-1]["is_trading"] is True
     wide = perf.continuous_chart_series(series, actual, "2020-01-01", "2026-12-07")
@@ -391,7 +409,10 @@ def test_continuous_chart_series_uses_trade_calendar_for_holidays():
     last = out[-1]
     assert last["date"] == "2026-12-22"
     assert last["is_trading"] is True and last["data_ready"] is False
-    assert last["return_pct"] == 1.0 and last["nav"] == 1.01
+    # 交易日·行情未就绪不沿用前一交易日净值（短线不能延伸成今天的数据）
+    assert last["return_pct"] is None and last["nav"] is None
+    # 休市日（12-20 周日）才沿用 12-18 的净值
+    assert [p["return_pct"] for p in out if p["date"] == "2026-12-20"] == [1.0]
     # 日历覆盖范围内的节假日（12-22/23 休市）按日历判休市，12-24/25 仍算交易日
     cal2 = ["2026-12-17", "2026-12-18", "2026-12-21", "2026-12-24", "2026-12-25"]
     out2 = perf.continuous_chart_series(series, [], "2026-12-21", "2026-12-25",
@@ -600,7 +621,46 @@ def test_build_shadow_performance_today_pending_not_closed(monkeypatch, shadow, 
     today = by_day["2026-12-22"]
     assert today["is_trading"] is True
     assert today["day_type"] == "pending" and today["data_ready"] is False
-    assert today["return_pct"] == by_day["2026-12-21"]["return_pct"]
+    # 今日未出数据：不沿用 12-21 的净值（红线止于 12-21）
+    assert today["return_pct"] is None and today["nav"] is None and today["drawdown"] is None
+    assert by_day["2026-12-19"].get("carried") is True  # 休市日才沿用
+    # 指标也不把今日算进去
+    assert d["metrics"]["end"] == "2026-12-21"
+
+
+def test_build_shadow_performance_today_before_1800_has_no_today_point(monkeypatch, shadow, market):
+    """2026-12-30 09:19 场景：交易日 18:00 盘后任务尚未跑，组合收益不能沿用 12-29 冒充今天。"""
+    monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-30")
+    shadow.save_snapshot_sync(_snap("2026-12-25", [{"code": "511090", "weight": 1.0}]))
+    market.ohlcv.extend([
+        _row("2026-12-25", "511090", 10.0, 0.5),
+        _row("2026-12-28", "511090", 10.1, 1.0),
+        _row("2026-12-29", "511090", 10.2, 0.9901),
+    ])
+    _set_calendar(monkeypatch, ("2026-12-25", "2026-12-28", "2026-12-29", "2026-12-30"))
+    _set_actual(monkeypatch, [
+        {"trade_date": "2026-12-29", "shadow_tracking": {"total_value": 1008311.55}},
+    ])
+    d = asyncio.run(perf.build_shadow_performance("1m"))
+    by_day = {p["date"]: p for p in d["chart_series"]}
+    # 红线最后一个有值的交易日是 12-29，不延伸到 12-30
+    valued = [p["date"] for p in d["chart_series"] if p["return_pct"] is not None]
+    assert valued[-1] == "2026-12-29"
+    today = by_day["2026-12-30"]
+    assert today["day_type"] == "pending"
+    assert today["is_trading"] is True and today["data_ready"] is False
+    assert today["nav"] is None and today["return_pct"] is None
+    assert today["daily_return"] is None and today["drawdown"] is None
+    assert "carried" not in today and "actual_nav" not in today
+    # 只有休市日（12-26/12-27 周末）才沿用 12-25 的净值
+    for off in ("2026-12-26", "2026-12-27"):
+        assert by_day[off]["day_type"] == "closed"
+        assert by_day[off]["return_pct"] == by_day["2026-12-25"]["return_pct"]
+        assert by_day[off]["daily_return"] == 0.0
+        assert by_day[off].get("carried") is True
+    # 指标/序列不受 pending 日影响
+    assert [p["date"] for p in d["series"]] == ["2026-12-25", "2026-12-28", "2026-12-29"]
+    assert d["metrics"]["end"] == "2026-12-29" and d["metrics"]["trading_days"] == 3
 
 
 def test_build_performance_today_pending_not_closed(monkeypatch, market, orders):
@@ -618,3 +678,87 @@ def test_build_performance_today_pending_not_closed(monkeypatch, market, orders)
     assert today["date"] == "2026-12-22"
     assert today["is_trading"] is True and today["day_type"] == "pending"
     assert today["data_ready"] is False
+
+
+# ---- 2026-12-29 修复：漏线 / 基准日 / 节假日判定 ---------------------------------
+def test_build_shadow_performance_cash_only_snapshot_keeps_flat_curve(fixed_today, shadow, monkeypatch):
+    """空仓快照（权重全空）也要给出 0% 水平红线，不能整条红线消失。"""
+    shadow.save_snapshot_sync(_snap("2026-12-03", []))
+    _set_calendar(monkeypatch, ("2026-12-03", "2026-12-04", "2026-12-05"))
+    _set_actual(monkeypatch, [
+        {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
+    ])
+    d = asyncio.run(perf.build_shadow_performance("1m"))
+    assert d["available"] is True and d["error"] is None
+    assert [p["date"] for p in d["series"]] == ["2026-12-03", "2026-12-04", "2026-12-05"]
+    assert all(p["return_pct"] == 0.0 for p in d["series"])
+    assert d["metrics"]["total_return_pct"] == 0.0
+    assert d["metrics"]["max_drawdown_pct"] == 0.0
+    by_day = {p["date"]: p for p in d["chart_series"]}
+    assert all(by_day[x]["return_pct"] == 0.0 for x in ("2026-12-03", "2026-12-04", "2026-12-05"))
+    assert by_day["2026-12-04"]["actual_nav"] == 1.0
+    assert d["actual_base_date"] == "2026-12-04"
+    assert d["metrics"]["actual_base_date"] == "2026-12-04"
+
+
+def test_build_shadow_performance_no_quote_returns_empty_chart_not_orphan_orange(
+    fixed_today, shadow, monkeypatch
+):
+    """目标持仓完全没有日线行情：返回空 chart_series，前端显示空态而不是只剩一条橙线。"""
+    shadow.save_snapshot_sync(_snap("2026-12-03", [{"code": "999999", "weight": 1.0}]))
+    _set_actual(monkeypatch, [
+        {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
+    ])
+    d = asyncio.run(perf.build_shadow_performance("1m"))
+    assert d["available"] is False
+    assert d["series"] == [] and d["chart_series"] == []
+    assert "缺少日线行情" in d["error"]
+    # 实盘点仍原样返回，供指标/排查用，但不再拼成只有橙线的 chart_series
+    assert len(d["actual_points"]) == 1
+
+
+def test_continuous_chart_series_uses_cached_calendar_for_post_calendar_holiday():
+    """超出因子日历覆盖上限的工作日：交易日历缓存判休市（False）→ closed 并沿用实盘值。"""
+    from zstock.common.utils import common_utils as cu
+
+    series = [
+        {"date": "2026-12-17", "nav": 1.0, "return_pct": 0.0, "drawdown": 0.0},
+        {"date": "2026-12-18", "nav": 1.01, "return_pct": 1.0, "drawdown": 0.0},
+    ]
+    actual = [{"date": "2026-12-18", "nav": 1.0}]
+    calendar = ["2026-12-17", "2026-12-18", "2026-12-21"]
+    # 12-22 周二=交易日(pending)；12-23 周三=节假日(closed，沿用 12-18 实盘值)
+    fake_status = {"2026-12-22": True, "2026-12-23": False}
+    orig = cu.trading_day_status_cached
+    cu.trading_day_status_cached = lambda day: fake_status.get(str(day)[:10])
+    try:
+        out = perf.continuous_chart_series(series, actual, "2026-12-17", "2026-12-23",
+                                           trade_calendar=calendar)
+    finally:
+        cu.trading_day_status_cached = orig
+    by_day = {p["date"]: p for p in out}
+    assert by_day["2026-12-22"]["day_type"] == "pending"
+    assert by_day["2026-12-23"]["day_type"] == "closed"
+    assert by_day["2026-12-23"]["return_pct"] == 1.0
+    assert by_day["2026-12-23"]["actual_nav"] == 1.0
+    assert by_day["2026-12-23"].get("actual_carried") is True
+
+
+def test_build_performance_empty_curve_has_no_orphan_chart_series(fixed_today, market, orders, monkeypatch):
+    """有成交但完全没有收盘行情：同样不生成只有橙线的 chart_series。"""
+    _seed_orders(orders, [_buy("2026-12-03", "511090", 100, 10.0)])
+    _set_actual(monkeypatch, [
+        {"trade_date": "2026-12-04", "shadow_tracking": {"total_value": 1000000.0}},
+    ])
+    d = asyncio.run(perf.build_performance("1m"))
+    assert d["available"] is False and d["series"] == [] and d["chart_series"] == []
+    assert len(d["actual_points"]) == 1
+
+
+def test_build_shadow_performance_no_snapshot_in_window_is_error_not_flat_cash(fixed_today, shadow):
+    """区间内没有任何快照（快照太旧/夜跑长期中断）：明确报错，不能伪装成 0% 水平空仓线。"""
+    shadow.save_snapshot_sync(_snap("2026-09-01", [{"code": "511090", "weight": 1.0}]))
+    d = asyncio.run(perf.build_shadow_performance("1m"))
+    assert d["available"] is False
+    assert "没有影子账快照" in d["error"]
+    assert d["series"] == [] and d["chart_series"] == []

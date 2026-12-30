@@ -10,16 +10,8 @@ import pytest
 
 from zstock.common.config.strategy_config import build_runtime_config
 from zstock.strategy_management import market_book as mb
-from zstock.strategy_management.market_book import (
-    BOND,
-    BOND30,
-    GOLD,
-    INDEX_CODE,
-    INDUSTRY_ETFS,
-    POLICY,
-    MarketBook,
-    park_treasury,
-)
+from zstock.common.book_codes import BOND, BOND30, GOLD, INDEX_CODE, INDUSTRY_ETFS, POLICY
+from zstock.strategy_management.market_book import park_treasury
 from zstock.strategy_management.strategy_etf import industry_targets
 from zstock.strategy_management.script.backtester import Backtester
 from zstock.strategy_management.strategy_section.turnover_controller import TurnoverController
@@ -48,7 +40,7 @@ def test_industry_alignment_with_longer_index():
     assert abs(sum(w.values()) - 1.0) < 1e-6
 
 
-def test_entry_price_fill_open_and_hard_stop_on_low():
+def test_entry_price_filled_at_next_open():
     bt = Backtester(
         strategy_pipeline=make_offline_pipeline(),
         fee_rate=0.0015,
@@ -94,36 +86,6 @@ def test_entry_price_fill_open_and_hard_stop_on_low():
     assert rets["600000"] == pytest.approx(0.02)
     assert bases["600000"] == pytest.approx(10.0)
 
-    h_stop = pd.DataFrame(
-        [{"code": "600000", "weight": 0.5, "score": 1.0, "entry_price": 10.0}]
-    )
-    day_stop = {
-        "600000": pd.DataFrame(
-            [
-                {
-                    "trade_date": "2024-01-04",
-                    "open": 9.5,
-                    "high": 9.6,
-                    "low": 9.0,
-                    "close": 9.3,
-                }
-            ]
-        )
-    }
-    out, day_ret, _tov, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
-        h_stop,
-        {"600000": 9.3},
-        {"600000": -0.07},
-        {"600000": 10.0},
-        day_stop,
-        "2024-01-04",
-        -0.08,
-    )
-    assert out.empty
-    assert day_ret == pytest.approx(0.5 * (9.2 / 10.0 - 1.0))
-    slip = float(getattr(bt, "slippage_bps_per_side", 0.0) or 0.0) / 10000.0
-    assert cost == pytest.approx(0.5 * (bt.fee_rate + bt.stamp_tax) + 0.5 * slip)
-
 
 def test_trade_calendar_from_ohlcv_not_weekdays():
     bt = Backtester(
@@ -155,13 +117,6 @@ def test_stamp_tax_buy_sell_asymmetry():
     assert c_buy["cost_pct"] == pytest.approx(0.0015)
     assert c_sell["cost_pct"] == pytest.approx(0.0020)
 
-
-def test_market_book_snapshot_roundtrip():
-    book = MarketBook()
-    book._last_date = "2024-06-01"
-    other = MarketBook()
-    other.restore(book.snapshot())
-    assert other._last_date == "2024-06-01"
 
 
 def test_book_result_costs_and_deep_merge_and_init_override():

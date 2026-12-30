@@ -10,7 +10,7 @@ import pytest
 
 from test.zstock.strategy_management.test.conftest import make_offline_pipeline
 from zstock.strategy_management.strategy_section import schema as signal_schema
-from zstock.strategy_management.market_book import BookDecision, BOND
+from zstock.common.book_codes import BOND
 
 
 @pytest.mark.asyncio
@@ -204,17 +204,7 @@ async def test_execute_book_rebalance_band_skip(monkeypatch):
 
     cur = pd.DataFrame({"code": [BOND], "weight": [1.0]})
 
-    def _step(**kwargs):
-        return BookDecision(
-            state="neutral",
-            weights={BOND: 1.0},
-            grade="yellow",
-            detail={},
-        )
-
-    pipe.book.step = _step  # type: ignore[method-assign]
-    pipe.book.prepare_for_date = lambda td: None  # type: ignore[method-assign]
-
+    pipe.market_grade = AsyncMock(return_value="yellow")
     out = await pipe.execute_full_pipeline(
         trade_date="2024-01-02",
         precomputed_signals=signals,
@@ -229,29 +219,25 @@ async def test_execute_book_rebalance_band_skip(monkeypatch):
         respect_book_rebalance_band=True,
     )
     assert out["status"] == "success"
-    assert out.get("book_rebalance_skipped") is True or out["book_state"] == "neutral"
+    assert out["book_rebalance_skipped"] is True
+    assert out["book_state"] == "neutral"
 
 
 @pytest.mark.asyncio
-async def test_execute_attack_idle_empty_signals():
+async def test_execute_green_with_empty_signals():
     pipe = make_offline_pipeline()
     empty = signal_schema.empty_signals_df("2024-01-02", "green", 1.0)
     empty = empty.iloc[0:0]
     empty.attrs["market_grade"] = "green"
 
-    def _step(**kwargs):
-        return BookDecision(state="attack", weights=None, grade="green", detail={})
-
-    pipe.book.step = _step  # type: ignore[method-assign]
-    pipe.book.prepare_for_date = lambda td: None  # type: ignore[method-assign]
-
+    pipe.market_grade = AsyncMock(return_value="green")
     out = await pipe.execute_full_pipeline(
         trade_date="2024-01-02",
         precomputed_signals=empty,
         config={"book_regime": {"enabled": True}},
     )
     assert out["status"] == "success"
-    assert out["results"].get("attack_idle") is True or out["book_state"] == "attack"
+    assert out["book_state"] == "attack"
 
 
 @pytest.mark.asyncio

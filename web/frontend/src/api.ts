@@ -250,6 +250,10 @@ export type PerformanceChartPoint = {
   is_trading?: boolean
   day_type?: 'trading' | 'pending' | 'closed'
   data_ready?: boolean
+  // 休市日沿用前一交易日净值（后端标 carried=True）；pending 交易日不沿用、值为 null
+  carried?: boolean
+  // 休市日沿用前一交易日实盘资产记录（actual_nav 为补出来的点，不是真实对账记录）
+  actual_carried?: boolean
 }
 
 export type PerformanceMetrics = {
@@ -266,6 +270,8 @@ export type PerformanceMetrics = {
   actual_points?: number
   actual_total_return_pct?: number | null
   actual_latest_value?: number | null
+  /** 实盘资产归一化基准日（区间内首个 18:00 对账记录日；与红线基准日可能不同）。 */
+  actual_base_date?: string | null
 }
 
 export type PerformanceResult = {
@@ -279,6 +285,8 @@ export type PerformanceResult = {
   snapshot_count?: number
   source?: string
   actual_note?: string
+  /** 实盘资产归一化基准日（区间内首个 18:00 对账记录日）。 */
+  actual_base_date?: string | null
   series: PerformancePoint[]
   /** 与 series 同日期轴，但补上了非交易日实盘点；图上橙点以它为准。 */
   chart_series?: PerformanceChartPoint[]

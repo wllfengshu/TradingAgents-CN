@@ -325,16 +325,6 @@ def test_close_map_minute_book_weights_hist(monkeypatch):
     assert w["b"] == pytest.approx(0.1) and "c" not in w
     assert ib._weights({}, 0.0, {}) == {}
 
-    # _Hist
-    appended = []
-    monkeypatch.setattr(ib, "_append_book_bars", lambda rows, asset, day_ohlcv: (
-        rows.append({"close": list(day_ohlcv.values())[0]["close"].iloc[0]}),
-        appended.append(tuple(day_ohlcv)),
-    ))
-    hist = ib._Hist({"a": {"2026-01-05": 10.0}, "b": {}})
-    hist.add("2026-01-05")
-    hist.add("2026-01-06")
-    assert len(hist.index_rows) == 1 and appended == [("a",)]
 
 
 def test_backtest_target_for_and_stats(monkeypatch):
@@ -356,51 +346,26 @@ def test_backtest_target_for_and_stats(monkeypatch):
                 raise RuntimeError("exec fail")
             return self.summary or {}
 
-    monkeypatch.setattr(ib, "needs_book_trade", lambda cur, prop, **kw: False)
     monkeypatch.setattr(ib, "weight_map", lambda x: dict(x) if isinstance(x, dict) else x)
     monkeypatch.setattr(ib, "park_treasury", lambda x: x)
     monkeypatch.setattr(ib, "holdings_frame", lambda x: x)
 
     pos = {"600000": SharePos(100, 10.0, 100)}
-    dec_w = SimpleNamespace(weights={"600000.SH": 0.5, "x": 0.0}, state="attack")
-    # state 不同 → 走 proposed；权重过滤
-    async def _t1():
-        return await ib._target_for(
-            _Strategy(), dec_w, "2026-01-05", pos, 1000.0, {"600000": 11.0},
-            [{"close": 3000}], {"600000": [0.1]}, "defense", True, 0.03, 0.9)
-    target, state = asyncio.run(_t1())
-    assert target == {"600000": 0.5} and state == "attack"
 
-    # state 相同且 needs_book_trade False → 沿用当前
-    dec_w2 = SimpleNamespace(weights={"600000": 0.5}, state="attack")
-    async def _t2():
-        return await ib._target_for(
-            _Strategy(), dec_w2, "2026-01-05", pos, 1000.0, {"600000": 11.0},
-            [], {}, "attack", True, 0.03, 0.9)
-    target2, _ = asyncio.run(_t2())
-    assert target2 == ib._weights(pos, 1000.0, {"600000": 11.0})
-
-    # weights 为 None 且 materialize=False → 当前
-    dec_none = SimpleNamespace(weights=None, state="neutral")
-    async def _t3(strategy, materialize=True):
-        return await ib._target_for(
-            strategy, dec_none, "2026-01-05", pos, 1000.0, {"600000": 11.0},
-            [{"close": 3000}], {"600000": [0.1]}, None, materialize, 0.03, 0.9)
-    t3, _ = asyncio.run(_t3(_Strategy(), False))
-    assert t3 == ib._weights(pos, 1000.0, {"600000": 11.0})
-
-    # materialize=True：异常 → 当前
-    t4, _ = asyncio.run(_t3(_Strategy(fail=True)))
+    async def _t(strategy):
+        return await ib._target_for(strategy, "2026-01-05", pos, 1000.0, {"600000": 11.0}, [3000.0])
+    # 异常 → 当前
+    t4 = asyncio.run(_t(_Strategy(fail=True)))
     assert t4 == ib._weights(pos, 1000.0, {"600000": 11.0})
     # status 非 success
-    t5, _ = asyncio.run(_t3(_Strategy(summary={"status": "error"})))
+    t5 = asyncio.run(_t(_Strategy(summary={"status": "error"})))
     assert t5 == ib._weights(pos, 1000.0, {"600000": 11.0})
     # final_holdings None → weight_map(park_treasury(None))
-    t6, _ = asyncio.run(_t3(_Strategy(summary={"status": "success", "results": {}})))
+    t6 = asyncio.run(_t(_Strategy(summary={"status": "success", "results": {}})))
     assert t6 is None
     # final_holdings 非空
     frame = SimpleNamespace(empty=False)
-    t7, _ = asyncio.run(_t3(_Strategy(summary={"status": "success", "results": {"final_holdings": frame}})))
+    t7 = asyncio.run(_t(_Strategy(summary={"status": "success", "results": {"final_holdings": frame}})))
     assert t7 == frame
 
     # _stats
@@ -459,7 +424,6 @@ def test_backtest_load_context(monkeypatch):
 
     ctx = asyncio.run(ib.load_context("2026-01-01", "2026-01-31"))
     assert ctx.fee == 0.001 and ctx.stamp == 0.002 and ctx.initial == 500000
-    assert ctx.band == 0.02 and ctx.min_util == 0.8
     assert ctx.session_days == ["2026-01-05", "2026-01-06"]
     assert ctx.calendar == ["2026-01-02", "2026-01-05"]
     assert ctx.close_of[ib.INDEX_CODE] == {"2026-01-02": 3000.0, "2026-01-05": 3010.0}
@@ -481,9 +445,6 @@ def test_backtest_load_context(monkeypatch):
 
 
 def test_backtest_replay_and_run(monkeypatch, tmp_path):
-    monkeypatch.setattr(ib, "_append_book_bars", lambda rows, asset, day_ohlcv: rows.append(
-        {"close": list(day_ohlcv.values())[0]["close"].iloc[0]}))
-
     class _Minutes:
         def __init__(self):
             self.ensured = []
@@ -497,15 +458,17 @@ def test_backtest_replay_and_run(monkeypatch, tmp_path):
     class _Strategy:
         def __init__(self, fail=False):
             self.fail = fail
-            self.book = SimpleNamespace(reset=lambda: None)
 
-        async def note_market_day(self, day, **kw):
+        async def score_signals(self, day):
+            return {}
+
+        async def execute_full_pipeline(self, **kw):
             if self.fail:
-                raise RuntimeError("note fail")
-            return SimpleNamespace(weights={"600000": 0.5}, state="attack")
+                raise RuntimeError("exec fail")
+            return {"status": "success", "results": {"final_holdings": SimpleNamespace(empty=False, w={"600000": 0.5})}}
 
     ctx = ib.IntradayContext(
-        fee=0.001, stamp=0.001, initial=100000.0, band=0.03, min_util=0.9,
+        fee=0.001, stamp=0.001, initial=100000.0,
         minutes=_Minutes(), session_days=["2026-01-05"],
         close_of={"600000": {"2026-01-02": 10.0, "2026-01-05": 11.0}},
         calendar=["2026-01-02", "2026-01-05"],
@@ -521,26 +484,25 @@ def test_backtest_replay_and_run(monkeypatch, tmp_path):
                                                        {"side": "buy", "reason": "调仓"}])
 
     monkeypatch.setattr(ib, "simulate_day", _fake_sim)
-    monkeypatch.setattr(ib, "weight_map", lambda x: dict(x) if isinstance(x, dict) else x)
+    monkeypatch.setattr(ib, "weight_map", lambda x: dict(getattr(x, "w", x) or {}))
     monkeypatch.setattr(ib, "park_treasury", lambda x: x)
     monkeypatch.setattr(ib, "holdings_frame", lambda x: x)
-    monkeypatch.setattr(ib, "needs_book_trade", lambda *a, **k: False)
 
     out = asyncio.run(ib.replay(ctx, risk=True, verbose=True))
     assert out["dates"] == ["2026-01-05"]
     assert out["curve"] == [1600.0]
     assert out["reasons"] == {"止盈": 1}
-    assert sim_calls[0][1] == "2026-01-05"
+    assert sim_calls[0][:2] == ({"600000": 0.5}, "2026-01-05")
 
     # 策略失败 → 记录 error 后 continue
     ctx2 = ib.IntradayContext(
-        fee=0.001, stamp=0.001, initial=100000.0, band=0.03, min_util=0.9,
+        fee=0.001, stamp=0.001, initial=100000.0,
         minutes=_Minutes(), session_days=["2026-01-05"],
         close_of={"600000": {"2026-01-02": 10.0}}, calendar=["2026-01-02", "2026-01-05"],
         strategy=_Strategy(fail=True),
     )
     out2 = asyncio.run(ib.replay(ctx2, verbose=False))
-    assert out2["curve"] == []
+    assert sim_calls[-1][0] == {}  # 策略失败时沿用当前持仓
 
     # run：写 equity/trades/summary
     async def _load(start, end):

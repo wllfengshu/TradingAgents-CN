@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from psycopg.types.json import Jsonb
 
 from zstock.data_management.db.bulk import upsert_rows
-from zstock.data_management.db.connection import fetch_all, fetch_one, run_sync
+from zstock.data_management.db.connection import execute, fetch_all, fetch_one, run_sync
 from zstock.data_management.db.session import transaction
 from zstock.data_management.stores._common import convert_row, convert_rows
 
@@ -98,6 +98,8 @@ CAPITAL_FLOW_COLUMNS: Sequence[str] = (
     "main_net_pct",
     "xl_net_ratio",
     "xl_net_pct",
+    "main_buy_amount",
+    "main_sell_amount",
     "updated_at",
 )
 
@@ -605,6 +607,19 @@ def upsert_ohlcv_records_sync(records: Sequence[Dict[str, Any]], *, batch_size: 
     return len(rows)
 
 
+def scale_ohlcv_history_sync(code: str, before: str, ratio: float) -> int:
+    """新除权后把 before 之前的日线整体乘 ratio（价格和 adj_factor 同步缩放，原始价不变）。"""
+    if not ratio > 0:
+        raise ValueError(f"{code} 复权比例无效: {ratio}")
+    k = float(ratio)
+    return execute(
+        "UPDATE ohlcv SET open=open*%s, high=high*%s, low=low*%s, close=close*%s, "
+        "pre_close=pre_close*%s, adj_factor=adj_factor*%s "
+        "WHERE code=%s AND period='D' AND trade_date < %s::date AND adj_factor IS NOT NULL",
+        (k, k, k, k, k, k, code, before),
+    )
+
+
 def last_adj_factor_before_sync(
     codes: Sequence[str], before: str
 ) -> Dict[str, Dict[str, Any]]:
@@ -621,6 +636,10 @@ def last_adj_factor_before_sync(
         str(r["code"]): {"adj_factor": r["adj_factor"], "first_day": _day10(r["first_day"])}
         for r in rows
     }
+
+
+async def scale_ohlcv_history(code: str, before: str, ratio: float) -> int:
+    return await run_sync(scale_ohlcv_history_sync, code, before, ratio)
 
 
 async def last_adj_factor_before(codes: Sequence[str], before: str) -> Dict[str, Dict[str, Any]]:

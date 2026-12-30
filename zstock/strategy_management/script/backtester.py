@@ -13,9 +13,9 @@
 - 后续持仓日的收益用每日 close→close；
 - 成本：买入腿 fee_rate，卖出腿 fee_rate + stamp_tax（印花税）；
   债基/黄金按账务事实免佣（固定常量 FEE_FREE_CODES，不是策略配置参数）；
-- 硬止损按当日 low 触发，成交价取 open（跳空）或止损价；收盘封跌停或停牌卖不出；
+- 止损按收盘价判断，次日开盘卖出；只有日间逻辑，不模拟盘中风控；
 - 开盘封涨停买不进。当日买入的份额当天不能卖。加仓只吃开盘到收盘，不吃隔夜缺口；
-- 滑点：backtest.slippage_bps_per_side（单边 bps），与佣金/印花税叠加；
+- 滑点：backtest.slippage_buy_bps（股票/行业ETF 只在买入时收）、slippage_low_vol_bps（国债/黄金买卖各收），与佣金/印花税叠加；
   未设则为 0。仍未建模：整手、冲击成本（超出固定 bps 部分）。
 
 入口：
@@ -38,27 +38,23 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
 from zstock.common.utils.common_utils import (
-    is_equity_etf,
     is_limit_down,
     is_limit_up,
     normalize_code,
     normalize_date,
     raw_price,
 )
-from zstock.common.book_codes import BOOK_OHLCV_CODES, INDEX_CODE, is_t0
+from zstock.common.book_codes import BOOK_OHLCV_CODES, INDEX_CODE
 from zstock.strategy_management.market_book import (
     BOOK_LOOKBACK_CALENDAR_DAYS,
-    book_should_rebalance,
-    holdings_frame,
-    needs_book_trade,
     park_treasury,
-    weight_map,
 )
 
 import logging
@@ -69,7 +65,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from zstock.strategy_management.strategy_section.schema import extract_market_grade
 from zstock.strategy_management.pipeline import StrategyPipeline, _state_for_grade
 from zstock.strategy_management.sleeve_combine import is_stock, sleeve_of
 from zstock.common.config.strategy_config import (
@@ -121,14 +116,9 @@ class BacktestResult:
             f"  再平衡频率      : 每 {cfg.get('rebalance_freq', 1)} 个交易日",
             f"  股票单边佣金    : {cfg.get('fee_rate', 0.0):.4%}",
             f"  ETF单边佣金     : {cfg.get('etf_fee_rate', cfg.get('fee_rate', 0.0)):.4%}",
-            f"  单边滑点        : {cfg.get('slippage_bps_per_side', 0.0):.1f} bp",
-            # 2026-12-12 删除：原来这里还展示 min_holdings/max_holdings/
-            # weighting——核实过这三个值从未真正驱动过持仓数量或权重分配
-            # 方式（真正决定买几只的是 final_score.top_k，权重分配永远是
-            # rank_stock_weights 的 min(cap, 1/n)，没有"分配方式"这个开关），
-            # 展示它们只会让人误以为这是生效的参数。
+            f"  买入滑点        : {cfg.get('slippage_buy_bps', 0.0):.1f} bp（股票/行业ETF）",
+            f"  低波单边滑点    : {cfg.get('slippage_low_vol_bps', 0.0):.1f} bp",
             f"  单股权重上限    : {cfg.get('max_weight_per_stock', '?')}",
-            f"  Buffer 阈值     : {cfg.get('buffer_threshold', '?')}",
             "── 收益指标 ──",
             f"  累计收益        : {m.get('total_return', 0.0):>10.4%}",
             f"  年化收益        : {m.get('annualized_return', 0.0):>10.4%}",
@@ -349,17 +339,19 @@ class Backtester:
         self.fee_rate = fee_rate
         self.etf_fee_rate = etf_fee_rate
         self.stamp_tax = float(bt_cfg.get("stamp_tax", 0.0005))
-        self.slippage_bps_per_side = float(bt_cfg.get("slippage_bps_per_side", 0.0))
+        self.slippage_buy_bps = float(bt_cfg.get("slippage_buy_bps", 0.0))
+        self.slippage_low_vol_bps = float(bt_cfg.get("slippage_low_vol_bps", 0.0))
         self.initial_capital = initial_capital
         tc0 = self.strategy._turnover_controller
         tc0.fee_rate = fee_rate
         tc0.etf_fee_rate = etf_fee_rate
         tc0.stamp_tax = self.stamp_tax
-        tc0.slippage_bps_per_side = self.slippage_bps_per_side
-        tc0.slippage_rate = self.slippage_bps_per_side / 10000.0
+        tc0.slippage_buy_bps = self.slippage_buy_bps
+        tc0.slippage_low_vol_bps = self.slippage_low_vol_bps
         logger.info(
             f"✅ Backtester 初始化完成: fee={fee_rate} etf_fee={etf_fee_rate} "
-            f"stamp={self.stamp_tax} slippage_bps={self.slippage_bps_per_side} "
+            f"stamp={self.stamp_tax} slippage_buy_bps={self.slippage_buy_bps} "
+            f"slippage_low_vol_bps={self.slippage_low_vol_bps} "
             f"init_capital={initial_capital}"
         )
 
@@ -373,32 +365,6 @@ class Backtester:
             return int(params.get("backtest", {}).get("rebalance_freq", 5))
         except Exception:
             return 5
-
-    @staticmethod
-    def _resolve_rebalance_freq(
-        cfg: Optional[Dict[str, Any]],
-        *,
-        market_grade: str = "green",
-        default_freq: int = 5,
-    ) -> int:
-        """根据灯号决定下一次再平衡间隔（交易日）。"""
-        if not cfg or not cfg.get("enabled"):
-            return max(1, int(default_freq))
-
-        base = int(cfg.get("default_freq", default_freq))
-        by_grade = cfg.get("by_market_grade") or {}
-        g_freq = int(by_grade.get(market_grade, by_grade.get("green", base)))
-        freq = g_freq
-        lo = int(cfg.get("min_freq", 3))
-        hi = int(cfg.get("max_freq", 8))
-        return max(lo, min(hi, freq))
-
-    # 2026-12-12 删除：_compute_drawdown_scale / _compute_vol_scale 两个
-    # 静态方法。核实过它们从未被回测主循环（run()/run_real_data()）调用过，
-    # 只在单测里被直接调用验证——是一段孤立的、从未真正接入生产流程的遗留
-    # 脚手架（形状刚好对应已删除的 weak_regime_protection.drawdown_throttle
-    # 配置，但那个配置段本身也从未被任何真正的仓位决策代码读取）。随同
-    # weak_regime_protection 一起清理，不是"接入了但关闭"。
 
     @staticmethod
     def _configure_cli_logging() -> None:
@@ -741,15 +707,12 @@ class Backtester:
             raise ValueError(f"start_date={start_date} ~ end_date={end_date} 无可用交易日")
 
         tc = getattr(self.strategy, "_turnover_controller", None)
-        if tc is not None and hasattr(tc, "set_trading_calendar"):
-            tc.set_trading_calendar(trade_dates)
         if tc is not None:
             tc.fee_rate = self.fee_rate
             tc.etf_fee_rate = float(getattr(self, "etf_fee_rate", self.fee_rate))
             tc.stamp_tax = float(getattr(self, "stamp_tax", getattr(tc, "stamp_tax", 0.0005)))
-            slip_bps = float(getattr(self, "slippage_bps_per_side", getattr(tc, "slippage_bps_per_side", 0.0)))
-            tc.slippage_bps_per_side = slip_bps
-            tc.slippage_rate = slip_bps / 10000.0
+            for key in ("slippage_buy_bps", "slippage_low_vol_bps"):
+                setattr(tc, key, float(getattr(self, key, getattr(tc, key, 0.0))))
 
         # 显式 strategy_config 时同步进 pipeline，避免信号读 A、执行读 B
         if strategy_config:
@@ -769,21 +732,17 @@ class Backtester:
         # 的键也是从这里抄过去的，派生两份容易让人以为可以从
         # portfolio_optimization 单独覆盖，实际上不能。
         portfolio_cfg = (cfg_runtime.get('portfolio') or {})
-        tov_cfg = (cfg_runtime.get('turnover_control') or {})
-        _adaptive_banner = bool((cfg_runtime.get("adaptive_rebalance") or {}).get("enabled"))
         if verbose:
             logger.info("=" * 70)
             logger.info("🚀 回测启动")
             logger.info("=" * 70)
             logger.info(f"  区间        : {start_date} ~ {end_date}   ({len(trade_dates)} 个交易日)")
             logger.info(f"  初始资金    : {self.initial_capital:,.2f}")
-            logger.info(f"  再平衡频率  : 每 {rebalance_freq} 个交易日"
-                        + (" (自适应)" if _adaptive_banner else ""))
+            logger.info(f"  再平衡频率  : 每 {rebalance_freq} 个交易日")
             logger.info(f"  股票单边佣金: {self.fee_rate:.4%}")
             logger.info(f"  ETF单边佣金 : {self.etf_fee_rate:.4%}")
-            logger.info(f"  单边滑点    : {self.slippage_bps_per_side:.1f} bp")
+            logger.info(f"  买入滑点    : {self.slippage_buy_bps:.1f} bp；低波单边 {self.slippage_low_vol_bps:.1f} bp")
             logger.info(f"  单股权重上限: {portfolio_cfg.get('max_weight_per_stock', '?')}")
-            logger.info(f"  Buffer 阈值 : {tov_cfg.get('buffer_threshold', 0.15)}")
             logger.info(f"  板块限定    : {sectors or '全市场'}")
             logger.info(f"  最大股票数  : {max_stocks or '不限'}")
             logger.info("=" * 70)
@@ -799,70 +758,9 @@ class Backtester:
         trades: List[Dict[str, Any]] = []
         turnover_records: List[float] = []
         cost_records: List[float] = []
-        exit_cfg = cfg_runtime.get("exit_rules") or {}
-        # 2026-12-12：risk_management 段已删除——它的 hard_stop_loss_pct
-        # 只是 exit_rules 里同名键的重复拷贝，且 exit_rules 里那份
-        # build_runtime_config 永远会填上默认值，这个兜底从未真正生效过。
-        hard_stop_pct = float(exit_cfg.get("hard_stop_loss_pct", -0.08))
-        hard_stops_enabled = bool(exit_cfg.get("hard_stop_enabled", True))
-
-        adaptive_cfg = cfg_runtime.get("adaptive_rebalance") or {}
-        use_adaptive = bool(adaptive_cfg.get("enabled"))
-        target_freq = rebalance_freq
-        days_since_rebalance = rebalance_freq  # 首个交易日触发再平衡
-        refresh_satellites = True
-        last_industry: Optional[Dict[str, float]] = None
-        last_low_vol: Optional[Dict[str, float]] = None
-        last_market_grade = "green"
-        book_cfg = cfg_runtime.get("book_regime") or {}
-        book_on = bool(book_cfg.get("enabled", False))
-        book_band = float(book_cfg.get("rebalance_band", 0.03))
-        book_min_util = float(book_cfg.get("min_utilization", 0.90))
-        book_bond = str(book_cfg.get("bond_code") or "511260")
-        # 2026-12-10：行业ETF + 黄金 + 银行统一用 etf_hard_stop_pct（固定 -6%，
-        # 和股票的 -8% 分开）；国债/政金债不设止损。此前这里的 industry_stop_pct
-        # 在 book_on=True（生产默认）时被强制清 0，导致行业ETF 反而落回股票的
-        # -8%（_apply_hard_stops 的默认分支），不是"没有止损"；GOLD/BANK/债券
-        # 当时压根不在 industry_codes 里，同样落回股票的 -8%——都是确认过的
-        # bug，不是设计意图，这次一并修正。
-        from zstock.common.book_codes import BANK, BOND, BOND_FALLBACK, BOND30, GOLD, POLICY
-
-        etf_hard_stop_enabled = bool(book_cfg.get("etf_hard_stop_enabled", True))
-        etf_stop_pct = (
-            float(book_cfg.get("etf_hard_stop_pct", -0.06) or 0.0)
-            if etf_hard_stop_enabled
-            else 0.0
-        )
-        etf_codes = {
-            normalize_code(str(c))
-            for c in (book_cfg.get("industry_etfs") or [])
-        } | {normalize_code(GOLD), normalize_code(BANK)}
-        # 2026-12-26：黄金单独用 gold_hard_stop_pct，与 pipeline 的 _gold_hard_stop_pct
-        # 对齐（历史上回测把 GOLD 并入 etf_codes、共用 etf_hard_stop_pct）。默认两值都是
-        # -0.06，默认口径结果不变；只有把行业 ETF 阈值调得与黄金不同时才分道。
-        gold_stop_pct = (
-            float(book_cfg.get("gold_hard_stop_pct", etf_stop_pct) or 0.0)
-            if etf_hard_stop_enabled
-            else 0.0
-        )
-        gold_codes = {normalize_code(GOLD)}
-        bond_codes = {
-            normalize_code(c) for c in (BOND, BOND_FALLBACK, BOND30, POLICY)
-        }
-        index_rows: List[dict] = []
-        asset_hist: Dict[str, List[float]] = {}
-        prev_book_state: Optional[str] = None
-        # 2026-12-12 删除：stock_sleeve_lock（单日跌幅版）/
-        # stock_sleeve_drawdown_lock（多日回撤版）这两套"按股票 sleeve 自己
-        # 的盈亏历史锁仓"的机制，连同 self.strategy._sleeve_locked 状态。
-        # 两个配置键当前都不在 strategy_params.json 里，锁仓代码此前已经是
-        # 死代码；backtester.py 自己的注释记录过验证结果更差（2026全年：不锁
-        # 年化9.40%/回撤-10.91%，锁着年化4.34%/回撤-13.46%），且多日回撤版
-        # 有已知设计缺陷（锁仓后权重清零，用来判断解锁的 sleeve 净值因此永远
-        # 冻结，只能死等灯色变化才能解锁）。随账户净值回撤刹车 drawdown_brake
-        # 一起删除，是同一类"看账户/sleeve自己盈亏历史做判断"的逻辑。
-
-        self._warmup_book_history(index_rows, asset_hist, trade_dates[0])
+        bond_code = str((cfg_runtime.get("book_regime") or {}).get("bond_code") or "511260")
+        index_closes = self._index_closes_before(trade_dates[0])
+        prev_grade: Optional[str] = None
 
         # 2026-12-11 新增：这是回测的核心逐日循环（单次"策略回测"任务、
         # overnight_backtest.py 里每一年/半年/季度的全量回测都走这里），之前
@@ -880,9 +778,7 @@ class Backtester:
 
         for i, td in enumerate(trade_dates):
             _abort_checkpoint()
-            self.strategy._hard_stop_block = set()
             day_ohlcv = ohlcv_provider(td) or {}
-            nav_for_book = equity
 
             # === 第一步：用昨日持仓定价；新仓按开盘成交并写入 entry_price ===
             day_return = 0.0
@@ -891,13 +787,12 @@ class Backtester:
             day_turnover = 0.0
             name_rets: Dict[str, float] = {}
             equity_at_open = equity
-            # 三 sleeve 当日贡献，纯诊断字段（见 _apply_hard_stops 的 sleeve_returns），
+            # 三 sleeve 当日贡献，纯诊断字段，
             # 写进 trades_log 供回测后按 sleeve 归因，不参与任何仓位/交易决策。
             day_sleeve_returns: Dict[str, float] = {
                 "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
             }
-            # 2026-12-12 新增：同一套诊断，拆的是换手和成本（止损腿 +
-            # 调仓腿两段相加），不是收益——供分腿记账算每个 sleeve 自己的
+            # 2026-12-12 新增：同一套诊断，拆的是换手和成本，不是收益——供分腿记账算每个 sleeve 自己的
             # 成本占比，同样不参与任何仓位/交易决策。
             day_sleeve_turnover: Dict[str, float] = {
                 "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
@@ -906,7 +801,7 @@ class Backtester:
                 "stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0,
             }
             if last_holdings is not None and not last_holdings.empty:
-                last_holdings, name_rets, bases, last_prices, stocks_priced = (
+                last_holdings, name_rets, _bases, last_prices, stocks_priced = (
                     self._mark_to_market_and_fill_entries(
                         last_holdings, last_prices, day_ohlcv, td
                     )
@@ -914,221 +809,66 @@ class Backtester:
                 open_sell_returns = dict(
                     last_holdings.attrs.get("open_sell_returns") or {}
                 )
-                before_codes = {
-                    normalize_code(str(code)) for code in last_holdings["code"].tolist()
-                }
-                (
-                    last_holdings,
-                    day_return,
-                    stop_turnover,
-                    stop_cost,
-                    last_prices,
-                    day_sleeve_returns,
-                    day_stop_breakdown,
-                ) = self._apply_hard_stops(
-                    last_holdings,
-                    last_prices,
-                    name_rets,
-                    bases,
-                    day_ohlcv,
-                    td,
-                    hard_stop_pct,
-                    etf_stop_pct=etf_stop_pct,
-                    etf_codes=etf_codes,
-                    gold_stop_pct=gold_stop_pct,
-                    gold_codes=gold_codes,
-                    bond_codes=bond_codes,
-                    enabled=hard_stops_enabled,
-                )
+                for _, row in last_holdings.iterrows():
+                    code = normalize_code(str(row["code"]))
+                    contrib = float(row["weight"]) * float(name_rets.get(code, 0.0))
+                    day_return += contrib
+                    day_sleeve_returns[sleeve_of(code)] += contrib
                 # 开盘卖出的部分已经离开持仓，但隔夜涨跌仍属于当天收益
                 for code, contrib in open_sell_returns.items():
                     day_return += contrib
                     day_sleeve_returns[sleeve_of(code)] += contrib
-                after_codes = set()
-                if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
-                    after_codes = {
-                        normalize_code(str(code))
-                        for code in last_holdings["code"].tolist()
-                    }
-                self.strategy.note_hard_stop_sells(
-                    code for code in before_codes - after_codes if is_stock(code)
-                )
-                if stop_cost > 0:
-                    day_cost += stop_cost
-                    day_turnover += stop_turnover
-                # 2026-12-12 新增：分腿记账——止损换手/成本按 sleeve 累加到当天
-                # 的 sleeve_turnover/sleeve_cost（下面调仓阶段还会再累加一次
-                # estimate_trading_costs 的 sleeve_breakdown），两段相加才是
-                # 这一天每个 sleeve 真正承担的换手和成本。
-                for sl in ("stock", "industry_etf", "low_vol_or_bond_or_gold"):
-                    day_sleeve_turnover[sl] += day_stop_breakdown["turnover"][sl]
-                    day_sleeve_cost[sl] += day_stop_breakdown["cost"][sl]
 
             equity = equity * (1.0 + day_return)
             if day_cost > 0:
                 equity *= 1.0 - day_cost
 
-            prev_td = trade_dates[i - 1] if i > 0 else None
             if last_holdings is not None and not last_holdings.empty:
                 last_holdings = self._drift_weights(last_holdings, name_rets, day_return)
 
             # === 第二步：决定今天要不要再平衡 ===
-            if use_adaptive:
-                do_rebalance = days_since_rebalance >= target_freq
-            else:
-                do_rebalance = (i % rebalance_freq == 0)
+            # T 日收盘后出信号：灯色和波动档都用含 T 日收盘的历史，与夜跑一致。
+            _append_index_close(index_closes, day_ohlcv)
+            grade = await self.strategy.market_grade(td, index_closes=index_closes)
+            do_rebalance = i % rebalance_freq == 0 or grade != prev_grade
+            prev_grade = grade
             rebalance_status = '-'
             n_holdings_today = len(last_holdings) if last_holdings is not None else 0
-            decision = None
-            # 信号在 T 日收盘后生成：灯色和波动率刹车都用含 T 日收盘的历史，
-            # 与 live_target.write_shadow_snapshot（include_trade_date=True）一致。
-            _append_book_bars(index_rows, asset_hist, day_ohlcv)
-            if book_on:
-                index_closes = [float(row["close"]) for row in index_rows]
-                held_codes: List[str] = []
-                if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
-                    held_codes = [str(code) for code in last_holdings["code"].tolist()]
-                decision = await self.strategy.note_market_day(
-                    td,
-                    index_closes=index_closes,
-                    asset_closes=asset_hist,
-                    held=held_codes,
-                    nav=nav_for_book,
-                )
-                light_state = _state_for_grade(decision.grade)
-                state_changed = light_state != prev_book_state
-                prev_book_state = light_state
-                every = int(book_cfg.get("rebalance_every_days") or 0)
-                # 2026-12-14 修复：book_should_rebalance 在 every<=0 时恒返回
-                # True（"没有固定周期就每天调"），这里无条件调用它会把上面
-                # 按 adaptive_rebalance / rebalance_freq 算出来的 do_rebalance
-                # 整个覆盖掉——配置里 rebalance_every_days=0，于是 book_on 时
-                # 每天都全量调仓，adaptive 的 min_freq=10、网格里的换仓频率
-                # 维度全部失效，不同取值跑出完全相同的曲线。
-                # 正确语义：配了固定周期才用周期（灯变仍强制调）；没配就沿用
-                # 上面的自适应/固定频率结论。
-                if every > 0:
-                    do_rebalance = book_should_rebalance(i, every, state_changed)
-                else:
-                    do_rebalance = bool(state_changed or do_rebalance)
-                refresh_satellites = True
 
             if do_rebalance:
-                precomputed_signals = None
+                common = {
+                    "trade_date": td,
+                    "current_positions": last_holdings,
+                    "total_capital": equity,
+                    "config": cfg_runtime,
+                    "index_closes": list(index_closes),
+                    "respect_book_rebalance_band": True,
+                    **self._pipeline_market_kwargs(last_holdings),
+                }
                 if use_precomputed_factors and self.signal_pipeline:
-                    # ── 快速路径：从 PostgreSQL 读预计算信号 ──
-                    # 缺日（节假日/未预计算）跳过再平衡，继续持有，不中断整段回测
+                    # 缺日（未预计算）跳过再平衡，继续持有，不中断整段回测
                     try:
-                        precomputed_signals = await self.signal_pipeline.score_signals(td)
+                        signals = await self.signal_pipeline.score_signals(td)
                     except ValueError as e:
                         logger.error(f"⚠️ {td} 无预计算因子，跳过再平衡: {e}")
-                        summary = {
-                            "status": "skip_no_factors",
-                            "error": str(e),
-                        }
+                        summary = {"status": "skip_no_factors", "error": str(e)}
                     else:
-                        extra = self._pipeline_market_kwargs(td, prev_td, last_holdings)
-                        if book_on:
-                            extra = {
-                                **extra,
-                                "index_bars": list(index_rows),
-                                "index_closes": [
-                                    float(r["close"]) for r in index_rows
-                                ],
-                                "asset_closes": dict(asset_hist),
-                            }
-                        if book_on and decision is not None:
-                            extra = {**extra, "book_decision": decision}
-                        if book_on:
-                            extra["respect_book_rebalance_band"] = True
-                            if (
-                                not refresh_satellites
-                                and last_industry is not None
-                                and last_low_vol is not None
-                            ):
-                                extra["industry_weights"] = last_industry
-                                extra["low_vol_weights"] = last_low_vol
                         summary = await self.strategy.execute_full_pipeline(
-                            trade_date=td,
-                            current_positions=last_holdings,
-                            total_capital=equity,
-                            config=cfg_runtime,
-                            precomputed_signals=precomputed_signals,
-                            **extra,
+                            precomputed_signals=signals, **common
                         )
                 else:
-                    # ── 原有路径：实时计算 ──
-                    prebuilt = signal_provider(td) if signal_provider else None
                     try:
-                        extra = self._pipeline_market_kwargs(td, prev_td, last_holdings)
-                        if book_on:
-                            extra = {
-                                **extra,
-                                "index_bars": list(index_rows),
-                                "index_closes": [
-                                    float(r["close"]) for r in index_rows
-                                ],
-                                "asset_closes": dict(asset_hist),
-                            }
-                            if decision is not None:
-                                extra["book_decision"] = decision
-                            extra["respect_book_rebalance_band"] = True
-                            if (
-                                not refresh_satellites
-                                and last_industry is not None
-                                and last_low_vol is not None
-                            ):
-                                extra["industry_weights"] = last_industry
-                                extra["low_vol_weights"] = last_low_vol
                         summary = await self.strategy.execute_full_pipeline(
-                            trade_date=td,
-                            current_positions=last_holdings,
-                            total_capital=equity,
-                            config=cfg_runtime,
                             sectors=sectors,
                             max_stocks=max_stocks,
-                            prebuilt_data=prebuilt,
-                            **extra,
+                            prebuilt_data=signal_provider(td) if signal_provider else None,
+                            **common,
                         )
                     except Exception as e:
                         logger.error(f"{td} strategy pipeline 失败: {e}")
                         summary = {'status': 'failed', 'error': str(e)}
 
                 rebalance_status = summary.get('status', 'failed')
-                market_grade = summary.get('market_grade') or (
-                    extract_market_grade(precomputed_signals)
-                    if precomputed_signals is not None
-                    else "unknown"
-                )
-                last_market_grade = market_grade if market_grade != "unknown" else last_market_grade
-                if use_adaptive:
-                    target_freq = self._resolve_rebalance_freq(
-                        adaptive_cfg,
-                        market_grade=last_market_grade,
-                        default_freq=rebalance_freq,
-                    )
-                if refresh_satellites and rebalance_status == "success":
-                    cached = (summary.get("results") or {}) if isinstance(summary, dict) else {}
-                    if cached.get("industry_weights") is not None:
-                        last_industry = cached.get("industry_weights")
-                    if cached.get("low_vol_weights") is not None:
-                        last_low_vol = cached.get("low_vol_weights")
-                    days_since_rebalance = 0
-                elif book_on:
-                    days_since_rebalance += 1
-
-                # 2026-12-12 删除：这里原来有一个 `if rebalance_status ==
-                # "no_signals":` 分支（bad_streak 计数 + flat_after_bad_days
-                # 清仓），核实过"no_signals"这个状态值在整个代码库里从未被
-                # 真正赋值过——book_result()（market_book.py）无条件返回
-                # "status": "success"，不管股票候选是不是空的、是不是红灯，
-                # 这个分支在数学上永远不可能触发。而且就算触发，传入
-                # _handle_no_signal_exit 的 last_holdings 是合并后的完整
-                # 账本（股票+ETF+低波都在一起），会把本不该动的防御仓位也
-                # 一起清空，是真实的设计缺陷。两个问题加在一起，整套机制
-                # （bad_streak/flat_after_bad_days/no_signal_action/
-                # no_signal_reduce_scale，连同 exit_rules 里对应的三个 JSON
-                # 键）已删除，不是"降低优先级"，是删掉死代码。
                 if rebalance_status == 'success':
                     new_holdings = summary['results']['final_holdings'].copy() if 'final_holdings' in summary['results'] else pd.DataFrame()
                     # 卖出在 T+1 开盘成交，T 日买入的份额届时已可卖，不再锁仓
@@ -1141,8 +881,6 @@ class Backtester:
                     reb_cost = float(costs.get('cost_pct', 0.0))
                     day_turnover += reb_turnover
                     day_cost += reb_cost
-                    # 调仓腿的 sleeve 拆分，和上面止损腿的拆分（day_stop_breakdown）
-                    # 两段相加才是当天每个 sleeve 的完整换手/成本。
                     reb_breakdown = costs.get('sleeve_breakdown') or {}
                     for sl in ("stock", "industry_etf", "low_vol_or_bond_or_gold"):
                         part = reb_breakdown.get(sl) or {}
@@ -1166,8 +904,8 @@ class Backtester:
                         'risk_status': risk_info.get('status', '-'),
                         'risk_issues': '; '.join(risk_info.get('issues', [])) if risk_info.get('issues') else '',
                         'position_scale': summary.get('statistics', {}).get('position_scale', 1.0),
-                        'book_state': summary.get('book_state') or (decision.state if decision is not None else ''),
-                        'market_grade': summary.get('market_grade') or '',
+                        'book_state': _state_for_grade(grade),
+                        'market_grade': grade,
                         'stock_day_ret': day_sleeve_returns["stock"],
                         'etf_day_ret': day_sleeve_returns["industry_etf"],
                         'lowvol_day_ret': day_sleeve_returns["low_vol_or_bond_or_gold"],
@@ -1198,52 +936,48 @@ class Backtester:
                 elif verbose:
                     logger.info(f"  ⚠️ {td} 再平衡未产出信号 (status={rebalance_status})")
             else:
-                if use_adaptive:
-                    days_since_rebalance += 1
-                if book_on:
-                    top_code = None
-                    top_w = 0.0
-                    held_rows: List[Dict[str, Any]] = []
-                    if last_holdings is not None and not last_holdings.empty:
-                        held_rows = last_holdings.to_dict(orient="records")
-                        best = max(held_rows, key=lambda row: float(row.get("weight") or 0.0))
-                        top_code = best.get("code")
-                        top_w = float(best.get("weight") or 0.0)
-                    grade_txt = str(decision.grade) if decision is not None else last_market_grade
-                    trades.append({
-                        "trade_date": td,
-                        "turnover": day_turnover,
-                        "cost_pct": day_cost,
-                        "cost_amount": 0.0,
-                        "n_holdings": n_holdings_today,
-                        "top_holding": top_code,
-                        "top_weight": top_w,
-                        "risk_status": "hold",
-                        "risk_issues": "",
-                        "position_scale": 1.0,
-                        "book_state": decision.state if decision is not None else "",
-                        "market_grade": grade_txt,
-                        "stock_day_ret": day_sleeve_returns["stock"],
-                        "etf_day_ret": day_sleeve_returns["industry_etf"],
-                        "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],
-                        "stock_turnover": day_sleeve_turnover["stock"],
-                        "etf_turnover": day_sleeve_turnover["industry_etf"],
-                        "lowvol_turnover": day_sleeve_turnover["low_vol_or_bond_or_gold"],
-                        "stock_cost_pct": day_sleeve_cost["stock"],
-                        "etf_cost_pct": day_sleeve_cost["industry_etf"],
-                        "lowvol_cost_pct": day_sleeve_cost["low_vol_or_bond_or_gold"],
-                    })
-                    holdings_log.append({
-                        "trade_date": td,
-                        "n_holdings": n_holdings_today,
-                        "turnover": day_turnover,
-                        "cost_pct": day_cost,
-                        "holdings": held_rows,
-                    })
+                top_code = None
+                top_w = 0.0
+                held_rows: List[Dict[str, Any]] = []
+                if last_holdings is not None and not last_holdings.empty:
+                    held_rows = last_holdings.to_dict(orient="records")
+                    best = max(held_rows, key=lambda row: float(row.get("weight") or 0.0))
+                    top_code = best.get("code")
+                    top_w = float(best.get("weight") or 0.0)
+                trades.append({
+                    "trade_date": td,
+                    "turnover": day_turnover,
+                    "cost_pct": day_cost,
+                    "cost_amount": 0.0,
+                    "n_holdings": n_holdings_today,
+                    "top_holding": top_code,
+                    "top_weight": top_w,
+                    "risk_status": "hold",
+                    "risk_issues": "",
+                    "position_scale": 1.0,
+                    "book_state": _state_for_grade(grade),
+                    "market_grade": grade,
+                    "stock_day_ret": day_sleeve_returns["stock"],
+                    "etf_day_ret": day_sleeve_returns["industry_etf"],
+                    "lowvol_day_ret": day_sleeve_returns["low_vol_or_bond_or_gold"],
+                    "stock_turnover": day_sleeve_turnover["stock"],
+                    "etf_turnover": day_sleeve_turnover["industry_etf"],
+                    "lowvol_turnover": day_sleeve_turnover["low_vol_or_bond_or_gold"],
+                    "stock_cost_pct": day_sleeve_cost["stock"],
+                    "etf_cost_pct": day_sleeve_cost["industry_etf"],
+                    "lowvol_cost_pct": day_sleeve_cost["low_vol_or_bond_or_gold"],
+                })
+                holdings_log.append({
+                    "trade_date": td,
+                    "n_holdings": n_holdings_today,
+                    "turnover": day_turnover,
+                    "cost_pct": day_cost,
+                    "holdings": held_rows,
+                })
 
             # 空仓也 park：主动清仓后补国债，避免现金闲置
-            if book_on and last_holdings is not None:
-                parked = park_treasury(last_holdings, book_bond)
+            if last_holdings is not None:
+                parked = park_treasury(last_holdings, bond_code)
                 if abs(float(parked["weight"].sum()) - float(last_holdings["weight"].sum())) > 1e-8:
                     fill_costs = self.strategy._turnover_controller.estimate_trading_costs(
                         current_holdings=last_holdings,
@@ -1296,10 +1030,9 @@ class Backtester:
             'fee_rate': self.fee_rate,
             'etf_fee_rate': self.etf_fee_rate,
             'rebalance_freq': rebalance_freq,
-            'adaptive_rebalance': use_adaptive,
             'max_weight_per_stock': portfolio_cfg.get('max_weight_per_stock'),
-            'buffer_threshold': tov_cfg.get('buffer_threshold', 0.15),
-            'slippage_bps_per_side': self.slippage_bps_per_side,
+            'slippage_buy_bps': self.slippage_buy_bps,
+            'slippage_low_vol_bps': self.slippage_low_vol_bps,
             'sectors': sectors,
             'max_stocks': max_stocks,
             'start_date': start_date,
@@ -1322,129 +1055,6 @@ class Backtester:
 
     # ============================== 工具 ==============================
 
-    @staticmethod
-    def _buy_code_set(
-        signals_df: Optional[pd.DataFrame], max_holdings: int
-    ) -> set:
-        if signals_df is None or signals_df.empty or "code" not in signals_df.columns:
-            return set()
-        df = signals_df
-        if "signal_type" in df.columns:
-            buy = df[df["signal_type"] == "buy"]
-            if not buy.empty:
-                return set(buy["code"].astype(str))
-        if "rank" in df.columns:
-            df = df.sort_values("rank", ascending=True)
-        return set(df.head(max_holdings)["code"].astype(str))
-
-    @staticmethod
-    def _drop_out_of_candidates(
-        holdings: Optional[pd.DataFrame],
-        force_out: set,
-        *,
-        book_on: bool,
-    ) -> pd.DataFrame:
-        """截面回测才按股票候选名单剔除。三策略账户的目标仓不再改。"""
-        if (
-            book_on
-            or not force_out
-            or holdings is None
-            or holdings.empty
-            or "code" not in holdings.columns
-        ):
-            return holdings if holdings is not None else pd.DataFrame()
-        return holdings[~holdings["code"].isin(force_out)].copy()
-
-    @staticmethod
-    def _update_out_of_list_days(
-        state: Dict[str, int],
-        holdings: Optional[pd.DataFrame],
-        buy_codes: set,
-    ) -> Dict[str, int]:
-        if holdings is None or holdings.empty:
-            return {}
-        held = set(holdings["code"].astype(str))
-        new_state: Dict[str, int] = {}
-        for code in held:
-            if code in buy_codes:
-                new_state[code] = 0
-            else:
-                new_state[code] = int(state.get(code, 0)) + 1
-        return new_state
-
-    # 2026-12-12 删除：_handle_no_signal_exit（无信号日减仓/清仓处理）——
-    # 调用它的唯一分支 `if rebalance_status == "no_signals":` 已经在 run()
-    # 里删除（确认过"no_signals"这个状态值从未被真正产生过，是永远不可能
-    # 触发的死代码，详见 run() 里对应位置的注释）。_clip_weights 仍保留，
-    # 是通用的权重归一化工具，不是这套死代码专属的。
-
-    @staticmethod
-    def _clip_weights(df: pd.DataFrame) -> pd.DataFrame:
-        """权重和>1 时向下归一，保留现金。"""
-        if df is None or df.empty or "weight" not in df.columns:
-            return df
-        out = df.copy()
-        total = float(out["weight"].sum())
-        if total > 1.0 + 1e-9:
-            out["weight"] = out["weight"] / total
-        return out.reset_index(drop=True)
-
-    def _enforce_t1(
-        self,
-        current: Optional[pd.DataFrame],
-        target: pd.DataFrame,
-        trade_date: str,
-    ) -> pd.DataFrame:
-        """股票和股票 ETF 当天买入的份额当天不能卖。国债和黄金不受这条限制。"""
-        if current is None or current.empty:
-            return target
-        td = normalize_date(trade_date)
-        floors: Dict[str, float] = {}
-        meta: Dict[str, Dict[str, Any]] = {}
-        for _, row in current.iterrows():
-            code = normalize_code(str(row["code"]))
-            weight = float(row.get("weight") or 0.0)
-            meta[code] = row.to_dict()
-            if is_t0(code) or weight <= 1e-8:
-                continue
-            entry = str(row.get("entry_date") or "")[:10]
-            floor = weight if entry == td else 0.0
-            if floor > 1e-8:
-                floors[code] = floor
-        if not floors:
-            return target
-        desired: Dict[str, float] = {}
-        rows_by_code: Dict[str, Dict[str, Any]] = {}
-        if target is not None and not target.empty:
-            for _, row in target.iterrows():
-                code = normalize_code(str(row["code"]))
-                desired[code] = float(row.get("weight") or 0.0)
-                rows_by_code[code] = row.to_dict()
-        for code, floor in floors.items():
-            desired[code] = max(desired.get(code, 0.0), floor)
-            if code not in rows_by_code:
-                rows_by_code[code] = meta[code]
-        total = sum(desired.values())
-        if total > 1.0 + 1e-8:
-            flexible = {c: desired[c] - floors.get(c, 0.0) for c in desired}
-            flex_sum = sum(max(0.0, v) for v in flexible.values())
-            excess = total - 1.0
-            if flex_sum > 1e-8:
-                keep = max(0.0, flex_sum - excess) / flex_sum
-                for code in desired:
-                    desired[code] = floors.get(code, 0.0) + max(0.0, flexible[code]) * keep
-        out_rows = []
-        for code, weight in desired.items():
-            if weight <= 1e-8:
-                continue
-            row = dict(rows_by_code.get(code) or {"code": code, "score": 0.0})
-            row["code"] = code
-            row["weight"] = weight
-            out_rows.append(row)
-        if not out_rows:
-            return target
-        return pd.DataFrame(out_rows).reset_index(drop=True)
-
     def _drift_weights(
         self,
         holdings: pd.DataFrame,
@@ -1459,50 +1069,24 @@ class Backtester:
             return holdings
         out = holdings.copy()
         weights = []
-        locked_out = []
         for _, row in out.iterrows():
             code = normalize_code(str(row["code"]))
             old_w = float(row["weight"])
             factor = (1.0 + float(name_rets.get(code, 0.0))) / denom
             weights.append(old_w * factor)
-            locked = float(row.get("locked_weight") or 0.0)
-            locked_out.append(locked * factor)
         out["weight"] = weights
         out["basis_weight"] = out["weight"]
-        out["locked_weight"] = locked_out
         return out
 
-    def _warmup_book_history(
-        self,
-        index_rows: List[dict],
-        asset_hist: Dict[str, List[float]],
-        first_trade_date: str,
-    ) -> None:
-        """回测起点之前的指数和 ETF 收盘先喂给账户，均线防守才有 120 日历史。"""
-        full = getattr(self, "_ohlcv_full", None) or {}
-        if not full:
-            return
-        first = normalize_date(first_trade_date)
-        dates = set()
-        frames: Dict[str, pd.DataFrame] = {}
-        for code in BOOK_OHLCV_CODES:
-            df = full.get(code)
-            if df is None or getattr(df, "empty", True) or "trade_date" not in df.columns:
-                continue
-            frames[code] = df
-            for raw in df["trade_date"].tolist():
-                nd = normalize_date(str(raw))
-                if nd < first:
-                    dates.add(nd)
-        for td in sorted(dates):
-            day: Dict[str, pd.DataFrame] = {}
-            for code, df in frames.items():
-                mask = df["trade_date"].map(lambda x: normalize_date(str(x))) == td
-                hit = df.loc[mask]
-                if not hit.empty:
-                    day[code] = hit
-            if day:
-                _append_book_bars(index_rows, asset_hist, day)
+    def _index_closes_before(self, first_trade_date: str) -> List[float]:
+        """回测起点之前的沪深300 收盘，供 120 日均线和波动分位预热。"""
+        frame = (getattr(self, "_ohlcv_full", None) or {}).get(INDEX_CODE)
+        if frame is None or frame.empty or "trade_date" not in frame.columns:
+            return []
+        days = frame["trade_date"].map(lambda raw: normalize_date(str(raw)))
+        past = frame.assign(trade_date=days)[days < normalize_date(first_trade_date)]
+        past = past.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+        return [float(px) for px in past["close"] if px > 0]
 
     def _commit_holdings(
         self,
@@ -1536,7 +1120,7 @@ class Backtester:
                 if code in target_codes or held <= 1e-8:
                     continue
                 item = row.to_dict()
-                item.update(code=code, weight=0.0, basis_weight=held, locked_weight=0.0)
+                item.update(code=code, weight=0.0, basis_weight=held)
                 exits.append(item)
             if exits:
                 frame = pd.DataFrame(exits)
@@ -1581,7 +1165,6 @@ class Backtester:
         entry_prices = []
         weights_out: List[float] = []
         basis_out: List[float] = []
-        locked_out: List[float] = []
         entry_dates_out: List[Any] = []
         open_sell_returns: Dict[str, float] = {}
         sellable, buy_scale = self._plan_open_fills(df, prices, day_ohlcv, trade_date)
@@ -1590,7 +1173,6 @@ class Backtester:
             entry_prices.append(entry_p)
             weights_out.append(row_w)
             basis_out.append(basis_w)
-            locked_out.append(0.0)
             entry_dates_out.append(entry_d)
 
         for _, row in df.iterrows():
@@ -1660,7 +1242,6 @@ class Backtester:
                         entry_prices.append(ep_f)
                         weights_out.append(0.0)
                         basis_out.append(0.0)
-                        locked_out.append(0.0)
                         entry_dates_out.append(row.get("entry_date"))
                     continue
             prev_close = prices.get(code)
@@ -1692,7 +1273,6 @@ class Backtester:
                 entry_prices.append(ep_f)
                 weights_out.append(0.0)
                 basis_out.append(0.0)
-                locked_out.append(0.0)
                 entry_dates_out.append(row.get("entry_date"))
                 continue
             buy_blocked = add_w > 1e-8 and _open_is_limit_up(
@@ -1708,7 +1288,6 @@ class Backtester:
                     entry_prices.append(ep_f)
                     weights_out.append(0.0)
                     basis_out.append(0.0)
-                    locked_out.append(0.0)
                     entry_dates_out.append(row.get("entry_date"))
                     continue
             weight_today = held_basis + add_w
@@ -1718,14 +1297,12 @@ class Backtester:
                     entry_prices.append(ep_f)
                     weights_out.append(0.0)
                     basis_out.append(0.0)
-                    locked_out.append(0.0)
                     entry_dates_out.append(row.get("entry_date"))
                     continue
                 ep_f = open_today
                 bases[code] = open_today
                 name_rets[code] = close_today / open_today - 1.0
                 entry_dates_out.append(trade_date)
-                locked_out.append(weight_today)
             else:
                 denom = pre_close if pre_close and pre_close > 0 else float(prev_close)
                 bases[code] = denom
@@ -1738,7 +1315,6 @@ class Backtester:
                         held_basis * ret_held + add_w * ret_add
                     ) / weight_today
                 entry_dates_out.append(row.get("entry_date"))
-                locked_out.append(add_w if add_w > 1e-8 else 0.0)
             prices[code] = close_today
             weights_out.append(weight_today)
             basis_out.append(weight_today)
@@ -1747,7 +1323,6 @@ class Backtester:
         df["entry_price"] = entry_prices
         df["weight"] = weights_out
         df["basis_weight"] = basis_out
-        df["locked_weight"] = locked_out
         df["entry_date"] = entry_dates_out
         df = df[df["weight"].astype(float) > 1e-8].reset_index(drop=True)
         df.attrs["open_sell_returns"] = open_sell_returns
@@ -1807,214 +1382,6 @@ class Backtester:
             return sellable, 1.0
         return sellable, max(0.0, (adds - excess) / adds)
 
-    def _apply_hard_stops(
-        self,
-        holdings: pd.DataFrame,
-        last_prices: Dict[str, float],
-        name_rets: Dict[str, float],
-        bases: Dict[str, float],
-        day_ohlcv: Dict[str, pd.DataFrame],
-        trade_date: str,
-        hard_stop_pct: float,
-        *,
-        etf_stop_pct: Optional[float] = None,
-        etf_codes: Optional[set] = None,
-        gold_stop_pct: Optional[float] = None,
-        gold_codes: Optional[set] = None,
-        bond_codes: Optional[set] = None,
-        enabled: bool = True,
-    ) -> tuple:
-        """相对入场价止损（按当日 low 触发）。
-
-        返回 (新持仓, day_return, 止损换手, 止损成本占比, last_prices, sleeve_returns,
-        stop_breakdown)。
-        sleeve_returns 是 {"stock"/"industry_etf"/"low_vol_or_bond_or_gold": 当日贡献}，
-        纯诊断用（sleeve_combine.sleeve_of 分类，和止损触发后的实际成交价/止损价对齐，
-        不是简单的收盘价近似），不参与任何交易决策，只用于回测报告里的归因分析。
-        stop_breakdown 是 2026-12-12 新增的同类诊断字段：
-        {"turnover": {sleeve: ...}, "cost": {sleeve: ...}}，把 stop_turnover/
-        stop_cost 这两个总量按同一套 sleeve_of 分类再拆开，三类之和恒等于对应
-        的总量，供分腿记账区分"止损触发的换手/成本"属于哪个 sleeve。
-        跳空低开则按开盘价成交，否则按止损价。
-        股票按 exit_rules.hard_stop_loss_pct；行业ETF/黄金/银行按 etf_stop_pct
-        （2026-12-10 统一为 -6%，和股票的 -8% 分开）；国债/政金债（bond_codes）
-        不设止损——此前这三类代码都没有正确分流，默认落到股票的 -8%（已修正，
-        见 run 方法里 etf_stop_pct/etf_codes/bond_codes 的构造处注释）。
-        止损在 exit_rules.hard_stop_enabled 为假时不触发。
-        """
-        from zstock.strategy_management.sleeve_combine import sleeve_of
-
-        def _empty_breakdown() -> Dict[str, Dict[str, float]]:
-            return {
-                "turnover": {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0},
-                "cost": {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0},
-            }
-
-        def _held_day_return(frame: Optional[pd.DataFrame]) -> tuple:
-            sleeve = {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0}
-            if frame is None or frame.empty:
-                return 0.0, sleeve
-            total = 0.0
-            for _, r in frame.iterrows():
-                code = normalize_code(str(r["code"]))
-                contrib = float(r["weight"]) * float(name_rets.get(code, 0.0))
-                total += contrib
-                sleeve[sleeve_of(code)] += contrib
-            return total, sleeve
-
-        etf_set = etf_codes or set()
-        etf_stop = etf_stop_pct if etf_stop_pct is not None else 0.0
-        gold_set = gold_codes or set()
-        gold_stop = gold_stop_pct if gold_stop_pct is not None else etf_stop
-        bond_set = bond_codes or set()
-        # 股票止损和 ETF/黄金/银行止损各自独立开关：任一边有生效的止损就要往下走，
-        # 不能因为股票止损关了（hard_stop_pct is None）就连 ETF 止损也一起跳过。
-        if not enabled or holdings is None or holdings.empty or (
-            hard_stop_pct is None and not (etf_stop < 0)
-        ):
-            ret, sleeve = _held_day_return(holdings)
-            return holdings, ret, 0.0, 0.0, last_prices, sleeve, _empty_breakdown()
-        if "entry_price" not in holdings.columns:
-            ret, sleeve = _held_day_return(holdings)
-            return holdings, ret, 0.0, 0.0, last_prices, sleeve, _empty_breakdown()
-
-        stamp = float(getattr(self, "stamp_tax", 0.0005))
-
-        keep_rows = []
-        sold_w = 0.0
-        stop_cost = 0.0
-        day_return = 0.0
-        sleeve_returns = {"stock": 0.0, "industry_etf": 0.0, "low_vol_or_bond_or_gold": 0.0}
-        stop_breakdown = _empty_breakdown()
-        prices = dict(last_prices)
-        tc = getattr(self.strategy, "_turnover_controller", None)
-        for _, row in holdings.iterrows():
-            code = normalize_code(str(row["code"]))
-            weight = float(row["weight"])
-            ep = row.get("entry_price")
-            try:
-                ep_f = float(ep)
-            except (TypeError, ValueError):
-                ep_f = float("nan")
-            close_ret = float(name_rets.get(code, 0.0))
-            if code in bond_set:
-                stop = None
-            elif code in etf_set:
-                if code in gold_set:
-                    stop = gold_stop if gold_stop < 0 else None
-                else:
-                    stop = etf_stop if etf_stop < 0 else None
-            else:
-                stop = hard_stop_pct
-
-            triggered = False
-            stop_ret = close_ret
-            today_row = None
-            if ep_f == ep_f and ep_f > 0 and stop is not None:
-                stop_px = ep_f * (1.0 + float(stop))
-                today_df = _day_bar_frame(day_ohlcv, code)
-                today_row = (
-                    self._row_for_date(today_df, trade_date)
-                    if today_df is not None and not today_df.empty
-                    else None
-                )
-                if today_row is not None:
-                    try:
-                        low_today = float(
-                            today_row.get("low", today_row.get("close", np.nan))
-                        )
-                        open_today = float(
-                            today_row.get("open", today_row.get("close", np.nan))
-                        )
-                    except (TypeError, ValueError):
-                        low_today = open_today = float("nan")
-                    base = float(bases.get(code) or 0.0)
-                    if (
-                        low_today == low_today
-                        and low_today > 0
-                        and low_today <= stop_px + 1e-12
-                        and base > 0
-                    ):
-                        fill = (
-                            open_today
-                            if open_today == open_today
-                            and open_today > 0
-                            and open_today <= stop_px + 1e-12
-                            else stop_px
-                        )
-                        if fill > 0:
-                            stop_ret = fill / base - 1.0
-                            triggered = True
-
-            same_day = str(row.get("entry_date") or "") == str(trade_date)
-            sealed_down = False
-            if today_row is not None:
-                # 同上（见 _mark_to_market_and_fill_entries 的注释）：不信任
-                # OHLCV 文档里的 pre_close 字段，bases[code] 是刚用本回测自己
-                # 维护的 prev_close 算出来的可信"昨收"，直接用它判断跌停封死。
-                pre = _positive(bases.get(code))
-                close_px = _positive(today_row.get("close"))
-                if pre and close_px and is_limit_down(
-                    code,
-                    raw_price(pre, today_row.get("adj_factor")),
-                    raw_price(close_px, today_row.get("adj_factor")),
-                    trade_date,
-                ):
-                    sealed_down = True
-            if same_day or sealed_down:
-                triggered = False
-            free = bool(tc is not None and tc.is_fee_free(code))
-            # 2026-12-12：ETF 止损卖出用 self.etf_fee_rate，不再和股票共用
-            # self.fee_rate——和 TurnoverController.estimate_trading_costs
-            # 保持同一套费率来源。
-            etf_rate = float(getattr(self, "etf_fee_rate", self.fee_rate))
-            sell_rate = 0.0 if free else (
-                etf_rate if is_equity_etf(code) else self.fee_rate + stamp
-            )
-
-            if triggered:
-                sold_w += weight
-                day_return += weight * stop_ret
-                sl = sleeve_of(code)
-                sleeve_returns[sl] += weight * stop_ret
-                prices.pop(code, None)
-                slip_rate = float(
-                    getattr(tc, "slippage_rate", 0.0)
-                    if tc is not None
-                    else getattr(self, "slippage_bps_per_side", 0.0) / 10000.0
-                )
-                code_stop_cost = weight * sell_rate + weight * slip_rate
-                stop_cost += code_stop_cost
-                # 止损卖出是单边（只卖不买），换手口径（0.5*Σ|Δw|）里这一笔只
-                # 贡献卖出腿，和 estimate_trading_costs 的 0.5 系数保持一致。
-                stop_breakdown["turnover"][sl] += 0.5 * weight
-                stop_breakdown["cost"][sl] += code_stop_cost
-                logger.info(
-                    f"🛑 {trade_date} 硬止损 {code}: stop={stop:.2%} "
-                    f"day_ret={stop_ret:.2%} (替代收盘 {close_ret:.2%})"
-                )
-                continue
-            day_return += weight * close_ret
-            sleeve_returns[sleeve_of(code)] += weight * close_ret
-            keep_rows.append(row)
-
-        if sold_w <= 0:
-            return holdings, day_return, 0.0, 0.0, last_prices, sleeve_returns, _empty_breakdown()
-
-        stop_turnover = 0.5 * sold_w
-        if not keep_rows:
-            return (
-                pd.DataFrame(columns=list(holdings.columns)),
-                day_return,
-                stop_turnover,
-                stop_cost,
-                prices,
-                sleeve_returns,
-                stop_breakdown,
-            )
-        out = pd.DataFrame(keep_rows).reset_index(drop=True)
-        return out, day_return, stop_turnover, stop_cost, prices, sleeve_returns, stop_breakdown
-
     def _min_stock_price(self) -> float:
         cfg = getattr(self.strategy, "config", None) or {}
         try:
@@ -2023,27 +1390,14 @@ class Backtester:
             return 5.0
 
     def _pipeline_market_kwargs(
-        self,
-        trade_date: str,
-        prev_trade_date: Optional[str],
-        last_holdings: Optional[pd.DataFrame],
+        self, last_holdings: Optional[pd.DataFrame]
     ) -> Dict[str, Any]:
-        """把日线 / 昨日 f35 交给现场管道，避免 require_both 时趋势退出空转。"""
+        """把日线交给管道，供收盘止损和移动止盈使用；管道会截到当天，不会用到之后的收盘。"""
+        full = getattr(self, "_ohlcv_full", None) or {}
         held: set = set()
         if last_holdings is not None and not last_holdings.empty and "code" in last_holdings.columns:
-            held = set(last_holdings["code"].astype(str))
-        full = getattr(self, "_ohlcv_full", None) or {}
-        # 整段日线交给同一套均线判断。函数会切到当天，不会用到之后的收盘。
-        ohlcv_by = dict(full) if full else {c: full[c] for c in held if c in full}
-        prev_f35: Dict[str, float] = {}
-        fp = self.signal_pipeline
-        field_fn = getattr(fp, "dragon_field_by_code", None) if fp else None
-        if field_fn is not None and prev_trade_date and held:
-            prev_f35 = field_fn(prev_trade_date, "f35_bollinger_trend", held)
-        return {
-            "ohlcv_by_code": ohlcv_by,
-            "prev_f35_by_code": prev_f35,
-        }
+            held = {normalize_code(str(code)) for code in last_holdings["code"]}
+        return {"ohlcv_by_code": {code: full[code] for code in held if code in full}}
 
     @staticmethod
     def _attach_entry_meta(
@@ -2099,7 +1453,6 @@ class Backtester:
         df["entry_date"] = entry_dates
         df["entry_price"] = entry_prices
         df["basis_weight"] = basis_weights
-        df["locked_weight"] = 0.0
         return df
 
     def _resolve_trade_dates(self, start_date: str, end_date: str) -> List[str]:
@@ -2246,22 +1599,6 @@ def _open_is_limit_up(code: str, pre_close: Optional[float], open_px: float, tra
     return is_limit_up(code, pre, opened, trade_date)
 
 
-def _unsellable_codes(holdings: Optional[pd.DataFrame], trade_date: str) -> set:
-    """当日才成交、或当日买入份额占满仓位的代码，当天不能卖。"""
-    blocked: set = set()
-    if holdings is None or getattr(holdings, "empty", True):
-        return blocked
-    for _, row in holdings.iterrows():
-        code = normalize_code(str(row["code"]))
-        if str(row.get("entry_date") or "") == str(trade_date):
-            blocked.add(code)
-            continue
-        locked = _positive(row.get("locked_weight")) or 0.0
-        weight = float(row.get("weight") or 0.0)
-        if locked > 0 and locked >= weight - 1e-8:
-            blocked.add(code)
-    return blocked
-
 
 def _day_bar_frame(
     day_ohlcv: Dict[str, pd.DataFrame],
@@ -2278,44 +1615,17 @@ def _day_bar_frame(
     return None
 
 
-def _append_book_bars(
-    index_rows: List[dict],
-    asset_hist: Dict[str, List[float]],
-    day_ohlcv: Dict[str, pd.DataFrame],
+
+def _append_index_close(
+    index_closes: List[float], day_ohlcv: Dict[str, pd.DataFrame]
 ) -> None:
-    """把当日收盘记入账户状态所用的历史。判定用的是调用前已经积累的部分。"""
-    for code, frame in (day_ohlcv or {}).items():
-        if frame is None or getattr(frame, "empty", True):
-            continue
-        row = frame.iloc[-1]
-        try:
-            close = float(row.get("close", float("nan")))
-        except (TypeError, ValueError):
-            continue
-        if not close > 0:
-            continue
-        code_s = normalize_code(str(code))
-        if code_s not in BOOK_OHLCV_CODES:
-            continue
-        asset_hist.setdefault(code_s, []).append(close)
-        if code_s != INDEX_CODE:
-            continue
-        def _num(key: str, default: float) -> float:
-            try:
-                value = float(row.get(key, default))
-            except (TypeError, ValueError):
-                return default
-            if value != value:
-                return default
-            return value
-        bar_date = row.get("trade_date", "")
-        index_rows.append({
-            "trade_date": normalize_date(str(bar_date)) if bar_date else "",
-            "close": close,
-            "high": _num("high", close),
-            "low": _num("low", close),
-            "volume": _num("volume", 0.0),
-        })
+    """把当日沪深300 收盘追加到灯色和波动用的历史里。"""
+    frame = _day_bar_frame(day_ohlcv, INDEX_CODE)
+    if frame is None or frame.empty:
+        return
+    close = _positive(frame.iloc[-1].get("close"))
+    if close is not None:
+        index_closes.append(close)
 
 
 def _slim_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -2343,6 +1653,22 @@ def _slim_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame:
         else:
             out[c] = pd.to_numeric(out[c], errors="coerce").astype("float32")
     return out.reset_index(drop=True)
+
+
+class _DayBars(Mapping):
+    """某一天的全市场行情，用到哪只才把哪只包成 1 行 DataFrame。"""
+
+    def __init__(self, rows: Dict[str, Dict[str, Any]], trade_date: str):
+        self._rows, self._td = rows, trade_date
+
+    def __getitem__(self, code: str) -> pd.DataFrame:
+        return pd.DataFrame([{**self._rows[code], "trade_date": self._td}])
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __len__(self) -> int:
+        return len(self._rows)
 
 
 def make_ohlcv_provider_from_dict(
@@ -2396,24 +1722,10 @@ def make_ohlcv_provider_from_dict(
             by_date.setdefault(str(td), {})[code_s] = rec
 
     def _provider(td: str) -> Dict[str, pd.DataFrame]:
-        day = by_date.get(str(td)) or {}
-        out: Dict[str, pd.DataFrame] = {}
-        for code, rec in day.items():
-            row = dict(rec)
-            row["trade_date"] = str(td)
-            out[code] = pd.DataFrame([row])
-        return out
+        return _DayBars(by_date.get(str(td)) or {}, str(td))
 
     return _provider
 
-
-def make_signal_provider_from_pipeline_data(
-    data_by_date: Dict[str, Dict[str, Any]],
-) -> Callable[[str], Optional[Dict[str, Any]]]:
-    """每个交易日返回一个预构造好的现场漏斗入参字典。"""
-    def _provider(td: str) -> Optional[Dict[str, Any]]:
-        return data_by_date.get(td)
-    return _provider
 
 
 if __name__ == "__main__":

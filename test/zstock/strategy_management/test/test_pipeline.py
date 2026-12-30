@@ -20,9 +20,6 @@ def test_default_config_matches_ssot(strategy_params):
     assert cfg["portfolio"]["max_weight_per_stock"] == float(
         strategy_params["portfolio"]["max_weight_per_stock"]
     )
-    assert cfg["turnover_control"]["buffer_threshold"] == float(
-        strategy_params["turnover_control"]["buffer_threshold"]
-    )
     assert cfg["exit_rules"]["hard_stop_loss_pct"] == float(
         strategy_params["exit_rules"]["hard_stop_loss_pct"]
     )
@@ -35,7 +32,6 @@ def test_default_config_matches_ssot(strategy_params):
     # 2026-12-12 删除：no_signal_action 这个键已经从 strategy_params.json
     # 移除（驱动它的 backtester.py 死代码已删除，见 run() 里的注释）。
     for key in (
-        "adaptive_rebalance",
         "market_selection",
         "final_score",
         "portfolio",

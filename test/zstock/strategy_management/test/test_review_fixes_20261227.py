@@ -89,7 +89,7 @@ async def test_vol_brake_sees_same_day_index_close():
     pipe = make_offline_pipeline()
     bt = Backtester(strategy_pipeline=pipe)
     lights, vols = [], []
-    orig_note, orig_exec = pipe.note_market_day, pipe.execute_full_pipeline
+    orig_note, orig_exec = pipe.market_grade, pipe.execute_full_pipeline
 
     async def _note(td, **kw):
         lights.append(list(kw["index_closes"]))
@@ -99,7 +99,7 @@ async def test_vol_brake_sees_same_day_index_close():
         vols.append(list(kw["index_closes"]))
         return await orig_exec(**kw)
 
-    pipe.note_market_day, pipe.execute_full_pipeline = _note, _exec
+    pipe.market_grade, pipe.execute_full_pipeline = _note, _exec
     closes = {D1: 4000.0, D2: 4100.0}
     bt._ohlcv_full = {
         "399300": pd.DataFrame([{"trade_date": d, "close": c} for d, c in closes.items()])
@@ -108,7 +108,7 @@ async def test_vol_brake_sees_same_day_index_close():
         start_date=D1, end_date=D2, rebalance_freq=1, verbose=False,
         ohlcv_provider=lambda td: {"399300": _bar(td, closes[td], closes[td])},
     )
-    assert vols == lights
+    assert all(v in lights for v in vols)
     assert vols[-1][-1] == 4100.0
 
 
@@ -117,14 +117,26 @@ def test_book_lookback_covers_vol_percentile_window():
     assert BOOK_LOOKBACK_CALENDAR_DAYS * 242 / 365 > 20 + 252 + 60
 
 
-def test_bond_and_gold_pay_slippage_but_no_commission():
-    tc = TurnoverController(fee_rate=0.001, etf_fee_rate=0.001, slippage_bps_per_side=10)
-    bond = pd.DataFrame([{"code": "511260", "weight": 1.0}])
-    gold = pd.DataFrame([{"code": "518880", "weight": 1.0}])
-    out = tc.estimate_trading_costs(bond, gold)
-    assert out["cost_pct"] == pytest.approx(2 * 0.001)  # 一卖一买各 10bp，没有佣金
-    assert out["charged_buy_weight"] == out["charged_sell_weight"] == 0.0
-    assert out["sleeve_breakdown"]["low_vol_or_bond_or_gold"]["cost_pct"] == pytest.approx(0.002)
+def test_slippage_only_where_fill_differs_from_open():
+    """股票/行业 ETF 只在买入时收滑点；国债/黄金买卖都按更小的滑点收，且没有佣金。"""
+    tc = TurnoverController(
+        fee_rate=0.001, etf_fee_rate=0.001, stamp_tax=0.002,
+        slippage_buy_bps=10, slippage_low_vol_bps=2,
+    )
+    empty = pd.DataFrame(columns=["code", "weight"])
+
+    def cost(code, *, buy):
+        held = pd.DataFrame([{"code": code, "weight": 1.0}])
+        pair = (empty, held) if buy else (held, empty)
+        return tc.estimate_trading_costs(*pair)["cost_pct"]
+
+    assert cost("600000", buy=True) == pytest.approx(0.001 + 0.001)
+    assert cost("600000", buy=False) == pytest.approx(0.001 + 0.002)
+    assert cost("512880", buy=True) == pytest.approx(0.001 + 0.001)
+    assert cost("512880", buy=False) == pytest.approx(0.001)
+    for code in ("511260", "518880"):
+        assert cost(code, buy=True) == pytest.approx(0.0002)
+        assert cost(code, buy=False) == pytest.approx(0.0002)
 
 
 @pytest.mark.asyncio

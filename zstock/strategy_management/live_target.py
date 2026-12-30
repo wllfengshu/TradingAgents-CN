@@ -1,6 +1,6 @@
 """实盘当日目标仓。
 
-回测在同一个进程里连着跑，买入确认天数和黄金冷却留在内存里。
+回测在同一个进程里连着跑，买入确认天数、入场价和风险仓系数留在内存里。
 实盘每天新建进程，所以从 runtime_state.json 读昨天的状态，算完再写回。
 """
 
@@ -70,13 +70,17 @@ async def write_shadow_snapshot(
     trade_date: str,
     *,
     snapshot_trade_date: Optional[str] = None,
+    broker_account: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """按行情截止日 signal 日算目标仓，写库 trade_date 用 snapshot_trade_date。
+
+    broker_account 是券商真实持仓（XtQuantExecutor.account_snapshot）。给了就以它为
+    当前持仓：没成交的单、盘中卖掉的票都能看到。没给才沿用上一份影子持仓。
 
     夜跑在 T 日收盘后运行：signal=T 日行情，snapshot=T 的下一工作日，供次日盘前读。
     """
     from zstock.common.utils.common_utils import normalize_code, normalize_date
-    from zstock.strategy_management.market_book import load_book_market_inputs
+    from zstock.strategy_management.market_book import load_index_closes
 
     from zstock.data_management import shadow_store
 
@@ -85,17 +89,26 @@ async def write_shadow_snapshot(
     if shadow_store.load_snapshot(label_day):
         logger.info("影子账快照 %s 已存在，本次强制重算并覆盖", label_day)
 
-    current_positions = _load_previous_shadow_positions(label_day)
+    if broker_account is not None:
+        # 只传代码和权重：买入价由策略按前复权价查，券商成本价除权后不可比
+        current_positions = pd.DataFrame(
+            [
+                {"code": h["code"], "weight": float(h["weight"])}
+                for h in broker_account.get("holdings") or []
+            ],
+            columns=["code", "weight"],
+        )
+    else:
+        current_positions = _load_previous_shadow_positions(label_day)
     # 夜跑在 signal_day 收盘后运行：必须包含 signal_day 当日收盘，否则灯色/
     # 波动/目标仓会整体晚一天（detector 是按含当日收盘重放的）。
-    book = await load_book_market_inputs(signal_day, include_trade_date=True)
+    index_closes = await load_index_closes(signal_day, include_trade_date=True)
     summary = await run_daily_target(
         signal_day,
         current_positions=current_positions,
         total_capital=SHADOW_REFERENCE_CAPITAL,
-        index_bars=book.index_bars,
-        index_closes=book.index_closes,
-        asset_closes=book.asset_closes,
+        index_closes=index_closes,
+        respect_book_rebalance_band=True,  # 与回测同一口径
     )
     frame = (summary.get("results") or {}).get("final_holdings")
     holdings = []
@@ -116,6 +129,7 @@ async def write_shadow_snapshot(
         "book_state": summary.get("book_state"),
         "volatility_regime": str(summary.get("volatility_regime") or VOL_REGIME_NORMAL),
         "holdings": holdings,
+        "positions_source": "shadow" if broker_account is None else "broker",
     }
     if not shadow_store.save_snapshot(payload):
         raise RuntimeError(f"影子账快照 {label_day} 写库失败")

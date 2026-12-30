@@ -23,6 +23,8 @@ from zstock.common.utils.common_utils import (
     ensure_ohlcv_sorted,
     flow_docs_asof,
     is_limit_down,
+    limit_price_vec,
+    limit_ratio_needs_dates,
     ohlcv_asof,
     WAN_TO_YUAN,
 )
@@ -30,6 +32,32 @@ from zstock.common.utils.common_utils import (
 from zstock.common.entity.factor_spec import FactorRegistry, FactorSpec, factor
 
 logger = logging.getLogger(__name__)
+
+
+def _ewm_adjust_false(x: np.ndarray, alpha: float) -> np.ndarray:
+    """与 pandas ``Series.ewm(span=..., adjust=False).mean()`` 等价的向量化实现。
+
+    y[0] = x[0]; y[t] = (1-alpha) * y[t-1] + alpha * x[t]
+    """
+    x = np.asarray(x, dtype=float)
+    out = np.empty_like(x)
+    if x.size == 0:
+        return out
+    out[0] = x[0]
+    if x.size == 1:
+        return out
+    # 递推 y[t] = a*x[t] + b*y[t-1]，用 scipy C 实现（无 scipy 时退化为 Python 循环）
+    b = 1.0 - alpha
+    try:
+        from scipy.signal import lfilter
+
+        out, _ = lfilter([alpha], [1.0, -b], x, zi=[b * x[0]])
+        return out
+    except Exception:
+        for i in range(1, x.size):
+            out[i] = b * out[i - 1] + alpha * x[i]
+        return out
+
 
 # 预计算多窗口（网格搜索用）
 _SUSTAINED_WINDOWS = (3, 5, 10)
@@ -50,7 +78,7 @@ _LHB_NET_BUY_BONUS = 15.0  # 净买额占比够高的加分（替代原机构+�
 _LHB_BASE_BONUS = 5.0   # 上榜基础加分（不变）
 
 # 各因子字段名（apply_cooperative_force_raw 输出）：
-#   fcoop1 主力净流入占比 / fcoop2 主散比 / fcoop3 持续性 / fcoop4 换手质量 /
+#   fcoop1 主力净流入占比 / fcoop2 主散比(四档净额绝对值和为分母) / fcoop3 持续性 / fcoop4 换手质量 /
 #   fcoop5 主力流入加速度 / fcoop6 主力进攻强度 / fcoop7 超大单净占比 / fcoop8 主力净流入5日趋势
 #   及 A级因子 f_power_divergence / f_main_force_persistence / f_mean_reversion_signal
 
@@ -101,7 +129,9 @@ class ForceFactors:
             from_inject = metrics["from_inject"]
 
             fcoop1 = ForceFactors.fcoop1_main_net_ratio(main_flow, total_volume)
-            fcoop2 = ForceFactors.fcoop2_main_retail_ratio(main_flow, retail_flow)
+            fcoop2 = ForceFactors.fcoop2_main_retail_ratio(
+                main_flow, retail_flow, tier_flows=metrics.get("tier_flows")
+            )
 
             fcoop4 = ForceFactors.fcoop4_turnover_quality(metrics["turnover_rate"])
 
@@ -204,22 +234,67 @@ class ForceFactors:
             field="fcoop2_main_retail_ratio",
             name_en="main_retail_ratio",
             name_cn="主力/散户比",
-            definition="main / (main + |retail|)",
-            inputs=("main_flow", "retail_flow"),
+            definition="main / (|xl| + |l| + |m| + |s|)（四档净额绝对值之和）",
+            inputs=("main_flow", "tier_flows"),
             outputs=("float",),
             layer="force",
             default_polarity="positive",
             regimes=("momentum",),
         )
     )
-    def fcoop2_main_retail_ratio(main_flow: float, retail_flow: float) -> float:
-        """主散比：main / (|main| + |retail|)。主力净流出时为负。"""
+    def fcoop2_main_retail_ratio(
+        main_flow: float,
+        retail_flow: float,
+        tier_flows: Optional[Dict[str, float]] = None,
+    ) -> float:
+        """主散比（主力资金净强度）：main / (|xl| + |l| + |m| + |s|)。
+
+        2026-12-29 修复：原口径 ``main / (|main| + |retail|)`` 下，
+        ``capital_flow`` 三档净额恒满足 ``main_net + m_net + s_net ≡ 0``，
+        而 ``retail = (m_net + s_net) * WAN_TO_YUAN ≡ -main``，分母恒等于
+        ``2|main|``，结果只剩 ±0.5 两个取值（99.99997% 的行落在 ±0.5±0.005），
+        没有任何横截面排序信息。
+
+        新口径分母改为四档净额绝对值之和（超大单/大单/中单/小单）：
+        - 分子仍是主力净额，流出为负，极性不变；
+        - 分母恒 ≥ 2|main|，取值落在 (0, ±0.5]，且能反映大单与超大单、
+          中单与小单之间的对冲程度，分布连续（实测 sd≈0.35、1 万+ 个不同值）；
+        - ``tier_flows`` 缺失（注入路径未提供四档）时退回旧两参数公式，
+          保持接口兼容。
+        """
         try:
             main = float(main_flow)
+        except (TypeError, ValueError):
+            return float("nan")
+        if not np.isfinite(main):
+            return float("nan")
+        tiers = tier_flows or {}
+        vals = []
+        for key in ("xl", "l", "m", "s"):
+            v = tiers.get(key) if isinstance(tiers, dict) else None
+            if v is None:
+                vals = []
+                break
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                vals = []
+                break
+            if not np.isfinite(fv):
+                vals = []
+                break
+            vals.append(fv)
+        if len(vals) == 4:
+            denom = sum(abs(v) for v in vals)
+            if denom <= 0:
+                return float("nan")
+            return main / denom
+        # 兼容旧调用：只有 main / retail 两参数
+        try:
             retail = float(retail_flow)
         except (TypeError, ValueError):
             return float("nan")
-        if not np.isfinite(main) or not np.isfinite(retail):
+        if not np.isfinite(retail):
             return float("nan")
         denom = abs(main) + abs(retail)
         if denom <= 0:
@@ -258,6 +333,13 @@ class ForceFactors:
             retail_flow = float(candidate.get("retail_flow", 0.0) or 0.0)
             total_volume = float(injected_total or 0.0)
             main_flow_days = float(candidate.get("main_flow_days", 0.0) or 0.0)
+            inj_tiers = candidate.get("tier_flows")
+            if isinstance(inj_tiers, dict) and all(
+                inj_tiers.get(k) is not None for k in ("xl", "l", "m", "s")
+            ):
+                tier_flows = {k: float(inj_tiers[k]) for k in ("xl", "l", "m", "s")}
+            else:
+                tier_flows = None
         else:
             day_docs = flow_docs_asof(
                 stock_flow_recent.get(code, []) or [],
@@ -275,9 +357,27 @@ class ForceFactors:
                 main_flow_days = ForceFactors.fcoop3_sustained_days(
                     day_docs, _DEFAULT_SUSTAINED_WINDOW
                 )
+                tier_flows = {}
+                for key, field in (
+                    ("xl", "xl_net"),
+                    ("l", "l_net"),
+                    ("m", "m_net"),
+                    ("s", "s_net"),
+                ):
+                    v = today_doc.get(field)
+                    tier_flows[key] = (
+                        None if v is None else float(v or 0.0) * WAN_TO_YUAN
+                    )
             else:
-                main_flow = retail_flow = total_volume = 0.0
+                # 2026-12-29 修复：当日无资金流记录时，原实现把 main_flow 置 0、
+                # total_volume 用 OHLCV.amount 兜底，导致 fcoop1 = 0 / amount = 0.0
+                # 以「真实零净流入」入库（全库 33 万行），在 minmax 打分里参与排序。
+                # 无资金流 ⇒ 资金流类因子（fcoop1/fcoop2）本就无法计算，统一 NaN。
+                main_flow = float("nan")
+                retail_flow = float("nan")
+                total_volume = float("nan")
                 main_flow_days = 0.0
+                tier_flows = None
 
             if total_volume == 0.0 and ohlcv_df is not None:
                 if not ohlcv_df.empty and "amount" in ohlcv_df.columns:
@@ -316,6 +416,7 @@ class ForceFactors:
             "main_flow": main_flow,
             "retail_flow": retail_flow,
             "total_volume": total_volume,
+            "tier_flows": tier_flows,
             "main_flow_days": main_flow_days,
             "turnover_rate": turnover_rate,
             "day_docs": day_docs,
@@ -402,19 +503,16 @@ class ForceFactors:
 
         closes = ohlcv_df["close"].to_numpy(dtype=float, copy=False)
         tail = closes[-6:]
-        if "trade_date" in ohlcv_df.columns:
-            dates = ohlcv_df["trade_date"].astype(str).tolist()[-6:]
-        else:
-            dates = [None] * 6
-        free_days = 0
-        for i in range(1, 6):
-            prev_close = tail[i - 1]
-            close = tail[i]
-            if not (prev_close > 0) or not np.isfinite(close):
-                continue
-            if is_limit_down(code or "", prev_close, close, dates[i]):
-                continue
-            free_days += 1
+        prev = tail[:-1]
+        cur = tail[1:]
+        _code = code or ""
+        tdates = None
+        if limit_ratio_needs_dates(_code) and "trade_date" in ohlcv_df.columns:
+            tdates = ohlcv_df["trade_date"].tolist()[-5:]
+        lim = limit_price_vec(_code, prev, tdates, up=False)
+        valid = (prev > 0) & np.isfinite(cur)
+        is_ld = valid & (cur > 0) & np.isfinite(lim) & (cur <= lim + 1e-6)
+        free_days = int((valid & ~is_ld).sum())
 
         return float(free_days)
 
@@ -456,8 +554,12 @@ class ForceFactors:
             xl_sell = float(today_doc.get("xl_sell_amount", 0.0) or 0.0)
             l_sell = float(today_doc.get("l_sell_amount", 0.0) or 0.0)
 
-            total_buy = xl_buy + l_buy
-            total_sell = xl_sell + l_sell
+            # stockdb 只有主力合计（main_in/main_out），分档买卖额是旧来源的字段
+            total_buy = float(today_doc.get("main_buy_amount", 0.0) or 0.0)
+            total_sell = float(today_doc.get("main_sell_amount", 0.0) or 0.0)
+            if not (total_buy > 0 or total_sell > 0):
+                total_buy = xl_buy + l_buy
+                total_sell = xl_sell + l_sell
 
             if total_buy <= 0 and total_sell <= 0:
                 return float("nan")
@@ -611,6 +713,18 @@ class ForceFactors:
             return float("nan")
 
         try:
+            close_arr = ohlcv_df["close"].to_numpy(dtype=float, copy=False)
+            vol_arr = ohlcv_df["volume"].to_numpy(dtype=float, copy=False)
+            if close_arr.size >= 10 and vol_arr.size >= 10 and np.isfinite(close_arr).all() and np.isfinite(vol_arr).all():
+                # 2026-12-29 性能优化：全部有限值时用 numpy 递推 ewm，等价于
+                # pandas ewm(span, adjust=False).mean()；有缺失/非数值时走原 pandas 路径。
+                ema5 = _ewm_adjust_false(close_arr, 2.0 / 6.0)
+                vol_ema = _ewm_adjust_false(vol_arr, 2.0 / 21.0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    divergence = ((close_arr - ema5) / ema5) * ((vol_arr - vol_ema) / vol_ema)
+                last = float(divergence[-1])
+                return last if np.isfinite(last) else float("nan")
+
             close = pd.to_numeric(ohlcv_df["close"], errors="coerce")
             vol = pd.to_numeric(ohlcv_df["volume"], errors="coerce")
             if int(close.notna().sum()) < 10 or int(vol.notna().sum()) < 10:
@@ -744,6 +858,36 @@ class ForceFactors:
             return float("nan")
 
         try:
+            # 2026-12-29 性能优化：原实现每次调用都建 4 个 Series、pd.concat + rolling，
+            # 5,491 只票 × 一天要跑 2 万次小型 pandas 操作。这里只需求末尾窗口均值
+            # （rolling(20, min_periods=1) 在最后一行 = 末 20 个值的算术平均），
+            # 用 numpy 直接算；有非有限值时回退原 pandas 实现。
+            _c = ohlcv_df["close"].to_numpy(dtype=float, copy=False)
+            _v = ohlcv_df["volume"].to_numpy(dtype=float, copy=False)
+            _h = ohlcv_df["high"].to_numpy(dtype=float, copy=False)
+            _l = ohlcv_df["low"].to_numpy(dtype=float, copy=False)
+            if (
+                _c.size >= 30 and _v.size == _c.size and _h.size == _c.size and _l.size == _c.size
+                and np.isfinite(_c).all() and np.isfinite(_v).all() and np.isfinite(_h).all() and np.isfinite(_l).all()
+            ):
+                n = _c.size
+                w = 20
+                win_h = _h[-w:]
+                win_l = _l[-w:]
+                prev_c = _c[n - w - 1:n - 1]
+                tr_win = np.maximum(
+                    win_h - win_l,
+                    np.maximum(np.abs(win_h - prev_c), np.abs(win_l - prev_c)),
+                )
+                atr_last = float(tr_win.mean())
+                ma20_last = float(_c[-w:].mean())
+                vma20_last = float(_v[-w:].mean())
+                if _v[-1] < vma20_last:
+                    return float("nan")
+                deviation = (_c[-1] - ma20_last) / (atr_last + 1e-8)
+                reversion_signal = ForceFactors.sigmoid(deviation, k=0.5, x0=0.0)
+                return float(reversion_signal) if np.isfinite(reversion_signal) else float("nan")
+
             close = ohlcv_df['close'].astype(float)
             volume = ohlcv_df['volume'].astype(float)
             high = ohlcv_df['high'].astype(float)

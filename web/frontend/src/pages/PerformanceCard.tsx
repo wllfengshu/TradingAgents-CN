@@ -149,7 +149,12 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
     return s
   }
   const totalColor = Number(m.total_return_pct ?? 0) >= 0 ? UP : DOWN
-  const hasActual = (doc?.actual_points || []).length > 0
+  // 两条线是否真的有可画的数据，都以图表行 chart_series 为准（与画出来的线严格一致）：
+  // 红线=return_pct；橙线=actual_return_pct（由 actual_nav 归一化而来）。
+  const hasCurve = series.some((p) => p.return_pct != null)
+  const hasActual = series.some((p) => p.actual_return_pct != null)
+  // 实盘资产基准日：load_actual_points 以区间内首个 18:00 记录为 1.0，通常晚于红线基准日。
+  const actualBaseDate = doc?.actual_base_date ?? m.actual_base_date ?? null
 
   return (
     <Card
@@ -176,7 +181,7 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
       {doc && !doc.available && !error && (
         <Alert type="info" showIcon title={doc.error || '暂无曲线数据'} style={{ marginBottom: 12 }} />
       )}
-      {doc?.range_clipped && (
+      {doc?.range_clipped && doc?.available && (
         <Alert
           type="info"
           showIcon
@@ -251,12 +256,20 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
         </Col>
       </Row>
 
-      {!series.length ? (
-        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="所选区间暂无净值数据" />
+      {!series.length || !hasCurve ? (
+        <Empty
+          image={Empty.PRESENTED_IMAGE_SIMPLE}
+          description={doc?.error && doc.error !== '所选区间暂无行情数据' ? doc.error : '所选区间暂无净值数据'}
+        />
       ) : (
         <Row gutter={[12, 12]}>
           <Col xs={24} lg={12}>
             <Text strong>累计收益率曲线</Text>
+            {!hasActual && (
+              <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                区间内暂无实盘对照点（18:00 对账未入库或未取到总资产），仅显示{isShadow ? '影子账' : '成交账户'}曲线
+              </Text>
+            )}
             <div className="chart-wrap" style={{ height: 280 }}>
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={series} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
@@ -304,6 +317,11 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                     strokeWidth={2.25}
                     dot={false}
                     activeDot={{ r: 4 }}
+                    // 不连空值：交易日但当日行情未入库（pending，如 18:00 盘后任务跑完前的当天）
+                    // 后端返回 null，红线必须止于最后一个有行情的交易日，不能跨过空洞把
+                    // 前一交易日的值画成今天的数据。休市日由后端沿用前值（carried），曲线仍连续。
+                    // 关闭入场动画：Recharts 3 在区间切换/刷新时偶发动画未完成导致某条线不绘制。
+                    isAnimationActive={false}
                   />
                   {hasActual && (
                     <Line
@@ -312,11 +330,27 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                       name="实盘资产（归一化）"
                       stroke={ACTUAL}
                       strokeWidth={1.5}
-                      // 连续自然日轴上休市/行情待就绪/无对账记录日为 null；连起来避免橙线被周末切断，
-                      // 空值处不画点，橙点数量仍与指标计数一致。
+                      // 连续自然日轴上：休市日沿用前一交易日实盘值（后端 actual_carried=True），
+                      // 交易日但无对账记录日为 null；连起来避免橙线被周末切断。
+                      // 橙点只在真实记录点画，指标「实盘对照点」数量与图上橙点仍一一对应。
                       connectNulls
-                      dot={{ r: 4, fill: ACTUAL, strokeWidth: 0 }}
+                      dot={(props: any) => {
+                        if (props?.payload?.actual_carried || props?.cx == null || props?.cy == null) {
+                          return <g key={`actual-dot-${props?.payload?.date ?? ''}`} />
+                        }
+                        return (
+                          <circle
+                            key={`actual-dot-${props?.payload?.date ?? ''}`}
+                            cx={props.cx}
+                            cy={props.cy}
+                            r={4}
+                            fill={ACTUAL}
+                            strokeWidth={0}
+                          />
+                        )
+                      }}
                       activeDot={{ r: 5 }}
+                      isAnimationActive={false}
                     />
                   )}
                 </LineChart>
@@ -367,6 +401,7 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
                     fillOpacity={0.18}
                     strokeWidth={1.75}
                     dot={false}
+                    isAnimationActive={false}
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -382,7 +417,9 @@ export default function PerformanceCard({ variant = 'actual' }: Props) {
             : '实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）')}
           ；生效区间 {m.start || '—'} ~ {m.end || '—'}，{isShadow ? '快照' : '成交'} {doc?.snapshot_count ?? 0} {isShadow ? '份' : '笔'}。
           {doc?.actual_note ? ` ${doc.actual_note}。` : ''}
-          {' '}X 轴按自然日连续展开，灰色带为休市日、浅黄带为交易日但当日行情尚未入库（如盘中或夜跑前），净值在该日沿用前一交易日（水平段）；实盘对照点与图上橙色点一一对应。
+          {' '}X 轴按自然日连续展开，灰色带为休市日（净值沿用前一交易日，水平段）、浅黄带为交易日但当日行情尚未入库（如盘中或 18:00 盘后任务跑完前），该日不沿用前值、无净值数据；数据在每个交易日 18:00 盘后任务后更新。实盘对照点与图上橙色点一一对应。
+          {actualBaseDate && ` 实盘资产（归一化）以区间内首个实盘记录日 ${actualBaseDate} 为 1.0，与红线基准日（${m.start || '—'}）不一定相同；未扣除出入金，不是策略收益率。`}
+          {!hasActual && ' 当前区间没有实盘对照点，橙线不显示。'}
           {m.actual_points ? ` 实盘区间变动 ${pctText(m.actual_total_return_pct)}。` : ' 实盘资产点由 18:00 盘后对账逐日积累。'}
         </Text>
       </div>

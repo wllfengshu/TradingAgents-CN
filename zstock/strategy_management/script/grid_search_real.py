@@ -122,8 +122,6 @@ class RealGridSearchOptimizer:
                 "weight_sector": [0.30, 0.40, 0.50],
                 "weight_dragon": [0.30, 0.35, 0.40],
                 "rebalance_freq": [3, 5, 8],
-                "buffer_threshold": [0.20, 0.30, 0.40],
-                "min_hold_days": [3, 5],
                 "hard_stop_loss_pct": [-0.05, -0.06, -0.08],
                 "max_weight_per_stock": [0.10, 0.12, 0.15],
                 "max_sector_exposure": [0.25, 0.30, 0.35],
@@ -137,8 +135,6 @@ class RealGridSearchOptimizer:
                 "weight_sector": [0.20, 0.30, 0.40, 0.50, 0.60],
                 "weight_dragon": [0.20, 0.30, 0.35, 0.40, 0.50],
                 "rebalance_freq": [1, 3, 5, 8, 10],
-                "buffer_threshold": [0.10, 0.20, 0.30, 0.40, 0.50],
-                "min_hold_days": [1, 3, 5, 8],
                 "hard_stop_loss_pct": [-0.04, -0.05, -0.06, -0.08, -0.10],
                 "max_weight_per_stock": [0.08, 0.10, 0.12, 0.15, 0.20],
                 "max_sector_exposure": [0.20, 0.25, 0.30, 0.40, 0.50],
@@ -152,8 +148,6 @@ class RealGridSearchOptimizer:
             "weight_sector": [0.20, 0.30, 0.40, 0.50, 0.60],
             "weight_dragon": [0.20, 0.30, 0.35, 0.40, 0.50],
             "rebalance_freq": [1, 3, 5, 8, 10],
-            "buffer_threshold": [0.10, 0.20, 0.30, 0.40, 0.50],
-            "min_hold_days": [1, 3, 5, 8],
             "hard_stop_loss_pct": [-0.04, -0.05, -0.06, -0.08, -0.10],
             "max_weight_per_stock": [0.08, 0.10, 0.12, 0.15, 0.20],
             "max_sector_exposure": [0.20, 0.25, 0.30, 0.40, 0.50],
@@ -170,7 +164,6 @@ class RealGridSearchOptimizer:
         fs = cfg.get("final_score") or {}
         weights = fs.get("weights") or {}
         portfolio = cfg.get("portfolio") or {}
-        tov = cfg.get("turnover_control") or {}
         exit_rules = cfg.get("exit_rules") or {}
         backtest = cfg.get("backtest") or {}
         return {
@@ -183,8 +176,6 @@ class RealGridSearchOptimizer:
             "weight_sector": float(weights.get("sector", 0.40)),
             "weight_dragon": float(weights.get("dragon", 0.35)),
             "rebalance_freq": int(backtest.get("rebalance_freq", 5)),
-            "buffer_threshold": float(tov.get("buffer_threshold", 0.25)),
-            "min_hold_days": int(tov.get("min_hold_days", 3)),
             "hard_stop_loss_pct": float(exit_rules.get("hard_stop_loss_pct", -0.08)),
             "max_weight_per_stock": float(portfolio.get("max_weight_per_stock", 0.20)),
             "max_sector_exposure": float(portfolio.get("max_sector_exposure", 0.40)),
@@ -202,9 +193,6 @@ class RealGridSearchOptimizer:
         # top_k 可小于 top_sectors*top_per_sector（最终截断），但不宜小于单板块名额
         if int(params["top_k"]) < int(params["top_per_sector"]):
             return False, "top_k < top_per_sector 无意义"
-        if int(params["min_hold_days"]) > int(params["rebalance_freq"]) * 3:
-            # 持有期过长相对调仓频率会几乎锁死换手，允许但不推荐；仅拦截极端
-            pass
         return True, ""
 
     def _build_factor_config(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -224,16 +212,8 @@ class RealGridSearchOptimizer:
             "max_weight_per_stock": float(params["max_weight_per_stock"]),
             "max_sector_exposure": float(params["max_sector_exposure"]),
         }
-        cfg["turnover_control"] = {
-            "buffer_threshold": float(params["buffer_threshold"]),
-            "min_hold_days": int(params["min_hold_days"]),
-        }
         cfg["exit_rules"]["hard_stop_loss_pct"] = float(params["hard_stop_loss_pct"])
         cfg["backtest"]["rebalance_freq"] = int(params["rebalance_freq"])
-        # 网格在搜再平衡间隔时关掉自适应，否则 by_regime 会把这个参数盖掉。
-        adaptive = cfg.setdefault("adaptive_rebalance", {})
-        if isinstance(adaptive, dict):
-            adaptive["enabled"] = False
         cfg["scoring_method"] = self.scoring_method
         return cfg
 
@@ -304,11 +284,7 @@ class RealGridSearchOptimizer:
             # StrategyPipeline(risk_manager=risk)，但 RiskManager 从未被
             # pipeline.py 实际消费，是完全重复且无效的死代码，已删除
             # （StrategyPipeline 构造函数现在也不再接受 risk_manager 参数）。
-            tov = TurnoverController(
-                buffer_threshold=float(params["buffer_threshold"]),
-                fee_rate=fee,
-                min_hold_days=int(params["min_hold_days"]),
-            )
+            tov = TurnoverController(fee_rate=fee)
             strategy = StrategyPipeline(
                 config_path=tmp_path,
                 turnover_controller=tov,

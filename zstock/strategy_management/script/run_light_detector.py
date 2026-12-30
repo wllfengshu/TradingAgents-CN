@@ -80,10 +80,9 @@ async def _run_detection(
     qs = get_data_query_service()
     mc = get_market_factors_config()
     ma_window = int(mc.get("ma_window", 120))
-    confirm_days = int(mc.get("confirm_days", 5))
     # ma_window 是交易日，换算成自然日要留足余量（含周末/节假日），
-    # 再加 confirm_days 的确认窗口，不能卡着 120 自然日就去掐指数历史。
-    lookback_calendar_days = int(ma_window * 1.6) + confirm_days + 30
+    # 不能卡着 120 自然日就去掐指数历史。
+    lookback_calendar_days = int(ma_window * 1.6) + 30
 
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")

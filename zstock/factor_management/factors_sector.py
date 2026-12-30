@@ -23,6 +23,8 @@ from zstock.common.utils.common_utils import (
     flow_docs_asof,
     average_rank_percentile,
     is_limit_up,
+    limit_price_vec,
+    limit_ratio_needs_dates,
     ohlcv_asof,
     WAN_TO_YUAN,
 )
@@ -415,28 +417,20 @@ class SectorFactors:
                 continue
 
             closes = df["close"].to_numpy(dtype=float, copy=False)
-            dates = (
-                df["trade_date"].astype(str).tolist()
-                if "trade_date" in df.columns
-                else [None] * len(closes)
-            )
-            prev_close = closes[-2]
-            if not (prev_close > 0) or not np.isfinite(closes[-1]):
-                limit_up_result[code] = False
+            prev = closes[:-1]
+            cur = closes[1:]
+            tdates = None
+            if limit_ratio_needs_dates(code) and "trade_date" in df.columns:
+                tdates = df["trade_date"].tolist()[1:]
+            lim = limit_price_vec(code, prev, tdates, up=True)
+            valid = (prev > 0) & np.isfinite(cur)
+            flags = valid & (cur > 0) & np.isfinite(lim) & (cur + 1e-6 >= lim)
+            limit_up_result[code] = bool(flags[-1]) if flags.size else False
+            if flags.size and flags[-1]:
+                rev = flags[::-1]
+                count = int(rev.size) if rev.all() else int(np.argmin(rev))
             else:
-                limit_up_result[code] = is_limit_up(
-                    code, prev_close, closes[-1], dates[-1]
-                )
-
-            count = 0
-            for i in range(len(closes) - 1, 0, -1):
-                prev = closes[i - 1]
-                if not (prev > 0) or not np.isfinite(closes[i]):
-                    break
-                if is_limit_up(code, prev, closes[i], dates[i]):
-                    count += 1
-                else:
-                    break
+                count = 0
             consecutive_result[code] = count
 
         return limit_up_result, consecutive_result
@@ -463,13 +457,16 @@ class SectorFactors:
         sector_capital_flow: Dict[str, Dict[str, float]] = {}
 
         # 个股面板只建一次，供所有板块复用
-        stock_panel: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        stock_panel: Dict[str, Tuple[Any, ...]] = {}
         for code, df in (stock_ohlcv or {}).items():
             if df is None or df.empty:
                 continue
             if "trade_date" not in df.columns or "close" not in df.columns:
                 continue
-            dates = pd.to_datetime(df["trade_date"], errors="coerce").to_numpy()
+            try:
+                dates = np.asarray(df["trade_date"], dtype="datetime64[ns]")
+            except Exception:
+                dates = pd.to_datetime(df["trade_date"], errors="coerce").to_numpy()
             close = df["close"].to_numpy(dtype=float, copy=False)
             if "volume" in df.columns:
                 vol = df["volume"].to_numpy(dtype=float, copy=False)
@@ -486,72 +483,72 @@ class SectorFactors:
             cur = close[1:]
             with np.errstate(divide="ignore", invalid="ignore"):
                 ret[1:] = np.where(prev > 0, cur / prev - 1.0, np.nan)
-            stock_panel[code] = (dates, close, vol, amt, ret)
+            valid_dates = ~np.isnat(dates)
+            first_valid = dates[valid_dates].min() if valid_dates.any() else np.datetime64("NaT")
+            stock_panel[code] = (dates, close, vol, amt, ret, first_valid)
 
+        # 2026-12-29 性能优化：原实现对每个板块的每个成员逐日 Python 循环塞 dict
+        # （单日 ~2.2M 次 dict 更新 + 逐元素 pandas.isna），一天吃掉 ~20s。改为
+        # 按板块把成员数组拼接后 numpy unique + bincount 聚合，语义逐条保持：
+        #   vol_sum/amt_sum 累加所有合规日期的值；ret_sum 只累加非 NaN 收益；
+        #   common = 有非 NaN 收益且出现过成交量的日期（两者按日 inner）；
+        #   rets[d] = ret_sum[d] / max(1, 首个有效日 <= d 的成员数)；
+        #   first_date 用成员最早非 NaT 交易日。
         for sector_code, codes in sector_stocks.items():
-            members = [c for c in codes if c in (stock_ohlcv or {})]
+            members = [c for c in codes if c in stock_panel]
             if not members:
                 continue
-            flow_members = (
-                [c for c in members if c in eligible_codes]
-                if eligible_codes is not None
-                else members
-            )
-
-            vol_sum: Dict[Any, float] = {}
-            amt_sum: Dict[Any, float] = {}
-            ret_sum: Dict[Any, float] = {}
-            first_date: Dict[str, Any] = {}
+            d_list: List[np.ndarray] = []
+            v_list: List[np.ndarray] = []
+            a_list: List[np.ndarray] = []
+            r_list: List[np.ndarray] = []
+            born: List[Any] = []
             for c in members:
-                panel = stock_panel.get(c)
-                if panel is None:
-                    continue
-                dates = panel[0]
-                present = [d for d in dates if d is not None and not pd.isna(d)]
-                if present:
-                    first_date[c] = min(present)
-            for c in members:
-                panel = stock_panel.get(c)
-                if panel is None:
-                    continue
-                dates, _close, vol, amt, ret = panel
-                for i, d in enumerate(dates):
-                    if d is None or (isinstance(d, float) and np.isnan(d)):
-                        continue
-                    # pandas NaT
-                    if pd.isna(d):
-                        continue
-                    vol_sum[d] = vol_sum.get(d, 0.0) + float(vol[i])
-                    amt_sum[d] = amt_sum.get(d, 0.0) + float(amt[i])
-                    r = ret[i]
-                    if r == r:  # not nan
-                        ret_sum[d] = ret_sum.get(d, 0.0) + float(r)
-
-            if not ret_sum:
+                dates, _close, vol, amt, ret, first_valid = stock_panel[c]
+                if len(dates):
+                    d_list.append(dates)
+                    v_list.append(vol)
+                    a_list.append(amt)
+                    r_list.append(ret)
+                if not np.isnat(first_valid):
+                    born.append(first_valid)
+            if not d_list:
                 continue
-
-            # 与旧逻辑一致：ret 与 vol/amt 按日期 inner（以有 ret 的日期为主，且需有 vol）
-            common = sorted(d for d in ret_sum if d in vol_sum)
-            if not common:
+            dates_all = np.concatenate(d_list)
+            vol_all = np.concatenate(v_list)
+            amt_all = np.concatenate(a_list)
+            ret_all = np.concatenate(r_list)
+            valid_mask = ~np.isnat(dates_all)
+            if not valid_mask.any():
                 continue
-            rets = np.array(
-                [
-                    ret_sum[d] / max(
-                        1,
-                        sum(
-                            1
-                            for c, born in first_date.items()
-                            if born <= d
-                        ),
-                    )
-                    for d in common
-                ],
-                dtype=float,
-            )
+            dates_v = dates_all[valid_mask]
+            vol_v = vol_all[valid_mask]
+            amt_v = amt_all[valid_mask]
+            ret_v = ret_all[valid_mask]
+            u_dates, inv = np.unique(dates_v, return_inverse=True)
+            n_u = u_dates.size
+            vol_sum_arr = np.bincount(inv, weights=vol_v, minlength=n_u)
+            amt_sum_arr = np.bincount(inv, weights=amt_v, minlength=n_u)
+            ret_mask = ~np.isnan(ret_v)
+            if not ret_mask.any():
+                continue
+            ret_sum_arr = np.bincount(inv[ret_mask], weights=ret_v[ret_mask], minlength=n_u)
+            has_ret = np.zeros(n_u, dtype=bool)
+            has_ret[inv[ret_mask]] = True
+            if not has_ret.any():
+                continue
+            # vol_sum 对每个合规日期都有键（原实现无论 vol 值都会建键）→ 交集即 has_ret
+            dts = u_dates[has_ret]
+            if born:
+                born_arr = np.sort(np.asarray(born, dtype="datetime64[ns]"))
+                denom = np.maximum(1, np.searchsorted(born_arr, dts, side="right"))
+            else:
+                denom = np.ones(dts.size, dtype=int)
+            rets = (ret_sum_arr[has_ret] / denom).astype(float)
             rets = np.nan_to_num(rets, nan=0.0)
+            vols = vol_sum_arr[has_ret]
+            amts = amt_sum_arr[has_ret]
             closes = 100.0 * np.cumprod(1.0 + rets)
-            vols = np.array([vol_sum[d] for d in common], dtype=float)
-            amts = np.array([amt_sum[d] for d in common], dtype=float)
             opens = np.empty_like(closes)
             opens[0] = closes[0]
             opens[1:] = closes[:-1]
@@ -562,7 +559,7 @@ class SectorFactors:
             lows = np.minimum(closes, opens) / (1 + ret_abs * 0.5 + 0.001)
             sector_ohlcv[sector_code] = pd.DataFrame(
                 {
-                    "trade_date": common,
+                    "trade_date": dts,
                     "close": closes,
                     "volume": vols,
                     "amount": amts,
@@ -572,6 +569,11 @@ class SectorFactors:
                 }
             )
 
+            flow_members = (
+                [c for c in members if c in eligible_codes]
+                if eligible_codes is not None
+                else members
+            )
             main_sum = 0.0
             total_amt = 0.0
             for c in flow_members:

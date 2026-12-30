@@ -1,18 +1,6 @@
-"""账户层：红 / 黄 / 绿 → 目标仓位。
+"""账户层工具：波动三档、权重整理、调仓带判断、指数收盘读取。
 
-2026-12-12 核实修正：这段说明是更早一版设计（本文件当时还在自己维护均线锁/
-回撤锁/黄金买卖冷却状态，`MarketBook.step` 现在已经简化成"灯色直接对应账户
-状态，不再另算"，见下面 `step` 的文档）的残留，和现在的实际行为不一致，
-已更新。状态名与红绿灯对应：
-  red    → defense  股票和行业 ETF 全部清零，全部换成低波：30 年国债 35%、
-                     10 年国债 35%，其余 30% 先看黄金双均线是否达标，不达标
-                     看银行，都不达标平分给两只国债（见
-                     strategy_low/allocation.py，不是这里曾写的"政金债40%+
-                     银行/黄金各30%"——那三个键已经核实过零代码读取并删除）。
-  yellow → neutral  禁止股票新开仓；已持仓可维护；行业 ETF / 低波按灯规则填充。
-  green  → attack   股票与行业 ETF 在风险硬顶内可新开；低波填满剩余。
-
-判定用截至上一交易日的收盘。目标权重加总为 1；行业仓波动超标或没有行业可买时，余量给低波。
+灯色在 sentiment.py，三份子策略的合成在 sleeve_combine.py，编排在 pipeline.py。
 """
 
 from __future__ import annotations
@@ -20,23 +8,13 @@ from __future__ import annotations
 import logging
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from zstock.common.book_codes import (
-    BOND,
-    BOND30,
-    BOND_FALLBACK,
-    BOOK_OHLCV_CODES,
-    GOLD,
-    INDEX_CODE,
-    INDUSTRY_ETFS,
-    PARK_BONDS,
-    POLICY,
-)
+from zstock.common.book_codes import BOND, INDEX_CODE
 from zstock.common.config.strategy_config import get_book_regime_config
 from zstock.common.utils.common_utils import normalize_code, normalize_date
 
@@ -46,26 +24,11 @@ logger = logging.getLogger(__name__)
 def resolve_book_cfg(params: Optional[dict] = None) -> Dict[str, object]:
     return get_book_regime_config(params)
 
-DEFENSE_BOND_WEIGHT = 0.70
-MOM_WINDOW = 20
-VOL_WINDOW = 20
 TOP_N = 3
 RANK_BUFFER = 2
-MAX_WEIGHT = 0.40
-VOL_TARGET = 0.25
-REGIME_MA = 120
-REGIME_CONFIRM = 5
-MIN_HISTORY = 60
 MIN_UTILIZATION = 0.90
 REBALANCE_BAND = 0.03
 
-
-@dataclass
-class BookDecision:
-    state: str
-    weights: Optional[Dict[str, float]]
-    grade: str
-    detail: Dict[str, object] = field(default_factory=dict)
 
 
 def trailing_chunk(values: Sequence[float], i: int, length: int) -> Optional[List[float]]:
@@ -77,41 +40,7 @@ def trailing_chunk(values: Sequence[float], i: int, length: int) -> Optional[Lis
     return [float(v) for v in chunk]
 
 
-def _trailing_return(values: Sequence[float], i: int, window: int) -> Optional[float]:
-    if i - window < 0:
-        return None
-    last, prev = values[i], values[i - window]
-    if last is None or prev is None or prev <= 0:
-        return None
-    return float(last) / float(prev) - 1.0
 
-
-def _slope_r2(prices: Sequence[float]) -> tuple[float, float]:
-    n = len(prices)
-    logs = [math.log(p) for p in prices]
-    x_mean = (n - 1) / 2.0
-    y_mean = sum(logs) / float(n)
-    var_x = sum((k - x_mean) ** 2 for k in range(n))
-    if var_x <= 0:
-        return 0.0, 0.0
-    cov = sum((k - x_mean) * (logs[k] - y_mean) for k in range(n))
-    slope = cov / var_x
-    intercept = y_mean - slope * x_mean
-    ss_tot = sum((y - y_mean) ** 2 for y in logs)
-    if ss_tot <= 1e-18:
-        return slope, 0.0
-    ss_res = sum((logs[k] - (intercept + slope * k)) ** 2 for k in range(n))
-    return slope, max(0.0, 1.0 - ss_res / ss_tot)
-
-
-def _momentum_score(prices: Sequence[float]) -> float:
-    slope, r2 = _slope_r2(prices)
-    if slope <= 0 or r2 <= 0:
-        return 0.0
-    annualized = math.exp(slope * 252.0) - 1.0
-    if annualized <= 0:
-        return 0.0
-    return annualized * r2
 
 
 def annual_vol(returns: Sequence[float]) -> float:
@@ -132,7 +61,7 @@ def vol_percentile(
 
     每天用 vol_window 日收益算一次年化波动，再看最新这个值在过去 lookback 个
     这样算出来的波动值里排第几分位——不是看价格的分位，是看"波动率本身"的
-    分位，这是账户层波动率刹车（pipeline.py::_note_volatility_scale）的输入。
+    分位，这是账户层波动率刹车（resolve_volatility_brake）的输入。
     历史不够（算不出至少 2 个波动值做比较）时返回 None，由调用方决定如何
     对待（不能悄悄当作"分位很低、不用管"）。
     """
@@ -221,6 +150,16 @@ def risk_scale_for_volatility_regime(
 
 
 
+def apply_confirm_days(state: str, desired: str, count: int, confirm: int) -> tuple[str, int]:
+    """离开当前状态连续 confirm 天才换。目标中途换成另一种，天数继续累加，第 confirm 天落到当天目标。"""
+    if desired == state or confirm <= 1:
+        return desired, 0
+    count += 1
+    if count >= confirm:
+        return desired, 0
+    return state, count
+
+
 @dataclass(frozen=True)
 class VolatilityDaySnapshot:
     """单日波动重放结果（按收盘索引对齐 closes）."""
@@ -246,8 +185,6 @@ def replay_volatility_brake(
     个有效波动值；结果与逐日调用 vol_percentile 完全一致（含零/负价跳过、
     有效值不足返回 None 的边界），只是把重复计算消掉。
     """
-    from zstock.strategy_management.sentiment import apply_confirm_days
-
     series = list(closes or [])
     n = len(series)
     out: List[Optional[VolatilityDaySnapshot]] = [None] * n
@@ -307,19 +244,16 @@ def resolve_volatility_brake(
 ) -> Tuple[float, str]:
     """波动刹车：返回 (风险仓缩放系数, 经确认期后的 volatility_regime)。
 
-    当日分位映射为瞬时档位后，按 brake.confirm_days（默认 5，与 market_factors 一致）
-    重放整条收盘序列；连续 N 个交易日指向新档位才真正切换（同灯色 apply_confirm_days）。
+    当日分位映射为瞬时档位后，按 brake.confirm_days 重放整条收盘序列；连续 N 个
+    交易日指向新档位才真正切换。算不出波动时按高波档处理，不能当成没有风险。
     """
     if not brake or not brake.get("enabled", False):
         return 1.0, VOL_REGIME_NORMAL
-    if not closes or len(closes) < 2:
-        return 1.0, VOL_REGIME_NORMAL
-    path = replay_volatility_brake(closes, brake)
-    for end in range(len(path) - 1, -1, -1):
-        snap = path[end]
+    for snap in reversed(replay_volatility_brake(closes, brake)):
         if snap is not None:
             return snap.scale, snap.confirmed_regime
-    return 1.0, VOL_REGIME_NORMAL
+    logger.error("波动率历史缺失或不足（%d 根收盘），按高波档缩仓", len(closes or []))
+    return risk_scale_for_volatility_regime(VOL_REGIME_HIGH, brake), VOL_REGIME_HIGH
 
 
 
@@ -347,43 +281,6 @@ def normalize_volatility_regime(
             continue
     return VOL_REGIME_NORMAL
 
-
-def portfolio_vol(series: Sequence[Sequence[float]], weights: Sequence[float]) -> float:
-    n = len(weights)
-    if n == 0:
-        return 0.0
-    t = len(series[0])
-    if t < 2:
-        return 0.0
-    means = [sum(row) / float(t) for row in series]
-    var = 0.0
-    for a in range(n):
-        for b in range(n):
-            cov = sum(
-                (series[a][k] - means[a]) * (series[b][k] - means[b]) for k in range(t)
-            ) / (t - 1)
-            var += weights[a] * weights[b] * cov
-    return math.sqrt(max(var, 0.0)) * math.sqrt(252.0)
-
-
-def cap_weights(weights: Dict[str, float], cap: float) -> Dict[str, float]:
-    capped = dict(weights)
-    for _ in range(len(capped) + 1):
-        over = [code for code, weight in capped.items() if weight > cap + 1e-12]
-        if not over:
-            return capped
-        free = [code for code, weight in capped.items() if weight < cap - 1e-12]
-        excess = sum(capped[code] - cap for code in over)
-        for code in over:
-            capped[code] = cap
-        if not free or excess <= 0:
-            return capped
-        base = sum(capped[code] for code in free)
-        if base <= 0:
-            return capped
-        for code in free:
-            capped[code] += excess * capped[code] / base
-    return capped
 
 
 def pick_codes(
@@ -424,15 +321,6 @@ def is_ready(
         return False
     return trailing_chunk(series, i, int(cfg["min_history"])) is not None
 
-
-def trailing_ret(series: Sequence[float], i: int, window: int) -> Optional[float]:
-    if i < window or i >= len(series):
-        return None
-    base = float(series[i - window])
-    last = float(series[i])
-    if base <= 0 or last <= 0:
-        return None
-    return last / base - 1.0
 
 
 def end_i(closes: Dict[str, Sequence[float]], code: str) -> int:
@@ -493,23 +381,6 @@ def weight_map(holdings: Optional[pd.DataFrame]) -> Dict[str, float]:
     return out
 
 
-def book_should_rebalance(
-    day_index: int,
-    every: int,
-    light_changed: bool,
-) -> bool:
-    """灯变了当天就调。否则 every>0 时每 every 个交易日调一次。
-
-    2026-12-10 删掉了 gold_exit 参数：黄金止损+冷却机制已整体移除（见
-    pipeline.py 顶部注释），不再有事件需要强制当天重算。
-    """
-    if light_changed:
-        return True
-    step = int(every or 0)
-    if step > 0:
-        return int(day_index) % step == 0
-    return True
-
 
 def needs_book_trade(
     current: Dict[str, float],
@@ -537,114 +408,14 @@ def needs_book_trade(
     return sum(current.values()) < min_utilization - 1e-9
 
 
-class MarketBook:
-    """记下最近一个交易日，避免同一天重复算灯。
 
-    目标仓不看这里的状态。绿、黄、红由灯决定，仓位在 pipeline 里合成。
-    """
-
-    BOND = BOND
-    BOND_FALLBACK = BOND_FALLBACK
-    BOND30 = BOND30
-    GOLD = GOLD
-    POLICY = POLICY
-    INDEX_CODE = INDEX_CODE
-    INDUSTRY_ETFS = INDUSTRY_ETFS
-    BOOK_OHLCV_CODES = BOOK_OHLCV_CODES
-
-    def __init__(self, params: Optional[dict] = None):
-        self._params = params
-        self.reset()
-
-    def reset(self) -> None:
-        """清空跨日状态。"""
-        self._last_date: Optional[str] = None
-        self._last: Optional[BookDecision] = None
-
-    def snapshot(self) -> Dict[str, object]:
-        """可序列化状态，供实盘跨进程恢复。"""
-        return {"last_date": self._last_date}
-
-    def restore(self, snap: Optional[Dict[str, object]]) -> None:
-        """从 snapshot 恢复；snap 为空则 reset。"""
-        if not snap:
-            self.reset()
-            return
-        last = snap.get("last_date")
-        self._last_date = str(last) if last else None
-        self._last = None
-
-    def prepare_for_date(self, trade_date: str) -> None:
-        """按交易日对齐状态：同日幂等；日期回退则 reset。"""
-        td = normalize_date(trade_date)
-        if self._last_date is None:
-            return
-        last = normalize_date(self._last_date)
-        if td == last:
-            return
-        if td < last:
-            logger.error(
-                "MarketBook 日期回退 %s → %s，重置跨日状态", last, td
-            )
-            self.reset()
-
-    def step(
-        self,
-        trade_date: str,
-        grade: str,
-        index_closes: Optional[Sequence[float]] = None,
-        nav: Optional[float] = None,
-        closes: Optional[Dict[str, Sequence[float]]] = None,
-        held: Optional[Iterable[str]] = None,
-        params: Optional[dict] = None,
-    ) -> BookDecision:
-        """灯直接对应账户状态。这里不再另算均线锁、回撤锁或一份权重。
-
-        2026-12-12 删除 confirm_green_days 参数：这是更早一版设计（本方法
-        自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场，和
-        现在这版完全不同）的残留——被 pipeline.py/backtester.py 一路传到
-        这里，第一行就 `del` 掉，从未真正影响过任何判断。灯色的确认天数
-        现在统一由 market_factors.confirm_days（sentiment.py 的 5 日确认）
-        负责，这个方法不再做任何额外确认。
-        """
-        del index_closes, nav, closes, held, params
-        grade = str(grade or "yellow").lower()
-        if grade not in ("green", "yellow", "red"):
-            grade = "yellow"
-        state = {"green": "attack", "yellow": "neutral", "red": "defense"}[grade]
-        if (
-            trade_date == self._last_date
-            and self._last is not None
-            and grade == self._last.grade
-        ):
-            return self._last
-        decision = BookDecision(
-            state=state,
-            weights=None,
-            grade=grade,
-            detail={},
-        )
-        self._last_date = trade_date
-        self._last = decision
-        return decision
-
-
-# ── Book 行情输入（数据库 → 判定用序列）────────────────────────────────────────
+# ── 指数收盘（数据库 → 判定用序列）────────────────────────────────────────
 
 # 波动率刹车要 20 日波动 × 252 日分位，再加档位确认期的状态收敛。400 个日历日不够：
 # 2020–2026 里有 64 天与全历史算出的档位不同；600 天起完全一致，这里留余量。
 # 回测预热（backtester.run_real_data）用同一个常量。
 BOOK_LOOKBACK_CALENDAR_DAYS = 1000
 
-
-@dataclass(frozen=True)
-class BookMarketInputs:
-    """截至 trade_date 前一交易日的 Book 输入。"""
-
-    trade_date: str
-    index_bars: List[dict]
-    index_closes: List[float]
-    asset_closes: Dict[str, List[float]]
 
 
 def _date_before(trade_date: str, days: int = 1) -> str:
@@ -669,131 +440,35 @@ def _filter_through(
     return out[out["trade_date"] < cutoff].sort_values("trade_date")
 
 
-def _filter_through_exclusive(df: pd.DataFrame, trade_date: str) -> pd.DataFrame:
-    return _filter_through(df, trade_date, include_trade_date=False)
 
 
-def build_index_bars(index_df: pd.DataFrame) -> List[dict]:
-    rows: List[dict] = []
-    if index_df is None or index_df.empty:
-        return rows
-    for _, row in index_df.iterrows():
-        try:
-            close = float(row.get("close", float("nan")))
-        except (TypeError, ValueError):
-            continue
-        if not close > 0:
-            continue
-
-        def _num(key: str, default: float) -> float:
-            try:
-                value = float(row.get(key, default))
-            except (TypeError, ValueError):
-                return default
-            if value != value:
-                return default
-            return value
-
-        rows.append(
-            {
-                "close": close,
-                "high": _num("high", close),
-                "low": _num("low", close),
-                "volume": _num("volume", 0.0),
-            }
-        )
-    return rows
 
 
-def build_asset_closes(
-    ohlcv_map: Dict[str, pd.DataFrame],
-    trade_date: str,
-    *,
-    include_trade_date: bool = False,
-) -> Dict[str, List[float]]:
-    """各 BOOK 代码的收盘价序列（默认不含 trade_date 当日）。"""
-    out: Dict[str, List[float]] = {}
-    for code in BOOK_OHLCV_CODES:
-        code_s = normalize_code(code)
-        df = ohlcv_map.get(code_s)
-        if df is None:
-            df = ohlcv_map.get(code)
-        if df is None or df.empty:
-            continue
-        hist = _filter_through(df, trade_date, include_trade_date=include_trade_date)
-        if hist.empty or "close" not in hist.columns:
-            continue
-        closes: List[float] = []
-        for v in hist["close"].tolist():
-            try:
-                px = float(v)
-            except (TypeError, ValueError):
-                continue
-            if px > 0:
-                closes.append(px)
-        if closes:
-            out[code_s] = closes
-    return out
-
-
-def compose_book_inputs(
-    trade_date: str,
-    ohlcv_map: Dict[str, pd.DataFrame],
-    *,
-    include_trade_date: bool = False,
-) -> BookMarketInputs:
-    td = normalize_date(trade_date)
-    index_key = normalize_code(INDEX_CODE)
-    index_df = ohlcv_map.get(index_key)
-    if index_df is None:
-        index_df = ohlcv_map.get(INDEX_CODE)
-    if index_df is None:
-        index_df = pd.DataFrame()
-    index_df = _filter_through(index_df, td, include_trade_date=include_trade_date)
-    index_bars = build_index_bars(index_df)
-    index_closes = [float(r["close"]) for r in index_bars]
-    asset_closes = build_asset_closes(
-        ohlcv_map, td, include_trade_date=include_trade_date
-    )
-    return BookMarketInputs(
-        trade_date=td,
-        index_bars=index_bars,
-        index_closes=index_closes,
-        asset_closes=asset_closes,
-    )
-
-
-async def load_book_market_inputs(
+async def load_index_closes(
     trade_date: str,
     *,
     lookback_calendar_days: int = BOOK_LOOKBACK_CALENDAR_DAYS,
     include_trade_date: bool = False,
-) -> BookMarketInputs:
-    """从 DataQueryService 加载 Book 所需 OHLCV。
+) -> List[float]:
+    """沪深300 收盘序列，灯色和波动档共用。
 
-    include_trade_date=True 时包含 trade_date 当日收盘（夜跑按当日收盘算
-    下一交易日目标用；盘中实盘/盘前仍默认排除当日）。
+    夜跑在收盘后算次日目标，传 include_trade_date=True；盘中默认不含当日。
     """
     from zstock.data_management.query_service import get_data_query_service
 
     td = normalize_date(trade_date)
-    start = _date_before(td, lookback_calendar_days)
-    qs = get_data_query_service()
-    batch = await qs.get_ohlcv_batch(
-        [normalize_code(c) for c in BOOK_OHLCV_CODES],
-        start,
-        td,
-        batch_size=20,
-        query_concurrency=4,
+    code = normalize_code(INDEX_CODE)
+    batch = await get_data_query_service().get_ohlcv_batch(
+        [code], _date_before(td, lookback_calendar_days), td
     )
-    normalized: Dict[str, pd.DataFrame] = {}
-    for code, df in (batch or {}).items():
-        normalized[normalize_code(code)] = df
-    if not normalized:
-        logger.error("Book 行情为空: trade_date=%s", td)
-    return compose_book_inputs(
-        td, normalized, include_trade_date=include_trade_date
+    frame = _filter_through(
+        (batch or {}).get(code), td, include_trade_date=include_trade_date
     )
+    if frame.empty or "close" not in frame.columns:
+        logger.error("沪深300 行情为空: trade_date=%s", td)
+        return []
+    closes = pd.to_numeric(frame["close"], errors="coerce")
+    return [float(px) for px in closes if px > 0]
 
 
 def positions_to_weights_frame(
@@ -870,17 +545,13 @@ def book_result(
     }
     results["trading_costs"] = costs
     results["position_scale"] = float(results.get("position_scale", 1.0) or 1.0)
-    results["force_exit_codes"] = []
     return {
         "status": "success",
         "trade_date": trade_date,
         "execution_time": datetime.now().astimezone().isoformat(),
         "market_grade": results.get("market_grade"),
         "book_state": state,
-        "attack_idle": bool(results.get("attack_idle", False)),
         "book_rebalance_skipped": rebalance_skipped,
-        "effective_top_k": 0,
-        "reduce_only": False,
         "statistics": {
             "signals_count": 0,
             "universe_count": len(results["signals"])

@@ -32,9 +32,10 @@ function gradeColor(grade: string | null): string {
 }
 
 function volatilityColor(regime: string): string {
-  if (regime === 'high') return 'warning'
-  if (regime === 'low') return 'processing'
-  return 'success'
+  // 高波=红（风险高，需缩仓）、正常（常态）=黄、低波=绿
+  if (regime === 'high') return 'error'
+  if (regime === 'low') return 'success'
+  return 'warning'
 }
 
 /** 卡片标题 + 右上角字段说明（hover 问号显示）。 */

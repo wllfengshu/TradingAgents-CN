@@ -2,16 +2,8 @@
 
 import pandas as pd
 
+from zstock.common.book_codes import BOND, BOND30, GOLD, INDUSTRY_ETFS, POLICY
 from zstock.strategy_management.market_book import (
-    BOND,
-    BOND30,
-    GOLD,
-    INDUSTRY_ETFS,
-    POLICY,
-    MarketBook,
-    book_should_rebalance,
-    build_index_bars,
-    compose_book_inputs,
     holdings_frame,
     needs_book_trade,
     park_treasury,
@@ -32,18 +24,6 @@ def _growth(n: int, rate: float, price: float = 100.0) -> list[float]:
         out.append(px)
     return out
 
-
-def test_light_maps_straight_to_state():
-    book = MarketBook()
-    attack = book.step("d1", "green")
-    assert attack.state == "attack"
-    assert attack.weights is None
-    neutral = book.step("d2", "yellow")
-    assert neutral.state == "neutral"
-    assert neutral.weights is None
-    red = book.step("d3", "red")
-    assert red.state == "defense"
-    assert red.weights is None
 
 
 def test_industry_book_keeps_strong_etf_and_leaves_rest_for_caller():
@@ -92,28 +72,5 @@ def test_small_reweight_within_band_does_not_trade_but_set_change_does():
     )
 
 
-def test_compose_book_excludes_trade_date_bar():
-    rows = [
-        {"trade_date": "2024-01-02", "close": 10.0, "high": 10.5, "low": 9.5, "volume": 1e6},
-        {"trade_date": "2024-01-03", "close": 11.0, "high": 11.5, "low": 10.5, "volume": 1e6},
-    ]
-    ohlcv = {"399300": pd.DataFrame(rows)}
-    out = compose_book_inputs("2024-01-03", ohlcv)
-    assert len(out.index_bars) == 1
-    assert out.index_closes == [10.0]
 
 
-def test_build_index_bars_shape():
-    df = pd.DataFrame([{"close": 100.0, "high": 101.0, "low": 99.0, "volume": 0.0}])
-    bars = build_index_bars(df)
-    assert len(bars) == 1
-    assert bars[0]["close"] == 100.0
-
-
-def test_book_rebalance_follows_light_and_ten_day_clock():
-    # 2026-12-10 起 book_should_rebalance 去掉了 gold_exit 参数（黄金止损+冷却
-    # 机制已整体移除，没有事件需要强制当天重算）。
-    assert book_should_rebalance(3, 10, True) is True
-    assert book_should_rebalance(3, 10, False) is False
-    assert book_should_rebalance(10, 10, False) is True
-    assert book_should_rebalance(4, 0, False) is True

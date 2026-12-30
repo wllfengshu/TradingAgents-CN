@@ -122,8 +122,10 @@ def _setup_logging(log_dir: Optional[Path] = None) -> Path:
     )
 
 
-# 数据更新.exe 最久等待 5 分钟：manifest 空闲后强关 GUI，到点仍不退则 taskkill。
-DATA_UPDATE_MAX_WAIT_SECONDS = 300.0
+# 数据更新.exe 最久等待 15 分钟：2026-12-29 实测一次正常同步（下载 .ldb + 等上游
+# 响应重试 + 写 manifest）耗时 5 分钟以上，旧的 300s 上限会提前杀掉仍在同步的
+# 客户端；manifest 空闲后仍会被 _wait_updater_process 更快地强关 GUI。
+DATA_UPDATE_MAX_WAIT_SECONDS = 900.0
 DATA_UPDATE_TIMEOUT_SECONDS = float(
     os.environ.get("NIGHTLY_DATA_UPDATE_TIMEOUT", str(int(DATA_UPDATE_MAX_WAIT_SECONDS)))
 )
@@ -411,6 +413,24 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _broker_account(day: str) -> Optional[Dict[str, Any]]:
+    """day 收盘后的券商真实持仓：先直接查 QMT，QMT 关了就用当天 15:01 存的那份。"""
+    from zstock.common.utils.common_utils import shanghai_now_iso
+    from zstock.data_management import shadow_store
+    from zstock.order_management.broker import XtQuantExecutor
+
+    now = shanghai_now_iso()
+    # 下一个交易日 9:15 之后持仓会变，不能再当成 day 的收盘持仓
+    if (now[:10] == day and now[11:16] >= "15:00") or (now[:10] > day and now[11:16] < "09:15"):
+        try:
+            account = XtQuantExecutor().account_snapshot()
+            if account is not None:
+                return account
+        except Exception as exc:  # noqa: BLE001
+            logger.info("夜跑时 QMT 不可用，改用收盘时存的持仓: %s", exc)
+    return (shadow_store.load_receipt(day) or {}).get("broker_account")
+
+
 async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
     """同步和因子都成功后，按库里最新的沪深300交易日写影子账。"""
     from zstock.data_management.stores import market_store
@@ -442,7 +462,14 @@ async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
     from zstock.monitor_management.collectors import label_day_after_signal_day
 
     label_day = label_day_after_signal_day(day)
-    payload = await write_shadow_snapshot(day, snapshot_trade_date=label_day)
+    account = await asyncio.to_thread(_broker_account, day)
+    if account is None:
+        logger.error("拿不到 %s 的券商真实持仓，本次沿用影子持仓，目标可能和账户脱节", day)
+    else:
+        logger.info("当前持仓取自券商（%s）: %s", account.get("captured_at"), account.get("holdings"))
+    payload = await write_shadow_snapshot(
+        day, snapshot_trade_date=label_day, broker_account=account
+    )
     logger.info(
         "影子账已写入 %s（行情截止 %s）grade=%s holdings=%s",
         label_day,

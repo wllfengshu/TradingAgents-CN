@@ -280,7 +280,7 @@ flowchart TB
 |------|------|
 | `apply_cooperative_force_raw` | 候选列表 → 合力子因子 raw（含多窗口与龙虎榜加分） |
 | `fcoop1_main_net_ratio` | 主力净流入 / 成交额，流出为负 |
-| `fcoop2_main_retail_ratio` | 主力 / (主力+\|散户\|) |
+| `fcoop2_main_retail_ratio` | 主力净额 / (|超大单|+|大单|+|中单|+|小单|)（四档净额绝对值之和；2026-12-29 改口径，旧口径 main/(|main|+|retail|) 因三档恒等式退化为 ±0.5） |
 | `fcoop3_sustained_days` | 近 window 日主力净流入 > 0 的天数 |
 | `fcoop4_turnover_quality` | 换手率质量分 |
 | `fcoop5_main_flow_acceleration` | 主力净流入加速度 |

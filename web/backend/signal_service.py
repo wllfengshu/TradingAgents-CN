@@ -22,7 +22,7 @@ from zstock.common.config.strategy_config import (
     load_strategy_params,
 )
 from zstock.strategy_management.market_book import (
-    load_book_market_inputs,
+    load_index_closes,
     positions_to_weights_frame,
 )
 from zstock.strategy_management.pipeline import StrategyPipeline
@@ -53,7 +53,6 @@ class StrategySignalService:
         self._params_cache: Optional[Dict[str, Any]] = None
         self._runtime_config_cache: Optional[Dict[str, Dict]] = None
         self._book_lock = asyncio.Lock()
-        self._book_snapshot: Optional[Dict[str, object]] = None
 
     @classmethod
     def instance(cls) -> "StrategySignalService":
@@ -71,16 +70,6 @@ class StrategySignalService:
     def signal_pipeline(self) -> StrategyPipeline:
         """与 strategy_pipeline 同一实例（信号打分 + 执行）。"""
         return self.strategy_pipeline
-
-    def _restore_book_for_date(self, trade_date: str) -> None:
-        """按日对齐 Book：有快照则 restore，日期回退则 reset。"""
-        pipe = self.strategy_pipeline
-        if self._book_snapshot:
-            pipe.book.restore(self._book_snapshot)
-        pipe.book.prepare_for_date(trade_date)
-
-    def _save_book_snapshot(self) -> None:
-        self._book_snapshot = self.strategy_pipeline.book.snapshot()
 
     def load_strategy_params(self) -> Dict[str, Any]:
         if self._params_cache is not None:
@@ -104,7 +93,6 @@ class StrategySignalService:
             "description": params.get("description", ""),
             "scoring_method": params.get("scoring_method", ""),
             "backtest": params.get("backtest", {}),
-            "adaptive_rebalance": params.get("adaptive_rebalance", {}),
         }
 
     async def _load_execution_context(
@@ -127,7 +115,6 @@ class StrategySignalService:
         params = self.load_strategy_params()
         capital = float((params.get("backtest") or {}).get("initial_capital", 1e7))
         current_positions: Optional[pd.DataFrame] = None
-        book = await load_book_market_inputs(trade_date)
         if use_qmt:
             try:
                 from zstock.order_management.broker import QMTClientFactory
@@ -148,9 +135,7 @@ class StrategySignalService:
         return {
             "total_capital": capital,
             "current_positions": current_positions,
-            "index_bars": book.index_bars,
-            "index_closes": book.index_closes,
-            "asset_closes": book.asset_closes,
+            "index_closes": await load_index_closes(trade_date),
         }
 
     async def get_daily_signals(
@@ -204,31 +189,22 @@ class StrategySignalService:
                 td, use_qmt=use_qmt, strict=require_qmt_context
             )
             async with self._book_lock:
-                self._restore_book_for_date(td)
                 summary = await self.strategy_pipeline.execute_full_pipeline(
                     trade_date=td,
                     config=runtime_cfg,
                     precomputed_signals=signals_df,
                     current_positions=exec_ctx.get("current_positions"),
                     total_capital=float(exec_ctx.get("total_capital", 1e7)),
-                    index_bars=exec_ctx.get("index_bars"),
                     index_closes=exec_ctx.get("index_closes"),
-                    asset_closes=exec_ctx.get("asset_closes"),
                     respect_book_rebalance_band=True,
                 )
-                self._save_book_snapshot()
             targets = summary.get("results", {}).get("final_holdings", pd.DataFrame())
             payload["pipeline_summary"] = {
                 "status": summary.get("status"),
                 "book_state": summary.get("book_state"),
-                "book_regime": summary.get("book_regime"),
-                "book_detail": summary.get("book_detail"),
                 "market_grade": summary.get("market_grade"),
-                "effective_top_k": summary.get("effective_top_k"),
-                "reduce_only": summary.get("reduce_only"),
                 "position_scale": summary.get("position_scale"),
                 "volatility_regime": summary.get("volatility_regime"),
-                "attack_idle": summary.get("attack_idle"),
                 "book_rebalance_skipped": summary.get("book_rebalance_skipped"),
                 "statistics": summary.get("statistics"),
             }
@@ -371,21 +347,17 @@ class StrategySignalService:
         pipeline_diffs: List[Dict[str, Any]] = []
         if include_pipeline:
             exec_ctx = await self._load_execution_context(td, use_qmt=False)
-            book_kwargs = {
-                "index_bars": exec_ctx.get("index_bars"),
-                "index_closes": exec_ctx.get("index_closes"),
-                "asset_closes": exec_ctx.get("asset_closes"),
-            }
+            index_closes = exec_ctx.get("index_closes")
             summary_bt = await self.strategy_pipeline.execute_full_pipeline(
                 trade_date=td,
                 config=runtime_cfg,
                 precomputed_signals=backtest_df,
-                **book_kwargs,
+                index_closes=index_closes,
             )
             summary_api = await self.strategy_pipeline.execute_full_pipeline(
                 trade_date=td,
                 config=runtime_cfg,
-                **book_kwargs,
+                index_closes=index_closes,
             )
             pipeline_diffs = self._compare_pipeline_summaries(
                 summary_bt, summary_api, weight_tolerance=score_tolerance
@@ -548,8 +520,6 @@ class StrategySignalService:
             "status",
             "book_state",
             "market_grade",
-            "effective_top_k",
-            "reduce_only",
         ):
             bv, av = summary_bt.get(key), summary_api.get(key)
             if bv != av:

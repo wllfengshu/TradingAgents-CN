@@ -137,7 +137,7 @@ async def test_apply_variant_patched_callables_execute():
     p = _Patcher()
     try:
         _apply_variant(p, "no_etf")
-        assert await IndustryEtfStrategy.select(object(), protected={"x": 1}) == {}
+        assert await IndustryEtfStrategy.select(object()) == {}
     finally:
         p.restore()
 
@@ -149,7 +149,7 @@ async def test_apply_variant_patched_callables_execute():
     finally:
         p.restore()
 
-    # constant_70_30：force_green / equity_budget / combine_by_light
+    # constant_70_30：force_green / combine_by_light
     p = _Patcher()
     orig_targets = StrategyPipeline._targets_by_light
     seen = {}
@@ -163,13 +163,13 @@ async def test_apply_variant_patched_callables_execute():
     monkeypatch.setattr(StrategyPipeline, "_targets_by_light", staticmethod(fake_orig))
     try:
         _apply_variant(p, "constant_70_30")
-        assert sleeve_combine.equity_budget("red", "weak") == 1.0
         res = {}
         assert await StrategyPipeline._targets_by_light(
             object(), "2024-01-02", grade="red", state="weak", results=res
         ) == "done"
         assert seen["grade"] == "green" and res["raw_grade"] == "red"
-        assert sleeve_combine.combine_by_light("red", {}, {}, {"511260": 1.0}) == pytest.approx({"511260": 1.0})
+        assert res["risk_gate"] == sleeve_combine.RISK_GATE_OPEN
+        assert sleeve_combine.combine_by_light("red", {}, {}, {"511260": 1.0}, etf_scale=0.5) == pytest.approx({"511260": 1.0})
     finally:
         p.restore()
         monkeypatch.undo()

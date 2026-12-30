@@ -393,6 +393,27 @@ def compute_day_factor_raws(
             c for c in (stock_ohlcv or {}) if _is_stock_code(c)
         )
 
+    # 2026-12-29 修复：只让「当日有日线 bar」的股票进入 M3/M4 计算。
+    # 原实现把窗口内有历史、但当日停牌/尚未上市/已退市的票也算进 sector_jobs
+    # 与 force_inputs，导致因子表回填大量「空壳行」（如 2020-01-02 factor_dragon
+    # 5,760 行中有 2,034 行当日无行情，其中 2,024 只首条日线晚于该日），其核心列
+    # 为 NULL，但 f33_consecutive_boards=0、f35_bollinger_pass=0、fcoop4=0.1 等
+    # 默认值会以「真实 0」进入横截面排序。
+    _td_key = str(trade_date)[:10]
+    traded_today: Set[str] = set()
+    for _c, _df in (stock_ohlcv or {}).items():
+        if _df is None or len(_df) == 0:
+            continue
+        try:
+            if str(_df["trade_date"].iloc[-1])[:10] == _td_key:
+                traded_today.add(_c)
+        except Exception:
+            continue
+    if not traded_today:
+        # 极端兜底：无法判定日期列时退回旧行为，避免整日无输出
+        traded_today = set((stock_ohlcv or {}).keys())
+    log(f"当日有行情股票: {len(traded_today)} 只 / 窗口内 {len(stock_ohlcv or {})} 只")
+
     log(f"股票宇宙: {len(compute_universe)} 只（各层共用输入，互不裁剪）")
 
     # ----- M1：与个股/板块结果无关 -----
@@ -437,7 +458,7 @@ def compute_day_factor_raws(
         members = [
             s
             for s in sector_stocks.get(sector_code, [])
-            if s in compute_universe
+            if s in compute_universe and s in traded_today
         ]
         if members:
             sector_jobs.append((sector_code, members))
@@ -446,7 +467,7 @@ def compute_day_factor_raws(
     leftover = [
         c
         for c in sorted(compute_universe)
-        if c not in covered and c in (stock_ohlcv or {})
+        if c not in covered and c in traded_today
     ]
     if leftover:
         sector_jobs.append((_UNASSIGNED_SECTOR, leftover))
@@ -469,7 +490,7 @@ def compute_day_factor_raws(
     sector_of = _primary_sector_by_code(sector_stocks, compute_universe)
     force_inputs: List[Dict] = []
     for code in sorted(compute_universe):
-        if code not in (stock_ohlcv or {}):
+        if code not in traded_today:
             continue
         force_inputs.append(
             {
@@ -742,34 +763,42 @@ class FactorPrecomputeService:
             assert last_err is not None
             raise last_err
 
+        store_sem = asyncio.Semaphore(max(2, pool_workers))
+
         async def _process_day(
             td: str,
         ) -> Tuple[str, Optional[Dict[str, int]], Optional[BaseException]]:
-            async with sem:
-                try:
-                    t0 = perf_counter()
+            # 2026-12-29 性能优化：原来 sem 同时包住 compute 和 store，
+            # 4 个 worker 中任何一天入库（store 2~6s）都占着计算槽位，
+            # 相当于每天多花 (store/4)s。现在 sem 只包 compute，
+            # 入库改用 store_sem 单独限流（按天独立键 upsert，互不阻塞），
+            # 计算槽位立刻接下一日。
+            try:
+                t0 = perf_counter()
+                async with sem:
                     fund_daily: Optional[Dict[str, Any]] = None
                     if not preload.get("fundamental_cache"):
                         fund_daily = await self._fundamental_for_date(td)
                     raw_result = await _run_compute(td, fund_daily)
-                    t1 = perf_counter()
+                t1 = perf_counter()
+                async with store_sem:
                     counts = await self._store_all(
                         td,
                         raw_result,
                         preload["stock_infos"],
                     )
-                    t2 = perf_counter()
-                    logger.info(
-                        f"{td} 完成: {counts} | "
-                        f"compute={t1 - t0:.2f}s store={t2 - t1:.2f}s mode={mode}"
-                    )
-                    return td, counts, None
-                except Exception as e:
-                    logger.error(
-                        f"[ERROR] precompute {td}: {type(e).__name__}: {e}",
-                        exc_info=True,
-                    )
-                    return td, None, e
+                t2 = perf_counter()
+                logger.info(
+                    f"{td} 完成: {counts} | "
+                    f"compute={t1 - t0:.2f}s store={t2 - t1:.2f}s mode={mode}"
+                )
+                return td, counts, None
+            except Exception as e:
+                logger.error(
+                    f"[ERROR] precompute {td}: {type(e).__name__}: {e}",
+                    exc_info=True,
+                )
+                return td, None, e
 
         results: List[Tuple[str, Optional[Dict[str, int]], Optional[BaseException]]] = []
         # 按批提交，避免一次挂上全部日期后进程池一崩全军覆没。
@@ -972,8 +1001,9 @@ class FactorPrecomputeService:
         # 只加载资金流中实际使用的字段，减少内存占用 ~70%
         flow_projection = {
             "_id": 0, "code": 1, "trade_date": 1,
-            "main_net": 1, "m_net": 1, "s_net": 1, "xl_net": 1,
+            "main_net": 1, "l_net": 1, "m_net": 1, "s_net": 1, "xl_net": 1,
             "turnover": 1,
+            "main_buy_amount": 1, "main_sell_amount": 1,
             "xl_buy_amount": 1, "l_buy_amount": 1,
             "xl_sell_amount": 1, "l_sell_amount": 1,
         }

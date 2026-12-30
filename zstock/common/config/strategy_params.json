@@ -1,7 +1,7 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "宏观两维：灯=开仓闸门（绿灯全开；黄灯：股票不新开，且既有股票/行业ETF 目标权重×0.5、其余给低波；红灯清股清ETF），波动=三档缩仓（1/0.8/0.5）。4板块各1龙合计最多4股×10%；行业ETF最多4×20%；其余低波。1.38.7：日内浮盈保护已迁至 web 层（web/backend/config/intraday_risk.json），策略层不再含日内参数；换手成本中债/金免佣改为成本模型内部固定规则（不再是策略配置键）。1.38.8：波动率刹车分位阈值 0.5/0.7→0.4/0.6（P0 单变量回测，2024–2026/2020–2026/逐年/滚动 1 年全面改善；0.35/0.55 同值成平台、0.3/0.5 崩，非孤峰）。",
-  "version": "1.38.8",
+  "description": "风险仓系数 = 灯（绿 1 / 黄 0.5 且股票不新开 / 红 0）× 波动（1 / 0.8 / 0.5），同时乘在股票和行业 ETF 上，其余给低波。股票最多 4×10%；行业 ETF 最多 4 只，每只 20% × 最低波动/自身波动，同行业股票+ETF 合计不超过 20%。只有日间逻辑：收盘出信号，次日执行；盘中风控归 web 层。变更记录见 docs/decisions.md。",
+  "version": "1.40.0",
   "book_regime": {
     "enabled": true,
     "_comment_dead_keys_removed": "2026-12-12 删除：gold_ma_confirm_days、attack_skip_neutral_on_green、regime_ma、regime_confirm、attack_idle 这 5 个键核实过在 zstock/*.py 里完全没有任何生产代码读取——get_book_regime_config（common/config/strategy_config.py）派生的字典里也不包含它们，只在 run_night_backtests.py 的实验配置里出现过（作为传给已废弃实验组的 config_override，不是生产路径）。纯摆设，删除。confirm_green_days 另外单独删除：这是更早一版设计（MarketBook 自己维护 green_streak，要求绿灯连续出现够这么多天才真正进场）的残留，现在的 MarketBook.step 第一行就把这个参数 del 掉，从未真正影响过任何判断——灯色的确认天数现在统一由 market_factors.confirm_days（5 日确认）负责。",
@@ -13,16 +13,13 @@
     "_comment_gold_hard_stop_pct": "2026-12-13：原来行业ETF轮动池和黄金共用同一个etf_hard_stop_pct止损比例，按用户要求拆成两个独立变量（本键只管行业ETF+银行，黄金单独见gold_hard_stop_pct）。默认值都还是-0.06，这次拆分本身不改变任何已验证过的历史回测结果，只是以后调整一个不会牵连另一个。",
     "etf_hard_stop_pct": -0.06,
     "gold_hard_stop_pct": -0.06,
-    "_comment_yellow_scale": "2026-12-26 1.38.5（采纳 k1 对称降档）：黄灯（stock_no_new）时，既有行业ETF目标权重×yellow_etf_scale、既有股票目标权重×yellow_stock_scale（存量一起缩，不是只限新开）；先按原目标放好再整体乘，少拿的权重由低波补满。绿灯 1.0、红灯本来清空，均不受影响。2024–2026 连续：年化 22.47→23.45%、MDD -13.32→-11.73%、Calmar 1.687→2.000、成本 11.53→11.40%；逐年独立 2024/2025/2026=15.82/24.28/23.77（基线 15.84/24.13/20.37），每年 MDD 均降 1.2~2.9pp。详见 docs/decisions.md。",
-    "yellow_etf_scale": 0.5,
-    "yellow_stock_scale": 0.5,
+    "_comment_yellow_risk_scale": "黄灯时股票和行业 ETF 共用这一个系数：先按绿灯满仓放好，再一起乘，剩余给低波。",
+    "yellow_risk_scale": 0.5,
     "_comment_industry_rel_index_gate": "2026-12-21 1.38.1 试 rel_gate=0 + exit_grace 修复，全样本验收 FAIL（年化/回撤穿线），优化方向不对，回滚到 1.38.0 的 0.01；exit_grace 代码修复保留。",
     "industry_rel_index_gate": 0.01,
-    "_comment_industry_exit_confirm_days": "2026-12-21：exit_grace 排名 bug 已修；确认期由 2 改为 1（门槛连续失败满 1 日即退出）。",
+    "_comment_industry_exit_confirm_days": "2026-12-21：exit_grace 排名 bug 已修；确认期由 2 改为 1。1.40.0 起只看动量是否 ≤ 0，持有的 ETF 只是跑输指数不卖。",
     "industry_exit_confirm_days": 1,
-    "_comment_industry_min_hold_days": "2026-12-12 新增：行业ETF最短持有天数（日历日）。之前没有任何机制保证最短持有——用2024/2025两年真实持仓核实过，73笔持有期低于10个交易日的仓位里，21%是门槛仍通过、纯粹被排名挤出前top_n+rank_buffer名额（0天保护），其余79%属于动量/相对强度门槛失败但宽限期（industry_exit_confirm_days）也常被排名提前截断。用户确认先设为2天。",
-    "industry_min_hold_days": 2,
-    "_comment_sub_strategy_boundary": "2026-12-23 分层收敛：外层'灯 + 波动率刹车'唯一决定开仓与整体缩仓，内层子策略（股票/ETF/低波）只做标的选择与内部相对权重，外部组合到 100%。已删除 ETF 子策略内部的 vol_target（组合波动缩仓）、industry_min_positive_mom + industry_narrow_max_weight（广度收缩）、以及内部重复的 cap_weights 单只封顶；单只 ETF 上限仍由外层 fit_industry_beside_stocks(per_code_cap=max_weight) 唯一施加。",
+    "_comment_sub_strategy_boundary": "2026-12-23 分层收敛：外层'灯 + 波动率刹车'唯一决定开仓与整体缩仓，内层子策略（股票/ETF/低波）只做标的选择与内部相对权重，外部组合到 100%。已删除 ETF 子策略内部的 vol_target（组合波动缩仓）、industry_min_positive_mom + industry_narrow_max_weight（广度收缩）、以及内部重复的 cap_weights 单只封顶；单只 ETF 上限仍由外层 fit_industry_beside_stocks(cap=max_weight) 唯一施加。",
     "min_utilization": 0.9,
     "rebalance_band": 0.1,
     "bond_code": "511260",
@@ -55,6 +52,7 @@
     "vol_window": 20,
     "top_n": 4,
     "rank_buffer": 2,
+    "_comment_max_weight": "1.40.0：每只行业 ETF = max_weight × 入选里最低的波动 / 自身波动，再减去同行业股票已占的权重。2024–2026 试过 0.15/0.25/0.30：越宽收益越高，但来自行业集中，不采纳。",
     "max_weight": 0.2,
     "min_history": 60,
     "_comment_drawdown_brake_removed": "2026-12-12 删除：drawdown_brake（账户净值相对120日高点回撤12%~20%线性让仓给低波）按用户要求整段移除——用户明确不要根据账户自己的盈亏历史做仓位判断，只靠每个标的自己管好自己（个股硬止损/移动止盈、ETF/黄金/银行各自的止损）。pipeline.py 对应的 _note_drawdown_scale 方法和 self._account_navs 状态已一并删除。",
@@ -76,13 +74,14 @@
   },
   "_comment_market_selection_removed": "2026-12-13 删除：market_selection.stops_on_red（红灯时整段跳过M1-M5打分，生产一直是false，打分照样跑）和 strategy_blocks_new_on_red（红灯时信号表signal_type强制标watch，生产一直是true）。两者都不影响最终仓位——红灯仓位已经由 book_regime.equity_scale/sleeve_combine.combine_by_light 唯一决定，这里只是对同一个'红灯不开新仓'结论的重复判断。删除后M1-M5打分不再区分红灯/非红灯；signal_type不再在红灯日被强制标watch（这是真实可见的行为变化，但只影响Web端只读展示字段，不影响任何下单权重）。详见 pipeline.py::_factor_stops_on_red/_allow_new_open_in_signals 删除时的注释和 docs/decisions.md。",
   "backtest": {
-    "_comment_slippage": "2026-12-18：单边滑点 bp，买/卖各扣一次，与佣金印花税叠加；0=关闭。验收默认 10bp。",
+    "_comment_slippage": "2026-12-30：回测按次日开盘价成交，滑点只补实盘做不到开盘价的部分。slippage_buy_bps：股票和行业 ETF 只在买入时收（卖单走集合竞价，不收）；slippage_low_vol_bps：国债和黄金买卖各收一次。以前全部品种买卖各 10bp。攒够真实成交后用实际差距替换。",
     "initial_capital": 10000000,
     "rebalance_freq": 1,
     "fee_rate": 8.5e-05,
     "etf_fee_rate": 5e-05,
     "stamp_tax": 0.0005,
-    "slippage_bps_per_side": 10
+    "slippage_buy_bps": 10,
+    "slippage_low_vol_bps": 2
   },
   "_comment_removed_20261226": "1.38.7 按用户要求清理：adaptive_rebalance 整段（本来 enabled=false 恒等于 rebalance_freq）、factor_decay（enabled=false）已删除，代码对缺失段按关闭处理。",
   "sector_layer": {
@@ -126,13 +125,8 @@
   "portfolio": {
     "max_weight_per_stock": 0.1
   },
-  "turnover_control": {
-    "_comment": "2026-12-10 修复：fill_open_slots=true + min_hold_days=0 的组合让 buffer_threshold（新候选必须显著优于当前最弱持仓）和最短持有都变成死代码（open_slots 恒等于候选数，直接全收；min_hold_days=0 时保护恒为空）。改回 fill_open_slots=false 让 buffer 真正生效。buffer_threshold 从 0.25 调到 0.10：在 2024/2025/2026 三年（不是只在单一年份上调参，避免过拟合）分别测过 0/0.10/0.25，0.25 在 2025 这种快速轮动市场里挡掉太多合理换仓（毛收益从 19.71% 掉到 13.87%，回撤/成本几乎没变），0 在 2026 又明显最差；0.10 是三年里唯一没有在任何一年明显垫底的，按“跨周期稳健”而不是“单年最优”选的。min_hold_days 暂维持 0，是否抬高留给后续单独验证。2026-12-26 删除 fee_free_codes 配置键：免佣名单不应出现在策略参数里（不可调）。债/金（固收+黄金ETF）免佣是账务事实，保留在成本模型内部常量 FEE_FREE_CODES，回测数字不变。",
-    "buffer_threshold": 0.1,
-    "min_hold_days": 0,
-    "fill_open_slots": false
-  },
   "exit_rules": {
+    "_comment_hard_stop": "收盘价跌到买入价×(1+比例) 及以下，次日卖出；不看盘中最低价。",
     "hard_stop_loss_pct": -0.08,
     "hard_stop_enabled": true,
     "min_stock_price": 5,
@@ -150,12 +144,10 @@
   "_comment_target_equity_removed": "2026-12-12 删除：target_equity 这个配置段（enabled:false + by_context 一张仓位表）核实过在 zstock/strategy_management/*.py 里完全没有任何代码读取——哪怕手动改成 enabled:true 也不会发生任何事，纯摆设，不是『实现了但关闭』。",
   "_comment_market_factors_scale_removed": "2026-12-12 删除：market_factors 原来的 scale_green/scale_yellow/scale_red 三个数（配合 market_selection.position_scale_applied_in=\"strategy\"）只会写进信号表的 position_scale_factor 诊断字段，sleeve_combine.py/pipeline.py 真正合成目标仓位的代码从不读取这三个数，仓位由闸门 + equity_scale.cap + volatility_brake 决定。sentiment.py::score_market_from_closes 现在对这个字段固定返回 1.0（和 _output_position_scale 的处理方式一致），不再按灯色变化，避免有人误以为这是另一层在生效的仓位缩放。",
   "market_factors": {
-    "_comment_light_mode": "2026-12-25：灯色改为三色空间分区 three_color——当日 gap（沪深300收盘/MA120-1）>0 为绿、<=-3% 为红、其余（-3%<gap<=0）为黄；不再设确认天数（无时间记忆、无路径状态，sentiment.py 内对 three_color 强制 confirm=1），黄灯只作股票腿缓冲（股票禁新开、已持有可维护，ETF 与低波照常）。实验 2024-01-02~2026-12-22：年化22.47%/回撤-13.32%/累计78.45%/夏普1.402；分年切片 2024 +15.84%、2025 +27.23%、2026 +21.08%；逐年独立 2024 +15.84%(-13.32%)、2025 +24.13%(-9.75%)、2026 +20.37%(-8.92%)，最低年15.84%/极差8.29pp/标准差4.15pp（对照 rail_hold 逐年独立 14.54%/24.19%/25.64%，极差11.10pp/标准差6.03pp）。回退方法：把 light_mode 改回 rail_hold（即 r1 上下轨双线，confirm_days=1）；更早的旧灯为 light_mode=ma_gap、confirm_days=5。",
+    "_comment_light": "沪深300 收盘 / MA120 - 1：>0 绿，<=-3% 红，其余黄。只看当日，无确认天数。实验记录见 docs/decisions.md。",
     "ma_window": 120,
     "trend_band": 0.03,
-    "trend_band_green": 0.0,
-    "confirm_days": 1,
-    "light_mode": "three_color"
+    "trend_band_green": 0.0
   },
   "_comment_weak_regime_protection_removed": "2026-12-12 删除：weak_regime_protection（enabled:false，reduce_only/drawdown_throttle 两个子配置）核实过没有任何生产代码读取它决定仓位——pipeline.py/sleeve_combine.py 都不引用这个配置段。backtester.py 里有两个形状刚好匹配它子键（drawdown_throttle 的 lookback_days/drawdown_threshold/scale_factor）的静态方法 _compute_drawdown_scale/_compute_vol_scale，但这两个方法本身也从未被回测主循环调用过，只在单测里被直接调用验证——是一段孤立的、从未接入主流程的遗留脚手架，和这个配置段一起删除，不是『接入了但关闭』。",
   "active_factors": {

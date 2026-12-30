@@ -18,22 +18,3 @@ def test_grade_fallback_uses_execution_api_not_missing_pipeline_method():
     assert grade == "yellow"
 
 
-def test_resolve_rebalance_freq_branches():
-    assert Backtester._resolve_rebalance_freq(None, default_freq=5) == 5
-    assert Backtester._resolve_rebalance_freq({"enabled": False}, default_freq=7) == 7
-
-    cfg = {
-        "enabled": True,
-        "default_freq": 5,
-        "by_market_grade": {"green": 3, "yellow": 5, "red": 8},
-        "use_min_freq": True,
-        "min_freq": 3,
-        "max_freq": 8,
-    }
-    assert Backtester._resolve_rebalance_freq(
-        cfg, market_grade="yellow", default_freq=5
-    ) == 5
-    cfg2 = dict(cfg, use_min_freq=False)
-    assert Backtester._resolve_rebalance_freq(
-        cfg2, market_grade="yellow", default_freq=5
-    ) == 5

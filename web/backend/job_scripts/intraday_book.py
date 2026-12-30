@@ -98,6 +98,16 @@ def _row_from(item: dict, code: str = "") -> RiskRow:
     )
 
 
+def protection_enabled() -> bool:
+    """实盘盘中浮盈保护的总开关（intraday_risk.json 顶层 enabled，缺省为开）。
+
+    2026-12-29 起关闭，原因见 JSON 里的 _comment_enabled。每次现读，改配置不用重启。
+    回放和网格脚本不看这个开关，方便以后重新验证。
+    """
+    with open(_RISK_CONFIG_PATH, encoding="utf-8") as f:
+        return _as_enabled(json.load(f).get("enabled", True))
+
+
 def load_risk_table(params: Optional[dict] = None) -> RiskTable:
     """读取 web 层自己的浮盈保护表（web/backend/config/intraday_risk.json）。
 

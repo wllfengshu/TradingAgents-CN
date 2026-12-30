@@ -170,7 +170,10 @@ class StockDbClient:
                 as_df=False,
             )
             grouped = _group_bars(raw, [code])
-            frame = _bars_frame(code, grouped.get(code) or [])
+            frame = _drop_suspended_placeholders(
+                _bars_frame(code, grouped.get(code) or []), daily=frequency == "1d"
+            )
+            frame = _fix_volume_overflow(frame)
             if fq == "qfq" and not frame.empty:
                 frame = _apply_ratio_adjustment(
                     frame, self._adjust_ratios(code, start), daily=frequency == "1d"
@@ -365,6 +368,69 @@ def _manifest_path(stockdb_dir: str) -> str:
     return max(existing, key=lambda pm: pm[1])[0]
 
 
+def _data_activity_mtime(stockdb_dir: str) -> Optional[float]:
+    """数据目录（data1/data）里最近一次文件写入的 mtime。
+
+    数据更新.exe 同步时先分块下载/写入大量 .ldb（含 *.part 分块文件），等全部
+    写完最后才更新 .sync_manifest.json。manifest 未变不代表客户端在空转：
+    只看 manifest 会在同步进行到一半时（>90s）把客户端误杀（2026-12-29 18:00
+    事故：同步到 90s 时正分块下载 011974.ldb，manifest 尚未写，被 no-change
+    规则强杀，留下 7 个 .part 文件、本地库无当日日线、18:00 任务判失败）。
+    """
+    latest: Optional[float] = None
+    for sub in ("data1", "data"):
+        try:
+            entries = os.scandir(os.path.join(stockdb_dir, sub))
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    if not entry.is_file():
+                        continue
+                    m = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if latest is None or m > latest:
+                    latest = m
+    return latest
+
+
+def _process_has_active_conn(pid: int) -> bool:
+    """进程是否有非回环 ESTABLISHED 的 TCP 连接（同步在等上游响应也算活动）。
+
+    2026-12-29 18:47-18:54 实测：文件下载完后数据更新.exe 仍会长时间等上游
+    响应/重试（期间 data1 无任何写入），但进程与远端保持连接；这时不能当成
+    「库已最新、GUI 空转」杀掉。非 Windows 或查询失败一律按无活动处理。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        proc = subprocess.run(
+            ["netstat", "-ano", "-p", "tcp"],
+            capture_output=True,
+            timeout=5,
+        )
+    except Exception:
+        return False
+    text = (proc.stdout or b"").decode("mbcs", errors="ignore")
+    pid_text = str(pid)
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[-1] != pid_text:
+            continue
+        if parts[3] == "ESTABLISHED" and not parts[2].startswith("127."):
+            return True
+    return False
+
+
+# manifest 未变化、数据目录无写入、进程也无网络连接，持续这么久才认定为空转。
+# 2026-12-29 实测一次正常同步：18:00:07 启动 → 18:00:51 起写文件 → 18:01:09 后
+# 长时间等着上游响应/重试 → 18:54 才写 manifest，全程近 5 分钟无文件写入；
+# 旧的 90s 硬阈值会把正在同步的客户端提前杀掉（18:00 任务因此失败）。
+_NO_CHANGE_KILL_SECONDS = 480.0
+
+
 def _wait_updater_process(
     proc: subprocess.Popen,
     *,
@@ -382,7 +448,11 @@ def _wait_updater_process(
     started = stable_since
     deadline = time.time() + timeout if timeout is not None else None
     poll_s = 2.0
-    no_change_kill = max(float(idle_close_seconds), 90.0)
+    no_change_kill = max(float(idle_close_seconds), _NO_CHANGE_KILL_SECONDS)
+    # manifest 未更新时不能只看"启动后多久"：同步过程中 data1 一直有文件写入
+    # （.ldb 落盘 / .part 分块），有写入活动或有远端连接就说明客户端还在干活。
+    last_activity_mtime = _data_activity_mtime(stockdb_dir)
+    last_activity_at = started
 
     while True:
         rc = proc.poll()
@@ -435,18 +505,27 @@ def _wait_updater_process(
                 "returncode": proc.returncode,
                 "closed_after_idle": True,
             }
-        elif not seen_change and (now - started) >= no_change_kill:
-            logger.info(
-                "数据更新已运行 %.0fs 且 manifest 未变化（可能库已最新），结束未退出的客户端 pid=%s",
-                now - started,
-                proc.pid,
-            )
-            _kill_process_tree(proc)
-            return {
-                "running": False,
-                "returncode": proc.returncode,
-                "closed_after_idle": True,
-            }
+        else:
+            activity_mtime = _data_activity_mtime(stockdb_dir)
+            if activity_mtime is not None and activity_mtime != last_activity_mtime:
+                last_activity_mtime = activity_mtime
+                last_activity_at = now
+            elif _process_has_active_conn(proc.pid):
+                last_activity_at = now
+            if not seen_change and (now - last_activity_at) >= no_change_kill:
+                logger.info(
+                    "数据更新已运行 %.0fs 且 %.0fs 内 manifest、数据目录、网络连接均无活动"
+                    "（可能库已最新），结束未退出的客户端 pid=%s",
+                    now - started,
+                    now - last_activity_at,
+                    proc.pid,
+                )
+                _kill_process_tree(proc)
+                return {
+                    "running": False,
+                    "returncode": proc.returncode,
+                    "closed_after_idle": True,
+                }
 
         time.sleep(poll_s)
 
@@ -750,16 +829,52 @@ def ex_right_ratios(bars: Sequence[dict], events: Dict[str, dict]) -> List[tuple
             pct = bar.get("pct_chg")
             if pct is not None and float(pct) > -99.0:
                 implied = close / (1.0 + float(pct) / 100.0) / prev
-            if formula is not None:
-                ratio = implied if implied is not None else formula
-            elif implied is not None and abs(implied - 1.0) > 0.005:
+            # 参考价是整分，偏差超过半分（加涨跌幅两位小数的舍入误差）就是真除权
+            tol = 0.0075 + prev * 5e-5
+            if implied is not None and abs(implied - 1.0) * prev > tol:
                 ratio = implied
+            elif formula is not None and (
+                implied is None or abs(formula - 1.0) * prev > tol
+            ):
+                # 没有涨跌幅，或当天的涨跌幅漏扣了分红（2026-11-26 出现过）
+                ratio = formula
             else:
                 ratio = 1.0
             if abs(ratio - 1.0) > 1e-9:
                 out.append((f"{day[:4]}-{day[4:6]}-{day[6:]}", ratio))
         prev, prev_day = close, day
     return out
+
+
+def _drop_suspended_placeholders(frame: pd.DataFrame, *, daily: bool = True) -> pd.DataFrame:
+    """去掉停牌占位行，停牌日统一表现为没有 K 线。
+
+    两种写法：开高低为 0（会被当成跌到 0）；价格沿用前收但成交量为 0（ETF 拆分停牌日，
+    会被当成可以成交）。分钟线里没有成交是正常的，只处理前一种。
+    """
+    if frame.empty or not {"open", "low", "volume"} <= set(frame.columns):
+        return frame
+    num = frame[["open", "low", "volume"]].apply(pd.to_numeric, errors="coerce")
+    drop = (num.fillna(0.0) <= 0).all(axis=1)
+    if daily:
+        drop |= num["volume"] == 0
+    return frame[~drop].reset_index(drop=True)
+
+
+def _fix_volume_overflow(frame: pd.DataFrame) -> pd.DataFrame:
+    """单根成交量超过 2^32 股时 stockdb 返回的是手数，还原成股。
+
+    用成交均价 / 原始收盘价识别：正常约为 1，漏乘 100 时约为 100。必须在复权前调用。
+    """
+    if frame.empty or not {"volume", "amount", "close"} <= set(frame.columns):
+        return frame
+    volume = pd.to_numeric(frame["volume"], errors="coerce")
+    amount = pd.to_numeric(frame["amount"], errors="coerce")
+    close = pd.to_numeric(frame["close"], errors="coerce")
+    in_hands = (amount / (volume * close)).between(50.0, 200.0) & (volume * 100.0 >= 2.0**32)
+    if in_hands.any():
+        frame["volume"] = volume.where(~in_hands, volume * 100.0)
+    return frame
 
 
 def _apply_ratio_adjustment(
@@ -785,7 +900,10 @@ def _apply_ratio_adjustment(
         out["pre_close"] = out["close"].shift(1)
         change = (out["close"] / out["pre_close"] - 1.0) * 100.0
         if "pct_chg" in out.columns:
-            out["pct_chg"] = pd.to_numeric(out["pct_chg"], errors="coerce").fillna(change)
+            pct = pd.to_numeric(out["pct_chg"], errors="coerce")
+            # 除权日官方涨跌幅漏扣分红的，改用复权后的涨跌幅
+            ex_day = (factor / factor.shift(1) - 1.0).abs() > 1e-9
+            out["pct_chg"] = pct.mask(ex_day & ((pct - change).abs() > 0.02)).fillna(change)
         else:
             out["pct_chg"] = change
     first = days.iloc[0]
@@ -1030,6 +1148,8 @@ def _local_flow_row(code: str, row: dict) -> dict:
         "l_net": l_net,
         "m_net": m_net,
         "s_net": s_net,
+        "main_buy_amount": _num_field(row, "main_in") * yuan_to_wan,
+        "main_sell_amount": _num_field(row, "main_out") * yuan_to_wan,
         "main_net_pct": float("nan"),
         "xl_net_pct": float("nan"),
         "main_net_ratio": float("nan"),

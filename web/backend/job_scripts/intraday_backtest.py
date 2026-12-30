@@ -28,12 +28,10 @@ from .intraday_book import IntradayBook, RiskTable
 from .intraday_sim import SharePos, simulate_day
 from zstock.strategy_management.market_book import (
     holdings_frame,
-    needs_book_trade,
     park_treasury,
     weight_map,
 )
 from zstock.strategy_management.pipeline import StrategyPipeline
-from zstock.strategy_management.script.backtester import _append_book_bars
 
 logger = logging.getLogger(__name__)
 OUTPUT = Path(__file__).resolve().parents[3] / "output" / "intraday_5m"
@@ -52,27 +50,6 @@ def _close_map(frame: pd.DataFrame) -> Dict[str, float]:
         if day and price > 0:
             out[day] = price
     return out
-
-
-class _Hist:
-    """按交易日往前累加收盘，供账户均线使用。"""
-
-    def __init__(self, closes: Dict[str, Dict[str, float]]):
-        self.closes = closes
-        self.index_rows: List[dict] = []
-        self.asset: Dict[str, List[float]] = {}
-
-    def add(self, day: str) -> None:
-        day_ohlcv = {}
-        for code, series in self.closes.items():
-            px = series.get(day)
-            if px is None:
-                continue
-            day_ohlcv[code] = pd.DataFrame(
-                [{"trade_date": day, "close": px, "high": px, "low": px, "volume": 0.0}]
-            )
-        if day_ohlcv:
-            _append_book_bars(self.index_rows, self.asset, day_ohlcv)
 
 
 class _MinuteBook:
@@ -120,30 +97,15 @@ def _weights(positions: Dict[str, SharePos], cash: float, prices: Dict[str, floa
 
 async def _target_for(
     strategy: StrategyPipeline,
-    decision,
     signal_day: str,
     positions: Dict[str, SharePos],
     cash: float,
     prices: Dict[str, float],
-    index_rows,
-    asset_hist,
-    last_state: Optional[str],
-    materialize: bool,
-    band: float,
-    min_util: float,
-) -> tuple:
+    index_closes: List[float],
+) -> Dict[str, float]:
+    """上一交易日收盘后的策略目标；算不出来就沿用当前仓位。"""
     current = _weights(positions, cash, prices)
     nav = cash + sum(positions[c].shares * prices.get(c, positions[c].cost) for c in positions)
-    if decision.weights is not None:
-        proposed = {normalize_code(k): float(v) for k, v in decision.weights.items() if float(v) > 1e-8}
-        changed = last_state != decision.state
-        if positions and not changed and not needs_book_trade(current, proposed, band=band, min_utilization=min_util):
-            target = current
-        else:
-            target = weight_map(park_treasury(holdings_frame(proposed)))
-        return target, decision.state
-    if not materialize:
-        return current, decision.state
     try:
         signals = await strategy.score_signals(signal_day)
         summary = await strategy.execute_full_pipeline(
@@ -151,21 +113,19 @@ async def _target_for(
             current_positions=holdings_frame(current) if current else None,
             total_capital=nav,
             precomputed_signals=signals,
-            index_closes=[float(r["close"]) for r in index_rows],
-            asset_closes=dict(asset_hist),
-            index_bars=list(index_rows),
-            book_decision=decision,
+            index_closes=list(index_closes),
+            respect_book_rebalance_band=True,
         )
     except Exception as exc:
-        logger.error("%s 进攻目标失败，沿用当前仓位: %s", signal_day, exc)
-        return current, decision.state
+        logger.error("%s 策略目标失败，沿用当前仓位: %s", signal_day, exc)
+        return current
     if summary.get("status") != "success":
-        logger.error("%s 进攻目标状态 %s，沿用当前仓位", signal_day, summary.get("status"))
-        return current, decision.state
+        logger.error("%s 策略目标状态 %s，沿用当前仓位", signal_day, summary.get("status"))
+        return current
     frame = (summary.get("results") or {}).get("final_holdings")
     if frame is None or frame.empty:
-        return weight_map(park_treasury(None)), decision.state
-    return weight_map(park_treasury(frame)), decision.state
+        return weight_map(park_treasury(None))
+    return weight_map(park_treasury(frame))
 
 
 def _stats(equity: List[float], dates: List[str]) -> dict:
@@ -217,8 +177,6 @@ class IntradayContext:
     fee: float
     stamp: float
     initial: float
-    band: float
-    min_util: float
     minutes: _MinuteBook
     session_days: List[str]
     close_of: Dict[str, Dict[str, float]]
@@ -229,7 +187,6 @@ class IntradayContext:
 async def load_context(start: str, end: str) -> IntradayContext:
     params = load_strategy_params()
     bt = params.get("backtest") or {}
-    book_cfg = params.get("book_regime") or {}
     client = StockDbClient()
     client.connect()
     minutes = _MinuteBook(client, start, end)
@@ -252,8 +209,6 @@ async def load_context(start: str, end: str) -> IntradayContext:
         fee=float(bt.get("fee_rate", 0.0015)),
         stamp=float(bt.get("stamp_tax", 0.0005)),
         initial=float(bt.get("initial_capital", 10_000_000)),
-        band=float(book_cfg.get("rebalance_band", 0.03)),
-        min_util=float(book_cfg.get("min_utilization", 0.90)),
         minutes=minutes,
         session_days=session_days,
         close_of=close_of,
@@ -270,20 +225,20 @@ async def replay(
     verbose: bool = True,
 ) -> dict:
     """同一批行情上重跑。table 为空时用 strategy_params.json 里的阈值。"""
-    ctx.strategy.book.reset()
     book = IntradayBook(rows=table) if table is not None else IntradayBook()
-    hist = _Hist(ctx.close_of)
+    index_closes: List[float] = []
     positions: Dict[str, SharePos] = {}
     pending = None
     pending_day = ""
-    last_state = None
     cash = ctx.initial
     curve: List[float] = []
     curve_dates: List[str] = []
     all_trades: List[dict] = []
     session_set = set(ctx.session_days)
     for idx, day in enumerate(ctx.calendar):
-        hist.add(day)
+        px = ctx.close_of.get(INDEX_CODE, {}).get(day)
+        if px:
+            index_closes.append(px)
         if day in session_set and pending is not None:
             codes = sorted(set(pending) | set(positions))
             ctx.minutes.ensure(codes)
@@ -303,29 +258,17 @@ async def replay(
         if day >= ctx.session_days[-1]:
             break
         nxt = ctx.calendar[idx + 1] if idx + 1 < len(ctx.calendar) else ""
-        try:
-            decision = await ctx.strategy.note_market_day(
-                day,
-                index_closes=[float(r["close"]) for r in hist.index_rows],
-                asset_closes=hist.asset,
-                held=list(positions),
-                nav=curve[-1] if curve else ctx.initial,
-            )
-        except Exception as exc:
-            logger.error("%s 账户状态失败: %s", day, exc)
+        if nxt not in session_set:
             continue
         prices = {
             code: ctx.close_of.get(code, {}).get(day) or (positions[code].cost if code in positions else None)
             for code in set(positions) | set(BOOK_OHLCV_CODES)
         }
         prices = {code: px for code, px in prices.items() if px}
-        target, last_state = await _target_for(
-            ctx.strategy, decision, day, positions, cash, prices, hist.index_rows, hist.asset,
-            last_state, nxt in session_set, ctx.band, ctx.min_util,
+        pending = await _target_for(
+            ctx.strategy, day, positions, cash, prices, index_closes
         )
-        if nxt in session_set:
-            pending = target
-            pending_day = day
+        pending_day = day
     reasons: Dict[str, int] = {}
     for row in all_trades:
         if row.get("side") == "sell":

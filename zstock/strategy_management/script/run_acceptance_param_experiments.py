@@ -35,47 +35,10 @@ _DEFAULT_START = "2020-01-02"
 # 基线 = 当前生产 JSON（1.38.3）；每项实验只改一个旋钮。
 EXPERIMENTS: List[Tuple[str, Dict[str, Any]]] = [
     (
-        "exp1_stock_min_hold_2",
-        {
-            "turnover_control": {"min_hold_days": 2},
-            "_experiment_note": "turnover_control.min_hold_days: 0 -> 2",
-        },
-    ),
-    (
-        "exp2_etf_ma20_exit",
-        {
-            "book_regime": {"industry_exit_below_ma20": True},
-            "_experiment_note": "book_regime.industry_exit_below_ma20: false -> true",
-        },
-    ),
-    (
         "exp3_etf_exit_confirm_2",
         {
             "book_regime": {"industry_exit_confirm_days": 2},
             "_experiment_note": "book_regime.industry_exit_confirm_days: 1 -> 2",
-        },
-    ),
-    (
-        "exp4_style_scale_no_cap",
-        {
-            "style_switching": True,
-            "book_regime": {
-                "equity_scale": {
-                    "light": {"green": 1.0, "yellow": 0.5, "red": 0.0},
-                    "style": {"momentum": 1.0, "neutral": 0.5, "reversal": 0.2},
-                },
-            },
-            "style_detector": {
-                "momentum_threshold": 0.10,
-                "reversal_threshold": -0.10,
-                "release": 0.0,
-                "short_window": 20,
-                "base_window": 120,
-                "price_window": 20,
-                "price_band": 0.02,
-                "confirm_days": 5,
-            },
-            "_experiment_note": "灯×风格 equity_scale（无 cap 0.4），其余同生产 1.38.3",
         },
     ),
 ]

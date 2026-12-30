@@ -36,7 +36,7 @@
                     简化版，是完全不择时的基准线。
   simple_ma_timing  用沪深300收盘 vs 200日简单均线这一条二态规则（高于=绿、
                     低于=红，没有黄灯、没有5日确认）替换生产的三态灯判定，其余
-                    （equity_scale.cap、波动率刹车）与 baseline 相同——只换
+                    （波动率刹车）与 baseline 相同——只换
                     "怎么判定该不该进攻"这一步。
 
 用法：
@@ -111,7 +111,7 @@ def _constant_combine(risk_target: float):
         is_stock,
     )
 
-    def combine(grade, stocks, industry, low_vol):
+    def combine(grade, stocks, industry, low_vol, **_scales):
         stock_w = {c: w for c, w in _clean(stocks).items() if is_stock(c)}
         etf_w = {c: w for c, w in _clean(industry).items() if c in _INDUSTRY}
         combined = {**stock_w, **etf_w}
@@ -162,11 +162,7 @@ def _apply_variant(patcher: _Patcher, variant: str) -> Dict[str, Any]:
         return _BASE_BRAKES
 
     if variant == "no_etf":
-        # 2026-12-13：真实 IndustryEtfStrategy.select 现在多了一个 protected
-        # 关键字参数（最短持有期保护），调用方（pipeline.py）总是按关键字传
-        # protected=...——这个 stub 必须接住它，否则会在真实回测里因为"意外
-        # 的关键字参数"直接报错，不是悄悄退化成别的行为。
-        async def select_none(self, trade_date=None, held=None, *, params=None, exclude=None, protected=None):
+        async def select_none(self, trade_date=None, held=None, *, params=None, exclude=None):
             return {}
 
         patcher.patch(IndustryEtfStrategy, "select", select_none)
@@ -184,6 +180,7 @@ def _apply_variant(patcher: _Patcher, variant: str) -> Dict[str, Any]:
 
         async def force_green(self, trade_date, *, grade, state, results, **kwargs):
             results["market_grade"] = "green"
+            results["risk_gate"] = sleeve_combine.RISK_GATE_OPEN
             results["raw_grade"] = str(grade or "yellow").lower()
             return await orig_targets(
                 self, trade_date, grade="green", state=_state_for_grade_safe("green"),
@@ -191,7 +188,6 @@ def _apply_variant(patcher: _Patcher, variant: str) -> Dict[str, Any]:
             )
 
         patcher.patch(StrategyPipeline, "_targets_by_light", force_green)
-        patcher.patch(sleeve_combine, "equity_budget", lambda grade, regime, table=None: 1.0)
         patcher.patch(sleeve_combine, "combine_by_light", _constant_combine(0.70))
         return _NO_BRAKES
 
@@ -203,6 +199,7 @@ def _apply_variant(patcher: _Patcher, variant: str) -> Dict[str, Any]:
             simple = _simple_ma_grade(kwargs.get("index_closes"))
             use = simple if simple is not None else raw
             results["market_grade"] = use
+            results["risk_gate"] = sleeve_combine.resolve_risk_gate(use)
             results["raw_grade"] = raw
             return await orig_targets(
                 self, trade_date, grade=use, state=_state_for_grade_safe(use),

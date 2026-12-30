@@ -31,13 +31,6 @@ class SignalFunnelMixin:
     现场用行情现算，预计算读已落库的因子，两条路径的打分规则相同。
     """
 
-    # 2026-12-13 删除：_sector_polarity_override（连同 pipeline.py 里
-    # _cfg_sector_polarity/_cfg_sector_polarity_by_index 两个数据源）。灯色
-    # 或沪深300指数自身20日动量曾经可以直接反转 M2 板块因子的打分方向，
-    # 这比缩放预算更深——改的是内层算法的方向，不是外层给内层多少钱，和
-    # 用户"外层仅灯+波动率控制预算、内层各自独立打分"的要求冲突。当前
-    # sector_layer 没有配置任何相关键，是关闭状态的死代码，整段删除。
-
     # ===================== 主流程（现场 / 预计算共用）=====================
     # 唯一编排：M1 灯色（组合层用）→ 宇宙过滤 → M2 → M3 → M4/M5。
     # source 只决定 raw 从哪来（OHLCV 现场算 vs 库内预计算行），打分/门禁/TopK 同一套。
@@ -59,15 +52,6 @@ class SignalFunnelMixin:
         """M1→M5 共用漏斗。返回 early_exit / ranked_all / funnel，由入口转 DataFrame 或 list。"""
         td = trade_date
         grade = str(sentiment.get("market_risk_level") or "yellow")
-
-        # 2026-12-13 删除：`if grade == "red" and self._factor_stops_on_red():`
-        # 整段提前退出分支，连同 pipeline.py::_factor_stops_on_red（及其配置
-        # market_selection.stops_on_red）一并删除。红灯不开新仓这件事已经由
-        # 组合层（sleeve_combine.equity_budget/combine_by_light）唯一决定，
-        # M1-M5 打分本身不需要知道灯色就该停——继续正常跑完打分，只是多算
-        # 一些注定不会被买入的候选排名，不影响最终仓位。当前生产一直是
-        # stops_on_red=False，这里删除的是一个从未真正触发过的早退路径，
-        # 不改变任何实际产出。
 
         scale = 1.0
         active = self._get_active_factors()
@@ -130,14 +114,6 @@ class SignalFunnelMixin:
             active_factors=active,
             top_n=sector_top_n,
             gates=self._cfg_layer_gates("sector_layer"),
-            mom_quantile=(
-                self._cfg_sector_mom_quantile()
-                if hasattr(self, "_cfg_sector_mom_quantile")
-                else None
-            ),
-            require_short_mom=bool(
-                (self.config.get("sector_layer") or {}).get("require_short_mom")
-            ),
         )
         top_sectors = select_top_k(m2_scores, sector_top_n)
         logger.info(
@@ -193,19 +169,6 @@ class SignalFunnelMixin:
         all_candidates = signal_schema.dedupe_candidates_by_code(all_candidates)
         if source == "precomputed":
             await self._fill_stock_return_5d(td, all_candidates)
-        if hasattr(self, "_remember_dragon_fields"):
-            self._remember_dragon_fields(
-                td,
-                {
-                    str(c["code"]): {
-                        "f35_bollinger_trend": float(
-                            c.get("f35_bollinger_trend", float("nan"))
-                        )
-                    }
-                    for c in all_candidates
-                    if c.get("code")
-                },
-            )
         m3_codes = {str(c["code"]) for c in all_candidates if c.get("code")}
         logger.info(f"✅ M3 候选: {len(all_candidates)}")
 

@@ -7,8 +7,8 @@
 - load_strategy_params()         读并缓存原始配置 JSON；可传入备用文件路径
 - get_market_factors_config()    派生 M1 均线窗口、带宽与仓位缩放
 - layer_factor_list()            从 active_factors 取单层因子列表（扁平 list）
-- resolve_active_factors()       当日因子画像（可选 factor_decay）
-- build_runtime_config()         派生各阶段运行态配置（含自适应/仓位 overlay）
+- resolve_active_factors()       各层因子清单
+- build_runtime_config()         派生各阶段运行态配置
 - resolve_runtime_config()       统一解析：完整 JSON 派生 / 深合并覆盖 / 默认 SSOT
 - get_book_regime_config()       派生账户层（红黄绿）阈值与标的
 """
@@ -30,7 +30,6 @@ _params_cache: Optional[Dict[str, Any]] = None
 # 避免长时间运行的 Web 后端一直用启动时的旧配置算影子账/信号。
 _params_cache_sig: Optional[Tuple[int, int]] = None
 _market_factors_cfg_cache: Optional[Dict[str, Any]] = None
-_style_detector_cfg_cache: Optional[Dict[str, Any]] = None
 
 
 def _file_sig(path: Path) -> Optional[Tuple[int, int]]:
@@ -43,11 +42,10 @@ def _file_sig(path: Path) -> Optional[Tuple[int, int]]:
 
 def _clear_cache() -> None:
     """测试夹具用：清空缓存，强制下次重新读盘。"""
-    global _params_cache, _params_cache_sig, _market_factors_cfg_cache, _style_detector_cfg_cache
+    global _params_cache, _params_cache_sig, _market_factors_cfg_cache
     _params_cache = None
     _params_cache_sig = None
     _market_factors_cfg_cache = None
-    _style_detector_cfg_cache = None
 
 
 def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
@@ -62,7 +60,7 @@ def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
         with open(p, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    global _params_cache, _params_cache_sig, _market_factors_cfg_cache, _style_detector_cfg_cache
+    global _params_cache, _params_cache_sig, _market_factors_cfg_cache
     sig = _file_sig(_STRATEGY_PARAMS_PATH)
     if _params_cache is not None and sig is not None and sig == _params_cache_sig:
         return _params_cache
@@ -82,63 +80,15 @@ def load_strategy_params(path: Optional[str | Path] = None) -> Dict[str, Any]:
     _params_cache_sig = sig if sig is not None else _file_sig(_STRATEGY_PARAMS_PATH)
     # 派生缓存基于旧配置，必须随原始配置一起失效。
     _market_factors_cfg_cache = None
-    _style_detector_cfg_cache = None
     return _params_cache
 
 
-def get_style_detector_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """派生 M1 风格检测阈值（进程内缓存）。
-
-    2026-12-27 修复：缓存命中不能再短路在 ``load_strategy_params()`` 之前——
-    原实现先查缓存直接 return，文件改了签名校验根本没机会跑；另外
-    ``load_strategy_params`` 的 global 之前漏了 ``_style_detector_cfg_cache``，
-    清缓存清的是局部名。现在固定「先校验文件签名（变更时自动清派生缓存），
-    再查缓存」。
-    """
-    global _style_detector_cfg_cache
-    src = params
-    if src is None:
-        src = load_strategy_params()
-        if _style_detector_cfg_cache is not None:
-            return _style_detector_cfg_cache
-    cfg = (src or {}).get("style_detector") or {}
-    out = {
-        "momentum_threshold": float(cfg.get("momentum_threshold", 0.10)),
-        "reversal_threshold": float(cfg.get("reversal_threshold", -0.10)),
-        "release": float(cfg.get("release", 0.0)),
-        "min_observations": int(cfg.get("min_observations", 15)),
-        "short_window": int(cfg.get("short_window", 20)),
-        "base_window": int(cfg.get("base_window", 120)),
-        "price_window": int(cfg.get("price_window", 20)),
-        "price_band": float(cfg.get("price_band", 0.02)),
-        "confirm_days": int(cfg.get("confirm_days", 5)),
-    }
-    if params is None:
-        _style_detector_cfg_cache = out
-    return out
-
-
-def get_neutral_style(
-    *,
-    volume_gap: float = float("nan"),
-    strength: float = 0.0,
-    price_return: float = float("nan"),
-) -> Dict[str, object]:
-    """中性风格：动量/反转权重对半。"""
-    return {
-        "regime": "neutral",
-        "volume_gap": volume_gap,
-        "strength": strength,
-        "price_return": price_return,
-        "momentum_weight": 0.5,
-        "reversal_weight": 0.5,
-    }
 
 
 def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """派生 M1 均线灯的窗口、带宽与仓位缩放（进程内缓存）。
 
-    同 ``get_style_detector_config``：必须先走 ``load_strategy_params()``
+    必须先走 ``load_strategy_params()``
     的文件签名校验，再决定是否命中派生缓存，否则改 json 后不重启进程不生效。
     """
     global _market_factors_cfg_cache
@@ -148,21 +98,10 @@ def get_market_factors_config(params: Optional[Dict[str, Any]] = None) -> Dict[s
         if _market_factors_cfg_cache is not None:
             return _market_factors_cfg_cache
     cfg = (src or {}).get("market_factors") or {}
-    # 2026-12-12 删除 scale_green/scale_yellow/scale_red：这三个数从未被
-    # sleeve_combine.py/pipeline.py 的仓位合成逻辑读取过（只会流进
-    # sentiment.py 的 position_scale_factor 诊断字段，现在那里固定返回
-    # 1.0），不是真正生效的仓位缩放，删掉避免误导。
     out = {
         "ma_window": int(cfg.get("ma_window", 120)),
         "trend_band": float(cfg.get("trend_band", 0.03)),
         "trend_band_green": float(cfg.get("trend_band_green", cfg.get("trend_band", 0.03))),
-        "trend_release": float(cfg.get("trend_release", 0.0)),
-        "confirm_days": int(cfg.get("confirm_days", 5)),
-        # 2026-12-25：灯色规则。默认 "ma_gap" 为原来的单线 + 黄灯状态机；
-        # "rail_hold" 为上下轨双线确认；"three_color" 为三色空间分区
-        # （gap>0 绿、<=-3% 红、其余黄；无确认天数、无路径记忆，黄灯作
-        # 股票腿缓冲）。三种模式都用 trend_gap 序列重放，实盘/回测口径一致。
-        "light_mode": str(cfg.get("light_mode", "ma_gap") or "ma_gap").lower(),
     }
     if params is None:
         _market_factors_cfg_cache = out
@@ -211,31 +150,7 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "max_weight": float(br.get("max_weight", 0.40)),
         "min_history": int(br.get("min_history", 60)),
         "industry_rel_index_gate": float(br.get("industry_rel_index_gate", 0.0)),
-        # 2026-12-24 实验：新开仓"入场过热"上限（近 5 日涨幅超过该值当日不准新买；
-        # 已持有/受保护的不受影响）。0 表示关闭（默认，不改变现有行为）。
-        "industry_entry_max_ret5": float(br.get("industry_entry_max_ret5", 0) or 0),
         "industry_exit_confirm_days": int(br.get("industry_exit_confirm_days", 2) or 0),
-        # 2026-12-12 新增：行业ETF最短持有天数（交易日）。之前完全没有这个
-        # 机制——已持有的ETF只有两种退出路径：①动量/相对强度门槛失败，给
-        # exit_confirm_days（默认2天）宽限，但宽限期内仍可能被排名挤出前
-        # top_n+rank_buffer名额，宽限不是硬保证；②门槛仍通过但被排名挤出，
-        # 0天保护，当天立刻卖。用2024/2025两年真实持仓核实过：73笔持有期
-        # 低于10个交易日的仓位里，21%属于②（门槛没失败，纯粹被挤出排名），
-        # 其余79%属于①但宽限期也常被排名提前截断。默认0表示不启用（新增
-        # 机制默认关闭，不改变现有行为，和仓库里其它新开关一致）；生产值见
-        # strategy_params.json。
-        "industry_min_hold_days": int(br.get("industry_min_hold_days", 0) or 0),
-        "industry_exit_below_ma20": bool(br.get("industry_exit_below_ma20", False)),
-        "industry_exit_below_ma20_confirm_days": int(
-            br.get("industry_exit_below_ma20_confirm_days", 2) or 0
-        ),
-        "industry_cluster_cap_enabled": bool(
-            br.get("industry_cluster_cap_enabled", False)
-        ),
-        "industry_cluster_max_per_group": int(
-            br.get("industry_cluster_max_per_group", 2) or 2
-        ),
-        "industry_etf_clusters": br.get("industry_etf_clusters"),
         "gold_ma_short": int(br.get("gold_ma_short", 20) or 20),
         "gold_ma_trend": int(br.get("gold_ma_trend", 60) or 60),
         # 2026-12-18：低波黄金 30% 机动档——收盘连续 N 日跌破/站上短均线才
@@ -243,14 +158,6 @@ def get_book_regime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str,
         "gold_price_confirm_days": int(br.get("gold_price_confirm_days", 2) or 0),
         "etf_hard_stop_enabled": bool(br.get("etf_hard_stop_enabled", True)),
         "etf_hard_stop_pct": float(br.get("etf_hard_stop_pct", -0.06) or -0.06),
-        "rebalance_every_days": int(br.get("rebalance_every_days", 0) or 0),
-        # 2026-12-12 新增：行业 ETF 轮动排序分来源，"momentum"（默认，纯动量，
-        # 和改动前完全一致）或 "combo"（纯动量+风险调整动量+趋势稳定度等权
-        # 排名组合，样本外 IC 检验更稳健，见 strategy_etf/rotation.py 顶部
-        # 注释）。只影响 gate 通过之后的排序，不改变 gate 本身。
-        # 2026-12-24 试过 "mom_skip"（etf_mom_skip1w 跳周动量），2024–2026
-        # 分年全面略差于纯动量，已回滚，不再作为可选值。
-        "industry_rank_score": str(br.get("industry_rank_score", "momentum") or "momentum"),
         # 2026-12-12 新增：低波防御 sleeve 的三档权重，之前硬编码在
         # strategy_low/allocation.py 的模块常量里（WEIGHT_30Y/WEIGHT_10Y/
         # WEIGHT_SLEEVE），JSON 配置改了不会有任何效果。默认值和原硬编码值
@@ -272,37 +179,10 @@ def resolve_active_factors(
     regime: str | None = None,
     grade: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """当日 active_factors；可选 factor_decay.field_overrides 全局缩放各层权重。"""
+    """各层因子清单（深拷贝，调用方可以放心改）。"""
     _ = regime, grade
     src = params if params is not None else load_strategy_params()
-    resolved = copy.deepcopy(src.get("active_factors") or {})
-
-    decay_cfg = src.get("factor_decay") or {}
-    if not decay_cfg.get("enabled"):
-        return resolved
-    field_mult = dict(decay_cfg.get("field_overrides") or {})
-    if not field_mult:
-        return resolved
-
-    out = copy.deepcopy(resolved)
-    for layer in ("sector", "dragon", "force"):
-        factors = layer_factor_list(out, layer)
-        if not factors:
-            continue
-        scaled: list = []
-        for fc in factors:
-            fc = dict(fc)
-            field = fc.get("field", "")
-            mult = float(field_mult.get(field, 1.0))
-            fc["weight"] = float(fc.get("weight", 0)) * mult
-            fc["_decay_mult"] = mult
-            scaled.append(fc)
-        total = sum(float(x.get("weight", 0)) for x in scaled)
-        if total > 0:
-            for fc in scaled:
-                fc["weight"] = float(fc["weight"]) / total
-        out[layer] = scaled
-    return out
+    return copy.deepcopy(src.get("active_factors") or {})
 
 
 def _copy_section(params: Dict[str, Any], key: str) -> Dict[str, Any]:
@@ -337,35 +217,6 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
 
     派生段与透传段（book_regime 等）必须同包返回，避免「带完整 JSON 的回测」
     和「只拿 runtime 的隔夜/API」行为分叉。
-
-    2026-12-12 删除的死派生，逐一核实过零读取（不是降低优先级,是确认过的
-    死代码）：
-    - `portfolio_optimization` 整个段：`min_holdings`/`max_holdings`/
-      `weighting` 只在 backtester.py 的日志横幅和 config_snapshot 里展示，
-      从未真正驱动过持仓数量或权重分配方式（真正决定买几只的是
-      `final_score.top_k`，`rank_stock_weights` 压根没有"权重分配模式"这个
-      参数，`weighting` 配成什么都没有效果）——展示这几个数字反而会让人
-      误以为它们是生效的，不展示比展示错误印象更诚实。`fill_weights_to_
-      position_scale`/`fill_weights_min_names`/`max_single_stock_cap`/
-      `single_stock_cap_by_grade`/`single_stock_cap_by_regime` 全代码库
-      零读取。唯一真正有效的 `max_weight_per_stock` 不需要单独在这个段里
-      派生一份——它本来就是 `portfolio.max_weight_per_stock`，`cfg
-      ["portfolio"]` 这个透传段（见下面 _copy_section）已经原样带着这个
-      值，直接读那边即可，不用在 portfolio_optimization 下再放一份容易
-      被误认为"可以从 portfolio_optimization 这边单独覆盖"的影子键
-      （之前 pipeline.py 的 cap 解析就是先读这个影子键、读不到才回退到
-      portfolio 段，这个顺序本身就是在暗示两个键都能独立生效，但实际上
-      只有 portfolio.max_weight_per_stock 这一个会被这段代码写入）。
-    - `risk_management` 整个段：`hard_stop_loss_pct` 只是 `exit_rules.
-      hard_stop_loss_pct` 的重复拷贝，且因为 exit_rules 那份永远存在,这份
-      拷贝在 backtester.py 里从未真正作为兜底生效过；`max_sector_exposure`
-      全代码库零读取（真正生效的板块限制是按"只数"算的
-      `sector_name_cap`/`theme_name_cap`，不是按权重）。
-    - `exit_rules` 里的 `flat_after_bad_days`/`no_signal_action`/
-      `no_signal_reduce_scale`：对应的"连续N天无信号就减仓"机制和
-      backtester.py::_handle_no_signal_exit 已经在更早一次清理里删除
-      （strategy_params.json 的 `_comment_no_signal_mechanism_removed`
-      有记录），但这三个键的派生代码当时漏删了，现在一并删除。
     """
     params = params if params is not None else load_strategy_params()
 
@@ -375,8 +226,6 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
 
     return {
         "turnover_control": {
-            "buffer_threshold": float(tov.get("buffer_threshold", 0.10)),
-            "min_hold_days": int(tov.get("min_hold_days", 3)),
             "fee_rate": float(backtest.get("fee_rate", 0.0015)),
             # 2026-12-13 新增：之前这里只派生了股票的fee_rate,ETF独立佣金率
             # （backtest.etf_fee_rate）从来没有被派生进turnover_control,导致
@@ -391,13 +240,10 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
             "stamp_tax": float(
                 tov.get("stamp_tax", backtest.get("stamp_tax", 0.0005))
             ),
-            "slippage_bps_per_side": float(
-                tov.get(
-                    "slippage_bps_per_side",
-                    backtest.get("slippage_bps_per_side", 0.0),
-                )
-            ),
-            "fill_open_slots": bool(tov.get("fill_open_slots", False)),
+            **{
+                key: float(tov.get(key, backtest.get(key, 0.0)))
+                for key in ("slippage_buy_bps", "slippage_low_vol_bps")
+            },
         },
         "exit_rules": {
             "hard_stop_loss_pct": float(exit_rules.get("hard_stop_loss_pct", -0.08)),
@@ -415,7 +261,6 @@ def build_runtime_config(params: Optional[Dict[str, Any]] = None) -> Dict[str, D
         "portfolio": _copy_section(params, "portfolio"),
         "market_selection": _copy_section(params, "market_selection"),
         "market_factors": _copy_section(params, "market_factors"),
-        "adaptive_rebalance": _copy_section(params, "adaptive_rebalance"),
         "book_regime": _copy_section(params, "book_regime"),
     }
 
@@ -441,7 +286,3 @@ def resolve_runtime_config(
         return base
     return _deep_merge_dicts(base, override)
 
-
-# 2026-12-12 删除：build_risk_limits。确认过全仓库零调用（只在它自己的
-# 单测里被直接调用验证），没有任何风控检查代码真正用这个结构做过限幅——
-# 是一段从未接入过生产流程的死代码。

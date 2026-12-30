@@ -11,7 +11,6 @@ from zstock.strategy_management.script.backtester import (
     BacktestResult,
     Backtester,
     make_ohlcv_provider_from_dict,
-    make_signal_provider_from_pipeline_data,
 )
 from test.zstock.strategy_management.test.conftest import (
     ReplaySignalPipeline,
@@ -42,157 +41,9 @@ def test_row_for_date(ohlcv_by_code):
     assert Backtester._row_for_date(pd.DataFrame({"close": [1.0]}), td) is None
 
 
-def test_buy_code_set_without_signal_type(real_signals, strategy_params):
-    df = real_signals.drop(columns=["signal_type"])
-    codes = Backtester._buy_code_set(df, 2)
-    ranked = real_signals.sort_values("rank")["code"].astype(str).head(2)
-    assert codes == set(ranked)
-    buys = Backtester._buy_code_set(real_signals, int(strategy_params["final_score"]["top_k"]))
-    expected = set(real_signals.loc[real_signals["signal_type"] == "buy", "code"].astype(str))
-    assert buys == expected
-    assert Backtester._buy_code_set(None, 5) == set()
 
 
-def test_update_out_of_list_days(real_signals):
-    holdings = pd.DataFrame({"code": real_signals["code"].astype(str), "weight": 0.2})
-    buy = set(real_signals["code"].astype(str))
-    st = Backtester._update_out_of_list_days({}, holdings, buy)
-    assert all(v == 0 for v in st.values())
-    dropped = buy - {next(iter(buy))}
-    st2 = Backtester._update_out_of_list_days(st, holdings, dropped)
-    missing = buy - dropped
-    assert st2[next(iter(missing))] == 1
-    assert Backtester._update_out_of_list_days(st, pd.DataFrame(), buy) == {}
 
-
-def test_light_book_is_not_rewritten_by_stock_candidate_list():
-    holdings = pd.DataFrame(
-        {
-            "code": ["511090", "511260", "512800", "512480"],
-            "weight": [0.35, 0.35, 0.30, 0.20],
-        }
-    )
-    force_out = set(holdings["code"])
-    kept = Backtester._drop_out_of_candidates(holdings, force_out, book_on=True)
-    assert list(kept["code"]) == ["511090", "511260", "512800", "512480"]
-    dropped = Backtester._drop_out_of_candidates(holdings, force_out, book_on=False)
-    assert dropped.empty
-    untouched = Backtester._drop_out_of_candidates(holdings, set(), book_on=False)
-    assert untouched is holdings
-
-
-def test_light_book_keeps_names_through_entry_stop():
-    bt = Backtester(strategy_pipeline=make_offline_pipeline())
-    holdings = pd.DataFrame(
-        [{"code": "512800", "weight": 0.4, "entry_price": 1.0, "score": 0.0}]
-    )
-    day = {
-        "512800": pd.DataFrame(
-            [
-                {
-                    "trade_date": "2025-04-07",
-                    "open": 0.93,
-                    "high": 0.94,
-                    "low": 0.90,
-                    "close": 0.94,
-                }
-            ]
-        )
-    }
-    out, day_ret, turn, _cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
-        holdings,
-        {"512800": 1.0},
-        {"512800": -0.06},
-        {"512800": 1.0},
-        day,
-        "2025-04-07",
-        -0.08,
-        etf_stop_pct=-0.06,
-        etf_codes={"512800"},
-        enabled=False,
-    )
-    assert list(out["code"]) == ["512800"]
-    assert float(out["weight"].iloc[0]) == 0.4
-    assert turn == 0.0
-    assert abs(day_ret - (-0.06 * 0.4)) < 1e-9
-    sold, _ret, sold_turn, _sold_cost, _sold_px, _sold_sleeve, _sold_stopbd = bt._apply_hard_stops(
-        holdings,
-        {"512800": 1.0},
-        {"512800": -0.06},
-        {"512800": 1.0},
-        day,
-        "2025-04-07",
-        -0.08,
-        etf_stop_pct=-0.06,
-        etf_codes={"512800"},
-        enabled=True,
-    )
-    assert sold.empty
-    assert sold_turn > 0.0
-    # 512800（银行 ETF，2026-12-13 起并入行业 ETF 轮动池）止损触发：换手/
-    # 成本都应该记在 industry_etf 这一档，三档之和要等于总量
-    # （sold_turn/_sold_cost）。
-    assert sold_turn == pytest.approx(
-        sum(_sold_stopbd["turnover"].values()), abs=1e-12
-    )
-    assert _sold_cost == pytest.approx(sum(_sold_stopbd["cost"].values()), abs=1e-12)
-    assert _sold_stopbd["turnover"]["industry_etf"] == pytest.approx(
-        sold_turn, abs=1e-12
-    )
-    assert _sold_stopbd["turnover"]["stock"] == 0.0
-    assert _sold_stopbd["turnover"]["low_vol_or_bond_or_gold"] == 0.0
-
-
-def test_hard_stop_breakdown_splits_by_sleeve(ohlcv_by_code):
-    """2026-12-12 新增：_apply_hard_stops 的第 7 个返回值 stop_breakdown 按
-    sleeve 拆分换手/成本，股票止损和黄金止损各自记在不同的 sleeve 下，不是
-    笼统地只有一个总量。
-
-    价格取 -7% 这种温和跌幅，是为了避开 is_limit_down 的跌停封死判断
-    （那条分支会把 triggered 强制改回 False，不是本测试要验证的路径）。
-    用 518880（黄金）而不是 512800（银行）做"非股票"的那条腿——2026-12-13
-    起银行已经并入行业ETF轮动池（sleeve_of 会把它分类成 industry_etf，
-    见 book_codes.py 的改动说明），这里要测的是 low_vol_or_bond_or_gold
-    这一档，换成真正属于这一档的黄金。
-
-    2026-12-13 发现的真实副作用：银行退出低波 sleeve 之后，
-    low_vol_or_bond_or_gold 这一档剩下的全部标的（两只国债+黄金+政金债）
-    都在 FEE_FREE_CODES 里——这一档现在永远不产生交易成本，不是测试写错，
-    是银行这次改动带来的真实行为变化（换手仍然存在，只是免费）。
-    """
-    bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.0015)
-    stock_code = next(iter(ohlcv_by_code))
-    holdings = pd.DataFrame(
-        [
-            {"code": stock_code, "weight": 0.1, "entry_price": 10.0, "score": 0.0, "entry_date": "2020-01-01"},
-            {"code": "518880", "weight": 0.1, "entry_price": 10.0, "score": 0.0, "entry_date": "2020-01-01"},
-        ]
-    )
-    bar = pd.DataFrame(
-        [{"trade_date": "2025-04-07", "open": 9.3, "high": 9.3, "low": 9.0, "close": 9.3}]
-    )
-    day = {stock_code: bar, "518880": bar.copy()}
-    out, _ret, turn, cost, _px, _sleeve, stopbd = bt._apply_hard_stops(
-        holdings,
-        {stock_code: 9.3, "518880": 9.3},
-        {stock_code: -0.07, "518880": -0.07},
-        {stock_code: 10.0, "518880": 10.0},
-        day,
-        "2025-04-07",
-        -0.08,
-        etf_stop_pct=-0.06,
-        etf_codes={"518880"},
-        enabled=True,
-    )
-    assert out.empty  # 股票 -8% 止损、黄金 -6% 止损都触发，全部卖出
-    assert turn == pytest.approx(sum(stopbd["turnover"].values()), abs=1e-12)
-    assert cost == pytest.approx(sum(stopbd["cost"].values()), abs=1e-12)
-    assert stopbd["turnover"]["stock"] > 0.0
-    assert stopbd["turnover"]["low_vol_or_bond_or_gold"] > 0.0
-    assert stopbd["turnover"]["industry_etf"] == 0.0
-    assert stopbd["cost"]["stock"] > 0.0
-    # 黄金 ETF 按 etf_fee + 滑点计卖侧成本（不再走 FEE_FREE）。
-    assert stopbd["cost"]["low_vol_or_bond_or_gold"] > 0.0
 
 
 # 2026-12-12 删除：test_handle_no_signal_hold_is_production 测的是
@@ -216,78 +67,6 @@ def test_commit_holdings_omits_new_buys_from_last_prices(real_signals):
     assert empty.empty
     assert prices2 == {}
 
-
-def test_hard_stop_on_real_price_path(ohlcv_by_code, strategy_params):
-    stop = float(strategy_params["exit_rules"]["hard_stop_loss_pct"])
-    bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.0015)
-    triggered = None
-    for code, df in ohlcv_by_code.items():
-        if df is None or len(df) < 2:
-            continue
-        entry = float(df.iloc[0]["close"])
-        last = float(df.iloc[-1]["close"])
-        if entry > 0 and last / entry - 1.0 <= stop:
-            triggered = (code, entry, last, str(df.iloc[-1]["trade_date"]))
-            break
-    if triggered is None:
-        code, df = next(iter(ohlcv_by_code.items()))
-        td = str(df.iloc[-1]["trade_date"])
-        entry = float(df.iloc[0]["close"])
-        last = float(df.iloc[-1]["close"])
-        holdings = pd.DataFrame(
-            [{"code": code, "weight": 0.2, "entry_price": entry, "score": 1.0}]
-        )
-        day = {
-            code: pd.DataFrame(
-                [
-                    {
-                        "trade_date": td,
-                        "open": last,
-                        "high": last,
-                        "low": last,
-                        "close": last,
-                    }
-                ]
-            )
-        }
-        out, _day_ret, turn, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
-            holdings,
-            {code: last},
-            {code: last / entry - 1.0},
-            {code: entry},
-            day,
-            td,
-            stop,
-        )
-        assert turn == 0.0
-        assert len(out) == 1
-        return
-    code, entry, last, td = triggered
-    holdings = pd.DataFrame([{"code": code, "weight": 0.2, "entry_price": entry, "score": 1.0}])
-    day = {
-        code: pd.DataFrame(
-            [{"trade_date": td, "open": last, "high": last, "low": last, "close": last}]
-        )
-    }
-    out, _day_ret, turn, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
-        holdings,
-        {code: last},
-        {code: last / entry - 1.0},
-        {code: entry},
-        day,
-        td,
-        stop,
-    )
-    from zstock.common.utils.common_utils import is_limit_down
-
-    if is_limit_down(code, entry, last, td):
-        # 收盘已经封在跌停价，止损卖不出
-        assert len(out) == 1
-        assert turn == 0.0
-    else:
-        assert out.empty
-        assert turn == pytest.approx(0.1)
-        assert cost == pytest.approx(0.2 * (0.0015 + bt.stamp_tax))
 
 
 def test_attach_entry_meta_inherits(real_signals, ohlcv_by_code, real_trade_date):
@@ -314,10 +93,20 @@ def test_compute_metrics_on_real_ohlcv(ohlcv_by_code):
 def test_make_providers(ohlcv_by_code, real_trade_date):
     provider = make_ohlcv_provider_from_dict(ohlcv_by_code)
     day = provider(real_trade_date)
-    assert isinstance(day, dict)
-    sig = make_signal_provider_from_pipeline_data({real_trade_date: {"x": 1}})
-    assert sig(real_trade_date) == {"x": 1}
-    assert sig("2099-01-01") is None
+    expected = {
+        code: df[df["trade_date"].astype(str) == real_trade_date]
+        for code, df in ohlcv_by_code.items()
+        if df is not None and (df["trade_date"].astype(str) == real_trade_date).any()
+    }
+    assert set(day) == set(expected)
+    assert len(day) == len(expected)
+    for code, df in expected.items():
+        bar = day.get(code)
+        assert len(bar) == 1
+        assert bar.iloc[0]["trade_date"] == real_trade_date
+        assert float(bar.iloc[0]["close"]) == float(df.iloc[-1]["close"])
+    assert day.get("000000") is None
+    assert not provider("1990-01-01")
 
 
 def test_result_summary_matches_overnight_2024(overnight_results, tmp_path):
@@ -517,15 +306,6 @@ async def test_run_flat_action_on_empty_signals(ohlcv_by_code, strategy_params):
 # Backtester._handle_no_signal_exit，这个方法已经删除（见上面
 # test_commit_holdings_omits_new_buys_from_last_prices 之前的说明）。
 
-
-def test_apply_hard_stops_without_entry_price(real_signals):
-    bt = Backtester(strategy_pipeline=make_offline_pipeline(), fee_rate=0.0015)
-    holdings = pd.DataFrame({"code": [str(real_signals.iloc[0]["code"])], "weight": [0.2]})
-    out, _day_ret, turn, cost, _px, _sleeve, _stopbd = bt._apply_hard_stops(
-        holdings, {}, {}, {}, {}, "2024-01-02", -0.08
-    )
-    assert turn == 0.0
-    assert out is holdings
 
 
 def test_configure_cli_logging():

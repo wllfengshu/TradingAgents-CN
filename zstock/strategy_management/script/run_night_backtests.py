@@ -71,8 +71,7 @@ def _book_experiments() -> List[Dict[str, Any]]:
     2026-12-23 分层收敛：删除 D4/D5（广度收缩）、F1/F2（vol_target 组合
     波动缩仓）与 year_*_vol20 这组实验——对应配置键已从生产代码移除，
     留着只会跑出和 baseline 完全一样的结果。保留的 D 组用的仍是真实生效
-    的配置键（etf_hard_stop_pct / industry_rel_index_gate /
-    industry_exit_below_ma20 / max_weight）。
+    的配置键（etf_hard_stop_pct / industry_rel_index_gate / max_weight）。
     """
     raw = [
         {"id": "A0_baseline", "book_regime": {}},
@@ -83,7 +82,6 @@ def _book_experiments() -> List[Dict[str, Any]]:
             "etf_hard_stop_pct": -0.06,
             "industry_rel_index_gate": -0.03,
         }},
-        {"id": "D6_neu_ma20_exit", "book_regime": {"industry_exit_below_ma20": True}},
     ]
     start, end = "2025-01-01", END_DEFAULT
     out = []
@@ -124,35 +122,6 @@ def _night_all_experiments() -> List[Dict[str, Any]]:
         {"id": "year_2024", "start": "2024-01-01", "end": "2024-12-31", "book_regime": {}},
         {"id": "year_2025", "start": "2025-01-01", "end": "2025-12-31", "book_regime": {}},
         {"id": "year_2026", "start": "2026-01-01", "end": END_DEFAULT, "book_regime": {}},
-        # —— 2026-12-12 临时验证用：ETF 轮动排序分改用 combo（纯动量+风险
-        # 调整动量+趋势稳定度等权排名），样本外 IC 检验显示能在坏年份把
-        # 显著负 IC 降到接近噪音、好年份不受损。跑完四年对比验证后，视
-        # 结果决定是否保留/删除这组实验（不是默认生产行为，book_regime 里
-        # 显式传了 industry_rank_score="combo" 才生效）——
-        {
-            "id": "year_2023_combo",
-            "start": "2023-01-01",
-            "end": "2023-12-31",
-            "book_regime": {"industry_rank_score": "combo"},
-        },
-        {
-            "id": "year_2024_combo",
-            "start": "2024-01-01",
-            "end": "2024-12-31",
-            "book_regime": {"industry_rank_score": "combo"},
-        },
-        {
-            "id": "year_2025_combo",
-            "start": "2025-01-01",
-            "end": "2025-12-31",
-            "book_regime": {"industry_rank_score": "combo"},
-        },
-        {
-            "id": "year_2026_combo",
-            "start": "2026-01-01",
-            "end": END_DEFAULT,
-            "book_regime": {"industry_rank_score": "combo"},
-        },
         # —— industry_rel_index_gate 0.0→0.01（ETF 轮动准入门槛从"不输大盘"
         # 提高到"至少跑赢1个百分点"），全部覆盖 2020-2026 共 7 年（不只测
         # 调参常用的 2025/2026，避免又一次只在重度调参年份上验证）——这组
@@ -210,10 +179,9 @@ def _night_all_experiments() -> List[Dict[str, Any]]:
 
 
 # 参数敏感性/一次性实验组的 id 后缀：night 套件默认不跑它们。
-#   _combo     —— ETF 轮动排序分改 "combo"（样本外 IC 验证用）
 #   _relgate01 —— industry_rel_index_gate 0→0.01（已采纳为默认，保留作复核）
 #   _vol20     —— 2026-12-23 已删除（vol_target 整段逻辑移除，见 docs/decisions.md）
-_EXPERIMENT_SUFFIXES = ("_combo", "_relgate01")
+_EXPERIMENT_SUFFIXES = ("_relgate01",)
 
 
 def _night_experiments() -> List[Dict[str, Any]]:

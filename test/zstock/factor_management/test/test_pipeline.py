@@ -190,22 +190,13 @@ def test_pipeline_constructs_from_ssot(monkeypatch, strategy_params):
 async def test_score_signals_red_market(strategy_params, factor_raw):
     market = dict(factor_raw["market"])
     market["trend_gap"] = -0.05
-    from zstock.common.config.strategy_config import get_market_factors_config
     from zstock.strategy_management.sentiment import score_market_from_gap
 
     sent = score_market_from_gap(float(market["trend_gap"]), params=strategy_params)
     if sent["market_risk_level"] != "red":
         pytest.skip("该组压力参数仍未落到红灯")
 
-    # 实盘/预计算路径现在要连续 confirm_days 天都落在红灯区间才真正确认转红
-    # （score_market_from_doc_series，和回测路径 score_market_from_closes 用
-    # 同一套确认规则），单日 trend_gap 不足以让状态机跳过 yellow 直接到 red。
-    # 这里构造 confirm_days 天的红灯序列，模拟"已经连续多日处于红灯区间，
-    # 今天是确认之后的某一天"，而不是只给一天的 trend_gap。
-    confirm_days = int(get_market_factors_config(strategy_params).get("confirm_days", 5))
-    docs = [
-        {**market, "trade_date": f"2024-01-{i:02d}"} for i in range(1, confirm_days + 2)
-    ]
+    docs = [{**market, "trade_date": "2024-01-02"}]
 
     class RedQS:
         async def get_factor_market(self, td):

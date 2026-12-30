@@ -72,10 +72,6 @@ def test_market_factors_config(strategy_params):
     assert mf["trend_band"] == pytest.approx(
         float(strategy_params["market_factors"]["trend_band"])
     )
-    # trend_release 已从 strategy_params.json 移除（三色灯不再用该字段），配置派生缺省回落 0.0
-    assert mf["trend_release"] == pytest.approx(
-        float(strategy_params["market_factors"].get("trend_release", 0.0))
-    )
     cached = sc.get_market_factors_config()
     assert cached is mf
 
@@ -106,31 +102,14 @@ def test_build_runtime_config(strategy_params):
     assert runtime["portfolio"]["max_weight_per_stock"] == pytest.approx(
         float(strategy_params["portfolio"]["max_weight_per_stock"])
     )
-    assert "adaptive_rebalance" in runtime
     assert "book_regime" in runtime
-    assert runtime["turnover_control"]["min_hold_days"] == int(
-        strategy_params["turnover_control"]["min_hold_days"]
-    )
 
 
-def test_resolve_active_factors_and_decay(strategy_params):
-    base = sc.resolve_active_factors(strategy_params)
-    assert "sector" in base
-    assert isinstance(base["sector"], list)
-
-    decay_on = json.loads(json.dumps(strategy_params))
-    field = decay_on["active_factors"]["sector"][0]["field"]
-    decay_on["factor_decay"] = {
-        "enabled": True,
-        "field_overrides": {field: 0.5},
-    }
-    raw_w = float(decay_on["active_factors"]["sector"][0]["weight"])
-    resolved = sc.resolve_active_factors(decay_on)
-    scaled = next(x for x in resolved["sector"] if x["field"] == field)
-    assert scaled["_decay_mult"] == pytest.approx(0.5)
-    total = sum(float(x["weight"]) for x in resolved["sector"])
-    assert total == pytest.approx(1.0)
-    assert scaled["weight"] != pytest.approx(raw_w) or raw_w == 0
+def test_resolve_active_factors_is_a_copy(strategy_params):
+    out = sc.resolve_active_factors(strategy_params)
+    assert out == strategy_params["active_factors"]
+    out["sector"][0]["weight"] = -1
+    assert strategy_params["active_factors"]["sector"][0]["weight"] != -1
 
 
 def test_resolve_runtime_config_paths(strategy_params):
@@ -183,44 +162,25 @@ def test_package_exports():
     assert common.PreFilters is not None
 
 
-def test_resolve_decay_field_overrides(strategy_params):
-    payload = json.loads(json.dumps(strategy_params))
-    field = payload["active_factors"]["sector"][0]["field"]
-    payload["factor_decay"] = {
-        "enabled": True,
-        "field_overrides": {field: 0.2},
-    }
-    resolved = sc.resolve_active_factors(payload)
-    assert any(x.get("_decay_mult") == 0.2 for x in resolved["sector"])
-    payload["factor_decay"] = {"enabled": True, "field_overrides": {}}
-    same = sc.resolve_active_factors(payload)
-    assert "sector" in same
-
 
 def test_derived_configs_pick_up_param_file_change(tmp_path, monkeypatch, strategy_params):
-    """P2-10 回归：改 strategy_params.json 的 style_detector / market_factors 段后，
+    """P2-10 回归：改 strategy_params.json 的 market_factors 段后，
     下一次 get_*_config 必须拿到新值（不需要重启进程，也不靠手工 _clear_cache）。"""
     import os
 
     path = tmp_path / "params.json"
     payload = json.loads(json.dumps(strategy_params))
-    payload["style_detector"] = {"short_window": 20, "base_window": 120}
     payload["market_factors"] = {"ma_window": 120}
     path.write_text(json.dumps(payload), encoding="utf-8")
     monkeypatch.setattr(sc, "_STRATEGY_PARAMS_PATH", path)
     sc._clear_cache()
 
-    assert sc.get_style_detector_config()["short_window"] == 20
-    assert sc.get_style_detector_config()["base_window"] == 120
     assert sc.get_market_factors_config()["ma_window"] == 120
 
-    payload["style_detector"] = {"short_window": 55, "base_window": 99}
     payload["market_factors"]["ma_window"] = 60
     path.write_text(json.dumps(payload), encoding="utf-8")
     # 文件系统 mtime 精度可能只有 1s：显式推后 mtime，确保签名变化可被观测
     st = path.stat()
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
 
-    assert sc.get_style_detector_config()["short_window"] == 55
-    assert sc.get_style_detector_config()["base_window"] == 99
     assert sc.get_market_factors_config()["ma_window"] == 60

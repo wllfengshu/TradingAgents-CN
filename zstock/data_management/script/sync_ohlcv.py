@@ -346,6 +346,11 @@ async def _rewrite_rebased_history(
         have = info.get("adj_factor")
         if abs((1.0 if have is None else float(have)) / expected - 1.0) <= 1e-6:
             continue
+        if have is not None and float(have) > 0:
+            # 直接缩放库里的历史：重新拉取会丢掉已补齐的缺口日，把缺口涨跌当成除权
+            await market_store.scale_ohlcv_history(code, start, expected / float(have))
+            rewritten += 1
+            continue
         df = await asyncio.wait_for(
             asyncio.get_running_loop().run_in_executor(
                 None, functools.partial(_load_bars, [code], info["first_day"], end)

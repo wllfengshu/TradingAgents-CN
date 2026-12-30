@@ -24,12 +24,12 @@ def _isolated_shadow_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fake_book_inputs(monkeypatch):
-    async def _fake_load_book_market_inputs(trade_date, **kwargs):
-        return SimpleNamespace(index_bars=[{"close": 1.0}], index_closes=[1.0], asset_closes={})
+    async def _fake_load_index_closes(trade_date, **kwargs):
+        return [1.0]
 
     monkeypatch.setattr(
-        "zstock.strategy_management.market_book.load_book_market_inputs",
-        _fake_load_book_market_inputs,
+        "zstock.strategy_management.market_book.load_index_closes",
+        _fake_load_index_closes,
     )
 
 
@@ -135,10 +135,10 @@ async def test_write_shadow_snapshot_requests_inclusive_signal_day_data(
     async def _load(trade_date, **kwargs):
         seen["trade_date"] = trade_date
         seen.update(kwargs)
-        return SimpleNamespace(index_bars=[], index_closes=[], asset_closes={})
+        return []
 
     monkeypatch.setattr(
-        "zstock.strategy_management.market_book.load_book_market_inputs", _load
+        "zstock.strategy_management.market_book.load_index_closes", _load
     )
 
     async def _fake_run(trade_date, **kwargs):
@@ -157,3 +157,27 @@ async def test_write_shadow_snapshot_requests_inclusive_signal_day_data(
     assert payload["volatility_regime"] == "high"
     assert payload["trade_date"] == "2026-12-21"
     assert payload["signal_trade_date"] == "2026-12-18"
+
+
+@pytest.mark.asyncio
+async def test_broker_positions_override_shadow(_isolated_shadow_db, monkeypatch):
+    _seed_snapshot(_isolated_shadow_db, "2026-12-25", [{"code": "511260", "weight": 1.0}])
+    seen = {}
+
+    async def _fake_run(trade_date, **kwargs):
+        seen.update(kwargs)
+        return {"results": {"final_holdings": pd.DataFrame()}}
+
+    monkeypatch.setattr(live_target, "run_daily_target", _fake_run)
+    account = {"holdings": [{"code": "511090", "weight": 0.36, "volume": 2900}]}
+    payload = await live_target.write_shadow_snapshot(
+        "2026-12-28", snapshot_trade_date="2026-12-29", broker_account=account
+    )
+    assert seen["current_positions"].to_dict("records") == [{"code": "511090", "weight": 0.36}]
+    assert payload["positions_source"] == "broker"
+
+    payload = await live_target.write_shadow_snapshot(
+        "2026-12-28", snapshot_trade_date="2026-12-29"
+    )
+    assert seen["current_positions"]["code"].tolist() == ["511260"]
+    assert payload["positions_source"] == "shadow"

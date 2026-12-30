@@ -8,7 +8,10 @@ WAN_TO_YUAN = 10000.0
 
 import math
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Optional
+
+import numpy as np
 
 try:
     from zoneinfo import ZoneInfo as _ZoneInfo
@@ -66,8 +69,21 @@ def to_shanghai_iso(value, *, fallback_original: bool = True):
     return dt.astimezone(_SHANGHAI_TZ).isoformat()
 
 
+@lru_cache(maxsize=65536)
+def _normalize_code_cached(symbol: str) -> str:
+    normalized = symbol.strip().upper()
+    if '.' in normalized:
+        normalized = normalized.split('.', 1)[0]
+    for prefix in ('SH', 'SZ', 'BJ'):
+        if normalized.startswith(prefix):
+            return normalized[len(prefix):]
+    return normalized
+
+
 def normalize_code(symbol: str) -> str:
     """规范化股票代码为 6 位纯数字（去除 SH/SZ/BJ 前后缀和 .SH/.SZ 等后缀）。"""
+    if type(symbol) is str:
+        return _normalize_code_cached(symbol)
     normalized = (symbol or '').strip().upper()
     if '.' in normalized:
         normalized = normalized.split('.', 1)[0]
@@ -76,11 +92,21 @@ def normalize_code(symbol: str) -> str:
             return normalized[len(prefix):]
     return normalized
 
+@lru_cache(maxsize=16384)
+def _normalize_date_cached(date_str: str) -> str:
+    s = date_str.replace("-", "").replace("/", "").strip()[:8]
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+    return date_str
+
+
 def normalize_date(date_str: str) -> str:
     """统一为存储与查询用的日期格式：YYYY-MM-DD。
 
     接受 YYYYMMDD / YYYY-MM-DD / YYYY/MM/DD。
     """
+    if type(date_str) is str:
+        return _normalize_date_cached(date_str)
     s = (date_str or "").replace("-", "").replace("/", "").strip()[:8]
     if len(s) == 8 and s.isdigit():
         return f"{s[:4]}-{s[4:6]}-{s[6:]}"
@@ -113,12 +139,31 @@ def is_st(name: str) -> bool:
 _CHINEXT_20_DATE = "2020-08-24"
 
 
+@lru_cache(maxsize=131072)
+def _limit_ratio_cached(code: str, trade_date, name: str) -> float:
+    c = normalize_code(code)
+    st = is_st(name)
+    if c.startswith("688"):
+        return 0.20
+    if c.startswith(("300", "301")):
+        if trade_date and normalize_date(trade_date) < _CHINEXT_20_DATE:
+            return 0.05 if st else 0.10
+        return 0.20
+    if len(c) == 6 and (c.startswith(("8", "4")) or c.startswith("92")):
+        return 0.30
+    if st:
+        return 0.05
+    return 0.10
+
+
 def limit_ratio(code: str, trade_date: Optional[str] = None, name: str = "") -> float:
     """法定涨跌幅比例。
 
     主板 10%，主板 ST/*ST 5%，科创板 20%，北交所 30%。
     创业板在 2020-08-24 之前为 10%（ST 5%），当日及之后为 20%。
     """
+    if type(code) is str and (trade_date is None or type(trade_date) is str) and type(name) is str:
+        return _limit_ratio_cached(code, trade_date, name)
     c = normalize_code(code)
     st = is_st(name)
     if c.startswith("688"):
@@ -139,6 +184,14 @@ def limit_up_threshold(code: str, trade_date: Optional[str] = None, name: str = 
     return limit_ratio(code, trade_date, name)
 
 
+@lru_cache(maxsize=16384)
+def _price_tick_cached(code: str) -> float:
+    c = normalize_code(code)
+    if c.startswith(("5", "1")):
+        return 0.001
+    return 0.01
+
+
 def price_tick(code: str) -> float:
     """最小申报价格变动单位：ETF/LOF/债基等基金及债券 0.001，股票 0.01。
 
@@ -146,6 +199,8 @@ def price_tick(code: str) -> float:
     被抹掉（511090 前收 123.96 的 10% 跌停价应 111.564，旧逻辑算成 111.56，
     低于真实跌停价 0.004，宽价报单/裁剪都会被交易所拒单或失效）。
     """
+    if type(code) is str:
+        return _price_tick_cached(code)
     c = normalize_code(code)
     if c.startswith(("5", "1")):
         return 0.001
@@ -170,15 +225,83 @@ def limit_price(
     raw = pre * (1.0 + r if up else 1.0 - r)
     tick = price_tick(code) if code else 0.01
     try:
-        from decimal import Decimal, ROUND_HALF_UP
+        # 快路径：先用 float 算步数，只有恰好落在半步边界附近（|frac-0.5|<=1e-7，
+        # 实际几乎不出现）才退回 Decimal(str(raw)) 的 ROUND_HALF_UP 精确语义。
+        # 结果与原来的纯 Decimal 实现逐位一致：整数步长 / 100（或 / 1000）就是
+        # Decimal(steps * tick) 转 float 的最近双精度值（0.01/0.001 已验证）。
+        x = raw / tick
+        fx = math.floor(x)
+        frac = x - fx
+        if 0.5 - 1e-7 <= frac <= 0.5 + 1e-7:
+            from decimal import Decimal, ROUND_HALF_UP
 
-        raw_d = Decimal(str(raw))
-        tick_d = Decimal(str(tick))
-        steps = (raw_d / tick_d).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        return float(steps * tick_d)
+            raw_d = Decimal(str(raw))
+            tick_d = Decimal(str(tick))
+            steps_d = (raw_d / tick_d).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            return float(steps_d * tick_d)
+        steps = fx + 1.0 if frac > 0.5 else fx
+        if tick == 0.01:
+            return steps / 100.0
+        if tick == 0.001:
+            return steps / 1000.0
+        return float(steps) * tick
     except Exception:
         decimals = 3 if tick < 0.01 else 2
         return round(raw + 1e-8, decimals)
+
+
+
+def limit_ratio_needs_dates(code: str) -> bool:
+    """该代码的法定涨跌幅是否依赖交易日（仅创业板 300/301 在 2020-08-24 前后不同）。"""
+    return normalize_code(code).startswith(("300", "301"))
+
+
+def limit_price_vec(code: str, pre_close, trade_dates=None, *, up: bool = True) -> np.ndarray:
+    """`limit_price` 的向量化版本：对一段前收/日期逐元素给出同一涨跌停价（逐位一致）。
+
+    仅用于批量判定「涨停/跌停/炸板」等逐日计数场景，语义与逐元素调用
+    ``limit_price(pre, limit_ratio(code, date), up=up, code=code)`` 相同：
+    - 常规位置用 float 计算步数后 /100（/1000），与 Decimal(steps*tick) 转 float 一致；
+    - 落在半步边界（|frac-0.5|<=1e-7）或异常值才回退到标量 `limit_price`。
+    """
+    pre = np.asarray(pre_close, dtype=float)
+    tick = price_tick(code)
+    if limit_ratio_needs_dates(code):
+        if trade_dates is None:
+            ratios = np.full(pre.shape, 0.20, dtype=float)
+        else:
+            dates_arr = np.array(
+                [
+                    normalize_date(str(d)) if d is not None and str(d) != "" else "9999-99-99"
+                    for d in trade_dates
+                ],
+                dtype=object,
+            )
+            ratios = np.where(dates_arr < _CHINEXT_20_DATE, 0.10, 0.20).astype(float)
+    else:
+        ratios = float(limit_ratio(code, None, ""))
+    raw = pre * (1.0 + ratios if up else 1.0 - ratios)
+    with np.errstate(invalid="ignore", over="ignore"):
+        x = raw / tick
+        fx = np.floor(x)
+        frac = x - fx
+        steps = np.where(frac > 0.5, fx + 1.0, fx)
+        if tick == 0.01:
+            vals = steps / 100.0
+        elif tick == 0.001:
+            vals = steps / 1000.0
+        else:
+            vals = steps * tick
+        ok = (pre > 0) & np.isfinite(pre) & np.isfinite(raw) & np.isfinite(steps)
+        out = np.where(ok, vals, np.nan)
+        boundary = ok & (frac >= 0.5 - 1e-7) & (frac <= 0.5 + 1e-7)
+    if boundary.any():
+        r_arr = np.broadcast_to(np.asarray(ratios, dtype=float), pre.shape)
+        for idx in np.nonzero(boundary)[0]:
+            out[idx] = limit_price(
+                float(pre[idx]), float(r_arr[idx]), up=up, code=code
+            )
+    return out
 
 
 def clamp_price_to_limits(
@@ -434,6 +557,23 @@ def ohlcv_asof(df, trade_date: Optional[str], *, require_exact: bool = True):
         return ensure_ohlcv_sorted(df)
 
     td = normalize_date(trade_date)
+    # 快路径：列已按日期升序，且末行是标准 YYYY-MM-DD 字符串且 <= td。
+    # 此时 mask 全为 True（无需 astype/map/loc/reset_index），直接原对象返回。
+    # 预计算每日切片（slice_preloaded_data 按 bisect_right(dates, td) 裁到当日）
+    # 正好命中这条路径，单日 1.6 万次调用从 ~30s 降到几乎为 0。
+    try:
+        col = df["trade_date"]
+        if col.is_monotonic_increasing:
+            last_raw = col.iloc[-1]
+            if type(last_raw) is str and len(last_raw) == 10 and last_raw[4] == "-" and last_raw[7] == "-":
+                if last_raw <= td:
+                    # 升序且末行 <= td ⇒ 全部行都 <= td，无需裁剪
+                    if require_exact and last_raw != td:
+                        return None
+                    return df
+                # last_raw > td：需要按日期切片，走下面的通用慢路径
+    except Exception:
+        pass
     out = ensure_ohlcv_sorted(df)
     dates = out["trade_date"].astype(str)
     # 兼容 YYYYMMDD

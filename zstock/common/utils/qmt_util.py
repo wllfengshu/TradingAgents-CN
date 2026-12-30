@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 _BRIDGE_SCRIPT = os.environ.get(
     "QMT_BRIDGE_SCRIPT", r"D:\GJZQqmt\1-脚本\HTTP桥_API.py"
 )
+# 桥在 QMT“模型交易”里的策略名，用来在引擎日志里认出它
+_BRIDGE_STRATEGY = os.environ.get("QMT_BRIDGE_STRATEGY", "桥接")
 _DEFAULT_HOST = os.environ.get("QMT_BRIDGE_HOST", "127.0.0.1")
 _DEFAULT_PORT = int(os.environ.get("QMT_BRIDGE_PORT", "18766"))
 
@@ -151,6 +153,31 @@ class QMTUtil:
             message = raw.get("error") if isinstance(raw, dict) else raw
             raise RuntimeError(f"QMT 桥 {method} 失败: {message}")
         return raw.get("result")
+
+    def live_mode(self) -> Optional[bool]:
+        """桥策略在 QMT 里是不是实盘运行：True / False，读不到返回 None。
+
+        QMT 的“模型交易”每次重启都会回到模拟信号模式，此时 passorder 照样返回 0，
+        但委托不会送到柜台。桥查不到这个开关，只能读 QMT 当天的引擎日志。
+        """
+        from datetime import datetime
+
+        path = os.path.join(
+            self.install_path, "userdata", "log",
+            f"XtClient_Formula_{datetime.now():%Y%m%d}.log",
+        )
+        mode: Optional[bool] = None
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    # requestID 为空的那行是策略刚启动时的初始状态
+                    if "changeTradeType requestID:" in line and (
+                        _BRIDGE_STRATEGY in line or "requestID:," in line
+                    ):
+                        mode = "bTrade:true" in line
+        except OSError:
+            return None
+        return mode
 
     def get_account_info(self) -> AccountInfo:
         self._require_connection()

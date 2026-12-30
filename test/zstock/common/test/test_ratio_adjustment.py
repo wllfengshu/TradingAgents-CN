@@ -68,10 +68,43 @@ def test_fund_without_pct_uses_formula_and_rights_issue_uses_pct():
     assert day == "2026-01-06" and ratio == pytest.approx(9.0 / 0.99 / 10.0)
 
 
+def test_small_dividend_and_unadjusted_official_pct():
+    small = [_bar(20180523, 13.18, 0.0), _bar(20180524, 13.18, 0.304)]     # 只差 4 分，也要折算
+    ((_, ratio),) = su.ex_right_ratios(small, {})
+    assert ratio == pytest.approx(13.14 / 13.18, abs=1e-5)
+    rounding = [_bar(20260105, 1512.0, 0.0), _bar(20260106, 1500.93, -0.73)]  # 两位小数的舍入误差
+    assert su.ex_right_ratios(rounding, {}) == []
+    missed = [_bar(20261125, 3.99, 0.0), _bar(20261126, 3.99, 0.0)]        # 官方涨跌幅漏扣分红
+    ((_, ratio),) = su.ex_right_ratios(missed, {"20261126": {"div": 0.0596}})
+    assert ratio == pytest.approx((3.99 - 0.0596) / 3.99)
+    frame = pd.DataFrame({"trade_date": ["2026-11-25", "2026-11-26"], "close": [3.99, 3.99], "pct_chg": [0.0, 0.0]})
+    out = su._apply_ratio_adjustment(frame, [("2026-11-26", ratio)], daily=True)
+    assert out["pct_chg"].iloc[1] == pytest.approx(1.5165, abs=1e-3)
+
+
 def test_future_or_suspended_ex_date():
     bars = [_bar(20260105, 2.0), _bar(20260109, 1.0)]
     assert su.ex_right_ratios(bars, {"20260107": {"trans": 1.0}}) == [("2026-01-09", 0.5)]
     assert su.ex_right_ratios(bars[:1], {"20260107": {"trans": 1.0}}) == []
+
+
+def test_suspended_placeholder_rows_are_dropped():
+    frame = pd.DataFrame({"open": [0.0, 5.0], "low": [0.0, 4.9], "close": [4.35, 5.0], "volume": [0.0, 100.0]})
+    assert su._drop_suspended_placeholders(frame)["close"].tolist() == [5.0]
+    assert su._drop_suspended_placeholders(frame.iloc[:1]).empty
+    flat = pd.DataFrame({"open": [3.206, 0.821], "low": [3.206, 0.82], "close": [3.206, 0.836], "volume": [0.0, 100.0]})
+    assert su._drop_suspended_placeholders(flat)["close"].tolist() == [0.836]
+    assert len(su._drop_suspended_placeholders(flat, daily=False)) == 2
+    assert len(su._drop_suspended_placeholders(flat.assign(volume=float("nan")))) == 2
+
+
+def test_volume_over_uint32_is_restored_to_shares():
+    frame = pd.DataFrame({
+        "close": [1.2, 1.2, 1.2],
+        "volume": [47216884.0, 4.0e9, 1000.0],       # 第一根溢出成手数；第三根量小，不动
+        "amount": [4721688400 * 1.21, 4.0e9 * 1.2, 100000 * 1.2],
+    })
+    assert su._fix_volume_overflow(frame)["volume"].tolist() == [4721688400.0, 4.0e9, 1000.0]
 
 
 def test_raw_price_restores_cent_exact_limit_check():
@@ -98,10 +131,17 @@ async def test_sync_rewrites_history_only_when_basis_changed(monkeypatch):
     async def _write(df, codes, *_a, **_k):
         return len(df)
 
+    scaled = []
+
+    async def _scale(code, before, ratio):
+        scaled.append((code, before, ratio))
+
     monkeypatch.setattr(market_store, "last_adj_factor_before", _stored)
+    monkeypatch.setattr(market_store, "scale_ohlcv_history", _scale)
     monkeypatch.setattr(so, "_load_bars", lambda codes, s, e, **_k: loaded.append((codes[0], s)) or pd.DataFrame({"x": [1]}))
     monkeypatch.setattr(so, "_write_ohlcv_df", _write)
     n = await so._rewrite_rebased_history(
-        {"600000": 0.5, "600001": 0.5, "600002": 1.0, "600003": 0.5}, "2026-01-05", "2026-01-08"
+        {"600000": 0.5, "600001": 0.5, "600002": 0.5, "600003": 0.5}, "2026-01-05", "2026-01-08"
     )
-    assert n == 1 and loaded == [("600000", "2020-01-02")]
+    assert scaled == [("600000", "2026-01-05", 0.5)]      # 新口径：库内缩放
+    assert n == 2 and loaded == [("600002", "2020-01-02")]  # 旧口径：整段重拉

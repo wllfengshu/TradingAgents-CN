@@ -193,3 +193,15 @@ def test_lhb_bonus_ignores_future_dated_records():
 
 
 
+
+
+def test_fcoop6_uses_stockdb_main_totals_before_split_amounts():
+    from zstock.common.utils.stockdb_utils import _local_flow_row
+
+    row = _local_flow_row("600519", {"date": 20261225, "main_in": 3.0e8, "main_out": 1.5e8})
+    assert (row["main_buy_amount"], row["main_sell_amount"]) == (30000.0, 15000.0)
+    assert ForceFactors.fcoop6_main_force_aggression([row]) == 2.0
+    old = {"xl_buy_amount": 30.0, "l_buy_amount": 0.0, "xl_sell_amount": 10.0, "l_sell_amount": 0.0}
+    assert ForceFactors.fcoop6_main_force_aggression([old]) == 3.0
+    both = {**old, "main_buy_amount": None, "main_sell_amount": None}
+    assert ForceFactors.fcoop6_main_force_aggression([both]) == 3.0
