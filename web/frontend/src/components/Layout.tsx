@@ -144,7 +144,7 @@ export default function Layout() {
         collapsible
         collapsed={collapsed}
         onCollapse={setCollapsed}
-        width={216}
+        width={232}
         className="zs-sider"
         theme="light"
       >
@@ -154,7 +154,7 @@ export default function Layout() {
           </span>
           {!collapsed && (
             <span className="zs-brand-text">
-              <Typography.Text strong style={{ color: token.colorTextHeading, fontSize: 16 }}>
+              <Typography.Text strong style={{ color: token.colorTextHeading, fontSize: 17 }}>
                 ZStock
               </Typography.Text>
               <Typography.Text type="secondary" style={{ fontSize: 11, display: 'block', marginTop: -2 }}>

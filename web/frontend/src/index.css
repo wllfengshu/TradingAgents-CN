@@ -45,43 +45,41 @@ a {
 }
 
 .zs-sider .ant-layout-sider-children {
-  overflow-y: auto;
-  scrollbar-width: none;
-}
-
-.zs-sider .ant-layout-sider-children::-webkit-scrollbar {
-  display: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .zs-sider .ant-layout-sider-trigger {
-  height: 24px !important;
-  line-height: 24px !important;
+  height: 32px !important;
+  line-height: 32px !important;
   border-top: 1px solid #e4e4e7;
   background: #fafafa !important;
   color: #52525b !important;
 }
 
 .zs-sider .ant-layout-sider-trigger .anticon {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .zs-brand {
   display: flex;
   align-items: center;
-  gap: 0.6rem;
-  padding: 0.65rem 0.85rem 0.45rem;
-  margin-bottom: 0.05rem;
+  gap: 0.7rem;
+  padding: 0.95rem 0.9rem 0.7rem;
+  margin-bottom: 0.2rem;
+  flex-shrink: 0;
 }
 
 .zs-brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
   background: linear-gradient(145deg, #18181b, #3f3f46);
   color: #fff;
   display: grid;
   place-items: center;
-  font-size: 13px;
+  font-size: 15px;
   flex-shrink: 0;
   box-shadow: 0 8px 18px rgba(15, 23, 42, 0.18);
 }
@@ -91,11 +89,23 @@ a {
   line-height: 1.2;
 }
 
+/* 菜单在侧边栏内自然铺开，避免全挤在顶部、下方留大片空白；
+   窗口过矮时允许滚动但隐藏滚动条，auto margin 会自动归零不裁顶。 */
 .zs-menu {
   border-inline-end: none !important;
   background: transparent !important;
-  padding-bottom: 4px;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding-bottom: 8px;
   scrollbar-width: none;
+}
+
+.zs-menu > * {
+  flex-shrink: 0;
+  margin-bottom: auto;
 }
 
 .zs-menu::-webkit-scrollbar {
@@ -103,7 +113,7 @@ a {
 }
 
 .zs-menu .ant-menu-item-group-title {
-  padding: 2px 14px 0 !important;
+  padding: 7px 14px 3px !important;
 }
 
 .zs-menu .ant-menu-item-selected {
