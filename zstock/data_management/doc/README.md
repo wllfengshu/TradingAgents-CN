@@ -177,6 +177,7 @@ await close_zstock_database()`；Web 进程 `main.py` 在 lifespan 启动/关闭
 `factor_dragon`、`factor_force`、`ohlcv`（按年分区）、`capital_flow`（按年分区）、
 `orders`、`strategies`、`backtests`、`jobs`、`factor_evals`、`shadow_snapshots`、
 `shadow_receipts`、`daily_reconciliation`，以及迁移记录表 `schema_migrations`。
+后续迁移补了 `trade_calendar`（开市日）和 `trade_calendar_years`（已同步年份）。
 
 幂等靠数据库约束而不是先查后写：
 - `ohlcv`：`(code, period, trade_date)`；`capital_flow`：`(code, period, trade_date)`；

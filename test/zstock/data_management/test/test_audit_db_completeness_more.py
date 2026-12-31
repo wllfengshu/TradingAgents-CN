@@ -92,44 +92,17 @@ def test_unique_index_covers():
     assert adc._unique_index_covers({}, ["code"]) is None
 
 
-def test_load_trade_days_prefers_factor_market_then_ohlcv(monkeypatch):
-    calls = []
-
-    def _fake(rows_by_marker):
-        def fake_q(sql, params=(), *, timeout_ms=60_000):
-            calls.append(sql)
-            for marker, rows in rows_by_marker.items():
-                if marker in sql:
-                    return rows
-            return []
-
-        return fake_q
-
+def test_load_trade_days_reads_trade_calendar(monkeypatch):
     monkeypatch.setattr(
-        adc,
-        "_q",
-        _fake(
-            {
-                "FROM factor_market": [
-                    {"trade_date": "2026-07-02"},
-                    {"trade_date": "20260701"},
-                    {"trade_date": None},
-                ]
-            }
-        ),
+        "zstock.data_management.stores.calendar_store.days_between",
+        lambda start, end: ["2026-07-01", "2026-07-02"],
     )
     assert adc._load_trade_days("2026-06-01", "2026-07-10") == ["2026-07-01", "2026-07-02"]
-    assert len(calls) == 1 and "FROM factor_market" in calls[0]
 
-    calls.clear()
-    monkeypatch.setattr(adc, "_q", _fake({"FROM ohlcv": [{"trade_date": "2026-06-30"}]}))
-    assert adc._load_trade_days("2026-06-01", "2026-07-10") == ["2026-06-30"]
-    assert len(calls) == 2
-    assert "FROM factor_market" in calls[0]
-    assert "FROM ohlcv" in calls[1]
-    assert "code = '000001' AND period = 'D'" in calls[1]
-
-    monkeypatch.setattr(adc, "_q", _fake({}))
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.days_between",
+        lambda start, end: None,
+    )
     assert adc._load_trade_days("2026-06-01", "2026-07-10") == []
 
 
@@ -585,7 +558,7 @@ async def test_main_async_writes_reports_and_issues(tmp_path, monkeypatch):
     assert summary["n_tables"] == 4
     assert summary["tables"] == ["factor_market", "ohlcv", "broken", "explodes"]
     assert summary["trade_days_calendar"] == 1
-    assert summary["trade_calendar_source"] == "factor_market.trade_date"
+    assert summary["trade_calendar_source"] == "trade_calendar"
     assert summary["large_threshold"] == adc.LARGE_N
     assert len(summary["reports"]) == 4
     # audit_one 抛异常时不中断整份审计，只记一条 error 报告

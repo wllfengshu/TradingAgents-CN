@@ -777,6 +777,14 @@ class StrategyPipeline(SignalFunnelMixin):
             days = 2
         return max(days, 1)
 
+    def _trend_exit_enabled(self, cfg: Dict[str, Any]) -> bool:
+        rules = (cfg or {}).get("exit_rules") or {}
+        return bool(rules.get("trend_exit_enabled", True))
+
+    def _trail_enabled(self, cfg: Dict[str, Any]) -> bool:
+        rules = (cfg or {}).get("exit_rules") or {}
+        return bool(rules.get("trend_trail_enabled", True))
+
     def _trail_pct(self, cfg: Dict[str, Any]) -> float:
         # 之前这里有一条到 self.config（实例自己的原始配置，不是传入的 cfg）的
         # 隐藏回退，和 _entry_confirm_days 只读 cfg 的写法不一致。正常调用路径下
@@ -880,6 +888,66 @@ class StrategyPipeline(SignalFunnelMixin):
                 trail,
                 **kw,
             ):
+                broken.add(code)
+        return broken
+
+    async def _trend_break_codes(
+        self,
+        positions: Optional[pd.DataFrame],
+        ohlcv_by_code,
+        trade_date: str,
+    ) -> Set[str]:
+        """收盘后趋势不再满足买入条件的股票。数据不够时不卖。"""
+        from zstock.factor_management.factors_dragon import DragonFactors
+        from zstock.strategy_management.sleeve_combine import is_stock
+        from zstock.strategy_management.strategy_section.rank_hold import _bars_through
+
+        if positions is None or getattr(positions, "empty", True):
+            return set()
+        if "code" not in positions.columns:
+            return set()
+        held = []
+        for _, row in positions.iterrows():
+            code = normalize_code(str(row.get("code")))
+            if code and is_stock(code):
+                held.append(code)
+        if not held:
+            return set()
+
+        frames: Dict[str, pd.DataFrame] = {}
+        for code in held:
+            frame = (ohlcv_by_code or {}).get(code)
+            if frame is not None and not getattr(frame, "empty", True):
+                frames[code] = frame
+        start = (
+            datetime.strptime(trade_date[:10], "%Y-%m-%d") - timedelta(days=80)
+        ).strftime("%Y-%m-%d")
+        need = [
+            code for code in held
+            if code not in frames or len(_bars_through(frames.get(code), trade_date)) < 26
+        ]
+        if need and self._query_service is not None:
+            try:
+                batch = await self._query_service.get_ohlcv_batch(
+                    need, start, trade_date[:10]
+                )
+            except Exception as exc:
+                logger.error("趋势卖出行情读取失败: %s", exc)
+                batch = {}
+            for code, frame in (batch or {}).items():
+                frames[normalize_code(str(code))] = frame
+
+        broken: Set[str] = set()
+        today = normalize_date(trade_date[:10])
+        for code in held:
+            view = _bars_through(frames.get(code), trade_date)
+            if view is None or len(view) < 26 or "close" not in view.columns:
+                continue
+            last = normalize_date(str(view.iloc[-1].get("trade_date") or view.iloc[-1].get("_asof") or "")[:10])
+            if last != today:
+                continue
+            _, passed = DragonFactors.f35_bollinger_trend({code: view}, [code])
+            if float(passed.get(code, 1.0) or 0.0) == 0.0:
                 broken.add(code)
         return broken
 
@@ -1423,20 +1491,29 @@ class StrategyPipeline(SignalFunnelMixin):
         stopped = await self._stops_from_positions(
             current_positions, ohlcv_by_code, trade_date
         )
-        trailed = await self._trail_break_codes(
-            current_positions,
-            ohlcv_by_code,
-            trade_date,
-            self._trail_pct(cfg),
-            requires_profit=self._trail_requires_profit(cfg),
-            arm_min_profit_pct=self._trail_arm_min_profit_pct(cfg),
-        )
+        trailed = set()
+        if self._trail_enabled(cfg):
+            trailed = await self._trail_break_codes(
+                current_positions,
+                ohlcv_by_code,
+                trade_date,
+                self._trail_pct(cfg),
+                requires_profit=self._trail_requires_profit(cfg),
+                arm_min_profit_pct=self._trail_arm_min_profit_pct(cfg),
+            )
+        trend_broken = set()
+        if self._trend_exit_enabled(cfg):
+            trend_broken = await self._trend_break_codes(
+                current_positions, ohlcv_by_code, trade_date
+            )
         if stopped:
             logger.info("%s 收盘止损卖出: %s", trade_date, ",".join(sorted(stopped)))
         if trailed:
             logger.info("%s 最高收盘回撤卖出: %s", trade_date, ",".join(sorted(trailed)))
+        if trend_broken:
+            logger.info("%s 趋势转弱卖出: %s", trade_date, ",".join(sorted(trend_broken)))
         # 停牌/跌停没卖掉的继续挂着卖，直到真正离开持仓。
-        self._exit_latch = (self._exit_latch & set(held_stocks)) | stopped | trailed
+        self._exit_latch = (self._exit_latch & set(held_stocks)) | stopped | trailed | trend_broken
 
         signals_df = await self._drop_untradable_stocks(signals_df, trade_date)
         self._remember_sectors(signals_df)

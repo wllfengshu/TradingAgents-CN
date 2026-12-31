@@ -7,7 +7,7 @@
   2. sync_capital_flow   （stockdb → capital_flow, period=L2_daily）
   3. sync_lhb            （stockdb → lhb；失败不阻断后续步骤，见下）
   4. precompute_factors  （写入 factor_market/factor_sector/factor_dragon/factor_force）
-  5. shadow              （按最新行情日算目标；日志按执行当晚日期；影子 JSON 为下一工作日，不下单）
+  5. shadow              （按最新行情日算目标；日志按执行当晚日期；影子账标签日为下一交易日，不下单）
   6. completeness        （最近 10 天全市场日线覆盖率抽查，不达标算失败）
 
 1/2/4/5 任意一步失败会跳过第 5 步影子账（这几步是策略当天打分真正依赖的
@@ -458,6 +458,17 @@ async def _run_shadow(end: Optional[str] = None) -> Dict[str, Any]:
             "补齐后重跑夜跑才会生成新日期",
             day, stock_day, day,
         )
+
+    # 影子账标签日是下一交易日。先刷新当年和次年日历。
+    # 同步失败不改走「只跳周末」：标签日函数在日历缺失时会直接失败。
+    try:
+        from datetime import date as _date
+        from zstock.data_management.script.sync_trade_calendar import sync_years
+
+        signal_year = int(str(day)[:4])
+        sync_years(signal_year, max(signal_year, _date.today().year + 1))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("交易日历同步失败，影子账标签日无法按开市日计算: %s", exc)
 
     from zstock.monitor_management.collectors import label_day_after_signal_day
 

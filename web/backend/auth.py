@@ -1,33 +1,30 @@
-"""Web API 访问鉴权（P1-4）。
+"""Web API 访问鉴权。
 
-背景：``web/backend/main.py`` 的路由（下单 ``/api/orders/manual-quote``、触发任务
-``/api/data/trigger``、任务/调度控制、数据库浏览 ``/api/db/*`` 等）此前没有任何
-鉴权，任何能连到端口的一方（本机其它进程、局域网其它机器、被诱导访问的浏览器）
-都能直接调用。CORS 只约束浏览器跨站读取，挡不住脚本/curl/局域网直连。
+两层，可同时存在：
 
-鉴权规则（``authorize`` 是纯函数，便于单测；``api_auth_middleware`` 是挂到
-FastAPI 上的 HTTP 中间件）：
+1. 登录会话（配置了 ``WEB_ADMIN_PASSWORD``）：浏览器先 ``POST /api/auth/login``，
+   成功后服务端写入 HttpOnly Cookie ``zstock_session``。之后除免登录路径外，
+   请求必须带有效会话。配置密码后，本机回环也不再自动放行。
+2. 脚本令牌（配置了 ``WEB_API_TOKEN``）：请求头 ``X-API-Token`` 与配置值一致则放行，
+   供 curl / 脚本使用，不走登录页。
 
-1. ``OPTIONS`` 预检与 ``/api/health`` 免鉴权（浏览器预检、探活）。
-2. 配置了 ``WEB_API_TOKEN``（进程环境变量优先，其次项目根 ``.env``）：
-   请求必须带 ``X-API-Token: <token>``，用 ``hmac.compare_digest`` 常量时间比较；
-   缺失或不匹配返回 401。
-3. 未配置 token（默认本机开发模式）：只接受本机回环来源
-   （``127.0.0.1`` / ``::1`` / ``localhost`` / ``testclient``），非回环来源返回 403
-   并提示配置 ``WEB_API_TOKEN``。这样本机开发零配置可用，又不会把写接口裸奔到
-   局域网；远程/局域网/多用户访问请配置 ``WEB_API_TOKEN``（前端构建时设置
-   ``VITE_API_TOKEN`` 同值，见 ``web/frontend/src/api.ts``）。
+都未配置时，保持原来的本机开发模式：只接受回环来源，其它来源 403。
 
-前端 dev server（Vite）也会把 ``server.host`` 收窄到 ``127.0.0.1``，不监听 0.0.0.0；
-注意浏览器直连 Vite 的请求走代理到 127.0.0.1:18081，后端看到的来源仍是回环。
+免登录：``OPTIONS``、``/api/health``、``/api/auth/status``、``/api/auth/login``。
+用会话 Cookie 发起的写请求还要核对 Origin / Referer，避免跨站带着 Cookie 下单。
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import logging
 import os
+import secrets
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
+from urllib.parse import urlparse
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -38,12 +35,27 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 API_TOKEN_ENV = "WEB_API_TOKEN"
 API_TOKEN_HEADER = "X-API-Token"
-PUBLIC_PATHS = frozenset({"/api/health"})
+ADMIN_PASSWORD_ENV = "WEB_ADMIN_PASSWORD"
+SESSION_SECRET_ENV = "WEB_SESSION_SECRET"
+SESSION_HOURS_ENV = "WEB_SESSION_HOURS"
+SESSION_COOKIE = "zstock_session"
+PUBLIC_PATHS = frozenset(
+    {
+        "/api/health",
+        "/api/auth/status",
+        "/api/auth/login",
+        "/api/auth/logout",
+    }
+)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_LOGIN_WINDOW_SEC = 15 * 60
+_LOGIN_MAX_FAILURES = 8
+_login_failures: dict[str, list[float]] = {}
 
 
-def _read_dotenv_token() -> str:
-    """从项目根 ``.env`` 读取 ``WEB_API_TOKEN``（不覆盖/不改写 os.environ）。"""
+def _read_dotenv_value(name: str) -> str:
+    """从项目根 ``.env`` 读取一个键（不改写 os.environ）。"""
     env_path = _PROJECT_ROOT / ".env"
     if not env_path.is_file():
         return ""
@@ -53,19 +65,65 @@ def _read_dotenv_token() -> str:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            if key.strip() == API_TOKEN_ENV:
+            if key.strip() == name:
                 return value.strip().strip('"').strip("'")
     except OSError:
         return ""
     return ""
 
 
+def _read_dotenv_token() -> str:
+    """兼容旧测试：读取 ``WEB_API_TOKEN``。"""
+    return _read_dotenv_value(API_TOKEN_ENV)
+
+
+def _configured(name: str) -> str:
+    value = (os.environ.get(name) or "").strip()
+    if value:
+        return value
+    return _read_dotenv_value(name).strip()
+
+
 def configured_token() -> str:
-    """当前生效的 API token（环境变量优先，其次 .env）；空串表示未配置。"""
+    """当前生效的 API token；空串表示未配置。"""
     token = (os.environ.get(API_TOKEN_ENV) or "").strip()
     if token:
         return token
     return _read_dotenv_token().strip()
+
+
+def configured_password() -> str:
+    """当前生效的管理员密码；空串表示未启用登录。"""
+    return _configured(ADMIN_PASSWORD_ENV)
+
+
+def login_required() -> bool:
+    return bool(configured_password())
+
+
+def session_ttl_seconds() -> int:
+    raw = _configured(SESSION_HOURS_ENV) or "12"
+    try:
+        hours = float(raw)
+    except ValueError:
+        hours = 12.0
+    hours = min(max(hours, 0.25), 24 * 14)
+    return int(hours * 3600)
+
+
+def session_secret() -> str:
+    """会话签名密钥。未单独配置时，由管理员密码派生，避免再多一个必填项。"""
+    explicit = _configured(SESSION_SECRET_ENV)
+    if explicit:
+        return explicit
+    password = configured_password()
+    if not password:
+        return ""
+    return hmac.new(
+        b"zstock-session-v1",
+        password.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _header(headers: Optional[Mapping[str, Any]], name: str) -> str:
@@ -78,9 +136,95 @@ def _header(headers: Optional[Mapping[str, Any]], name: str) -> str:
 
 def _is_loopback(host: Optional[str]) -> bool:
     raw = str(host or "").strip().lower()
-    if raw.startswith("::ffff:"):  # IPv4-mapped IPv6
-        raw = raw[len("::ffff:"):]
+    if raw.startswith("::ffff:"):
+        raw = raw[len("::ffff:") :]
     return raw in _LOOPBACK_HOSTS
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+def password_matches(provided: str, expected: str) -> bool:
+    if not expected:
+        return False
+    return hmac.compare_digest(_digest(provided or ""), _digest(expected))
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def issue_session(now: Optional[float] = None) -> str:
+    secret = session_secret()
+    if not secret:
+        raise RuntimeError("未配置会话密钥")
+    issued = int(now if now is not None else time.time())
+    expires = issued + session_ttl_seconds()
+    nonce = secrets.token_urlsafe(16)
+    payload = f"v1.{expires}.{nonce}"
+    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+    return f"{payload}.{_b64(sig)}"
+
+
+def session_valid(token: str, now: Optional[float] = None) -> bool:
+    secret = session_secret()
+    if not secret or not token:
+        return False
+    parts = token.split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        return False
+    _, exp_text, nonce, sig_text = parts
+    if not nonce or not exp_text.isdigit():
+        return False
+    payload = f"v1.{exp_text}.{nonce}"
+    expected = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+    try:
+        given = _unb64(sig_text)
+    except (ValueError, TypeError):
+        return False
+    if not hmac.compare_digest(given, expected):
+        return False
+    current = int(now if now is not None else time.time())
+    return current < int(exp_text)
+
+
+def cookie_session(headers: Optional[Mapping[str, Any]]) -> str:
+    raw = _header(headers, "cookie")
+    if not raw:
+        return ""
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        if key.strip() == SESSION_COOKIE:
+            return value.strip()
+    return ""
+
+
+def token_matches(headers: Optional[Mapping[str, Any]]) -> bool:
+    expected = configured_token()
+    if not expected:
+        return False
+    provided = _header(headers, API_TOKEN_HEADER)
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
+
+
+def session_matches(headers: Optional[Mapping[str, Any]]) -> bool:
+    if not login_required():
+        return False
+    return session_valid(cookie_session(headers))
+
+
+def _deny(status: int, detail: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"detail": detail})
 
 
 def authorize(
@@ -96,35 +240,75 @@ def authorize(
     if clean_path in PUBLIC_PATHS:
         return None
 
+    if token_matches(headers):
+        return None
+
+    if login_required():
+        if session_matches(headers):
+            return None
+        return _deny(401, "未登录或登录已过期，请重新登录")
+
     token = configured_token()
     if token:
-        provided = _header(headers, API_TOKEN_HEADER)
-        if not provided or not hmac.compare_digest(provided, token):
-            return JSONResponse(
-                status_code=401,
-                content={
-                    "detail": (
-                        "未授权：缺少或错误的 X-API-Token（服务已配置 WEB_API_TOKEN，"
-                        "请在请求头携带同值；前端构建需设置 VITE_API_TOKEN）"
-                    )
-                },
-            )
-        return None
+        return _deny(
+            401,
+            "未授权：缺少或错误的 X-API-Token（服务已配置 WEB_API_TOKEN，"
+            "请在请求头携带同值；前端构建需设置 VITE_API_TOKEN）",
+        )
 
     host = client_host if client_host is not None else ""
     if not _is_loopback(host):
         logger.warning("拒绝来自 %s 的未鉴权请求 %s %s", host or "unknown", method, clean_path)
-        return JSONResponse(
-            status_code=403,
-            content={
-                "detail": (
-                    f"拒绝访问：服务未配置 {API_TOKEN_ENV}，仅允许本机回环访问"
-                    f"（当前来源 {host or 'unknown'}）；"
-                    f"如需远程/局域网访问请配置 {API_TOKEN_ENV} 并在请求头携带 {API_TOKEN_HEADER}"
-                )
-            },
+        return _deny(
+            403,
+            f"拒绝访问：服务未配置 {API_TOKEN_ENV} 或 {ADMIN_PASSWORD_ENV}，"
+            f"仅允许本机回环访问（当前来源 {host or 'unknown'}）",
         )
     return None
+
+
+def _origin_host(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text if "://" in text else f"//{text}")
+    return (parsed.hostname or "").lower()
+
+
+def csrf_ok(request: Request) -> bool:
+    """会话写请求必须来自本站页面。脚本令牌不走这项检查。"""
+    if request.method.upper() in _SAFE_METHODS:
+        return True
+    if token_matches(request.headers):
+        return True
+    if not session_matches(request.headers):
+        return True
+    origin = request.headers.get("origin") or ""
+    referer = request.headers.get("referer") or ""
+    source_host = _origin_host(origin) or _origin_host(referer)
+    if not source_host:
+        return False
+    request_host = (request.url.hostname or "").lower()
+    if source_host == request_host:
+        return True
+    return _is_loopback(source_host) and _is_loopback(request_host or "127.0.0.1")
+
+
+def login_blocked(client_host: str) -> bool:
+    now = time.time()
+    key = client_host or "unknown"
+    recent = [ts for ts in _login_failures.get(key, []) if now - ts < _LOGIN_WINDOW_SEC]
+    _login_failures[key] = recent
+    return len(recent) >= _LOGIN_MAX_FAILURES
+
+
+def record_login_failure(client_host: str) -> None:
+    key = client_host or "unknown"
+    _login_failures.setdefault(key, []).append(time.time())
+
+
+def clear_login_failures(client_host: str) -> None:
+    _login_failures.pop(client_host or "unknown", None)
 
 
 async def api_auth_middleware(request: Request, call_next):
@@ -137,4 +321,6 @@ async def api_auth_middleware(request: Request, call_next):
     )
     if denied is not None:
         return denied
+    if not csrf_ok(request):
+        return _deny(403, "拒绝访问：跨站请求未通过来源校验")
     return await call_next(request)

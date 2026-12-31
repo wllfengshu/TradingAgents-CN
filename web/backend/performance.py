@@ -502,15 +502,17 @@ _MAX_CALENDAR_DAYS = 1500
 
 
 async def load_trade_calendar(start: str, end: str) -> List[str]:
-    """读真实交易日历（factor_market.trade_date），用于区分休市日与交易日缺行情。
+    """读 trade_calendar 开市日，用于区分休市日与交易日缺行情。
 
-    日历只覆盖已同步到的交易日；更晚的日期由 continuous_chart_series 按工作日推断。
+    区间内年份未同步时返回空列表，后续日期再按交易日缓存判断。
     读取失败返回空列表，不打断曲线。
     """
-    from zstock.data_management.stores import factor_store
+    import asyncio
+
+    from zstock.data_management.stores import calendar_store
 
     try:
-        dates = await factor_store.market_trade_dates(start, end)
+        dates = await asyncio.to_thread(calendar_store.days_between, start, end)
         return sorted({d for d in (dates or []) if _DAY_RE.match(str(d))})
     except Exception as e:
         logger.error("交易日历读取失败: %s", e)
@@ -561,16 +563,14 @@ def continuous_chart_series(
         if day in known:
             # 日历已覆盖窗口内的交易日（即使本组合当日缺行情）：行情未就绪，不是休市。
             return "pending"
-        if day > calendar_end and cur.weekday() < 5:
-            # 超出因子日历覆盖上限的工作日：先查进程内 A 股交易日历缓存（含法定节假日，
-            # 零网络 IO）。缓存明确判休市（False）→ closed，避免元旦/春节等工作日节假日
-            # 被标成「交易日·行情未就绪」（误画浅黄带、实盘橙线在该日断值）；
-            # 明确是交易日或缓存不可用（None）→ 仍按 pending 保守处理。
+        if day > calendar_end:
+            # 超出已加载日历的日期：只看 trade_calendar 缓存。
+            # 明确休市 → closed；明确开市或缓存未覆盖 → pending，避免把未知日画成休市。
             status = None
             try:
-                from zstock.common.utils.common_utils import trading_day_status_cached
+                from zstock.common.utils.common_utils import trading_day_status
 
-                status = trading_day_status_cached(day)
+                status = trading_day_status(day)
             except Exception:
                 status = None
             if status is False:

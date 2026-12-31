@@ -7,6 +7,8 @@ import sys
 import types
 from datetime import datetime, timedelta
 
+import pytest
+
 from zstock.monitor_management import collectors
 
 
@@ -15,7 +17,14 @@ def _write_json(path, payload):
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
-def test_label_day_after_signal_day_skips_weekend():
+def test_label_day_after_signal_day_skips_weekend(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.next_trading_day_after",
+        lambda day, limit_days=40: {
+            "2026-12-16": "2026-12-17",
+            "2026-12-18": "2026-12-21",
+        }[str(day)[:10]],
+    )
     assert collectors.label_day_after_signal_day("2026-12-16") == "2026-12-17"
     assert collectors.label_day_after_signal_day("2026-12-18") == "2026-12-21"
 
@@ -278,8 +287,12 @@ def test_collect_system_health_assembles_all_four(tmp_path, monkeypatch):
     }
 
 
-def test_previous_weekday_before_skips_weekend():
+def test_previous_weekday_before_skips_weekend(monkeypatch):
     # 周一盘前要读上周五的夜跑日志，而不是自然日前一天（周日）。
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.previous_trading_day_before",
+        lambda day, limit_days=40: "2026-12-18" if str(day)[:10] == "2026-12-21" else "2026-12-21",
+    )
     monday = datetime(2026, 12, 21, 8, 0)
     assert collectors.previous_weekday_before(monday) == "2026-12-18"
     tuesday = datetime(2026, 12, 22, 8, 0)

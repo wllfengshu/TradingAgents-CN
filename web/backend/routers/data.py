@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +53,7 @@ _ACTIONS = {
     "capital_flow",
     "lhb",
     "sector",
+    "trade_calendar",
     "precompute",
     "nightly",
     "factor_eval",
@@ -71,6 +73,7 @@ class TriggerBody(BaseModel):
     start: Optional[str] = None
     end: Optional[str] = None
     years: Optional[str] = None
+    year: Optional[int] = Field(default=None, description="trade_calendar 同步年份，一次一年")
     period: int = 5
     plot: bool = False
     skip_precompute: bool = False
@@ -104,6 +107,7 @@ _ACTION_LOG_NAME = {
     "capital_flow": "sync_capital_flow",
     "lhb": "sync_lhb",
     "sector": "sync_sector",
+    "trade_calendar": "sync_trade_calendar",
     "precompute": "precompute_factors",
     "nightly": "nightly_2000",
     "factor_eval": "factor_evaluation",
@@ -131,6 +135,7 @@ _ACTION_TITLE = {
     "capital_flow": "同步资金流",
     "lhb": "同步龙虎榜",
     "sector": "同步板块成分",
+    "trade_calendar": "同步交易日历",
     "precompute": "区间预计算因子",
     "nightly": "区间夜间计算任务（无预计算）",
     "factor_eval": "因子测评（当前区间）",
@@ -417,6 +422,17 @@ async def volatility_run_artifact(run_id: str, filename: str):
     return FileResponse(path, media_type=media, filename=filename)
 
 
+@router.get("/trade-calendar")
+async def trade_calendar_status():
+    """已同步的交易日历年份。页面按钮一次同步一年。"""
+    import asyncio
+
+    from zstock.data_management.stores import calendar_store
+
+    rows = await asyncio.to_thread(calendar_store.year_rows)
+    return {"items": rows}
+
+
 @router.get("/stats")
 async def table_stats():
     """各表行数 + 最新 trade_date（大表用 pg_class 估计值，不扫全表）。"""
@@ -455,6 +471,17 @@ async def trigger_sync(body: TriggerBody):
     async def _dispatch(job: Job):
         # 隔离任务由 job_store 注入 ContextVar 独立 PG 连接池；主循环任务共用全局池。
         # 这里不要再手动初始化连接层。
+
+        if action == "trade_calendar":
+            year = int(body.year or end[:4])
+            if year < 2000 or year > 2100:
+                raise RuntimeError(f"交易日历年份超出范围: {year}")
+            job_store.log(job.id, f"sync_trade_calendar year={year}")
+            from zstock.data_management.script.sync_trade_calendar import sync_years
+
+            result = await asyncio.to_thread(sync_years, year, year)
+            job_store.log(job.id, f"交易日历已写入 {year} 年: {result}")
+            return result
 
         if action in TASK_ACTIONS:
             # 「（结束时间）」按钮：只认 end，把它当作任务执行日；start 完全不参与。

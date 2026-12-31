@@ -1,8 +1,8 @@
 # Zstock 量化交易系统
 
 灯控 + 波动率缩仓的三层 sleeve 组合策略：**截面选股（股票）** + **行业 ETF 轮动** + **低波防守（债/黄金）**。
-红（防守 / 低波）→ 黄（限股票新开）→ 绿（进攻）；风险腿共用 `equity_scale.cap` 硬顶，详见 `zstock/docs/design_macro_regime_v2.md`。
-具体规则、参数取值、回测口径详见下方三份文档，**它们是事实源**；本文件只做索引，不再重复策略细节。
+红（防守）→ 黄（限股票新开）→ 绿（进攻）；风险仓系数 = 灯系数 × 波动三档系数，同时乘在股票和行业 ETF 上，剩余给低波。
+具体规则、参数取值、回测口径详见下方文档，**它们是事实源**；本文件只做索引，不再重复策略细节。
 
 ## 事实源索引
 
@@ -17,7 +17,7 @@
 
 - 本文件（`README.md`）历史上是一份过时的简化规则说明，存在多处与实现自相矛盾的数值（风格窗口、动量阈值、买入只数、股票仓位上限、止损开关）。2026-12-15 改写为索引，不再承载策略口径。
 - 所有描述策略规则的代码级注释里，如果出现数值，**优先与 `strategy_params.json` 核对**。如果注释与配置冲突，以配置为准并在代码里修注释。
-- `zstock/README.md` 里"当前策略"一节每一条规则都附带了对应的配置键名（如 `market_factors.trend_band`、`book_regime.equity_scale.cap`），顺着键名就能找到实际数值。
+- `zstock/README.md`（"当前策略"一节）每一条规则都附带了对应的配置键名（如 `market_factors.trend_band`（红灯距离阈值）、`book_regime.yellow_risk_scale`（黄灯风险仓系数）），顺着键名就能在 `strategy_params.json` 里找到实际数值。
 
 ## 快速上手
 
@@ -38,12 +38,14 @@ E:\TradingAgents-CN\.venv\Scripts\python.exe -m zstock.strategy_management.scrip
 E:\TradingAgents-CN\.venv\Scripts\python.exe -m uvicorn web.backend.main:app --host 127.0.0.1 --port 18081 --reload
 ```
 
-Web API 鉴权（`web/backend/auth.py`）：
-- 未配置 `WEB_API_TOKEN`（默认）：只接受本机回环地址（`127.0.0.1` / `::1`）的请求，其它来源返回 403；
-  `/api/health` 与 `OPTIONS` 预检免鉴权。
-- 配置了 `WEB_API_TOKEN`（环境变量或项目根 `.env`）：请求必须带 `X-API-Token: <同值>`，否则 401；
-  前端需以 `VITE_API_TOKEN=<同值>` 构建（`web/frontend/src/api.ts` 会自动附带该请求头）。
-- 前端 Vite dev server 只监听 `127.0.0.1:5173` 并经代理访问 `127.0.0.1:18081`。
+Web 登录与 API 鉴权（`web/backend/auth.py`）：
+- 配置了 `WEB_ADMIN_PASSWORD`（环境变量或项目根 `.env`）：打开控制台必须先登录。
+  登录成功后会话写在 HttpOnly Cookie `zstock_session`（`zstock_session`，登录会话）里；
+  本机回环也不再免登录。`/api/health`、`/api/auth/status`、`/api/auth/login`、`/api/auth/logout` 与 `OPTIONS` 预检免登录。
+- 未配置管理员密码、也未配置 `WEB_API_TOKEN`：只接受本机回环地址（`127.0.0.1` / `::1`）的请求，其它来源返回 403。
+- 配置了 `WEB_API_TOKEN`：脚本请求可带 `X-API-Token: <同值>`。浏览器登录不依赖把令牌打进前端。
+- 前端 Vite dev server 只监听 `127.0.0.1:5173` 并经代理访问 `127.0.0.1:18081`。改完密码后需重启后端。
+- 登录成功、密码错误、失败次数过多和退出会写入 `logs/web_backend/<日期>.log`，日志只记来源地址，不记密码。
 
 虚拟环境必须用 `E:\TradingAgents-CN\.venv\Scripts\python.exe`（系统 Python 缺 `fastapi`、`xtquant` 等依赖，回测/实盘都会失败）。
 

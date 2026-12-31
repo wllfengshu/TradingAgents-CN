@@ -1,0 +1,339 @@
+[
+  {
+    "table": "backtests",
+    "count": 14,
+    "large": false,
+    "key": [
+      "id"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "capital_flow",
+    "count": 16037574,
+    "large": true,
+    "key": [
+      "code",
+      "trade_date",
+      "period"
+    ],
+    "date_min": "2020-01-02",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": 21,
+    "error": null
+  },
+  {
+    "table": "daily_reconciliation",
+    "count": 10,
+    "large": false,
+    "key": [
+      "trade_date"
+    ],
+    "date_min": "2026-12-17",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "factor_dragon",
+    "count": 8404583,
+    "large": true,
+    "key": [
+      "code",
+      "trade_date",
+      "sector_code"
+    ],
+    "date_min": "2020-01-02",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": 21,
+    "error": null
+  },
+  {
+    "table": "factor_evals",
+    "count": 0,
+    "large": false,
+    "key": [
+      "id"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "factor_force",
+    "count": 8404583,
+    "large": true,
+    "key": [
+      "code",
+      "trade_date"
+    ],
+    "date_min": "2020-01-02",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": 21,
+    "error": null
+  },
+  {
+    "table": "factor_market",
+    "count": 1696,
+    "large": false,
+    "key": [
+      "trade_date",
+      "index_code"
+    ],
+    "date_min": "2020-01-02",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "factor_sector",
+    "count": 222176,
+    "large": false,
+    "key": [
+      "sector_code",
+      "trade_date"
+    ],
+    "date_min": "2020-01-02",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "fundamental_holder",
+    "count": 434360,
+    "large": false,
+    "key": [
+      "code",
+      "ann_date",
+      "end_date",
+      "shareholder"
+    ],
+    "date_min": "2001-03-20",
+    "date_max": "2026-09-17",
+    "cal_cov_pct": 61.58,
+    "cal_missing_days": 907,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "fundamental_pershare",
+    "count": 228107,
+    "large": false,
+    "key": [
+      "code",
+      "ann_date"
+    ],
+    "date_min": "2007-04-06",
+    "date_max": "2026-09-12",
+    "cal_cov_pct": 80.52,
+    "cal_missing_days": 460,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "jobs",
+    "count": 122,
+    "large": false,
+    "key": [
+      "id"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "lhb",
+    "count": 1865,
+    "large": false,
+    "key": [
+      "code",
+      "trade_date"
+    ],
+    "date_min": "2026-11-24",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "ohlcv",
+    "count": 33793784,
+    "large": true,
+    "key": [
+      "code",
+      "trade_date",
+      "period"
+    ],
+    "date_min": "2000-01-04",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 100.0,
+    "cal_missing_days": 0,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": 19,
+    "error": null
+  },
+  {
+    "table": "orders",
+    "count": 25,
+    "large": false,
+    "key": [
+      "order_id"
+    ],
+    "date_min": "2026-12-17",
+    "date_max": "2026-12-18",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "sector",
+    "count": 6924,
+    "large": false,
+    "key": [
+      "sector_code",
+      "source"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "sector_members",
+    "count": 783523,
+    "large": true,
+    "key": [
+      "sector_code",
+      "source",
+      "code"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "shadow_receipts",
+    "count": 10,
+    "large": false,
+    "key": [
+      "snapshot_date"
+    ],
+    "date_min": "2026-12-17",
+    "date_max": "2026-12-30",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "shadow_snapshots",
+    "count": 14,
+    "large": false,
+    "key": [
+      "trade_date"
+    ],
+    "date_min": "2026-12-14",
+    "date_max": "2026-12-31",
+    "cal_cov_pct": 0.0,
+    "cal_missing_days": 2361,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "stock_info",
+    "count": 5800,
+    "large": false,
+    "key": [
+      "code"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  },
+  {
+    "table": "strategies",
+    "count": 15,
+    "large": false,
+    "key": [
+      "id"
+    ],
+    "date_min": null,
+    "date_max": null,
+    "cal_cov_pct": null,
+    "cal_missing_days": null,
+    "dup_groups": 0,
+    "extra_docs": 0,
+    "codes_with_gaps": null,
+    "error": null
+  }
+]

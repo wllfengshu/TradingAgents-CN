@@ -68,14 +68,12 @@ def _set_actual(monkeypatch, rows):
 
 
 def _set_calendar(monkeypatch, days):
-    from zstock.data_management.stores import factor_store
-
     ordered = list(days)
 
     async def _cal(start, end):
         return [d for d in ordered if start <= d <= end]
 
-    monkeypatch.setattr(factor_store, "market_trade_dates", _cal)
+    monkeypatch.setattr(perf, "load_trade_calendar", _cal)
 
 
 def _seed_orders(store, docs):
@@ -729,13 +727,13 @@ def test_continuous_chart_series_uses_cached_calendar_for_post_calendar_holiday(
     calendar = ["2026-12-17", "2026-12-18", "2026-12-21"]
     # 12-22 周二=交易日(pending)；12-23 周三=节假日(closed，沿用 12-18 实盘值)
     fake_status = {"2026-12-22": True, "2026-12-23": False}
-    orig = cu.trading_day_status_cached
-    cu.trading_day_status_cached = lambda day: fake_status.get(str(day)[:10])
+    orig = cu.trading_day_status
+    cu.trading_day_status = lambda day: fake_status.get(str(day)[:10])
     try:
         out = perf.continuous_chart_series(series, actual, "2026-12-17", "2026-12-23",
                                            trade_calendar=calendar)
     finally:
-        cu.trading_day_status_cached = orig
+        cu.trading_day_status = orig
     by_day = {p["date"]: p for p in out}
     assert by_day["2026-12-22"]["day_type"] == "pending"
     assert by_day["2026-12-23"]["day_type"] == "closed"

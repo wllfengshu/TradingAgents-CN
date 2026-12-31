@@ -222,106 +222,69 @@ def test_limit_price_invalid_inputs_and_decimal_fallback(monkeypatch):
     assert limit_price(10.0, 0.10, up=True, code="600000") == 11.0
 
 
-def test_trading_day_status_calendar_and_fallback(monkeypatch):
-    """交易日历含法定节假日；周末直接 False；日历不可用时返回 None 不误判。"""
-    import pandas as pd
+def test_trading_day_status_reads_database_calendar(monkeypatch):
+    """交易日判断只读 trade_calendar 缓存；年份未同步时返回 None。"""
     from zstock.common.utils import common_utils as cu
 
+    monkeypatch.setattr(
+        cu,
+        "_load_trade_calendar_cache",
+        lambda: (1.0, {"2026-12-25", "2026-12-31"}, {2026}),
+    )
     monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", None)
-    assert cu.trading_day_status("2026-12-26") is False  # 周六
-    assert cu.trading_day_status("bad-date") is None
-
-    class _FakeAk:
-        @staticmethod
-        def tool_trade_date_hist_sina():
-            return pd.DataFrame({"trade_date": ["2026-12-24", "2026-12-25"]})
-
-    monkeypatch.setattr("zstock.common.utils.akshare_utils._get_ak", lambda: _FakeAk())
     assert cu.trading_day_status("2026-12-25") is True
-    assert cu.trading_day_status("2026-10-01") is False  # 法定节假日（不在日历中）
+    assert cu.trading_day_status("2026-10-01") is False
     assert cu.trading_day_status("2026-12-26") is False
+    assert cu.trading_day_status("2027-01-04") is None
     assert cu.trading_day_status("bad-date") is None
 
+    def _boom():
+        raise RuntimeError("db down")
+
     monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", None)
-
-    class _NoCalendarAk:
-        pass
-
-    monkeypatch.setattr("zstock.common.utils.akshare_utils._get_ak", lambda: _NoCalendarAk())
+    monkeypatch.setattr(cu, "_load_trade_calendar_cache", _boom)
     assert cu.trading_day_status("2026-12-25") is None
 
 
 def test_trading_day_status_cached_never_does_network_io(monkeypatch):
-    """事件循环同步路径专用：只读进程内缓存，绝不在当前线程触网。"""
+    """事件循环同步路径专用：只读进程内缓存，绝不在当前线程查库。"""
     import time
 
     from zstock.common.utils import common_utils as cu
 
     def _boom(*a, **kw):
-        raise AssertionError("同步路径不得触发网络 IO")
+        raise AssertionError("同步路径不得查库")
 
-    monkeypatch.setattr("zstock.common.utils.akshare_utils._get_ak", _boom)
+    monkeypatch.setattr(cu, "_load_trade_calendar_cache", _boom)
 
-    # 未预热：不误判，交回「不知道」让调用方保守处理
     monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", None)
     assert cu.trading_day_status_cached("2026-12-25") is None
-    assert cu.trading_day_status_cached("2026-12-26") is False  # 周末无需查日历
+    assert cu.trading_day_status_cached("2026-12-26") is None
     assert cu.trading_day_status_cached("bad-date") is None
     assert cu.trading_day_status_cached(None) is None
     assert cu.trade_calendar_cache_age() is None
 
-    # 已预热：命中/未命中都只查集合
-    monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", (100.0, {"2026-12-25"}))
+    monkeypatch.setattr(
+        cu, "_TRADE_CALENDAR_CACHE", (100.0, {"2026-12-25"}, {2026})
+    )
     assert cu.trading_day_status_cached("2026-12-25") is True
-    assert cu.trading_day_status_cached("2026-10-01") is False  # 法定节假日不在日历里
-    monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", (time.monotonic() - 5.0, set()))
+    assert cu.trading_day_status_cached("2026-10-01") is False
+    assert cu.trading_day_status_cached("2026-12-26") is False
+    assert cu.trading_day_status_cached("2027-01-04") is None
+    monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", (time.monotonic() - 5.0, set(), {2026}))
     age = cu.trade_calendar_cache_age()
     assert age is not None and age >= 5.0
 
 
 def test_trading_day_status_beyond_calendar_coverage_is_unknown(monkeypatch):
-    """新浪日历只发布到当年年底：超出覆盖上限的日期必须是 None（未知），不能判休市。"""
-    import pandas as pd
+    """未同步年份必须是 None，不能把缺行判成休市。"""
     from zstock.common.utils import common_utils as cu
 
-    class _FakeAk:
-        @staticmethod
-        def tool_trade_date_hist_sina():
-            return pd.DataFrame({"trade_date": ["2026-12-24", "2026-12-25", "2026-12-31"]})
-
-    monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", None)
-    monkeypatch.setattr("zstock.common.utils.akshare_utils._get_ak", lambda: _FakeAk())
-
-    assert cu.trading_day_status("2026-12-25") is True
-    assert cu.trading_day_status("2026-12-28") is False  # 覆盖范围内、不在日历 = 休市
-    assert cu.trading_day_status("2027-01-04") is None  # 超出 2026-12-31 覆盖上限
-    assert cu._TRADE_CALENDAR_CACHE[2] == "2026-12-31"  # 缓存带上覆盖上限
-
-    # 只读缓存路径同一口径
-    assert cu.trading_day_status_cached("2026-12-25") is True
-    assert cu.trading_day_status_cached("2026-12-28") is False
-    assert cu.trading_day_status_cached("2027-01-04") is None
-
-
-def test_trading_day_status_beyond_calendar_coverage_is_unknown(monkeypatch):
-    """新浪日历只发布到当年年底：超出覆盖上限的日期必须是 None（未知），不能判休市。"""
-    import pandas as pd
-    from zstock.common.utils import common_utils as cu
-
-    class _FakeAk:
-        @staticmethod
-        def tool_trade_date_hist_sina():
-            return pd.DataFrame({"trade_date": ["2026-12-24", "2026-12-25", "2026-12-31"]})
-
-    monkeypatch.setattr(cu, "_TRADE_CALENDAR_CACHE", None)
-    monkeypatch.setattr("zstock.common.utils.akshare_utils._get_ak", lambda: _FakeAk())
-
-    assert cu.trading_day_status("2026-12-25") is True
-    assert cu.trading_day_status("2026-12-28") is False  # 覆盖范围内、不在日历 = 休市
-    assert cu.trading_day_status("2027-01-04") is None  # 超出 2026-12-31 覆盖上限
-    assert cu._TRADE_CALENDAR_CACHE[2] == "2026-12-31"  # 缓存带上覆盖上限
-
-    # 只读缓存路径同一口径
+    monkeypatch.setattr(
+        cu,
+        "_TRADE_CALENDAR_CACHE",
+        (0.0, {"2026-12-25", "2026-12-31"}, {2026}),
+    )
     assert cu.trading_day_status_cached("2026-12-25") is True
     assert cu.trading_day_status_cached("2026-12-28") is False
     assert cu.trading_day_status_cached("2027-01-04") is None

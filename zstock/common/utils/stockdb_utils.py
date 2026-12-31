@@ -1088,14 +1088,18 @@ def _trade_days(sdk, start: str, end: str) -> List[str]:
             logger.error("本地交易日抽取失败，改用自然日: %s", e)
     if days:
         return sorted(set(days))
-    start_dt = datetime.strptime(start_n, "%Y-%m-%d")
-    end_dt = datetime.strptime(end_n, "%Y-%m-%d")
-    cur = start_dt
-    while cur <= end_dt:
-        if cur.weekday() < 5:
-            days.append(cur.strftime("%Y%m%d"))
-        cur += timedelta(days=1)
-    return days
+    # 本地行情抽不到时，只读已落库的 trade_calendar，不再按周一到周五凑交易日。
+    try:
+        from zstock.data_management.stores import calendar_store
+
+        stored = calendar_store.days_between(start_n, end_n)
+    except Exception as e:
+        logger.error("交易日历读取失败: %s", e)
+        stored = None
+    if stored:
+        return [day.replace("-", "") for day in stored]
+    logger.error("交易日历未覆盖 %s~%s，无法列出交易日", start_n, end_n)
+    return []
 
 
 def _num_field(row: dict, *keys: str) -> float:

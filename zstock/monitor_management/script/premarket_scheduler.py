@@ -61,14 +61,21 @@ def _default_hhmm() -> Tuple[int, int]:
 
 
 def _next_run_at(hour: int, minute: int, after: Optional[datetime] = None) -> datetime:
-    """下一个交易日的定点。周六、周日没有开盘，顺延到周一。"""
+    """下一个交易日的定点。是否开市只看 trade_calendar。"""
+    from zstock.common.utils.common_utils import trading_day_status
+
     base = after or _now()
     candidate = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if candidate <= base:
         candidate = candidate + timedelta(days=1)
-    while candidate.weekday() >= 5:
+    for _ in range(40):
+        status = trading_day_status(candidate.date().isoformat())
+        if status is True:
+            return candidate
+        if status is None:
+            raise RuntimeError(f"交易日历未覆盖 {candidate.date().isoformat()}")
         candidate = candidate + timedelta(days=1)
-    return candidate
+    raise RuntimeError("40 天内没有交易日")
 
 
 class PremarketScheduler:

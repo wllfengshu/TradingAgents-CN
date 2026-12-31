@@ -1,11 +1,20 @@
 const BASE = ''
-// Web 后端配置了 WEB_API_TOKEN 时，所有请求需带同值 token（构建时用 VITE_API_TOKEN 注入）；
-// 未配置 token 的后端只接受本机回环访问，浏览器经 Vite 代理访问即可，无需额外配置。
+// 配置了 WEB_ADMIN_PASSWORD 时，登录成功后的会话放在 HttpOnly Cookie 里，
+// 请求必须 credentials: 'include'。VITE_API_TOKEN 仅留给脚本式构建，浏览器登录不依赖它。
 const API_TOKEN = (import.meta.env.VITE_API_TOKEN as string | undefined) || ''
+
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     ...init,
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...(API_TOKEN ? { 'X-API-Token': API_TOKEN } : {}),
@@ -20,13 +29,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
+    const message = typeof detail === 'string' ? detail : JSON.stringify(detail)
+    if (res.status === 401 && !path.startsWith('/api/auth/login')) {
+      window.dispatchEvent(new Event('zstock-auth-required'))
+    }
+    throw new ApiError(res.status, message)
   }
   return res.json() as Promise<T>
 }
 
+export type AuthStatus = {
+  login_required: boolean
+  authenticated: boolean
+}
+
 export const api = {
   health: () => request<{ ok: boolean }>('/api/health'),
+  authStatus: () => request<AuthStatus>('/api/auth/status'),
+  login: (password: string) =>
+    request<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   workbenchSummary: () => request<WorkbenchSummary>('/api/workbench/summary'),
   factorCatalog: (catalogOnly = false) =>
     request<{ items: FactorMeta[]; by_layer: Record<string, FactorMeta[]> }>(
@@ -57,6 +82,10 @@ export const api = {
       strategyId ? `/api/backtests?strategy_id=${encodeURIComponent(strategyId)}` : '/api/backtests',
     ),
   dataStats: () => request<{ items: DataStat[] }>('/api/data/stats'),
+  tradeCalendarStatus: () =>
+    request<{ items: { year: number; day_count: number; source: string; synced_at: string }[] }>(
+      '/api/data/trade-calendar',
+    ),
   triggerData: (action: string, extra?: Record<string, string | number | boolean>) =>
     request<{ job_id: string }>('/api/data/trigger', {
       method: 'POST',

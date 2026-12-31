@@ -100,6 +100,7 @@ function kindLabel(kind: string) {
     'data:capital_flow': '同步资金流',
     'data:lhb': '同步龙虎榜',
     'data:sector': '同步板块成分',
+    'data:trade_calendar': '同步交易日历',
     'data:precompute': '区间预计算因子',
     'data:nightly': '区间夜间计算任务（无预计算）',
     'scheduler:nightly': '20:00夜间计算',
@@ -337,6 +338,8 @@ export default function JobsPage() {
   const [busy, setBusy] = useState('')
   const [start, setStart] = useState(init.start)
   const [end, setEnd] = useState(init.end)
+  const [calendarYear, setCalendarYear] = useState(new Date().getFullYear())
+  const [calendarYears, setCalendarYears] = useState('')
   const [universeMode, setUniverseMode] = useState<UniverseMode>('funnel')
   const [resultTab, setResultTab] = useState('jobs')
   // 「执行结果 → 异步任务」列表的两个筛选条件。盘中任务每分钟一拍，默认不屏蔽
@@ -364,6 +367,11 @@ export default function JobsPage() {
       setTrading({ intraday, postmarket })
       setJobs(j.items)
       setEvals(e.items)
+      const calendar = await api.tradeCalendarStatus().catch(() => ({ items: [] }))
+      const years = calendar.items.map((item) => item.year)
+      setCalendarYears(
+        years.length ? `${years[0]}–${years[years.length - 1]}，共 ${years.length} 年` : '尚未同步',
+      )
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
@@ -1745,6 +1753,51 @@ export default function JobsPage() {
                 <Button block disabled={!!busy} onClick={() => confirmTrigger('sector')}>
                   同步板块成分
                 </Button>
+                <Space.Compact style={{ width: '100%' }}>
+                  <InputNumber
+                    min={2000}
+                    max={2100}
+                    value={calendarYear}
+                    disabled={!!busy}
+                    onChange={(value) => setCalendarYear(Number(value) || new Date().getFullYear())}
+                    style={{ width: 96 }}
+                  />
+                  <Button
+                    block
+                    disabled={!!busy}
+                    loading={busy === 'trade_calendar'}
+                    onClick={() => {
+                      const year = calendarYear
+                      Modal.confirm({
+                        title: `确认同步 ${year} 年交易日历`,
+                        content: '一次同步一年，写入 trade_calendar。优先 stockdb，在线不可用时改用备用交易日历。',
+                        okText: '开始同步',
+                        cancelText: '取消',
+                        onOk: async () => {
+                          setBusy('trade_calendar')
+                          try {
+                            const res = await api.triggerData('trade_calendar', { year })
+                            message.success(`已提交 ${year} 年交易日历同步 · job ${res.job_id}`)
+                            setResultTab('jobs')
+                            await refresh()
+                          } catch (e) {
+                            setError(e instanceof Error ? e.message : String(e))
+                            throw e
+                          } finally {
+                            setBusy('')
+                          }
+                        },
+                      })
+                    }}
+                  >
+                    同步交易日历
+                  </Button>
+                </Space.Compact>
+                {calendarYears ? (
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    已同步：{calendarYears}
+                  </Text>
+                ) : null}
               </Space>
             </Card>
           </Col>

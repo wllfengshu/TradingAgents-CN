@@ -87,7 +87,11 @@ def test_entry_price_filled_at_next_open():
     assert bases["600000"] == pytest.approx(10.0)
 
 
-def test_trade_calendar_from_ohlcv_not_weekdays():
+def test_trade_calendar_from_ohlcv_not_weekdays(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.days_between",
+        lambda start, end: None,
+    )
     bt = Backtester(
         strategy_pipeline=make_offline_pipeline(),
         fee_rate=0.0015,
@@ -106,7 +110,16 @@ def test_trade_calendar_from_ohlcv_not_weekdays():
     }
     cal = bt._resolve_trade_dates("2024-01-02", "2024-01-10")
     assert cal == ["2024-01-02", "2024-01-03", "2024-01-04"]
-    assert len(Backtester._gen_trade_dates("2024-01-01", "2024-01-07")) == 5
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.days_between",
+        lambda start, end: ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"],
+    )
+    assert Backtester._gen_trade_dates("2024-01-01", "2024-01-07") == [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+        "2024-01-05",
+    ]
 
 
 def test_stamp_tax_buy_sell_asymmetry():

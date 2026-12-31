@@ -820,18 +820,24 @@ def passes_gate_value(val, gate: dict) -> bool:
     return True
 
 
-# 新浪 A 股交易日历（含法定节假日）进程内缓存：(monotonic 时间戳, 交易日集合, 覆盖上限)
-# 覆盖上限 = 日历里的最大交易日（ISO）：新浪日历通常只发布到当年年底，
-# 超出上限的日期属于「日历没有覆盖」而不是「休市」，不能参与 True/False 判定。
+# 交易日历进程内缓存，内容来自 PostgreSQL trade_calendar。
+# 新格式：(monotonic 时间戳, 开市日集合, 已同步年份集合)
+# 旧测试可能仍注入 (时间戳, 开市日集合) 或再带一个覆盖上限日期。
 _TRADE_CALENDAR_CACHE = None
 _TRADE_CALENDAR_TTL_SECONDS = 3600.0
 
 
+def invalidate_trade_calendar_cache() -> None:
+    """日历重新落库后丢掉进程内缓存，下次判断重新读库。"""
+    global _TRADE_CALENDAR_CACHE
+    _TRADE_CALENDAR_CACHE = None
+
+
 def _calendar_max_day(cache) -> Optional[str]:
-    """日历覆盖上限（ISO 日期）；取不到（空日历/老二元组为空）返回 None。"""
+    """旧缓存的覆盖上限（ISO 日期）；新缓存按年份判断，不走这里。"""
     if not cache:
         return None
-    if len(cache) > 2 and cache[2]:
+    if len(cache) > 2 and isinstance(cache[2], str) and cache[2]:
         return str(cache[2])[:10]
     days = cache[1] if len(cache) > 1 else None
     if not days:
@@ -842,80 +848,83 @@ def _calendar_max_day(cache) -> Optional[str]:
         return None
 
 
-def _in_calendar_scope(cache, iso_day: str) -> bool:
-    """iso_day 是否落在日历覆盖范围内。
-
-    超出覆盖范围（典型场景：跨年后新浪日历还没发布新一年数据）不能判成休市，
-    否则调度会把下一个交易日一路推到「30 天兜底」、盘中任务整月静默跳过。
-    """
+def _status_from_cache(cache, parsed) -> Optional[bool]:
+    """用进程内缓存判断一天。年份未覆盖时返回 None。"""
+    if not cache or len(cache) < 2:
+        return None
+    iso = parsed.isoformat()
+    days = cache[1] or set()
+    marker = cache[2] if len(cache) > 2 else None
+    if isinstance(marker, set):
+        if parsed.year not in marker:
+            return None
+        return iso in days
     max_day = _calendar_max_day(cache)
-    return max_day is None or iso_day <= max_day
+    if max_day is not None and iso > max_day:
+        return None
+    if not days and max_day is None:
+        return False
+    return iso in days
+
+
+def _load_trade_calendar_cache():
+    """从 trade_calendar 重载已同步年份。库不可用时返回 None。"""
+    import time as _time
+
+    from zstock.data_management.stores import calendar_store
+
+    years = calendar_store.synced_years()
+    days = set()
+    for year in years:
+        days.update(calendar_store.list_days(year))
+    return (_time.monotonic(), days, set(years))
 
 
 def trading_day_status(day: str):
-    """确认 day 是否为 A 股交易日：True=交易日，False=非交易日，None=未知/日历不可用。
+    """确认 day 是否为 A 股交易日：True=交易日，False=非交易日，None=该年尚未同步。
 
-    周末直接判 False；工作日查 akshare 交易日历并缓存 1 小时，避免节假日
-    被误判成「数据缺失」。日历接口不可用、或查询日期超出日历覆盖上限
-    （新浪日历只发布到当年年底）时返回 None，调用方按「日历不可用」保守处理，
-    防止旧日历把新一年的交易日误判成休市。
+    只读 PostgreSQL trade_calendar。某年没有同步记录时返回 None，
+    不能把「表里没有这一天」或「周六日」自行判成休市。
     """
     import time as _time
     from datetime import date as _date
 
     global _TRADE_CALENDAR_CACHE
     try:
-        d = _date.fromisoformat(str(day)[:10])
+        parsed = _date.fromisoformat(str(day)[:10])
     except (TypeError, ValueError):
         return None
-    if d.weekday() >= 5:
-        return False
     now = _time.monotonic()
-    if _TRADE_CALENDAR_CACHE is None or now - _TRADE_CALENDAR_CACHE[0] > _TRADE_CALENDAR_TTL_SECONDS:
+    cache = _TRADE_CALENDAR_CACHE
+    stale = (
+        cache is None
+        or len(cache) < 3
+        or not isinstance(cache[2], set)
+        or now - float(cache[0] or 0.0) > _TRADE_CALENDAR_TTL_SECONDS
+    )
+    if stale:
         try:
-            from zstock.common.utils.akshare_utils import _get_ak
-
-            ak = _get_ak()
-            fn = getattr(ak, "tool_trade_date_hist_sina", None)
-            if fn is None:
-                return None
-            df = fn()
-            if df is None or not hasattr(df, "columns") or "trade_date" not in df.columns:
-                return None
-            days = {str(x)[:10] for x in df["trade_date"].tolist()}
-            _TRADE_CALENDAR_CACHE = (now, days, max(days) if days else None)
+            cache = _load_trade_calendar_cache()
+            _TRADE_CALENDAR_CACHE = cache
         except Exception:
             return None
-    cache = _TRADE_CALENDAR_CACHE
-    iso = d.isoformat()
-    if not _in_calendar_scope(cache, iso):
-        return None
-    return iso in cache[1]
+    return _status_from_cache(cache, parsed)
 
 
 def trading_day_status_cached(day: str):
-    """只读交易日历进程内缓存，不触发任何网络 IO（事件循环同步路径专用）。
+    """只读交易日历进程内缓存，不在事件循环里查库。
 
-    语义与 ``trading_day_status`` 一致（True/False/None）：周末直接 False；
-    工作日只查内存缓存，缓存未预热或日期超出日历覆盖上限时返回 None
-    （调用方按「日历不可用」保守处理）。
-    预热/续期由调用方在 worker 线程里执行 ``trading_day_status`` 完成。
+    语义与 ``trading_day_status`` 一致（True/False/None）。
+    缓存未预热、或该年尚未同步时返回 None。
+    预热由调用方在 worker 线程里执行 ``trading_day_status``。
     """
     from datetime import date as _date
 
     try:
-        d = _date.fromisoformat(str(day)[:10])
+        parsed = _date.fromisoformat(str(day)[:10])
     except (TypeError, ValueError):
         return None
-    if d.weekday() >= 5:
-        return False
-    cache = _TRADE_CALENDAR_CACHE
-    if cache is None:
-        return None
-    iso = d.isoformat()
-    if not _in_calendar_scope(cache, iso):
-        return None
-    return iso in cache[1]
+    return _status_from_cache(_TRADE_CALENDAR_CACHE, parsed)
 
 
 async def trading_day_status_async(day: str, *, timeout: float = 5.0):

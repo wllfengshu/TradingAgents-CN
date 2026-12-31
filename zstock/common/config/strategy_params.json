@@ -1,6 +1,6 @@
 {
   "strategy_name": "截面日频龙头策略",
-  "description": "风险仓系数 = 灯（绿 1 / 黄 0.5 且股票不新开 / 红 0）× 波动（1 / 0.8 / 0.5），同时乘在股票和行业 ETF 上，其余给低波。股票最多 4×10%；行业 ETF 最多 4 只，每只 20% × 最低波动/自身波动，同行业股票+ETF 合计不超过 20%。只有日间逻辑：收盘出信号，次日执行；盘中风控归 web 层。变更记录见 docs/decisions.md。",
+  "description": "风险仓系数 = 灯（绿 1 / 黄 0.5 且股票不新开 / 红 0）× 波动（1 / 0.8 / 0.5），同时乘在股票和行业 ETF 上，其余给低波。股票最多 8×5%；行业 ETF 最多 4 只，每只 20% × 最低波动/自身波动，同行业股票+ETF 合计不超过 20%。只有日间逻辑：收盘出信号，次日执行；盘中风控归 web 层。变更记录见 docs/decisions.md。",
   "version": "1.40.0",
   "book_regime": {
     "enabled": true,
@@ -44,10 +44,10 @@
     "low_vol_bond30_weight": 0.35,
     "low_vol_bond10_weight": 0.35,
     "low_vol_sleeve_weight": 0.3,
-    "_comment_equity_scale_removed": "2026-12-20 删除 equity_scale（含 cap 0.4）：宏观不再用固定比例压股票/ETF，灯只做开/关/黄灯禁股新开；连续缩仓仅 book_regime.volatility_brake。股票最多 4×10%、ETF 最多 4×20% 仍由 top_k/portfolio.max_weight_per_stock 与 book_regime.top_n/max_weight 约束。",
+    "_comment_equity_scale_removed": "2026-12-20 删除 equity_scale（含 cap 0.4）：宏观不再用固定比例压股票/ETF，灯只做开/关/黄灯禁股新开；连续缩仓仅 book_regime.volatility_brake。股票最多 8×5%、ETF 最多 4×20% 仍由 top_k/portfolio.max_weight_per_stock 与 book_regime.top_n/max_weight 约束。",
     "_comment_industry_budget_removed": "2026-12-13 删除：industry_budget（显式覆盖ETF预算，从未启用过，null）和 industry_empty_stock_cap（股票sleeve当天空仓时ETF预算跳到固定0.8，当前确实生效）。两者都让ETF预算绕开 equity_budget 闸门+硬顶——按用户要求，ETF预算现在永远只从这一个公式算出，不再因为股票sleeve今天选出候选没有而改变自己的预算。这会改变股票空仓交易日的历史回测数字（ETF不再额外吃到放大的预算，多出来的仓位转给低波），已知且用户接受，详见 docs/decisions.md。",
     "_comment_industry_budget_cap_removed": "2026-12-15 删除 industry_budget_cap；ETF 在合成层与股票拼仓，单只上限来自 book_regime.max_weight（在 fit 时生效）。",
-    "sector_name_cap": 1,
+    "sector_name_cap": 2,
     "mom_window": 20,
     "vol_window": 20,
     "top_n": 4,
@@ -118,22 +118,25 @@
       "dragon": 0.35,
       "cooperative": 0.25
     },
-    "top_k": 4,
-    "candidate_n": 4,
+    "top_k": 8,
+    "candidate_n": 8,
     "entry_confirm_days": 1
   },
   "portfolio": {
-    "max_weight_per_stock": 0.1
+    "max_weight_per_stock": 0.05
   },
   "exit_rules": {
     "_comment_hard_stop": "收盘价跌到买入价×(1+比例) 及以下，次日卖出；不看盘中最低价。",
     "hard_stop_loss_pct": -0.08,
     "hard_stop_enabled": true,
+    "trend_exit_enabled": true,
+    "_comment_trend_exit": "收盘跌回20日布林中轨及以下，或中轨不再向上，次日卖出。与买入时的布林趋势门禁同一条件。",
     "min_stock_price": 5,
+    "trend_trail_enabled": false,
     "trend_trail_pct": -0.05,
     "trend_trail_requires_profit": true,
     "trend_trail_arm_min_profit_pct": 0.05,
-    "_comment_trend_trail_arm": "移动止盈：持有期最高收盘须达买入价+5%后才跟踪回撤；未达则不因5%回撤卖出。",
+    "_comment_trend_trail_arm": "2026-12-30 关闭日线移动止盈。股票卖出只走硬止损和红灯，不再因最高收盘回撤卖出。盘中浮盈保护同样关闭。",
     "_comment_rank_percentile_threshold_removed": "2026-12-12 删除：rank_percentile_threshold（0.85）核实过在整个代码库里没有任何代码读取，纯摆设。",
     "_comment_no_signal_mechanism_removed": "2026-12-12 删除：flat_after_bad_days/no_signal_action/no_signal_reduce_scale 这三个键驱动的'连续N天无信号就减仓/清仓'机制，核实过在 backtester.py 里判断用的 rebalance_status=='no_signals' 这个状态值从未被真正产生过（book_result() 无条件返回 status='success'），是永远不可能触发的死代码；且就算触发，清空的是股票+ETF+低波合在一起的完整账本，会把不该动的防御仓位也清掉，是真实设计缺陷。backtester.py 对应的 _handle_no_signal_exit 方法和调用分支已一并删除。",
     "_comment_liquidity": "2026-12-10 新增：全链路（选股→下单）之前没有任何流动性筛选，M3 龙头候选可能是日均成交额很薄的小票，回测按开盘/收盘价直接成交的假设在实盘会失真（滑点大、甚至成交不掉）。min_avg_amount 是沿用之前筛 ETF 流动性时你自己定的'日均成交额≥2000万底线'框架，不是新发明的数字。只挡新买入，已经持有的不因为这条被强制卖出（强制卖一只流动性已经变差的票本身就是另一个流动性风险，不该用这条机械触发）。历史不够 liquidity_window 天的，和报价缺失同样处理：不能悄悄放行。",

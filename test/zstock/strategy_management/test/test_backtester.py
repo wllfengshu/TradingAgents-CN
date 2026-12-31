@@ -22,10 +22,17 @@ def test_default_rebalance_freq_matches_ssot(strategy_params):
     assert Backtester._default_rebalance_freq() == int(strategy_params["backtest"]["rebalance_freq"])
 
 
-def test_gen_trade_dates_weekdays_only():
+def test_gen_trade_dates_weekdays_only(monkeypatch):
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.days_between",
+        lambda start, end: ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]
+        if str(start)[:10] == "2024-01-01"
+        else [],
+    )
     dates = Backtester._gen_trade_dates("2024-01-01", "2024-01-07")
-    # 2024-01-01 周一 … 01-05 周五，01-06/07 周末
-    assert dates[0] == "2024-01-01"
+    # 2024-01-01 元旦休市，01-06/07 周末
+    assert dates[0] == "2024-01-02"
+    assert "2024-01-01" not in dates
     assert "2024-01-06" not in dates
     assert "2024-01-07" not in dates
     assert Backtester._gen_trade_dates("2024-01-06", "2024-01-07") == []

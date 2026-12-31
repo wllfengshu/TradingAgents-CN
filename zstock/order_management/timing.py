@@ -151,7 +151,12 @@ class ExecutionStrategy:
         )
         if using_live_clock:
             now_dt = self._now_shanghai()
-            if now_dt is None or now_dt.weekday() >= 5:
+            if now_dt is None:
+                return 'closed'
+            from zstock.common.utils.common_utils import trading_day_status
+
+            # 是否开市只看 trade_calendar。日历未覆盖时按休市处理，避免假期误下单。
+            if trading_day_status(now_dt.date().isoformat()) is not True:
                 return 'closed'
         now = self._now_local()
         if now is None:

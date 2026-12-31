@@ -204,9 +204,17 @@ def test_trade_days_local_extraction_and_fallback():
     class BadSdk:
         rd = BadRd()
 
-    # 本地抽取失败时回退自然日（只含工作日）
-    days = su._trade_days(BadSdk(), "2024-01-01", "2024-01-05")
-    assert days == ["20240101", "20240102", "20240103", "20240104", "20240105"]
+    # 本地抽取失败时改读 trade_calendar，不再按工作日凑日期
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(
+        "zstock.data_management.stores.calendar_store.days_between",
+        lambda start, end: ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"],
+    )
+    try:
+        days = su._trade_days(BadSdk(), "2024-01-01", "2024-01-05")
+    finally:
+        monkeypatch.undo()
+    assert days == ["20240102", "20240103", "20240104", "20240105"]
 
     class IntKeyRd:
         def get_data(self, *a, **kw):

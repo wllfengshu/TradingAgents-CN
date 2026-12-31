@@ -141,6 +141,24 @@ a {
   font-size: 12px !important;
 }
 
+.zs-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.zs-login {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #f4f4f5;
+}
+
+.zs-login-card {
+  width: min(420px, 100%);
+}
+
 .zs-content {
   padding: 20px 24px 40px;
   min-height: calc(100vh - 58px);

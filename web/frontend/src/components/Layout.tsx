@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { Breadcrumb, Layout as AntLayout, Menu, Typography, theme } from 'antd'
+import { Breadcrumb, Button, Layout as AntLayout, Menu, Typography, theme } from 'antd'
 import {
   AlertOutlined,
   ApartmentOutlined,
@@ -15,6 +15,7 @@ import {
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
 import JobToast from './JobToast'
+import { api } from '../api'
 
 const { Sider, Header, Content } = AntLayout
 
@@ -62,6 +63,13 @@ export default function Layout() {
   const nav = useNavigate()
   const { token } = theme.useToken()
   const [collapsed, setCollapsed] = useState(false)
+  const [loginRequired, setLoginRequired] = useState(false)
+
+  useEffect(() => {
+    void api.authStatus().then((status) => setLoginRequired(status.login_required)).catch(() => {
+      setLoginRequired(false)
+    })
+  }, [])
 
   const items: MenuItem[] = useMemo(
     () => [
@@ -175,9 +183,22 @@ export default function Layout() {
       <AntLayout>
         <Header className="zs-header">
           <Breadcrumb items={crumbItems(path)} />
-          <Typography.Text type="secondary" className="zs-header-hint">
-            研究 · 回测 · 执行
-          </Typography.Text>
+          <span className="zs-header-actions">
+            <Typography.Text type="secondary" className="zs-header-hint">
+              研究 · 回测 · 执行
+            </Typography.Text>
+            {loginRequired ? (
+              <Button
+                size="small"
+                onClick={async () => {
+                  await api.logout()
+                  window.dispatchEvent(new Event('zstock-auth-required'))
+                }}
+              >
+                退出
+              </Button>
+            ) : null}
+          </span>
         </Header>
         <Content className="zs-content">
           <Outlet />

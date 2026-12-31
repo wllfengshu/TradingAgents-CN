@@ -32,8 +32,9 @@ setup_logging(
     console_fmt="%(asctime)s  %(levelname)-7s  %(name)s: %(message)s",
 )
 
-from web.backend.auth import api_auth_middleware, configured_token
+from web.backend.auth import api_auth_middleware, configured_password, configured_token
 from web.backend.routers import (
+    auth,
     backtests,
     data,
     factors,
@@ -55,10 +56,12 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not configured_token():
+    if configured_password():
+        logger.info("已配置 WEB_ADMIN_PASSWORD：Web 控制台需要登录后才能访问")
+    elif not configured_token():
         logger.warning(
-            "未配置 WEB_API_TOKEN：Web API 仅接受本机回环访问（127.0.0.1/::1）；"
-            "远程或局域网访问请配置 WEB_API_TOKEN 并在请求头携带 X-API-Token"
+            "未配置 WEB_ADMIN_PASSWORD / WEB_API_TOKEN：Web API 仅接受本机回环访问"
+            "（127.0.0.1/::1）；需要登录请配置 WEB_ADMIN_PASSWORD"
         )
     try:
         from zstock.common.utils import db_utils as db_module
@@ -130,6 +133,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth.router)
 app.include_router(jobs.router)
 app.include_router(data.router)
 app.include_router(factors.router)

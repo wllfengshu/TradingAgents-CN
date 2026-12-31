@@ -32,7 +32,13 @@ def scheduler(tmp_path, monkeypatch):
     return sched
 
 
-def test_next_run_skips_weekend():
+def test_next_run_skips_weekend(monkeypatch):
+    open_days = {"2026-12-04", "2026-12-07"}
+
+    monkeypatch.setattr(
+        "zstock.common.utils.common_utils.trading_day_status",
+        lambda day: str(day)[:10] in open_days,
+    )
     saturday = datetime(2026, 12, 5, 10, 0, 0)
     monday = ns._next_run_at(21, 0, after=saturday)
     assert monday == datetime(2026, 12, 7, 21, 0, 0)

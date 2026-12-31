@@ -60,7 +60,7 @@ def _today() -> str:
 
 
 def calendar_today(ref: Optional[datetime] = None) -> str:
-    """自然日「当天」YYYY-MM-DD（盘前/早盘读取影子账用：夜跑已按下一工作日落盘）。"""
+    """自然日「当天」YYYY-MM-DD（盘前/早盘读取影子账用：夜跑已按下一交易日落盘）。"""
     return (ref or datetime.now()).date().strftime("%Y-%m-%d")
 
 
@@ -71,37 +71,47 @@ def calendar_yesterday(ref: Optional[datetime] = None) -> str:
 
 
 def next_weekday_after(ref: Optional[datetime] = None) -> str:
-    """从 ref 所在自然日的次日开始，顺延到下一个工作日（跳过周六日）。
+    """兼容旧名：下一个交易日，只从 trade_calendar 取。"""
+    return next_trading_day_after(ref)
 
-    夜跑在 T 日收盘后运行，影子账文件交易日记为「下一工作日」，供次日盘前读取。
-    """
+
+def next_trading_day_after(ref: Optional[datetime] = None) -> str:
+    """ref 之后的下一个 A 股交易日。日历未同步时直接失败，不再只跳周末。"""
     base = (ref or datetime.now()).date()
-    candidate = base + timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate += timedelta(days=1)
-    return candidate.strftime("%Y-%m-%d")
+    from zstock.data_management.stores import calendar_store
+
+    found = calendar_store.next_trading_day_after(base.isoformat())
+    if not found:
+        raise RuntimeError(f"交易日历未覆盖 {base.isoformat()} 之后的交易日")
+    return found
 
 
 def previous_weekday_before(ref: Optional[datetime] = None) -> str:
-    """从 ref 所在自然日的前一天开始，回溯到上一个工作日（跳过周六日）。
+    """兼容旧名：上一个交易日，只从 trade_calendar 取。"""
+    return previous_trading_day_before(ref)
 
-    夜跑日志文件按执行当晚的自然日命名；周一盘前应读上周五那次夜跑的日志，
-    而不是自然日前一天（周日）——周末不排夜跑，读周日必然报「文件不存在」。
-    尚未接入法定节假日日历，口径与调度器的工作日判断保持一致。
+
+def previous_trading_day_before(ref: Optional[datetime] = None) -> str:
+    """ref 之前的上一个 A 股交易日。日历未同步时直接失败。
+
+    夜跑日志按执行当晚的自然日命名。节后首个交易日盘前应读上一个交易日的
+    夜跑日志，不能只跳周末，否则会去读假期当天并不存在的日志。
     """
     base = (ref or datetime.now()).date()
-    candidate = base - timedelta(days=1)
-    while candidate.weekday() >= 5:
-        candidate -= timedelta(days=1)
-    return candidate.strftime("%Y-%m-%d")
+    from zstock.data_management.stores import calendar_store
+
+    found = calendar_store.previous_trading_day_before(base.isoformat())
+    if not found:
+        raise RuntimeError(f"交易日历未覆盖 {base.isoformat()} 之前的交易日")
+    return found
 
 
 def label_day_after_signal_day(signal_day: str) -> str:
-    """行情截止日 signal_day 对应的影子账标签日（下一工作日）。"""
+    """行情截止日 signal_day 对应的影子账标签日（下一交易日）。"""
     from zstock.common.utils.common_utils import normalize_date
 
     d = datetime.strptime(normalize_date(signal_day)[:10], "%Y-%m-%d").date()
-    return next_weekday_after(datetime.combine(d, datetime.min.time()))
+    return next_trading_day_after(datetime.combine(d, datetime.min.time()))
 
 
 def load_shadow_payload_for_date(trade_date: str) -> Dict[str, Any]:

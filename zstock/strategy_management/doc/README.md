@@ -169,10 +169,10 @@ flowchart TB
 ```mermaid
 flowchart LR
     SIG[信号表] --> PICK[股票选标的<br/>连续入选满天数才新买]
-    STOP[收盘止损 / 移动止盈] --> PICK
+    STOP[收盘止损 / 趋势转弱卖出] --> PICK
     PICK --> COMB
     ETF[行业 ETF 轮动<br/>同行业合计 ≤ 20%] --> COMB
-    LOW[低波：国债 / 政金债 / 黄金] --> COMB
+    LOW[低波：国债 / 黄金] --> COMB
     COMB[股票 + ETF 一起乘 灯 × 波动<br/>剩余给低波] --> BAND{只是小额漂移?}
     BAND -->|是| KEEP[不调仓]
     BAND -->|否，或灯 / 波动档变了| OUT[新目标仓<br/>T 日收盘出信号，T+1 开盘成交]

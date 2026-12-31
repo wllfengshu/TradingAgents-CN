@@ -17,5 +17,6 @@
     job_store      任务与因子评估记录
     order_store    委托单台账
     recon_store    每日对账
+    calendar_store 交易日历（开市日与已同步年份）
     system_store   连通性探测、表/列清单（数据浏览）
 """

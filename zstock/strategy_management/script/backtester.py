@@ -1456,9 +1456,17 @@ class Backtester:
         return df
 
     def _resolve_trade_dates(self, start_date: str, end_date: str) -> List[str]:
-        """优先用指数/已加载 OHLCV 的真实交易日，否则退回工作日并告警。"""
+        """优先用 trade_calendar；没有库日历时才用已加载行情里的日期。"""
         start = normalize_date(start_date)
         end = normalize_date(end_date)
+        try:
+            from zstock.data_management.stores import calendar_store
+
+            stored = calendar_store.days_between(start, end)
+            if stored:
+                return stored
+        except Exception as exc:
+            logger.error("读取 trade_calendar 失败: %s", exc)
         full = getattr(self, "_ohlcv_full", None) or {}
         for key in (INDEX_CODE, normalize_code(INDEX_CODE), "000300"):
             df = full.get(key)
@@ -1486,23 +1494,16 @@ class Backtester:
                     union.add(td)
         if union:
             return sorted(union)
-        logger.error(
-            "未找到指数/OHLCV 交易日历，回退周一~周五（含节假日偏差）"
-        )
+        logger.error("trade_calendar 与行情都没有可用交易日")
         return self._gen_trade_dates(start, end)
 
     @staticmethod
     def _gen_trade_dates(start_date: str, end_date: str) -> List[str]:
-        """生成日期列表：工作日过滤（仅作无行情日历时的回退）。"""
-        start = datetime.strptime(start_date, '%Y-%m-%d')
-        end = datetime.strptime(end_date, '%Y-%m-%d')
-        out: List[str] = []
-        d = start
-        while d <= end:
-            if d.weekday() < 5:
-                out.append(d.strftime('%Y-%m-%d'))
-            d += timedelta(days=1)
-        return out
+        """从 trade_calendar 取闭区间开市日。年份未同步时返回空列表。"""
+        from zstock.data_management.stores import calendar_store
+
+        days = calendar_store.days_between(start_date, end_date)
+        return list(days or [])
 
     @staticmethod
     def _row_for_date(df: pd.DataFrame, td: str) -> Optional[Dict[str, Any]]:

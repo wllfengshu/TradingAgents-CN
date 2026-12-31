@@ -379,7 +379,7 @@ def _run_collected(cfg: Dict[str, Any], now: datetime, *, use_llm: bool,
     log_day = collectors.calendar_yesterday(now)
     # 夜跑日志文件按执行当晚的自然日命名：周一盘前要读上周五的，
     # 不能用自然日前一天（周日）——周末不排夜跑，那样必然误报文件不存在。
-    nightly_log_day = collectors.previous_weekday_before(now)
+    nightly_log_day = collectors.previous_trading_day_before(now)
     logger.info(
         "开始收集数据（影子账要求当天 %s；系统日志要求前一天 %s；夜跑日志读执行日 %s；补跑=%s）",
         shadow_day, log_day, nightly_log_day, backfill,

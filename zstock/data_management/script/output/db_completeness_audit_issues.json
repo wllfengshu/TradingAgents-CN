@@ -1,0 +1,59 @@
+[
+  {
+    "table": "capital_flow",
+    "problems": [
+      "missing_days=2361 cov=0.0%",
+      "probe_codes_with_gaps=21"
+    ]
+  },
+  {
+    "table": "factor_dragon",
+    "problems": [
+      "missing_days=2361 cov=0.0%",
+      "probe_codes_with_gaps=21"
+    ]
+  },
+  {
+    "table": "factor_force",
+    "problems": [
+      "missing_days=2361 cov=0.0%",
+      "probe_codes_with_gaps=21"
+    ]
+  },
+  {
+    "table": "factor_market",
+    "problems": [
+      "missing_days=2361 cov=0.0%"
+    ]
+  },
+  {
+    "table": "factor_sector",
+    "problems": [
+      "missing_days=2361 cov=0.0%"
+    ]
+  },
+  {
+    "table": "fundamental_holder",
+    "problems": [
+      "missing_days=907 cov=61.58%"
+    ]
+  },
+  {
+    "table": "fundamental_pershare",
+    "problems": [
+      "missing_days=460 cov=80.52%"
+    ]
+  },
+  {
+    "table": "lhb",
+    "problems": [
+      "missing_days=2361 cov=0.0%"
+    ]
+  },
+  {
+    "table": "ohlcv",
+    "problems": [
+      "probe_codes_with_gaps=19"
+    ]
+  }
+]

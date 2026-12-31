@@ -1,14 +1,15 @@
 {
-  "_comment": "盘中浮盈保护（web 层日内风控，2026-12-26 1.38.7 从 zstock/common/config/strategy_params.json 迁出）。只做浮盈保护：成本浮盈超过 profit_activate_pct（武装线）才跟踪当日峰值，从峰值回撤 profit_dd（给回线）就卖可卖份额。阈值按百分比不按金额。行内 enabled=false 时代码完全跳过该代码（2026-12-26 起国债四只 511260/511010/511090/511520 置 enabled=false：国债是低波底仓，日内小浮盈回撤卖出再买回只有来回成本，设计上不需要日内保护）。股票 5%/5%（用户拍板，2025-01~2026-11 5分钟回放给回线 4%→5% 约少 7.4pp，记录在 docs/decisions.md，回滚把 default.profit_dd 改回 0.04）；行业ETF 4%/4%；黄金 3%/3%。settle=T+1 表示当天买入不可卖，T+0 可卖；limit_pct 为涨跌停幅度。",
+  "_comment": "盘中浮盈保护（web 层日内风控，2026-12-26 1.38.7 从 zstock/common/config/strategy_params.json 迁出）。只做浮盈保护：成本浮盈超过 profit_activate_pct（武装线）才跟踪当日峰值，从峰值回撤 profit_dd（给回线）就卖可卖份额。阈值按百分比不按金额。行内 enabled=false 时代码完全跳过该代码（2026-12-26 起国债四只 511260/511010/511090/511520 置 enabled=false：国债是低波底仓，日内小浮盈回撤卖出再买回只有来回成本，设计上不需要日内保护）。股票原为 5%/5%、黄金原为 3%/3%，2026-12-30 起与行业 ETF 一起关闭：卖出只看各腿自己的日线规则，不再因盘中浮盈回撤卖出。settle=T+1 表示当天买入不可卖，T+0 可卖；limit_pct 为涨跌停幅度。",
   "version": "1.39.1",
-  "_comment_enabled": "总开关。2026-12-29 按用户要求关闭：zstock 日线回测里没有这条规则，开着会让实盘和回测不一致；12-26 的 5 分钟回放里，现行参数（股票 5%/5%、ETF 4%/4%）累计 35.71%，不开是 41.99%。zstock 定稿并重新回放验证后再决定是否打开（改成 true 即可，下一分钟生效）。只管实盘盘中任务，不影响回放和网格脚本。",
+  "_comment_enabled": "总开关。2026-12-29 按用户要求关闭：zstock 日线回测里没有这条规则，开着会让实盘和回测不一致；12-26 的 5 分钟回放里，现行参数（股票 5%/5%、ETF 4%/4%）累计 35.71%，不开是 41.99%。zstock 定稿并重新回放验证后再决定是否打开（改成 true 即可，下一分钟生效）。只管实盘盘中任务，不影响回放和网格脚本。2026-12-30：股票默认行、行业 ETF 各行、黄金行均为 enabled=false，即使总开关打开也不再做盘中浮盈回撤卖出。",
   "enabled": false,
   "default": {
     "name": "股票",
     "settle": "T1",
     "profit_activate_pct": 0.05,
     "profit_dd": 0.05,
-    "limit_pct": 0.1
+    "limit_pct": 0.1,
+    "enabled": false
   },
   "codes": [
     {
@@ -17,7 +18,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "512010",
@@ -25,7 +27,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "512880",
@@ -33,7 +36,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "512660",
@@ -41,7 +45,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "512400",
@@ -49,7 +54,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "512800",
@@ -57,7 +63,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "512480",
@@ -65,7 +72,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "515220",
@@ -73,7 +81,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "561170",
@@ -81,7 +90,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "561360",
@@ -89,7 +99,8 @@
       "settle": "T1",
       "profit_activate_pct": 0.04,
       "profit_dd": 0.04,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     },
     {
       "code": "511260",
@@ -133,7 +144,8 @@
       "settle": "T0",
       "profit_activate_pct": 0.03,
       "profit_dd": 0.03,
-      "limit_pct": 0.1
+      "limit_pct": 0.1,
+      "enabled": false
     }
   ]
 }

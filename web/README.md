@@ -2,8 +2,8 @@
 
 React + Vite + **Ant Design** 前端，FastAPI 后端。策略 / 回测 / 订单 / 任务落 **PostgreSQL**；行情同步走 **stockdb → PostgreSQL**。
 
-> 访问控制：Web API 默认只接受本机回环（`127.0.0.1` / `::1`）访问；配置 `WEB_API_TOKEN`
-> 后所有请求须带 `X-API-Token: <同值>`（前端构建注入 `VITE_API_TOKEN`）。详见根 `README.md`。
+> 访问控制：配置 `WEB_ADMIN_PASSWORD` 后，打开控制台必须登录，本机也不例外。
+> 未配置密码时，Web API 默认只接受本机回环访问；脚本仍可用 `WEB_API_TOKEN`。详见根 `README.md`。
 
 ## 启动
 

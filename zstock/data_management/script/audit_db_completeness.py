@@ -132,22 +132,11 @@ def _unique_indexes(table: str) -> Dict[str, List[str]]:
 
 
 def _load_trade_days(start: str, end: str) -> List[str]:
-    """交易日历：优先 factor_market.trade_date，缺失时退回 000001 日线。"""
-    rows = _q(
-        "SELECT DISTINCT trade_date FROM factor_market "
-        "WHERE trade_date >= %s::date AND trade_date <= %s::date ORDER BY 1",
-        (start, end),
-    )
-    out = sorted({d for d in (_as_ymd(r["trade_date"]) for r in rows) if d})
-    if out:
-        return out
-    rows = _q(
-        "SELECT DISTINCT trade_date FROM ohlcv "
-        "WHERE code = '000001' AND period = 'D' "
-        "AND trade_date >= %s::date AND trade_date < (%s::date + 1) ORDER BY 1",
-        (start, end),
-    )
-    return sorted({d for d in (_as_ymd(r["trade_date"]) for r in rows) if d})
+    """交易日历只读 trade_calendar。年份未同步时返回空，不改用行情日或工作日。"""
+    from zstock.data_management.stores import calendar_store
+
+    days = calendar_store.days_between(start, end)
+    return list(days or [])
 
 
 def _date_minmax(table: str, date_field: str) -> Dict[str, Any]:
@@ -531,7 +520,7 @@ async def main_async(argv: Optional[List[str]] = None) -> int:
         "audited_at": datetime.now().isoformat(timespec="seconds"),
         "window": {"start": args.start, "end": args.end},
         "trade_days_calendar": len(trade_days),
-        "trade_calendar_source": "factor_market.trade_date",
+        "trade_calendar_source": "trade_calendar",
         "n_tables": len(tables),
         "tables": tables,
         "large_threshold": LARGE_N,

@@ -178,9 +178,10 @@ def default_hhmm(key: str, default: Tuple[int, int]) -> Tuple[int, int]:
 
 
 def _next_weekday(hour: int, minute: int, after: Optional[datetime] = None) -> datetime:
-    """下一个定点（A 股交易日）；跳过周末与法定节假日，日历未预热时退化为只跳周末。
+    """下一个定点（A 股交易日）。是否开市只看已预热的 trade_calendar 缓存。
 
-    只读交易日历内存缓存（trading_day_status_cached），不在事件循环里同步触网。
+    缓存未覆盖（None）时不把该日当成休市，避免日历短暂不可用时把调度推丢。
+    只读内存缓存，不在事件循环里查库。
     """
     from zstock.common.utils.common_utils import trading_day_status_cached
 
