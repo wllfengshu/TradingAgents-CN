@@ -299,3 +299,4 @@ output/auth/revoked_sessions.tmp
 # 因子管理日报为每日任务产物（按日期覆盖/新增），不入库
 zstock/factor_management/script/factor_compare_report_*.md
 zstock/factor_management/script/factor_evaluation_report_*.md
+/.vite
