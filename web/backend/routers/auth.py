@@ -70,6 +70,9 @@ async def login(body: LoginBody, request: Request, response: Response):
 
 @router.post("/logout")
 async def logout(request: Request, response: Response):
+    token = auth.cookie_session(request.headers)
+    if token:
+        auth.revoke_session(token)
     response.delete_cookie(auth.SESSION_COOKIE, path="/")
     logger.info("退出登录 host=%s", _host_text(request))
     return {"ok": True}

@@ -355,6 +355,7 @@ def compute_day_factor_raws(
     index_name: str = "沪深 300",
     *,
     stock_lhb_recent: Optional[Dict[str, List[Dict]]] = None,
+    lhb_window_start: Optional[str] = None,
     assume_sorted: bool = False,
     compute_sectors: Optional[List[Dict]] = None,
     compute_universe: Optional[Set[str]] = None,
@@ -506,6 +507,7 @@ def compute_day_factor_raws(
         stock_lhb_recent=stock_lhb_recent or {},
         assume_sorted=assume_sorted,
         trade_date=trade_date,
+        lhb_window_start=lhb_window_start,
     )
     log(f"M4 完成: {len(force_raw)} 只（独立宇宙，非 M3 过滤）")
 
@@ -1183,6 +1185,18 @@ class FactorPrecomputeService:
             f"{perf_counter() - t_sec:.2f}s"
         )
 
+        trade_dates: List[str] = []
+        try:
+            from zstock.data_management.stores import calendar_store
+
+            trade_dates = calendar_store.days_between(window_start, end) or []
+        except Exception as e:
+            logger.warning("交易日历加载失败，龙虎榜窗口改用指数交易日: %s", e)
+        if not trade_dates:
+            trade_dates = [
+                str(d)[:10] for d in index_dates_index.get("399300", [])
+            ]
+
         slice_stock_codes = sorted(
             c for c in compute_universe if c in stock_ohlcv_full
         )
@@ -1205,6 +1219,7 @@ class FactorPrecomputeService:
             "stock_lhb_full": dict(stock_lhb_full),
             "flow_dates_index": flow_dates_index,
             "lhb_dates_index": lhb_dates_index,
+            "trade_dates": trade_dates,
             "ohlcv_dates_index": ohlcv_dates_index,
             "index_ohlcv_full": index_ohlcv_full,
             "index_dates_index": index_dates_index,
@@ -1267,19 +1282,38 @@ class FactorPrecomputeService:
                 stock_flow_recent[code] = tail
 
         stock_lhb_recent: Dict[str, List[Dict]] = {}
+        # lhb_days（龙虎榜有效交易日数）：含截面日在内最近 10 个交易日。
+        # 旧实现取最近 10 条上榜记录，稀疏上榜会把几年前的记录一直带进加分。
         lhb_days = 10
-        for code, rows in preload.get("stock_lhb_full", {}).items():
-            if not rows:
-                continue
-            dates = preload.get("lhb_dates_index", {}).get(code, [])
-            if not dates:
-                continue
-            right = bisect_right(dates, td)
-            if right <= 0:
-                continue
-            tail = rows[max(0, right - lhb_days):right]
-            if tail:
-                stock_lhb_recent[code] = tail
+        calendar = [
+            str(d)[:10]
+            for d in (preload.get("trade_dates") or [])
+        ]
+        if not calendar:
+            calendar = [
+                str(d)[:10]
+                for d in preload.get("index_dates_index", {}).get("399300", [])
+            ]
+        from zstock.factor_management.factors_force import lhb_recent_window_start
+
+        lhb_window_start = lhb_recent_window_start(calendar, td, lhb_days)
+        if lhb_window_start:
+            for code, rows in preload.get("stock_lhb_full", {}).items():
+                if not rows:
+                    continue
+                dates = [
+                    str(d)[:10]
+                    for d in preload.get("lhb_dates_index", {}).get(code, [])
+                ]
+                if not dates:
+                    continue
+                left = bisect_left(dates, lhb_window_start)
+                right = bisect_right(dates, td)
+                if right <= left:
+                    continue
+                tail = rows[left:right]
+                if tail:
+                    stock_lhb_recent[code] = tail
 
         # 2026-12-14 修复：这里原来和 stock_ohlcv 用同一个 `start`（裸
         # lookback_days，生产默认 120 日历日≈82 交易日）去切片，但
@@ -1318,6 +1352,7 @@ class FactorPrecomputeService:
             "stock_ohlcv": stock_ohlcv,
             "stock_flow_recent": stock_flow_recent,
             "stock_lhb_recent": stock_lhb_recent,
+            "lhb_window_start": lhb_window_start,
             "sectors": preload["sectors"],
             "sector_stocks": preload["sector_stocks"],
             "index_ohlcv": index_ohlcv,

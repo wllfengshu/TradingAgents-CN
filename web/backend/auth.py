@@ -18,12 +18,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 from urllib.parse import urlparse
 
 from fastapi import Request
@@ -52,6 +54,9 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _LOGIN_WINDOW_SEC = 15 * 60
 _LOGIN_MAX_FAILURES = 8
 _login_failures: dict[str, list[float]] = {}
+_revocation_lock = threading.Lock()
+_revoked_sessions: Dict[str, int] = {}
+_revocations_loaded = False
 
 
 def _read_dotenv_value(name: str) -> str:
@@ -160,6 +165,105 @@ def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + pad)
 
 
+def revocation_path() -> Path:
+    """已退出会话的落盘位置。进程重启后旧 Cookie 仍应失效。"""
+    override = _configured("WEB_SESSION_REVOCATION_FILE")
+    if override:
+        return Path(override)
+    return _PROJECT_ROOT / "output" / "auth" / "revoked_sessions.json"
+
+
+def reset_session_revocations() -> None:
+    """清空内存中的作废名单，供测试隔离。"""
+    global _revocations_loaded
+    with _revocation_lock:
+        _revoked_sessions.clear()
+        _revocations_loaded = False
+
+
+def _prune_revoked(now: int) -> None:
+    expired = [nonce for nonce, exp in _revoked_sessions.items() if exp <= now]
+    for nonce in expired:
+        _revoked_sessions.pop(nonce, None)
+
+
+def _load_revocations(now: int) -> None:
+    global _revocations_loaded
+    if _revocations_loaded:
+        _prune_revoked(now)
+        return
+    path = revocation_path()
+    loaded: Dict[str, int] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict):
+            for nonce, exp in raw.items():
+                try:
+                    exp_i = int(exp)
+                except (TypeError, ValueError):
+                    continue
+                if nonce and exp_i > now:
+                    loaded[str(nonce)] = exp_i
+    _revoked_sessions.clear()
+    _revoked_sessions.update(loaded)
+    _revocations_loaded = True
+
+
+def _save_revocations() -> None:
+    path = revocation_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(_revoked_sessions, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except OSError:
+        logger.exception("写入已退出会话名单失败：%s", path)
+
+
+def _session_parts(token: str) -> Optional[tuple[str, int, str]]:
+    """校验签名，返回 (nonce, 过期时间, 原文)。签名不对返回 None。"""
+    secret = session_secret()
+    if not secret or not token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        return None
+    _, exp_text, nonce, sig_text = parts
+    if not nonce or not exp_text.isdigit():
+        return None
+    payload = f"v1.{exp_text}.{nonce}"
+    expected = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+    try:
+        given = _unb64(sig_text)
+    except (ValueError, TypeError):
+        return None
+    if not hmac.compare_digest(given, expected):
+        return None
+    return nonce, int(exp_text), payload
+
+
+def revoke_session(token: str, now: Optional[float] = None) -> bool:
+    """把一枚仍有效的会话记入作废名单。无效或已过期的令牌忽略。"""
+    parsed = _session_parts(token)
+    if not parsed:
+        return False
+    nonce, exp, _payload = parsed
+    current = int(now if now is not None else time.time())
+    if current >= exp:
+        return False
+    with _revocation_lock:
+        _load_revocations(current)
+        _revoked_sessions[nonce] = exp
+        _save_revocations()
+    return True
+
+
 def issue_session(now: Optional[float] = None) -> str:
     secret = session_secret()
     if not secret:
@@ -173,25 +277,17 @@ def issue_session(now: Optional[float] = None) -> str:
 
 
 def session_valid(token: str, now: Optional[float] = None) -> bool:
-    secret = session_secret()
-    if not secret or not token:
+    parsed = _session_parts(token)
+    if not parsed:
         return False
-    parts = token.split(".")
-    if len(parts) != 4 or parts[0] != "v1":
-        return False
-    _, exp_text, nonce, sig_text = parts
-    if not nonce or not exp_text.isdigit():
-        return False
-    payload = f"v1.{exp_text}.{nonce}"
-    expected = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
-    try:
-        given = _unb64(sig_text)
-    except (ValueError, TypeError):
-        return False
-    if not hmac.compare_digest(given, expected):
-        return False
+    nonce, exp, _payload = parsed
     current = int(now if now is not None else time.time())
-    return current < int(exp_text)
+    if current >= exp:
+        return False
+    with _revocation_lock:
+        _load_revocations(current)
+        revoked_until = _revoked_sessions.get(nonce)
+    return not (revoked_until is not None and current < revoked_until)
 
 
 def cookie_session(headers: Optional[Mapping[str, Any]]) -> str:

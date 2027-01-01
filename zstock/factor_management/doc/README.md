@@ -292,7 +292,7 @@ flowchart TB
 | `f_main_force_persistence` | 主力持续性 |
 | `f_mean_reversion_signal` | 均值回归信号 |
 | `sigmoid` | Sigmoid 映射工具 |
-| `lhb_bonus` | 龙虎榜加分：上榜基础分 + 净买额占比够高的加分（2026-12-09 数据源改为 stockdb 后不再区分机构/游资，见下方说明） |
+| `lhb_bonus` | 龙虎榜加分：只看含截面日在内最近 10 个交易日的上榜。上榜基础分 + 净买额占比够高的加分（2026-12-09 数据源改为 stockdb 后不再区分机构/游资，见下方说明） |
 
 ### 5. `script.precompute_factors`
 

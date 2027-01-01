@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import pytest
 
-from zstock.data_management.stores.order_store import _day_cond
+from zstock.common.entity.order_entity import Order, resolve_trade_date, trade_date_from_order_id
+from zstock.data_management.stores.order_store import _day_cond, _with_trade_date
 
 
 def test_order_day_cond_covers_trade_date_and_shanghai_created_at():
@@ -33,3 +34,13 @@ def test_order_day_cond_covers_trade_date_and_shanghai_created_at():
 def test_order_day_cond_rejects_bad_date():
     with pytest.raises(ValueError):
         _day_cond("not-a-date")
+
+
+def test_trade_date_is_written_and_recovered_from_order_id():
+    order = Order("20261231-512800-S", "512800", "sell", 100, trade_date="2026-12-31")
+    assert order.to_dict()["trade_date"] == "2026-12-31"
+    assert trade_date_from_order_id("MANUAL-20261218-093000-511090-B-ABCD") == "2026-12-18"
+    assert trade_date_from_order_id("TAIL-2026-12-31-511090") == "2026-12-31"
+    assert resolve_trade_date("20261221-511260-B", {}) == "2026-12-21"
+    stamped = _with_trade_date("20261221-511260-B", {"status": "rejected"})
+    assert stamped["trade_date"] == "2026-12-21"

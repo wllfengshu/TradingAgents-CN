@@ -35,6 +35,7 @@ def test_weight_to_lots_from_real_holdings(target_holdings, real_price_map, init
         # 集合竞价/涨跌停策略重定价，不影响这里记录的快照。
         assert o.price == px
         assert o.to_dict()["price"] == px
+        assert o.to_dict()["trade_date"] == "2024-01-02"
 
 
 def test_generate_orders_logs_each_order_detail(

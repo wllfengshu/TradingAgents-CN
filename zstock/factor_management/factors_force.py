@@ -14,7 +14,8 @@ M4 门禁与 M5 合成见 strategy_management。
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from bisect import bisect_right
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -76,6 +77,35 @@ _DEFAULT_SUSTAINED_WINDOW = 5
 _LHB_NET_BUY_RATIO_THRESHOLD = 0.30  # 净买额占比 >30% 加分
 _LHB_NET_BUY_BONUS = 15.0  # 净买额占比够高的加分（替代原机构+游资两项加分的合并）
 _LHB_BASE_BONUS = 5.0   # 上榜基础加分（不变）
+# 龙虎榜加分只认含截面日在内的最近若干个交易日。按“最近 N 条上榜记录”取数
+# 会把几年前的上榜一直带到后面，查询接口和预计算切片都必须用这个窗口。
+LHB_RECENT_TRADING_DAYS = 10
+
+
+def lhb_recent_window_start(
+    trade_dates: Sequence[str],
+    trade_date: str,
+    days: int = LHB_RECENT_TRADING_DAYS,
+) -> Optional[str]:
+    """返回含 trade_date 在内、向前数 days 个交易日的窗口起始日。
+
+    trade_dates 必须是升序交易日。trade_date 当天若不是交易日，从不超过它的
+    最近一个交易日起算。可用交易日不足 days 个时，从最早一个交易日起算。
+    没有任何不超过 trade_date 的交易日时返回 None。
+    """
+    if days <= 0 or not trade_date:
+        return None
+    cutoff = str(trade_date)[:10]
+    dates = [str(d)[:10] for d in trade_dates if str(d)[:10] <= cutoff]
+    if not dates:
+        return None
+    # 调用方通常已升序；这里再保证一次，避免窗口起点取错。
+    if dates != sorted(dates):
+        dates = sorted(set(dates))
+    right = bisect_right(dates, cutoff)
+    if right <= 0:
+        return None
+    return dates[max(0, right - int(days))]
 
 # 各因子字段名（apply_cooperative_force_raw 输出）：
 #   fcoop1 主力净流入占比 / fcoop2 主散比(四档净额绝对值和为分母) / fcoop3 持续性 / fcoop4 换手质量 /
@@ -96,6 +126,7 @@ class ForceFactors:
         stock_lhb_recent: dict = None,  # {code: [龙虎榜文档]} 由 query_service.get_lhb_recent() 提供
         assume_sorted: bool = False,  # True 时跳过 OHLCV 排序，性能优化
         trade_date: Optional[str] = None,  # 截面日期，YYYY-MM-DD 格式
+        lhb_window_start: Optional[str] = None,  # 龙虎榜有效窗口起始日，早于该日的上榜不加分
     ) -> List[Dict]:
         """
         【公开接口】返回全部候选（含未通过门槛的）的4个合力子因子原始值。
@@ -162,7 +193,9 @@ class ForceFactors:
             # P1a：龙虎榜加分因子。2026-12-14：显式透传 trade_date 给
             # lhb_bonus 做防御性截断（见该函数文档），这里本来就持有
             # trade_date 参数，只是之前没传下去。
-            lhb_bonus = ForceFactors.lhb_bonus(code, _lhb, trade_date=trade_date)
+            lhb_bonus = ForceFactors.lhb_bonus(
+                code, _lhb, trade_date=trade_date, window_start=lhb_window_start
+            )
 
             row: Dict[str, Any] = {
                 "code": code,
@@ -966,6 +999,7 @@ class ForceFactors:
         code: str,
         stock_lhb_recent: Dict[str, List[Dict]],
         trade_date: Optional[str] = None,
+        window_start: Optional[str] = None,
     ) -> float:
         """
         P1a 龙虎榜加分计算。
@@ -983,6 +1017,10 @@ class ForceFactors:
         上榜的记录给今天的分数加分）。这里不依赖"上游一定做对"，在函数内部
         自己也做一次截断，双重保险。trade_date=None 时保持原有行为完全不变
         （向后兼容，排序取最大日期的那条）。
+
+        window_start 是有效窗口起始日（含）。传入后，早于该日的上榜记录不加分。
+        预计算和实盘查询都应传入“含截面日在内最近 10 个交易日”的起始日；
+        不传时只做未来截断，兼容旧的直接调用。
         """
         if not code or code not in stock_lhb_recent:
             return 0.0
@@ -995,6 +1033,14 @@ class ForceFactors:
             cutoff = str(trade_date)[:10]
             lhb_docs = [
                 d for d in lhb_docs if str(d.get("trade_date", ""))[:10] <= cutoff
+            ]
+            if not lhb_docs:
+                return 0.0
+
+        if window_start is not None:
+            start = str(window_start)[:10]
+            lhb_docs = [
+                d for d in lhb_docs if str(d.get("trade_date", ""))[:10] >= start
             ]
             if not lhb_docs:
                 return 0.0

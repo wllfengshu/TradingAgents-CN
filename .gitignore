@@ -284,6 +284,8 @@ zstock/data_management/script/output/**/scheduler_state.json
 zstock/monitor_management/script/output/**/scheduler_state.json
 zstock/strategy_management/script/output/runtime_state.json
 web/backend/job_scripts/output/**/scheduler_state.json
+output/auth/revoked_sessions.json
+output/auth/revoked_sessions.tmp
 /.tmp_list_all_orders.py
 /.tmp_query_orders.py
 /.tmp_cleanup_zombie_orders.py

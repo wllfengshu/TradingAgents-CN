@@ -172,8 +172,16 @@ async def test_capital_flow_and_lhb_from_live_dump(market):
     if not flow_docs:
         pytest.skip("资金流夹具为空")
     market.capital_flow_rows_data = flow_docs
+    market.ohlcv = [
+        {"code": "399300", "trade_date": day, "period": "D", "close": 1.0}
+        for day in (
+            "2023-12-19", "2023-12-20", "2023-12-21", "2023-12-22", "2023-12-25",
+            "2023-12-26", "2023-12-27", "2023-12-28", "2023-12-29", "2024-01-02",
+        )
+    ]
     market.lhb_rows_data = [
         {"code": "603201", "trade_date": "2024-01-02", "source": "xtquant"},
+        {"code": "603201", "trade_date": "2023-12-01", "source": "xtquant"},
     ]
     qs = DataQueryService()
     doc, src = await qs.get_capital_flow("603201", "2024-01-02")
@@ -187,7 +195,7 @@ async def test_capital_flow_and_lhb_from_live_dump(market):
     lhb = await qs.get_lhb("603201", "2024-01-02")
     assert lhb["code"] == "603201"
     recent_lhb = await qs.get_lhb_recent("603201", "2024-01-02", days=10)
-    assert recent_lhb
+    assert [row["trade_date"] for row in recent_lhb] == ["2024-01-02"]
     batch = await qs.batch_get_lhb(["603201", "000060"], "2024-01-02")
     assert batch["603201"] is not None
     assert batch["000060"] is None

@@ -176,7 +176,7 @@ def test_api_token_still_works_when_password_configured(monkeypatch):
     assert denied is not None and denied.status_code == 401
 
 
-def _isolate_login(monkeypatch, password="desk-pass", secret="session-secret"):
+def _isolate_login(monkeypatch, password="desk-pass", secret="session-secret", tmp_path=None):
     monkeypatch.delenv(auth.API_TOKEN_ENV, raising=False)
     monkeypatch.setenv(auth.ADMIN_PASSWORD_ENV, password)
     if secret is None:
@@ -187,6 +187,9 @@ def _isolate_login(monkeypatch, password="desk-pass", secret="session-secret"):
     monkeypatch.setattr(auth, "_read_dotenv_token", lambda: "")
     monkeypatch.setattr(auth, "_read_dotenv_value", lambda _name: "")
     auth._login_failures.clear()
+    if tmp_path is not None:
+        monkeypatch.setattr(auth, "revocation_path", lambda: tmp_path / "revoked_sessions.json")
+    auth.reset_session_revocations()
 
 
 class _Req:
@@ -312,8 +315,8 @@ def test_login_rate_limit_window(monkeypatch):
     auth.clear_login_failures("")
 
 
-def test_auth_router_login_status_and_logout(monkeypatch):
-    _isolate_login(monkeypatch)
+def test_auth_router_login_status_and_logout(monkeypatch, tmp_path):
+    _isolate_login(monkeypatch, tmp_path=tmp_path)
     request = _Req()
 
     status = asyncio.run(auth_router.auth_status(request))
@@ -352,8 +355,18 @@ def test_auth_router_login_status_and_logout(monkeypatch):
     assert logged_in["authenticated"] is True
 
     logout_response = Response()
-    assert asyncio.run(auth_router.logout(_Req(path="/api/auth/logout"), logout_response)) == {"ok": True}
+    logout_request = _Req(path="/api/auth/logout", headers={"cookie": session})
+    assert asyncio.run(auth_router.logout(logout_request, logout_response)) == {"ok": True}
     assert "zstock_session=" in logout_response.headers.get("set-cookie", "")
+    # 退出后旧 Cookie 即使还没过期也不能再用
+    assert auth.session_valid(session.split("=", 1)[1]) is False
+    stale = asyncio.run(auth_router.auth_status(_Req(headers={"cookie": session})))
+    assert stale["authenticated"] is False
+    # 重新登录拿到的是新会话，不受上一枚作废影响
+    again = Response()
+    asyncio.run(auth_router.login(auth_router.LoginBody(password="desk-pass"), request, again))
+    fresh = again.headers.get("set-cookie", "").split(";", 1)[0]
+    assert asyncio.run(auth_router.auth_status(_Req(headers={"cookie": fresh})))["authenticated"] is True
 
 
 def test_auth_router_rejects_login_when_not_configured_or_blocked(monkeypatch):

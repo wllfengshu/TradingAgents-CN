@@ -459,6 +459,7 @@ class OrderGenerator:
             volume=volume,
             price_type=price_type,
             price=price,
+            trade_date=self.trade_date,
         )
 
     @staticmethod
@@ -719,6 +720,8 @@ class OrderGenerator:
                 doc = o.to_dict()
                 # 落库必须是 created。对象默认若被写成 pending，提交侧会把它当成已发送而跳过。
                 doc["status"] = "created"
+                if not doc.get("trade_date") and self.trade_date:
+                    doc["trade_date"] = self.trade_date
                 if extra_fields:
                     doc.update(extra_fields)
                 await order_store.insert_order_if_absent(doc["order_id"], doc)

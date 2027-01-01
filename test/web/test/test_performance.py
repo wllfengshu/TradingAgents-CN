@@ -448,6 +448,26 @@ def test_build_performance_with_real_fills(fixed_today, market, orders, monkeypa
     assert [p["date"] for p in d["actual_points"]] == ["2026-12-04"]
 
 
+def test_build_performance_keeps_position_opened_before_range(market, orders, monkeypatch):
+    """区间起点晚于首笔成交时，起点前买入的持仓仍要计入净值。"""
+    monkeypatch.setattr(perf, "shanghai_today", lambda: "2026-12-05")
+    monkeypatch.setitem(perf.RANGE_PRESETS, "1m", 10)  # 起点 2026-11-26，晚于 10-01 的买入
+    market.ohlcv.extend([
+        _row("2026-10-01", "511090", 10.0),
+        _row("2026-11-26", "511090", 12.0),
+        _row("2026-12-05", "511090", 15.0),
+    ])
+    _seed_orders(orders, [_buy("2026-10-01", "511090", 100, 10.0)])
+    d = asyncio.run(perf.build_performance("1m"))
+    assert d["available"] is True
+    assert d["start"] == "2026-11-26"
+    assert [p["date"] for p in d["series"]] == ["2026-11-26", "2026-12-05"]
+    # 区间首日按 12 元持仓归一，末日 15 元，区间收益 25%
+    assert d["series"][0]["nav"] == pytest.approx(1.0)
+    assert d["metrics"]["total_return_pct"] == pytest.approx(25.0, abs=1e-4)
+    assert d["snapshot_count"] == 0  # 区间内没有新成交，但曲线不能因此变空
+
+
 def test_build_performance_no_fills_is_empty(fixed_today, orders):
     _seed_orders(orders, [
         {"order_id": "20261203-511090-B", "stock_code": "511090", "direction": "buy",

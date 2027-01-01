@@ -557,32 +557,61 @@ class DataQueryService:
             logger.debug("get_lhb 查询失败: %s (%s): %s", code, trade_date, e)
             return None
 
+    async def _lhb_recent_window_start(self, end_date: str, days: int) -> Optional[str]:
+        """含 end_date 在内、向前 days 个交易日的窗口起始日。无法确定时返回 None。"""
+        try:
+            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+        except ValueError:
+            return None
+        lookback_calendar = max(days * 4, 21)
+        start_bound = (end_dt - timedelta(days=lookback_calendar)).strftime("%Y-%m-%d")
+        dates: List[str] = []
+        try:
+            dates = [
+                str(d)[:10]
+                for d in (await market_store.trade_dates(start_bound, end_date) or [])
+                if str(d)[:10] <= end_date
+            ]
+        except Exception as e:
+            logger.debug("龙虎榜交易日查询失败: %s", e)
+        if not dates:
+            try:
+                from zstock.data_management.stores import calendar_store
+
+                dates = calendar_store.days_between(start_bound, end_date) or []
+            except Exception as e:
+                logger.debug("龙虎榜交易日历查询失败: %s", e)
+                dates = []
+        if not dates:
+            return None
+        dates = sorted(set(dates))
+        if len(dates) >= days:
+            return dates[-days]
+        return dates[0]
+
     async def get_lhb_recent(self, code: str, end_date: str, days: int = 10) -> List[Dict]:
-        """获取近 N 日龙虎榜数据（升序）。无数据返回 []。"""
+        """获取近 N 个交易日的龙虎榜数据（升序）。无数据返回 []。
+
+        days 是交易日窗口，不是上榜记录条数。窗口外的旧上榜不返回。
+        """
         code_norm = normalize_code(code)
         td_norm = normalize_date(end_date)
         if days <= 0:
             return []
 
-        try:
-            end_dt = datetime.strptime(td_norm, "%Y-%m-%d")
-        except ValueError:
+        window_start = await self._lhb_recent_window_start(td_norm, days)
+        if not window_start:
             return []
-
-        lookback_calendar = max(days * 4, 21)
-        start_bound = (end_dt - timedelta(days=lookback_calendar)).strftime("%Y-%m-%d")
 
         try:
             docs = await market_store.lhb_rows(
-                [code_norm], start_bound, td_norm, descending=True
+                [code_norm], window_start, td_norm, descending=False
             )
         except Exception as e:
             logger.debug("get_lhb_recent 查询失败: %s: %s", code, e)
             return []
 
-        result = list((docs or [])[:days])
-        result.reverse()
-        return result
+        return list(docs or [])
 
     async def batch_get_lhb(self, codes: List[str], trade_date: str) -> Dict[str, Optional[Dict]]:
         """批量查询多只股票单日龙虎榜。返回 {code: lhb_doc or None}。"""
@@ -611,22 +640,21 @@ class DataQueryService:
         end_date: str,
         days: int = 10,
     ) -> Dict[str, List[Dict]]:
-        """批量查询多只股票近 N 日龙虎榜。返回 {code: [docs 升序]}。"""
+        """批量查询多只股票近 N 个交易日的龙虎榜。返回 {code: [docs 升序]}。
+
+        days 是交易日窗口，不是每只股票最近 N 条上榜记录。
+        """
         if not codes or days <= 0:
             return {}
 
         codes_norm = [normalize_code(c) for c in codes]
         td_norm = normalize_date(end_date)
-        try:
-            end_dt = datetime.strptime(td_norm, "%Y-%m-%d")
-        except ValueError:
-            return {c: [] for c in codes_norm}
-
-        lookback_calendar = max(days * 4, 21)
-        start_bound = (end_dt - timedelta(days=lookback_calendar)).strftime("%Y-%m-%d")
         empty: Dict[str, List[Dict]] = {c: [] for c in codes_norm}
+        window_start = await self._lhb_recent_window_start(td_norm, days)
+        if not window_start:
+            return empty
         try:
-            docs = await market_store.lhb_rows(codes_norm, start_bound, td_norm)
+            docs = await market_store.lhb_rows(codes_norm, window_start, td_norm)
         except Exception as e:
             logger.debug("batch_get_lhb_recent 查询失败: %s", e)
             return empty
@@ -637,8 +665,8 @@ class DataQueryService:
             if code in by_code:
                 by_code[code].append(doc)
         for code, rows in by_code.items():
-            rows.sort(key=lambda d: str(d.get("trade_date", "")), reverse=True)
-            by_code[code] = list(reversed(rows[:days]))
+            rows.sort(key=lambda d: str(d.get("trade_date", "")))
+            by_code[code] = rows
         return by_code
 
     # =========================== 板块 ===========================

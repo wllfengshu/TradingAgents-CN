@@ -672,11 +672,11 @@ async def build_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
     range_clipped = requested_start is not None and requested_start < first_fill_day
     start = max(requested_start or first_fill_day, first_fill_day)
 
-    # 只保留区间内的成交，确定涉及的代码
-    fills = [f for f in fills if f["day"] >= start]
+    # 区间前的成交决定起点持仓和现金，不能丢掉；展示区间由 window_series 再裁。
+    # 收盘价从首笔成交日取，区间首日缺价时才能沿用更早的收盘价。
     codes = sorted({f["code"] for f in fills})
     try:
-        close_map = await load_daily_close(start, end, codes)
+        close_map = await load_daily_close(first_fill_day, end, codes)
         actual_points = await load_actual_points(start, end)
         trade_calendar = await load_trade_calendar(start, end)
     except Exception as e:
@@ -687,8 +687,8 @@ async def build_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
             "metrics": {"trading_days": 0},
         }
 
-    # 交易日序列 = 有收盘行情的交易日（区间内、首笔成交日之后）
-    dates = sorted(d for d in close_map if start <= d <= end)
+    # 先从首笔成交日重建账本，再由 window_series 裁到所选区间并重新归一。
+    dates = sorted(d for d in close_map if first_fill_day <= d <= end)
     nav_series = build_nav_from_fills(fills, close_map, dates)
     # 实盘对照点直接挂到区间行上（与 chart_series/橙点同一份 nav、同一基准），
     # 不再经 filter_actual_points 二次换基，避免 series 与图表基准不一致。
@@ -723,7 +723,7 @@ async def build_performance(range_key: str = DEFAULT_RANGE) -> Dict[str, Any]:
         # 前端兼容字段：语义已从影子账快照起点改为首笔成交日
         "shadow_start": first_fill_day,
         "range_clipped": range_clipped,
-        "snapshot_count": len(fills),  # 成交笔数
+        "snapshot_count": sum(1 for f in fills if start <= f["day"] <= end),  # 区间内成交笔数
         "source": "实际成交订单：按成交价成本法重建账户净值（现金+持仓×收盘价）",
         "actual_note": "实盘资产归一到区间内首个 18:00 记录点，未扣除出入金",
         "actual_base_date": actual_points[0]["date"] if actual_points else None,

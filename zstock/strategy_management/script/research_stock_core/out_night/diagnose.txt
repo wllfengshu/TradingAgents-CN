@@ -1,0 +1,1 @@
+{'picked': 14520, 'limit_up': 3336, 'limit_up_share': 0.22975206611570248}

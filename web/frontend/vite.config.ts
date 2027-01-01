@@ -24,7 +24,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:18081',
+        target: process.env.ZSTOCK_API_PROXY || 'http://127.0.0.1:18081',
         changeOrigin: true,
       },
     },

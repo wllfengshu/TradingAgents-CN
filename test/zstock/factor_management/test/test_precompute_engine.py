@@ -326,3 +326,41 @@ async def test_store_sector_missing_f22_f23_f24_f28_fall_back_to_nan(monkeypatch
     # 顺带确认其它字段依然是 nan（没有被这次改动意外改成别的值）。
     assert math.isnan(stored["f27_new_high_ratio"])
     assert math.isnan(stored["f41_sector_turnover_crowding"])
+
+
+def test_slice_keeps_lhb_only_inside_recent_trading_window():
+    """龙虎榜切片按交易日窗口，不按最近若干条上榜记录。"""
+    calendar = [
+        "2023-12-19", "2023-12-20", "2023-12-21", "2023-12-22", "2023-12-25",
+        "2023-12-26", "2023-12-27", "2023-12-28", "2023-12-29", "2024-01-02",
+    ]
+    rows = [
+        {"code": "600000", "trade_date": "2023-12-01", "net_buy_ratio": 0.9},
+        {"code": "600000", "trade_date": "2023-12-19", "net_buy_ratio": 0.1},
+        {"code": "600000", "trade_date": "2024-01-02", "net_buy_ratio": 0.4},
+    ]
+    empty = pd.DataFrame(columns=["trade_date", "close"])
+    preload = {
+        "flow_days": 5,
+        "stock_ohlcv_full": {},
+        "ohlcv_dates_index": {},
+        "index_ohlcv_full": {"399300": empty},
+        "index_dates_index": {"399300": calendar},
+        "stock_flow_full": {},
+        "flow_dates_index": {},
+        "stock_lhb_full": {"600000": rows},
+        "lhb_dates_index": {"600000": [r["trade_date"] for r in rows]},
+        "trade_dates": calendar,
+        "sector_ohlcv_full": {},
+        "sector_dates_index": {},
+        "all_stocks": ["600000"],
+        "stock_infos": {},
+        "sectors": [],
+        "sector_stocks": {},
+        "index_name": "沪深 300",
+        "slice_stock_codes": [],
+    }
+    sliced = FactorPrecomputeService.slice_preloaded_data(preload, "2024-01-02", 90)
+    kept = [r["trade_date"] for r in sliced["stock_lhb_recent"]["600000"]]
+    assert kept == ["2023-12-19", "2024-01-02"]
+    assert sliced["lhb_window_start"] == "2023-12-19"

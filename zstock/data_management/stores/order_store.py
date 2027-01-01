@@ -22,6 +22,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from zstock.common.entity.order_entity import resolve_trade_date
 from zstock.data_management.db.connection import (
     connection,
     execute,
@@ -96,6 +97,25 @@ def _loads(value: Any) -> Any:
         except ValueError:
             return None
     return value
+
+
+def _with_trade_date(order_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """缺 trade_date（交易日）时补上，避免冗余列一直为空。"""
+    body = dict(payload or {})
+    body.setdefault("order_id", str(order_id))
+    day = resolve_trade_date(str(order_id), body)
+    if day:
+        body["trade_date"] = day
+    return body
+
+
+def _finalize_order(cur: Any, order_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """补齐交易日后刷新冗余列；payload 被补写时同步回表。"""
+    stamped = _with_trade_date(order_id, payload)
+    if stamped.get("trade_date") and stamped.get("trade_date") != (payload or {}).get("trade_date"):
+        cur.execute(_WRITE_PAYLOAD_SQL, (_jsonb(stamped), str(order_id)))
+    _refresh_columns(cur, order_id, stamped)
+    return stamped
 
 
 def _refresh_columns(cur: Any, order_id: str, payload: Dict[str, Any]) -> None:
@@ -315,7 +335,7 @@ def claim_order_sync(
             if not row:
                 return False
             payload = _loads(row["payload"]) or {}
-            _refresh_columns(cur, order_id, payload)
+            _finalize_order(cur, order_id, payload)
             return True
 
 
@@ -332,7 +352,7 @@ def insert_order_if_absent_sync(order_id: str, doc: Dict[str, Any]) -> bool:
             if not row:
                 return False
             payload = _loads(row["payload"]) or {}
-            _refresh_columns(cur, order_id, payload)
+            _finalize_order(cur, order_id, payload)
             return True
 
 
@@ -349,8 +369,7 @@ def upsert_order_sync(order_id: str, fields: Dict[str, Any]) -> Optional[Dict[st
             if not row:
                 return None
             payload = _loads(row["payload"]) or {}
-            _refresh_columns(cur, order_id, payload)
-            return payload
+            return _finalize_order(cur, order_id, payload)
 
 
 def update_order_sync(order_id: str, fields: Dict[str, Any]) -> int:
@@ -366,7 +385,7 @@ def update_order_sync(order_id: str, fields: Dict[str, Any]) -> int:
             if not row:
                 return 0
             payload = _loads(row["payload"]) or {}
-            _refresh_columns(cur, order_id, payload)
+            _finalize_order(cur, order_id, payload)
             return 1
 
 
@@ -403,7 +422,7 @@ def update_orders_sync(items: Iterable[Tuple[str, Dict[str, Any]]]) -> int:
             rows = cur.fetchall() or []
             for row in rows:
                 merged = _loads(row["payload"]) or {}
-                _refresh_columns(cur, str(row["order_id"]), merged)
+                _finalize_order(cur, str(row["order_id"]), merged)
             return len(rows)
 
 
@@ -420,7 +439,7 @@ def update_order_if_status_sync(order_id: str, expected_status: str, fields: Dic
             if not row:
                 return 0
             payload = _loads(row["payload"]) or {}
-            _refresh_columns(cur, order_id, payload)
+            _finalize_order(cur, order_id, payload)
             return 1
 
 
@@ -439,7 +458,7 @@ def update_orders_matching_status_sync(
             rows = cur.fetchall() or []
             for row in rows:
                 payload = _loads(row["payload"]) or {}
-                _refresh_columns(cur, str(payload.get("order_id") or row["order_id"]), payload)
+                _finalize_order(cur, str(payload.get("order_id") or row["order_id"]), payload)
             return len(rows)
 
 
@@ -530,8 +549,7 @@ def merge_submission_sync(
                 payload["commissions"] = commissions
 
             cur.execute(_WRITE_PAYLOAD_SQL, (_jsonb(payload), str(order_id)))
-            _refresh_columns(cur, order_id, payload)
-            return payload
+            return _finalize_order(cur, order_id, payload)
 
 
 # ---------------------------------------------------------------- async 包装

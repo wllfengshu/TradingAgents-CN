@@ -191,6 +191,34 @@ def test_lhb_bonus_ignores_future_dated_records():
     assert bonus_truncated == pytest.approx(5.0)
 
 
+def test_lhb_bonus_ignores_records_before_window_start():
+    """过期上榜不能继续加分。窗口起始日之前的记录即使仍在传入列表里，也必须丢掉。"""
+    stale = {
+        A: [{"trade_date": "2009-07-30", "net_buy_ratio": 0.90}]
+    }
+    assert ForceFactors.lhb_bonus(
+        A, stale, trade_date="2010-01-04", window_start="2009-12-22"
+    ) == pytest.approx(0.0)
+    fresh = {
+        A: [{"trade_date": "2009-12-22", "net_buy_ratio": 0.90}]
+    }
+    assert ForceFactors.lhb_bonus(
+        A, fresh, trade_date="2010-01-04", window_start="2009-12-22"
+    ) == pytest.approx(20.0)
+
+
+def test_lhb_recent_window_start_uses_trading_days():
+    from zstock.factor_management.factors_force import lhb_recent_window_start
+
+    calendar = [
+        "2009-12-21", "2009-12-22", "2009-12-23", "2009-12-24", "2009-12-25",
+        "2009-12-28", "2009-12-29", "2009-12-30", "2009-12-31", "2010-01-04",
+        "2010-01-05",
+    ]
+    assert lhb_recent_window_start(calendar, "2010-01-04", days=10) == "2009-12-21"
+    assert lhb_recent_window_start(calendar, "2010-01-05", days=10) == "2009-12-22"
+
+
 
 
 
