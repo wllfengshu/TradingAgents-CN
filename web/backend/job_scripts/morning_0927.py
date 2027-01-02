@@ -426,8 +426,14 @@ async def _run_async(
         stats = execution.get("statistics") or {}
         exec_results = execution.get("results") or {}
         exec_report = exec_results.get("execution_report") or {}
-        result["status"] = "ok" if execution.get("status") in ("success", "no_orders", "partial") \
-            else "error"
+        exec_status = str(execution.get("status") or "")
+        if exec_status in ("success", "no_orders"):
+            result["status"] = "ok"
+        elif exec_status == "partial":
+            # 部分完成不能记成功。推迟买单也算未落地，留给后续拍次继续，但本拍不能报 ok。
+            result["status"] = "partial"
+        else:
+            result["status"] = "error"
         result["orders_submitted"] = int(stats.get("orders_submitted") or 0)
         result["orders_reused"] = int(stats.get("orders_reused") or 0)
         result["orders_deferred"] = int(stats.get("orders_deferred") or 0)

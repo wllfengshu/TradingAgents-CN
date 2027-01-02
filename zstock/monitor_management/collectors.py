@@ -144,7 +144,11 @@ def collect_target_positions(
 
     if required_trade_date:
         day = str(required_trade_date).strip()[:10]
-        payload = load_shadow_payload_for_date(day)
+        try:
+            payload = load_shadow_payload_for_date(day)
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = f"影子账读库失败（{day}）：{exc}"
+            return out
         if not payload:
             out["error"] = f"缺少 {day} 的影子账快照（PostgreSQL，需先成功跑 20:00 夜跑）"
             return out

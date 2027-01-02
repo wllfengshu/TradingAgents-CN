@@ -466,6 +466,11 @@ class XtQuantExecutor:
         now_iso = shanghai_now_iso()
         # 每次调用都重设：同一协程内连续提交不会继承上一次的"复用"标记。
         _submit_reused.set(False)
+        from zstock.order_management.live_switch import live_orders_paused
+
+        if live_orders_paused():
+            logger.error("❌ %s 未提交：实盘已暂停", order.order_id)
+            return None
         if self.in_simulation_mode():
             # 不抢占、不落委托：切到实盘后同一订单可以直接重试
             logger.error("❌ %s 未提交：%s", order.order_id, SIMULATION_MODE_ERROR)

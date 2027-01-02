@@ -125,10 +125,26 @@ def test_receipt_delete_and_patch(store):
 def test_storage_errors_are_contained(monkeypatch):
     _BoomStore().install(monkeypatch)
     assert ss.save_snapshot({"trade_date": "2026-12-10"}) is False
-    assert ss.load_snapshot("2026-12-10") == {}
-    assert ss.list_snapshots() == []
-    assert ss.latest_snapshot() == {}
-    assert ss.previous_snapshot("2026-12-10") == {}
+    try:
+        ss.load_snapshot("2026-12-10")
+        raise AssertionError("读库失败不应返回空快照")
+    except ss.SnapshotReadError:
+        pass
+    try:
+        ss.list_snapshots()
+        raise AssertionError("读库失败不应返回空列表")
+    except ss.SnapshotReadError:
+        pass
+    try:
+        ss.latest_snapshot()
+        raise AssertionError("读库失败不应返回空快照")
+    except ss.SnapshotReadError:
+        pass
+    try:
+        ss.previous_snapshot("2026-12-10")
+        raise AssertionError("读库失败不应返回空快照")
+    except ss.SnapshotReadError:
+        pass
     assert ss.save_receipt({"snapshot_date": "2026-12-10"}) is False
     assert ss.load_receipt("2026-12-10") == {}
     assert ss.list_receipts() == []

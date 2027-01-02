@@ -8,6 +8,7 @@ import BacktestPage from './pages/BacktestPage'
 import SourcesPage from './pages/SourcesPage'
 import DataBrowsePage from './pages/DataBrowsePage'
 import JobsPage from './pages/JobsPage'
+import ParamsPage from './pages/ParamsPage'
 import OrdersPage from './pages/OrdersPage'
 import ShadowPage from './pages/ShadowPage'
 import MonitorPage from './pages/MonitorPage'
@@ -36,6 +37,7 @@ export default function App() {
         <Route path="/ops/sources" element={<SourcesPage />} />
         <Route path="/ops/data" element={<DataBrowsePage />} />
         <Route path="/ops/jobs" element={<JobsPage />} />
+        <Route path="/ops/params" element={<ParamsPage />} />
         <Route path="/trade/orders" element={<OrdersPage />} />
         <Route path="/trade/shadow" element={<ShadowPage />} />
         <Route path="/monitor" element={<MonitorPage />} />

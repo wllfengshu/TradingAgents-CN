@@ -44,7 +44,7 @@ export type AuthStatus = {
 }
 
 export const api = {
-  health: () => request<{ ok: boolean }>('/api/health'),
+  health: () => request<{ ok: boolean; database?: boolean; detail?: string }>('/api/health'),
   authStatus: () => request<AuthStatus>('/api/auth/status'),
   login: (password: string) =>
     request<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
@@ -53,6 +53,12 @@ export const api = {
     }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   workbenchSummary: () => request<WorkbenchSummary>('/api/workbench/summary'),
+  productionParams: () => request<ProductionParams>('/api/ops/params'),
+  setLiveSwitch: (paused: boolean, reason = '') =>
+    request<LiveSwitch>('/api/ops/live-switch', {
+      method: 'POST',
+      body: JSON.stringify({ paused, reason }),
+    }),
   factorCatalog: (catalogOnly = false) =>
     request<{ items: FactorMeta[]; by_layer: Record<string, FactorMeta[]> }>(
       `/api/factors/catalog?catalog_only=${catalogOnly ? 'true' : 'false'}`,
@@ -373,6 +379,70 @@ export type WorkbenchSummary = {
     fetched_at?: string
   }
   news?: NewsItem[]
+  trust?: { level: 'ok' | 'warn' | 'bad'; summary: string }
+  session?: {
+    today: string
+    trading: boolean | null
+    label: string
+    calendar_through?: number | null
+    next_year_ready?: boolean
+    next_trading_day?: string | null
+    previous_trading_day?: string | null
+    expected_shadow_date?: string | null
+    expected_market_day?: string | null
+  } | null
+  shadow?: {
+    expected_trade_date?: string | null
+    read_error?: string | null
+    exists: boolean
+    trade_date?: string | null
+    signal_trade_date?: string | null
+    market_grade?: string | null
+    book_state?: string | null
+    volatility_regime?: string | null
+    holding_count: number
+  } | null
+  execution?: {
+    trade_date?: string | null
+    read_error?: string | null
+    order_count: number
+    failed_count: number
+    open_count: number
+    level: string
+    note?: string
+    failures: { order_id?: string; code?: string; status?: string; reason?: string }[]
+  } | null
+  runtime?: {
+    database: { ok: boolean; error?: string | null }
+    bridge: { ok?: boolean | null; status?: string; message?: string; level?: string }
+    disks: { label: string; path: string; free_gb?: number | null; level: string; error?: string | null }[]
+    schedulers: {
+      key: string
+      name: string
+      enabled: boolean
+      status?: string | null
+      last_status?: string | null
+      last_run?: string | null
+      next_run?: string | null
+      last_message?: string
+    }[]
+    backup: {
+      configured: boolean
+      latest_path?: string | null
+      latest_at?: string | null
+      level: string
+      detail: string
+    }
+    live_switch?: { paused: boolean; reason?: string; updated_at?: string | null }
+  } | null
+  freshness?: {
+    collection: string
+    count?: number
+    latest_trade_date?: string | null
+    expected_trade_date?: string | null
+    lagging: boolean
+  }[]
+  actions?: { level: string; title: string; detail: string; href: string }[]
 }
 
 export type FactorMeta = {
@@ -649,10 +719,43 @@ export type ShadowSnapshot = {
   market_grade_label: string
   book_state: string | null
   book_state_label: string
-  volatility_regime: 'low' | 'normal' | 'high'
+  volatility_regime: 'low' | 'normal' | 'high' | 'uncomputed'
   volatility_regime_label: string
+  vol_percentile?: number | null
   rebalance: ShadowRebalance
   holdings: ShadowHolding[]
+}
+
+export type LiveSwitch = {
+  paused: boolean
+  reason?: string
+  updated_at?: string | null
+}
+
+export type ProductionParams = {
+  version?: string
+  strategy_name?: string
+  description?: string
+  note?: string
+  book_regime?: {
+    yellow_risk_scale?: number
+    bond_code?: string
+    bond30_code?: string
+    gold_code?: string
+    industry_etfs?: string[]
+    low_vol_bond30_weight?: number
+    low_vol_bond10_weight?: number
+    low_vol_sleeve_weight?: number
+    volatility_brake?: {
+      enabled?: boolean
+      regime_low_max?: number
+      regime_high_min?: number
+      low_regime_scale?: number
+      normal_regime_scale?: number
+      high_regime_scale?: number
+      confirm_days?: number
+    }
+  }
 }
 
 export type ShadowSnapshotResult = {

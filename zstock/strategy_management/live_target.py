@@ -120,14 +120,23 @@ async def write_shadow_snapshot(
             holdings.append(
                 {"code": normalize_code(str(row.get("code"))), "weight": round(weight, 6)}
             )
-    from zstock.strategy_management.market_book import VOL_REGIME_NORMAL
+    regime = str(summary.get("volatility_regime") or "").strip().lower()
+    if regime not in ("low", "normal", "high"):
+        regime = "uncomputed"
+    vol_pct = None
+    try:
+        from zstock.strategy_management.market_book import vol_percentile
 
+        vol_pct = vol_percentile(index_closes) if index_closes else None
+    except Exception:
+        logger.exception("影子账写入波动分位失败")
     payload = {
         "trade_date": label_day,
         "signal_trade_date": signal_day,
         "market_grade": summary.get("market_grade"),
         "book_state": summary.get("book_state"),
-        "volatility_regime": str(summary.get("volatility_regime") or VOL_REGIME_NORMAL),
+        "volatility_regime": regime,
+        "vol_percentile": None if vol_pct is None else round(float(vol_pct), 4),
         "holdings": holdings,
         "positions_source": "shadow" if broker_account is None else "broker",
     }

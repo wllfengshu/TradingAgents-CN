@@ -22,6 +22,10 @@ from zstock.data_management.stores import shadow_store as _store
 logger = logging.getLogger(__name__)
 
 
+class SnapshotReadError(RuntimeError):
+    """影子账读库失败。不能当成「快照不存在」。"""
+
+
 # ---------------- 快照 ----------------
 
 def save_snapshot(payload: Dict[str, Any], db: Any = None) -> bool:
@@ -42,7 +46,7 @@ def save_snapshot(payload: Dict[str, Any], db: Any = None) -> bool:
 
 
 def load_snapshot(day: str, db: Any = None) -> Dict[str, Any]:
-    """按交易日读一份快照；不存在/异常返回空 dict。"""
+    """按交易日读一份快照。不存在返回空 dict；读库失败抛 SnapshotReadError。"""
     key = str(day or "").strip()[:10]
     if not key:
         return {}
@@ -50,16 +54,16 @@ def load_snapshot(day: str, db: Any = None) -> Dict[str, Any]:
         return _store.load_snapshot_sync(key) or {}
     except Exception as e:  # noqa: BLE001
         logger.error("影子账快照读库失败 %s: %s", key, e)
-        return {}
+        raise SnapshotReadError(f"影子账快照读库失败 {key}: {e}") from e
 
 
 def list_snapshots(db: Any = None) -> List[Dict[str, Any]]:
-    """按 trade_date 升序返回全部快照（调用方自行决定倒序展示）。"""
+    """按 trade_date 升序返回全部快照。读库失败抛 SnapshotReadError。"""
     try:
         return _store.list_snapshots_sync()
     except Exception as e:  # noqa: BLE001
         logger.error("影子账快照列表读库失败: %s", e)
-        return []
+        raise SnapshotReadError(f"影子账快照列表读库失败: {e}") from e
 
 
 def latest_snapshot(before: Optional[str] = None, db: Any = None) -> Dict[str, Any]:
@@ -68,7 +72,7 @@ def latest_snapshot(before: Optional[str] = None, db: Any = None) -> Dict[str, A
         return _store.latest_snapshot_sync(before=before) or {}
     except Exception as e:  # noqa: BLE001
         logger.error("影子账最新快照读库失败: %s", e)
-        return {}
+        raise SnapshotReadError(f"影子账最新快照读库失败: {e}") from e
 
 
 def previous_snapshot(day: str, db: Any = None) -> Dict[str, Any]:

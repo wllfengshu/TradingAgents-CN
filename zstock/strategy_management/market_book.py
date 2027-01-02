@@ -90,12 +90,14 @@ def vol_percentile(
 # 市场波动三档（本质读数）：由波动率在自身历史中的分位映射，与仓位缩放在配置里分开。
 VOL_REGIME_LOW = "low"
 VOL_REGIME_NORMAL = "normal"
+VOL_REGIME_UNCOMPUTED = "uncomputed"
 VOL_REGIME_HIGH = "high"
 
 VOLATILITY_REGIME_LABELS: Dict[str, str] = {
     VOL_REGIME_LOW: "低波",
     VOL_REGIME_NORMAL: "常态",
     VOL_REGIME_HIGH: "高波",
+    VOL_REGIME_UNCOMPUTED: "未计算",
 }
 
 
@@ -262,6 +264,8 @@ def normalize_volatility_regime(
 ) -> str:
     """快照/API：优先读 volatility_regime；兼容旧字段分位或缩仓系数推断。"""
     raw = str(payload.get("volatility_regime") or "").strip().lower()
+    if raw == VOL_REGIME_UNCOMPUTED:
+        return VOL_REGIME_UNCOMPUTED
     if raw in VOLATILITY_REGIME_LABELS:
         return raw
     brake = brake if brake is not None else {}
@@ -279,7 +283,7 @@ def normalize_volatility_regime(
                 return VOL_REGIME_HIGH
         except (TypeError, ValueError):
             continue
-    return VOL_REGIME_NORMAL
+    return VOL_REGIME_UNCOMPUTED
 
 
 
@@ -567,6 +571,11 @@ def book_result(
         },
         "results": results,
         "position_scale": float(results.get("position_scale", 1.0) or 1.0),
-        "volatility_regime": str(results.get("volatility_regime") or VOL_REGIME_NORMAL),
+        "volatility_regime": (
+            str(results.get("volatility_regime")).strip().lower()
+            if str(results.get("volatility_regime") or "").strip().lower()
+            in ("low", "normal", "high")
+            else VOL_REGIME_UNCOMPUTED
+        ),
     }
 

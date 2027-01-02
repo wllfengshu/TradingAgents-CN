@@ -154,9 +154,11 @@ async def check_morning_orders_reached_broker(
             break
         await asyncio.sleep(interval_seconds)
 
-    result["status"] = "ok"
     result["landed"] = [oid for oid in morning if oid in seen]
     result["missing"] = [oid for oid in morning if oid not in seen]
+    result["status"] = "error" if result["missing"] else "ok"
+    if result["missing"]:
+        result["error"] = "委托未进柜台: " + ",".join(result["missing"][:8])
     if result["missing"]:
         logger.error(
             "9:15 委托进柜台核对：早盘 %d 笔，%d 笔已进柜台，%d 笔未在券商委托列表中找到（券商当日委托 %d 笔，查了 %d 次）",

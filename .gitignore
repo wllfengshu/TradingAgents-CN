@@ -300,3 +300,6 @@ output/auth/revoked_sessions.tmp
 zstock/factor_management/script/factor_compare_report_*.md
 zstock/factor_management/script/factor_evaluation_report_*.md
 /.vite
+/scripts
+/logs
+/output

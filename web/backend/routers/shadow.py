@@ -262,7 +262,8 @@ def _load_snapshot(
         "book_state": book_state,
         "book_state_label": _label(book_state, _STATE_LABEL),
         "volatility_regime": vol_regime,
-        "volatility_regime_label": VOLATILITY_REGIME_LABELS.get(vol_regime, vol_regime),
+        "volatility_regime_label": VOLATILITY_REGIME_LABELS.get(vol_regime, vol_regime or "未计算"),
+        "vol_percentile": payload.get("vol_percentile"),
         "rebalance": {
             "executed": executed,
             "status": (receipt or {}).get("status") if executed else None,
@@ -278,7 +279,11 @@ def load_shadow_snapshots() -> Dict[str, Any]:
     from zstock.data_management import shadow_store
 
     result: Dict[str, Any] = {"available": False, "latest": None, "history": [], "error": None}
-    docs = shadow_store.list_snapshots()
+    try:
+        docs = shadow_store.list_snapshots()
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = f"影子账读库失败：{exc}"
+        return result
     if not docs:
         result["error"] = "影子账里没有快照"
         return result

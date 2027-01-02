@@ -289,6 +289,14 @@ def test_workbench_summary_paths(monkeypatch):
         }
 
     monkeypatch.setattr(workbench, "get_market_bundle", _bundle)
+
+    async def _news():
+        return [
+            {"title": "资讯一", "summary": "摘要一", "url": "http://a", "published_at": "2026-12-20 10:00:00"},
+            {"title": "资讯二", "summary": "摘要二", "url": "http://b", "published_at": "2026-12-20 09:00:00"},
+        ]
+
+    monkeypatch.setattr(workbench, "_ai_news", _news)
     job = Job(id="j1", kind="backtest", status="running", message="run", created_at="2026-12-21T00:00:00")
     job2 = Job(id="j2", kind="x", status="ok", message="done", created_at="2026-12-20T00:00:00")
     job3 = Job(id="j3", kind="y", status="queued", message="q", created_at="")
@@ -298,7 +306,7 @@ def test_workbench_summary_paths(monkeypatch):
     assert out["ohlcv_latest"] == "2026-12-20"
     assert out["running_jobs"] == 2 and out["order_count"] == 0
     assert out["nightly"]["exists"] is True
-    assert len(out["recent_jobs"]) == 3 and out["news"] == []
+    assert len(out["recent_jobs"]) == 3 and len(out["news"]) >= 2
 
     # 无价格/无夜跑/仅行情/仅夜跑/全无 几种 headline 分支
     async def _bundle_empty():
@@ -334,7 +342,30 @@ def test_workbench_nightly_safe_and_news(monkeypatch):
     monkeypatch.setattr(workbench, "nightly_status", _boom)
     out = asyncio.run(workbench._nightly_safe())
     assert out["exists"] is False and "nightly down" in out["error"]
-    assert asyncio.run(workbench._ai_news()) == []
+    workbench._NEWS_CACHE["ts"] = 0.0
+    workbench._NEWS_CACHE["items"] = []
+
+    def _collect(limit=6):
+        return {
+            "available": True,
+            "items": [
+                {"title": "标题1", "summary": "摘要1", "published_at": "2026-12-20 10:00:00", "url": "http://x"},
+                {"title": "标题2", "summary": "摘要2", "published_at": "2026-12-20 09:00:00", "url": "http://y"},
+                {"title": "", "summary": "无标题应丢弃"},
+            ],
+        }
+
+    monkeypatch.setattr(workbench, "collect_news", _collect)
+    items = asyncio.run(workbench._ai_news())
+    assert len(items) >= 2
+    assert items[0]["title"] == "标题1" and items[1]["url"] == "http://y"
+
+    def _boom_news(limit=6):
+        raise RuntimeError("news down")
+
+    monkeypatch.setattr(workbench, "collect_news", _boom_news)
+    workbench._NEWS_CACHE["ts"] = 0.0
+    assert asyncio.run(workbench._ai_news()) == items
 
 
 # ---------------- sources ----------------

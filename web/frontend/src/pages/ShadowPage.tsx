@@ -223,11 +223,16 @@ export default function ShadowPage() {
                 <FieldTitle title="市场波动" hint={VOLATILITY_HINT} />
                 <div style={{ marginTop: 6 }}>
                   <Tag
-                    color={volatilityColor(selected.volatility_regime ?? 'normal')}
+                    color={volatilityColor(selected.volatility_regime ?? 'uncomputed')}
                     style={{ fontSize: 14, padding: '3px 10px' }}
                   >
                     {selected.volatility_regime_label}
                   </Tag>
+                  {selected.vol_percentile != null && (
+                    <Text type="secondary" style={{ marginLeft: 8 }}>
+                      分位 {(selected.vol_percentile * 100).toFixed(1)}%
+                    </Text>
+                  )}
                 </div>
               </Card>
             </Col>

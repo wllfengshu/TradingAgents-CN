@@ -67,7 +67,7 @@ async def test_missing_orders_reported_after_retries():
     out = await mbc.check_morning_orders_reached_broker(
         FakeExecutor(docs, qmt), DAY, retries=3, interval_seconds=0
     )
-    assert out["status"] == "ok"
+    assert out["status"] == "error"
     assert out["missing"] == ["20261217-512800-S"]
     assert out["attempts"] == 3
     assert qmt.calls == 3

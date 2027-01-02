@@ -10,6 +10,7 @@ import asyncio
 import logging
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -41,6 +42,7 @@ from web.backend.routers import (
     jobs,
     monitor,
     db_browser,
+    ops_guard,
     orders,
     performance,
     reconciliation,
@@ -102,7 +104,9 @@ async def lifespan(app: FastAPI):
             logger.info("Python 定时任务调度已启动 [%s] %s", _key, _sched.status())
     except Exception as e:
         logger.error("定时任务调度启动失败: %s", e)
+    backup_task = asyncio.create_task(_backup_loop())
     yield
+    backup_task.cancel()
     try:
         from web.backend.job_scripts import ALL_SCHEDULERS
 
@@ -147,8 +151,43 @@ app.include_router(workbench.router)
 app.include_router(sources.router)
 app.include_router(db_browser.router)
 app.include_router(monitor.router)
+app.include_router(ops_guard.router)
+
+
+async def _backup_loop() -> None:
+    """启动后若备份过期就补一份，之后每天 21:30 再备。"""
+    from web.backend.db_backup import backup_is_fresh, run_backup
+
+    await asyncio.sleep(20)
+    while True:
+        try:
+            if not backup_is_fresh():
+                await asyncio.to_thread(run_backup)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("自动备份失败: %s", exc)
+        now = datetime.now()
+        target = now.replace(hour=21, minute=30, second=0, microsecond=0)
+        if target <= now:
+            target = target + timedelta(days=1)
+        await asyncio.sleep(max(60.0, (target - now).total_seconds()))
 
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "service": "zstock-web"}
+    database = False
+    detail = ""
+    try:
+        from zstock.data_management.db.connection import fetch_one
+
+        row = await asyncio.wait_for(asyncio.to_thread(fetch_one, "SELECT 1 AS ok"), timeout=3.0)
+        database = bool(row)
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc)[:200]
+    return {
+        "ok": database,
+        "service": "zstock-web",
+        "database": database,
+        "detail": detail,
+    }

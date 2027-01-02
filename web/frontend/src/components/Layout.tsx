@@ -35,6 +35,8 @@ function crumbItems(path: string) {
     return [{ title: <Link to="/ops/data">运维</Link> }, { title: '数据管理' }]
   if (path.startsWith('/ops/jobs'))
     return [{ title: <Link to="/ops/jobs">运维</Link> }, { title: '任务与夜跑' }]
+  if (path.startsWith('/ops/params'))
+    return [{ title: <Link to="/ops/params">运维</Link> }, { title: '生产参数' }]
   if (path.startsWith('/trade/shadow'))
     return [{ title: <Link to="/trade/orders">交易</Link> }, { title: '影子账' }]
   if (path.startsWith('/trade'))
@@ -52,6 +54,7 @@ function selectedKey(path: string): string {
   if (path.startsWith('/ops/sources')) return '/ops/sources'
   if (path.startsWith('/ops/data')) return '/ops/data'
   if (path.startsWith('/ops/jobs')) return '/ops/jobs'
+  if (path.startsWith('/ops/params')) return '/ops/params'
   if (path.startsWith('/trade/shadow')) return '/trade/shadow'
   if (path.startsWith('/trade')) return '/trade/orders'
   if (path.startsWith('/monitor')) return '/monitor'
@@ -112,6 +115,11 @@ export default function Layout() {
             key: '/ops/jobs',
             icon: <ScheduleOutlined />,
             label: '任务与夜跑',
+          },
+          {
+            key: '/ops/params',
+            icon: <DatabaseOutlined />,
+            label: '生产参数',
           },
         ],
       },

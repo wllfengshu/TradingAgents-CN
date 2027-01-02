@@ -581,14 +581,14 @@ async def test_morning_run_submission_skipped_and_defer_note(monkeypatch, tmp_pa
     assert result["wecom_pushed"] is False
     assert "补跑" in result["wecom_skip_reason"]
 
-    # 442-446：partial + deferred>0 → defer_note，status 不报错
+    # partial 不能记成成功；推迟说明仍留在 defer_note
     morning2, _ = _morning_run_stub(monkeypatch, tmp_path, execution={
         "status": "partial", "error": "部分推迟",
         "statistics": {"orders_submitted": 1, "orders_deferred": 1, "orders_failed": 0},
         "results": {},
     })
     result2 = await morning2._run_async("2026-12-16")
-    assert result2["status"] == "ok" and result2["error"] is None
+    assert result2["status"] == "partial" and result2["error"] is None
     assert result2["defer_note"] == "部分推迟"
 
 
@@ -625,7 +625,7 @@ async def test_morning_broker_check_detects_missing_remark():
         _qmt_util = type("Q", (), {"query_orders": lambda self: []})()
 
     out = await check_morning_orders_reached_broker(Exec(), day, retries=1, interval_seconds=0)
-    assert out["status"] == "ok"
+    assert out["status"] == "error"
     assert out["missing"] == ["20261217-511090-buy"]
 
 

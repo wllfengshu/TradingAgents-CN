@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
   Alert,
   Badge,
+  Button,
   Card,
   Col,
   Row,
   Space,
   Statistic,
+  Table,
   Tag,
   Typography,
 } from 'antd'
@@ -16,6 +18,7 @@ import {
   CloudServerOutlined,
   DatabaseOutlined,
   ExperimentOutlined,
+  ReloadOutlined,
   ScheduleOutlined,
   ShoppingCartOutlined,
 } from '@ant-design/icons'
@@ -29,7 +32,6 @@ import {
   YAxis,
 } from 'recharts'
 import { api, type QuoteItem, type WorkbenchSummary } from '../api'
-import { formatDateTime } from '../datetime'
 
 const { Title, Paragraph, Text } = Typography
 
@@ -54,55 +56,46 @@ function shortName(name: string) {
   return name.replace(/^zstock_/, '').replace(/_/g, ' ')
 }
 
+function levelColor(level?: string) {
+  if (level === 'bad') return 'error'
+  if (level === 'warn') return 'warning'
+  if (level === 'ok') return 'success'
+  return 'default'
+}
+
+function levelText(level?: string) {
+  if (level === 'bad') return '异常'
+  if (level === 'warn') return '注意'
+  if (level === 'ok') return '正常'
+  return '未知'
+}
+
 export default function WorkbenchPage() {
   const nav = useNavigate()
   const [data, setData] = useState<WorkbenchSummary | null>(null)
   const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
 
-  useEffect(() => {
-    let alive = true
-    void (async () => {
-      try {
-        const summary = await api.workbenchSummary()
-        if (!alive) return
-        setData(summary)
-        setError('')
-      } catch (e) {
-        if (!alive) return
-        setError(e instanceof Error ? e.message : String(e))
-      }
-    })()
-    return () => {
-      alive = false
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const summary = await api.workbenchSummary()
+      setData(summary)
+      setError('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
     }
   }, [])
 
-  const latestBt = data?.recent_backtests?.[0]
-  const timeline: { t: string; text: string; href?: string }[] = []
-  if (data?.nightly?.last_run) {
-    timeline.push({
-      t: String(data.nightly.last_run),
-      text: `夜跑 · ${data.nightly.status || ''}`,
-      href: '/ops/jobs',
-    })
-  }
-  if (latestBt) {
-    timeline.push({
-      t: formatDateTime(String(latestBt.created_at || '')),
-      text: `回测 ${latestBt.status}${
-        latestBt.metrics?.total_return != null
-          ? ` · ${(Number(latestBt.metrics.total_return) * 100).toFixed(1)}%`
-          : ''
-      }`,
-      href: `/research/backtests/${latestBt.id}`,
-    })
-  }
-  for (const j of data?.recent_jobs || []) {
-    if (j.status === 'queued' || j.status === 'running') {
-      timeline.push({ t: formatDateTime(j.created_at), text: `${j.kind} · ${j.status}`, href: '/ops/jobs' })
-    }
-  }
-  if (!timeline.length && data) timeline.push({ t: '—', text: '暂无近期活动' })
+  useEffect(() => {
+    void load()
+    const timer = window.setInterval(() => {
+      void load()
+    }, 60000)
+    return () => window.clearInterval(timer)
+  }, [load])
 
   const marketQuotes = useMemo((): QuoteItem[] => {
     const fromList = data?.market?.quotes
@@ -115,6 +108,8 @@ export default function WorkbenchPage() {
   const nightlyOk = data?.nightly?.status && !/disabled|error|fail/i.test(String(data.nightly.status))
   const strategyCount = data?.recent_strategies?.length ?? 0
   const backtestCount = data?.recent_backtests?.length ?? 0
+  const trustLevel = data?.trust?.level
+  const actions = data?.actions || []
 
   const chartData = useMemo(() => {
     const prefer = [
@@ -184,6 +179,11 @@ export default function WorkbenchPage() {
     weekday: 'short',
   })
 
+  const session = data?.session
+  const shadow = data?.shadow
+  const execution = data?.execution
+  const runtime = data?.runtime
+
   return (
     <div className="page-stack">
       <div className="page-hero">
@@ -198,10 +198,172 @@ export default function WorkbenchPage() {
             {error || data?.headline || '加载今日状态…'}
           </Paragraph>
         </div>
-        <Text type="secondary">{today}</Text>
+        <Space>
+          <Text type="secondary">{today}</Text>
+          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
+            刷新
+          </Button>
+        </Space>
       </div>
 
       {error && <Alert type="error" showIcon title={error} />}
+
+      {data?.trust && (
+        <Alert
+          type={trustLevel === 'bad' ? 'error' : trustLevel === 'warn' ? 'warning' : 'success'}
+          showIcon
+          title={`${levelText(trustLevel)} · ${data.trust.summary}`}
+        />
+      )}
+
+      <div className="trust-row">
+          <Card className="stat-card" title="交易日与日历">
+            <Space orientation="vertical" size={6}>
+              <Tag color={session?.trading == null ? 'error' : session.trading ? 'processing' : 'default'}>
+                {session?.label || '—'}
+              </Tag>
+              <Text>今天 {session?.today || '—'}</Text>
+              <Text type="secondary">下一交易日 {session?.next_trading_day || '—'}</Text>
+              <Text type="secondary">
+                日历覆盖到 {session?.calendar_through ?? '—'} 年
+                {session?.next_year_ready ? '' : ' · 下一年未同步'}
+              </Text>
+            </Space>
+          </Card>
+          <Card
+            className="stat-card clickable"
+            title="影子账"
+            onClick={() =>
+              nav(
+                session?.expected_shadow_date
+                  ? `/trade/shadow?trade_date=${session.expected_shadow_date}`
+                  : '/trade/shadow',
+              )
+            }
+          >
+            <Space orientation="vertical" size={6}>
+              {shadow?.read_error ? (
+                <Tag color="error">读库失败</Tag>
+              ) : shadow?.exists ? (
+                <Tag color="success">已有快照</Tag>
+              ) : (
+                <Tag color="error">缺少快照</Tag>
+              )}
+              <Text>应有 {shadow?.expected_trade_date || session?.expected_shadow_date || '—'}</Text>
+              <Text type="secondary">信号日 {shadow?.signal_trade_date || '—'}</Text>
+              <Text type="secondary">
+                {shadow?.market_grade || '—'} · {shadow?.book_state || '—'} · {shadow?.holding_count ?? 0} 只
+              </Text>
+              {shadow?.read_error && <Text type="danger">{shadow.read_error}</Text>}
+            </Space>
+          </Card>
+          <Card className="stat-card clickable" title="执行结果" onClick={() => nav('/trade/orders')}>
+            <Space orientation="vertical" size={6}>
+              <Tag color={levelColor(execution?.level)}>
+                {execution?.failed_count ? `${execution.failed_count} 笔未完成` : levelText(execution?.level)}
+              </Tag>
+              <Text>交易日 {execution?.trade_date || '—'}</Text>
+              <Text type="secondary">
+                订单 {execution?.order_count ?? 0} · 未完结 {execution?.open_count ?? 0}
+              </Text>
+              {execution?.note && <Text type="secondary">{execution.note}</Text>}
+              {(execution?.failures || []).slice(0, 2).map((item) => (
+                <Text key={String(item.order_id || item.code)} type="danger">
+                  {item.code || item.order_id} {item.status} {item.reason || ''}
+                </Text>
+              ))}
+            </Space>
+          </Card>
+          <Card className="stat-card" title="运行环境">
+            <Space orientation="vertical" size={6}>
+              <Text>
+                数据库{' '}
+                <Tag color={runtime?.database?.ok ? 'success' : 'error'}>
+                  {runtime?.database?.ok ? '可用' : '不可用'}
+                </Tag>
+              </Text>
+              <Text>
+                QMT 桥{' '}
+                <Tag color={levelColor(runtime?.bridge?.level)}>{runtime?.bridge?.status || '—'}</Tag>
+              </Text>
+              {(runtime?.disks || []).map((disk) => (
+                <Text key={disk.label} type="secondary">
+                  {disk.label} 剩余 {disk.free_gb ?? '—'} GB
+                </Text>
+              ))}
+              <Text type="secondary">{runtime?.backup?.detail || '备份状态未知'}</Text>
+              <Text>
+                实盘{' '}
+                <Tag color={runtime?.live_switch?.paused ? 'error' : 'success'}>
+                  {runtime?.live_switch?.paused ? '已暂停' : '允许下单'}
+                </Tag>
+              </Text>
+              <Button
+                size="small"
+                danger={!runtime?.live_switch?.paused}
+                onClick={() => {
+                  const paused = !runtime?.live_switch?.paused
+                  const ok = window.confirm(
+                    paused
+                      ? '暂停后将拒绝新的实盘委托，夜跑、影子账和复盘继续。确认暂停？'
+                      : '恢复后将重新允许实盘下单。确认恢复？',
+                  )
+                  if (!ok) return
+                  void api.setLiveSwitch(paused, paused ? '工作台手动暂停' : '工作台手动恢复').then(() => load())
+                }}
+              >
+                {runtime?.live_switch?.paused ? '恢复实盘' : '暂停实盘'}
+              </Button>
+            </Space>
+          </Card>
+          <Card className="stat-card" title="需要处理">
+            {actions.length ? (
+              <Space orientation="vertical" size={8} style={{ width: '100%' }}>
+                {actions.map((item) => (
+                  <div key={`${item.level}-${item.title}`}>
+                    <Space size={6} wrap>
+                      <Tag color={levelColor(item.level)}>{levelText(item.level)}</Tag>
+                      <Link to={item.href || '/'}>{item.title}</Link>
+                    </Space>
+                    <div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {item.detail}
+                      </Text>
+                    </div>
+                  </div>
+                ))}
+              </Space>
+            ) : (
+              <Text type="secondary">{data ? '今天没有需要处理的事' : '加载中…'}</Text>
+            )}
+          </Card>
+      </div>
+
+      <Card className="panel-card" title="数据新鲜度">
+        <Table
+          size="small"
+          pagination={false}
+          rowKey="collection"
+          dataSource={data?.freshness || []}
+          columns={[
+            { title: '表', dataIndex: 'collection', render: (v: string) => shortName(v) },
+            {
+              title: '行数',
+              dataIndex: 'count',
+              render: (v: number | undefined) => (v == null ? '—' : v.toLocaleString('zh-CN')),
+            },
+            { title: '最新交易日', dataIndex: 'latest_trade_date', render: (v: string | null) => v || '—' },
+            { title: '应有交易日', dataIndex: 'expected_trade_date', render: (v: string | null) => v || '—' },
+            {
+              title: '状态',
+              dataIndex: 'lagging',
+              render: (lagging: boolean) => (
+                <Tag color={lagging ? 'warning' : 'success'}>{lagging ? '落后' : '正常'}</Tag>
+              ),
+            },
+          ]}
+        />
+      </Card>
 
       <Row gutter={[12, 12]}>
         <Col xs={24} sm={8}>
@@ -221,8 +383,50 @@ export default function WorkbenchPage() {
         </Col>
       </Row>
 
+      <Card className="panel-card" title="行情与状态">
+        {marketQuotes.length ? (
+          <div className="quote-row">
+            {marketQuotes.map((q) => (
+              <Card key={q.code || q.name} size="small" className="quote-mini">
+                <Space orientation="vertical" size={2} style={{ width: '100%' }}>
+                  <Text type="secondary">{q.name}</Text>
+                  <Space>
+                    <Text strong style={{ fontSize: 18, fontFamily: 'ui-monospace, Menlo, monospace' }}>
+                      {fmtPrice(q.price, q.currency)}
+                    </Text>
+                    {q.change_pct != null && (
+                      <Tag color={q.change_pct >= 0 ? 'error' : 'success'}>{fmtPct(q.change_pct)}</Tag>
+                    )}
+                  </Space>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {q.cny_per_gram != null
+                      ? `约 ${q.cny_per_gram.toFixed(2)} 元/克`
+                      : q.asof || q.message || q.source || ''}
+                  </Text>
+                </Space>
+              </Card>
+            ))}
+          </div>
+        ) : (
+          <Text type="secondary">行情加载中或暂不可用</Text>
+        )}
+        <div className="status-row">
+          {[
+            { k: '夜跑调度', v: data?.nightly?.status || '—' },
+            { k: '下次运行', v: data?.nightly?.next_run || '—' },
+            { k: '行情日期', v: data?.ohlcv_latest || '—' },
+            { k: '行情刷新', v: data?.market?.fetched_at || '—' },
+          ].map((item) => (
+            <div className="status-item" key={item.k}>
+              <Text type="secondary">{item.k}</Text>
+              <Text code>{item.v}</Text>
+            </div>
+          ))}
+        </div>
+      </Card>
+
       <Row gutter={[12, 12]}>
-        <Col xs={24} lg={14}>
+        <Col xs={24}>
           <Card className="panel-card" title="数据体量">
             <div style={{ width: '100%', height: 260 }}>
               <ResponsiveContainer width="100%" height="100%">
@@ -250,47 +454,6 @@ export default function WorkbenchPage() {
                 </BarChart>
               </ResponsiveContainer>
             </div>
-          </Card>
-        </Col>
-        <Col xs={24} lg={10}>
-          <Card className="panel-card" title="行情与状态">
-            <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-              {marketQuotes.length ? (
-                marketQuotes.map((q) => (
-                  <Card key={q.code || q.name} size="small" className="quote-mini">
-                    <Space orientation="vertical" size={2} style={{ width: '100%' }}>
-                      <Text type="secondary">{q.name}</Text>
-                      <Space>
-                        <Text strong style={{ fontSize: 18, fontFamily: 'ui-monospace, Menlo, monospace' }}>
-                          {fmtPrice(q.price, q.currency)}
-                        </Text>
-                        {q.change_pct != null && (
-                          <Tag color={q.change_pct >= 0 ? 'error' : 'success'}>{fmtPct(q.change_pct)}</Tag>
-                        )}
-                      </Space>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        {q.cny_per_gram != null
-                          ? `约 ${q.cny_per_gram.toFixed(2)} 元/克`
-                          : q.asof || q.message || q.source || ''}
-                      </Text>
-                    </Space>
-                  </Card>
-                ))
-              ) : (
-                <Text type="secondary">行情加载中或暂不可用</Text>
-              )}
-              {[
-                { k: '夜跑调度', v: data?.nightly?.status || '—' },
-                { k: '下次运行', v: data?.nightly?.next_run || '—' },
-                { k: '行情日期', v: data?.ohlcv_latest || '—' },
-                { k: '行情刷新', v: data?.market?.fetched_at || '—' },
-              ].map((item) => (
-                <div className="kv-row" key={item.k}>
-                  <Text type="secondary">{item.k}</Text>
-                  <Text code>{item.v}</Text>
-                </div>
-              ))}
-            </Space>
           </Card>
         </Col>
       </Row>
@@ -327,49 +490,30 @@ export default function WorkbenchPage() {
         </Row>
       </div>
 
-      <Row gutter={[12, 12]}>
-        <Col xs={24} lg={12}>
-          <Card className="panel-card" title="活动时间线">
-            {timeline.map((item, i) => (
-              <div className="kv-row" key={`${item.t}-${i}`}>
-                <div>
-                  {item.href ? <Link to={item.href}>{item.text}</Link> : <Text>{item.text}</Text>}
-                  <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {item.t || '—'}
-                    </Text>
-                  </div>
-                </div>
+      <Card className="panel-card" title="AI 资讯">
+        {news.length ? (
+          <div className="news-row">
+            {news.map((n, i) => (
+              <div className="news-item" key={`${n.title}-${i}`}>
+                <Text strong>{n.title}</Text>
+                {n.published_at && (
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {n.published_at}
+                  </Text>
+                )}
+                {n.summary && <Text type="secondary">{n.summary}</Text>}
+                {n.url && (
+                  <a href={n.url} target="_blank" rel="noreferrer">
+                    原文 →
+                  </a>
+                )}
               </div>
             ))}
-          </Card>
-        </Col>
-        <Col xs={24} lg={12}>
-          <Card className="panel-card" title="AI 资讯">
-            {news.length ? (
-              news.map((n, i) => (
-                <div className="kv-row" key={`${n.title}-${i}`} style={{ alignItems: 'flex-start' }}>
-                  <div>
-                    <Text strong>{n.title}</Text>
-                    {n.summary && (
-                      <div>
-                        <Text type="secondary">{n.summary}</Text>
-                      </div>
-                    )}
-                    {n.url && (
-                      <a href={n.url} target="_blank" rel="noreferrer">
-                        原文 →
-                      </a>
-                    )}
-                  </div>
-                </div>
-              ))
-            ) : (
-              <Text type="secondary">暂无 AI 汇总资讯</Text>
-            )}
-          </Card>
-        </Col>
-      </Row>
+          </div>
+        ) : (
+          <Text type="secondary">暂无 AI 汇总资讯</Text>
+        )}
+      </Card>
     </div>
   )
 }

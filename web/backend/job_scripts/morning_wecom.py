@@ -23,6 +23,7 @@ _RISK_LABEL = {
 _STATUS_HEAD = {
     "ok": "完成",
     "error": "失败",
+    "partial": "部分完成",
     "no_orders": "无需下单",
 }
 

@@ -584,9 +584,9 @@ def _finalize_intraday_status(
     """
     failures = StepFailures()
     auction_r = result.get("morning_auction")
-    if isinstance(auction_r, dict) and auction_r.get("status") == "error":
-        failures.add("9:15", "集合竞价报单失败",
-                     auction_r.get("error") or "未知原因", log=False)
+    if isinstance(auction_r, dict) and auction_r.get("status") in ("error", "partial"):
+        failures.add("9:15", "集合竞价未全部落地",
+                     auction_r.get("error") or auction_r.get("defer_note") or "部分完成", log=False)
     check_r = result.get("morning_broker_check")
     if isinstance(check_r, dict):
         if check_r.get("status") == "error":

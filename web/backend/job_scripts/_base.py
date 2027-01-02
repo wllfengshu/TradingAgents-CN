@@ -366,7 +366,10 @@ def load_shadow_for_calendar_day(
     required_day = str(trade_date or "").strip()[:10]
     if not required_day:
         return {}, "缺少交易日"
-    snapshot = load_shadow_payload_for_date(required_day)
+    try:
+        snapshot = load_shadow_payload_for_date(required_day)
+    except Exception as exc:  # noqa: BLE001
+        return {}, f"影子账读库失败（{required_day}）：{exc}"
     if not snapshot:
         return {}, (
             f"数据库里缺少当天（{required_day}）的影子账快照"
